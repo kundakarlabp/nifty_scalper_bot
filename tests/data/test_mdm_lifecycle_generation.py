@@ -530,6 +530,8 @@ def test_verified_event_can_replace_newer_synthetic_cache_time() -> None:
         "depth": {"buy": [{"price": 10.0}], "sell": [{"price": 10.1}]},
     }
     assert mdm._should_replace_cached_tick(symbol, synthetic, verified, now_wall=now)
-    assert not mdm._should_replace_cached_tick(symbol, verified, synthetic, now_wall=now)
+    assert not mdm._should_replace_cached_tick(
+        symbol, verified, synthetic, now_wall=now
+    )
     older = {**verified, "timestamp": now - 0.2}
     assert not mdm._should_replace_cached_tick(symbol, verified, older, now_wall=now)
