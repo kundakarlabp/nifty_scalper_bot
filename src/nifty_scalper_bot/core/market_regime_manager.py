@@ -4,6 +4,7 @@ Responsibilities: refresh timestamped underlying indicators and completed
 in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and aligned futures volume.
+Diagnostics preserve bar-open and evaluation epochs for independent age audits.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Raw EVENT and
@@ -909,7 +910,8 @@ class MarketRegimeManager:
                     "adx_available=%s ema_pair_available=%s atr_available=%s "
                     "completed_history_bars=%s volume_available=%s confidence=%.3f "
                     "stable_regime=%s adx_value=%s history_momentum=%s "
-                    "shadow_transition_candidate=%s"
+                    "shadow_transition_candidate=%s completed_bar_timestamp=%s "
+                    "evaluation_timestamp=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -928,6 +930,8 @@ class MarketRegimeManager:
                     else "unavailable"
                 ),
                 snapshot.adjustments.get("shadow_transition_candidate"),
+                completed_bar_timestamp or None,
+                snapshot.updated_at,
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
@@ -940,6 +944,8 @@ class MarketRegimeManager:
                     "stable_regime": getattr(stable_snapshot, "regime", None),
                     "adx_value": data.get("adx"),
                     "history_momentum": history_momentum,
+                    "completed_bar_timestamp": completed_bar_timestamp or None,
+                    "evaluation_timestamp": snapshot.updated_at,
                 },
             )
             logger.debug(

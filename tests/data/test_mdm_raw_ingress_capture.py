@@ -67,8 +67,9 @@ def test_raw_wire_capture_preserves_original_nested_depth_and_epoch(
     import shutil
 
     mdm = _capture_owner()
-    monkeypatch.setattr(
-        "nifty_scalper_bot.data.market_data_manager.get_market_session_state",
+    monkeypatch.setitem(
+        MarketDataManager._capture_raw_ws_ingress.__globals__,
+        "get_market_session_state",
         lambda _now: "open",
     )
     monkeypatch.setenv("REPLAY_RAW_MAX_SESSION_MB", "128")
@@ -113,8 +114,9 @@ def test_raw_wire_capture_preserves_original_nested_depth_and_epoch(
 
 def test_raw_capture_uninitialized_or_contended_never_opens_storage(monkeypatch):
     mdm = _capture_owner()
-    monkeypatch.setattr(
-        "nifty_scalper_bot.data.market_data_manager.get_market_session_state",
+    monkeypatch.setitem(
+        MarketDataManager._capture_raw_ws_ingress.__globals__,
+        "get_market_session_state",
         lambda _now: "open",
     )
 
