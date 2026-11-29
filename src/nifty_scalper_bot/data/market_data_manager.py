@@ -9,6 +9,7 @@ Runtime role:
   CandleEngine registry used as the finalized-OHLC SSOT.
 - Fast WebSocket receipt caching refuses retired option/futures tokens and
   cannot demote a validated exchange-time quote to an unverified arrival.
+- Preserves queued subscription generation through final normalization and cache writes.
 - Rejects wrong-token and retired-generation queued ticks before candle mutation;
   preserves original ingress receipt time through normalized quote delivery.
 - Verifies reconnect from fresh current-generation required-symbol WS receipts;
@@ -9898,6 +9899,12 @@ class MarketDataManager:
         now_wall = time.time()
         exchange_ts = self._tick_wallclock(cached_tick) or now_wall
         with self._lock:
+            generation = cached_tick.get("_mdm_subscription_generation")
+            if (
+                generation is not None
+                and generation != self._generation_for_raw_ingress(symbol, token_int)
+            ):
+                return False
             current_tick = self._latest_ticks.get(symbol)
             if current_tick is not None and not self._should_replace_cached_tick(
                 symbol, current_tick, cached_tick, now_wall=now_wall
@@ -10018,24 +10025,19 @@ class MarketDataManager:
 
         current_event = self._tick_event_wallclock(current)
         incoming_event = self._tick_event_wallclock(incoming)
+        current_proven = quote_timestamp_quality_allows_hard_readiness(dict(current))
+        incoming_proven = quote_timestamp_quality_allows_hard_readiness(dict(incoming))
+        # A synthetic/receipt-only cache time cannot order real market events.
+        # Preserve chronology when both observations have market-time proof.
         if (
             current_event is not None
             and incoming_event is not None
             and incoming_event < current_event
+            and (current_proven or not incoming_proven)
         ):
             return False
-
-        current_quality = str(current.get("timestamp_quality") or "").lower()
-        incoming_quality = str(incoming.get("timestamp_quality") or "").lower()
-        unusable_quality = {"synthetic", "invalid", "unknown", "received_at"}
-        current_proven = (
-            current.get("source_timestamp_valid") is not False
-            and current_quality not in unusable_quality
-        )
         incoming_degraded = (
-            not self._is_full_websocket_quote(incoming)
-            or incoming.get("source_timestamp_valid") is False
-            or incoming_quality in unusable_quality
+            not self._is_full_websocket_quote(incoming) or not incoming_proven
         )
         if (
             current_proven
@@ -10493,6 +10495,13 @@ class MarketDataManager:
             except (TypeError, ValueError):
                 token_int = None
             with self._lock:
+                generation = tick.get("_mdm_subscription_generation")
+                if (
+                    generation is not None
+                    and generation
+                    != self._generation_for_raw_ingress(canonical_symbol, token_int)
+                ):
+                    return
                 current_token = self._current_symbol_token_locked(canonical_symbol)
                 token_expected = (
                     token_int is not None and token_int in self._desired_tokens
@@ -10610,8 +10619,19 @@ class MarketDataManager:
         # _last_valid_live_tick_mono (updated above), so a synthetic/future
         # cached timestamp would otherwise look fresh while live evaluation
         # silently stops. REST/poll rejects stay cache-only.
-        if not stored and source != "ws":
-            return
+        if not stored:
+            if source != "ws":
+                return
+            generation = tick.get("_mdm_subscription_generation")
+            with self._lock:
+                if (
+                    generation is not None
+                    and generation
+                    != self._generation_for_raw_ingress(
+                        self._canonical_symbol(symbol), None
+                    )
+                ):
+                    return
         try:
             canonical_emit_symbol = self._canonical_symbol(symbol)
         except Exception:
@@ -14092,6 +14112,7 @@ class MarketDataManager:
                 "spread": spread,
                 "last_price": ltp,
                 "instrument_token": token,
+                "_mdm_subscription_generation": raw.get("_mdm_subscription_generation"),
                 **self._broker_quote_vwap_fields(raw, self._canonical_symbol(symbol)),
                 "volume": volume_delta_value,
                 "volume_delta": volume_delta_value,

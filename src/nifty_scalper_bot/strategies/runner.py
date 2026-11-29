@@ -16,7 +16,8 @@ Runtime role:
   check of latest completed MDM, runner and indicator candles after reseeding;
   count-based readiness is not misreported as full content parity.
 - Reads MDM-finalized candles for LIVE indicator history (no coalesced-tick OHLCV);
-  untrusted cumulative observations remain excluded.
+  untrusted cumulative observations remain excluded; intrabar triggers reuse
+  the already-resolved interval volume rather than subtracting a second delta.
 - Binds worker-liveness and stall-disarming methods from runner_liveness.
 - Delegates position sizing and ATR-based trailing to execution owners.
 - ENGINE_SUMMARY reports actual interval option-evaluation regime vetoes
@@ -11865,11 +11866,11 @@ class StrategyRunner:
         tick: Mapping[str, Any],
         candle_count: int,
         now_ts: float,
+        volume_delta: int = 0,
     ) -> str | None:
         """Return reason for intentional same-bar strategy evaluation, else None."""
         bid = float(tick.get("bid") or 0.0)
         ask = float(tick.get("ask") or 0.0)
-        volume_now = float(tick.get("volume") or 0.0)
         tick_ts = float(tick.get("timestamp_epoch") or tick.get("ts") or 0.0)
         if not _env_bool("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", True):
             self._last_same_bar_eval_block_reason_by_symbol[symbol] = (
@@ -11974,9 +11975,7 @@ class StrategyRunner:
                 os.getenv("RUNNER_INTRABAR_SPREAD_DELTA_MIN", "0.25") or "0.25"
             )
             ts_changed = tick_ts > float(last_quote.get("tick_ts") or 0.0)
-            volume_delta = max(
-                0.0, volume_now - float(last_quote.get("volume_now") or 0.0)
-            )
+            # The caller already resolved the trusted per-tick interval volume.
             volume_trigger = volume_delta >= float(
                 os.getenv("RUNNER_INTRABAR_VOLUME_DELTA_MIN", "100") or "100"
             )
@@ -11987,7 +11986,6 @@ class StrategyRunner:
                     "spread_delta": round(spread_delta, 4),
                     "bid_ask_fresh": bool(ts_changed),
                     "tick_ts": tick_ts,
-                    "volume_now": volume_now,
                 }
             )
             if spread_trigger or ts_changed or volume_trigger:
@@ -15596,6 +15594,7 @@ class StrategyRunner:
                     tick=tick,
                     candle_count=candle_count,
                     now_ts=now_eval_ts,
+                    volume_delta=volume,
                 )
                 if same_bar_eval_reason:
                     same_bar_eval_allowed = True
