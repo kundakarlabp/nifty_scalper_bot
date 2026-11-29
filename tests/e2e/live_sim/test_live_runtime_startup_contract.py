@@ -636,6 +636,9 @@ def test_live_runtime_bullish_spot_future_selects_ce_and_exits_target(
 
         async def _attach_runtime_loop() -> None:
             running = asyncio.get_running_loop()
+            # Mirror production app startup: DataHub forwards the same loop to MDM.
+            ctx.data_hub.set_event_loop(running)
+            assert ctx.market_data_manager._main_loop is running  # noqa: SLF001
             ctx.strategy_runner.attach_runtime_loop(running)
             # The Runner must hold the authoritative *running* application
             # loop before any background tick thread can deliver ticks.

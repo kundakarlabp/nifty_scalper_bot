@@ -2,6 +2,8 @@
 
 The hooks here are deliberately narrow.  They harden live-data failure modes
 without changing contract selection, strategy logic, or order execution.
+Native MDM ingress owns receipt accounting and pre-loop buffering; do not
+replace it with the legacy fallback queue adapter.
 """
 
 from __future__ import annotations
@@ -73,7 +75,9 @@ def install_market_data_manager_hardening(manager_cls: type[Any]) -> None:
         setattr(manager_cls, "_record_ws_arrival_fast", _record_ws_arrival_fast_with_quality)
 
     original_enqueue = getattr(manager_cls, "_enqueue_tick_threadsafe", None)
-    if callable(original_enqueue):
+    if callable(original_enqueue) and not getattr(
+        manager_cls, "_native_tick_ingress_owner", False
+    ):
         setattr(manager_cls, _ORIGINAL_ENQUEUE_ATTR, original_enqueue)
         setattr(manager_cls, "_enqueue_tick_threadsafe", _enqueue_tick_threadsafe_hardened)
 
