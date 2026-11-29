@@ -1,8 +1,12 @@
-"""Off-hot-path replication of canonical trade observability to Supabase.
+"""Purpose: Replicate committed trade observations to optional Supabase storage.
 
-SQLite remains the source of truth. This module owns no execution state and no
-event queue; it periodically reads committed TradeJournal rows and advances one
-local checkpoint only after the remote batch is acknowledged.
+Responsibilities:
+- build_supabase_trade_replicator uses canonical telemetry enablement and URL.
+- SupabaseTradeReplicator.replicate_once ships journal and ledger batches.
+- Persist checkpoints only after acknowledged replication.
+
+Boundaries: Local SQLite journal owns truth; Supabase is observability only.
+Safety: Replication failure cannot create orders or alter broker exposure.
 """
 
 from __future__ import annotations
@@ -18,25 +22,18 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from nifty_scalper_bot.config.defaults import DEFAULT_SUPABASE_TRADE_URL
+from nifty_scalper_bot.config.env_utils import supabase_telemetry_enabled
 from nifty_scalper_bot.utils.logging import get_logger
 
 LOGGER = get_logger(__name__)
 
-DEFAULT_REPLICATION_URL = (
-    "https://dehdptgkqbrkyzyodicd.supabase.co/functions/v1/nifty-trade-ingest"
-)
+DEFAULT_REPLICATION_URL = DEFAULT_SUPABASE_TRADE_URL
 _DEFAULT_SOURCE = "lightsail"
 _IST = ZoneInfo("Asia/Kolkata")
 _REPLICATION_SINK = "supabase_trade_observability"
 
 Transport = Callable[[str, Mapping[str, Any], float], Mapping[str, Any]]
-
-
-def _env_enabled(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def replication_interval_seconds() -> float:
@@ -53,7 +50,7 @@ def build_supabase_trade_replicator(
     db_path: str | Path,
 ) -> "SupabaseTradeReplicator | None":
     """Build the optional remote sink from runtime configuration."""
-    if not _env_enabled("SUPABASE_TRADE_REPLICATION_ENABLED", default=False):
+    if not supabase_telemetry_enabled("SUPABASE_TRADE_REPLICATION_ENABLED"):
         return None
     endpoint = (
         os.getenv("SUPABASE_TRADE_REPLICATION_URL", DEFAULT_REPLICATION_URL).strip()
@@ -365,6 +362,13 @@ class SupabaseTradeReplicator:
             row["created_at"],
             row["updated_at"],
         )
+        outcome = _json_object(row["outcome_json"])
+        history = outcome.get("trailing_history")
+        trailing_history = (
+            [step for step in history[-64:] if isinstance(step, dict)]
+            if isinstance(history, list)
+            else []
+        )
         payload = {
             "trade_id": str(row["trade_id"]),
             "trading_date": _trading_date(timestamp),
@@ -406,10 +410,18 @@ class SupabaseTradeReplicator:
             "build_sha": _optional_text(row["build_sha"]),
             "costs": _json_object(row["costs_json"]),
             "execution_quality": _json_object(row["execution_quality_json"]),
-            "outcome": _json_object(row["outcome_json"]),
+            "outcome": outcome,
+            "trailing_history": trailing_history,
             "updated_at": _iso_utc(float(row["updated_at"])),
             "created_at": _iso_utc(float(row["created_at"])),
         }
+        # The remote ledger already has an entry_snapshot jsonb column.
+        # Only send it when backed by an actual candidate.approved event:
+        # legacy rows must not erase a previously attributed snapshot.
+        if "entry_evidence_json" in row.keys():
+            entry_evidence = _json_object(row["entry_evidence_json"])
+            if entry_evidence:
+                payload["entry_snapshot"] = entry_evidence
         return payload
 
 

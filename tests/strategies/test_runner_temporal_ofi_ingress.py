@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,6 +56,110 @@ def test_runner_tick_ingress_builds_one_second_ofi_before_strategy_eval() -> Non
     assert snapshot["ofi_update_count_1s"] == 2
     assert snapshot["ofi_1s_normalized"] > 0.0
     assert snapshot["ofi_source"] == "runner_datahub_tick_updates"
+
+
+def test_three_second_ofi_span_is_measured_not_inferred_from_completeness() -> None:
+    accumulator = TemporalOfiAccumulator()
+    snapshot: dict[str, object] = {}
+    for version, buy, at in (
+        (1, 100.0, 10.0),
+        (2, 110.0, 10.2),
+        (3, 140.0, 11.5),
+        (4, 160.0, 12.2),
+        (5, 180.0, 12.4),
+    ):
+        snapshot = accumulator.update(
+            SYMBOL,
+            {"source": "ws", **_tick(version=version, buy=buy, sell=100.0)},
+            update_version=version,
+            observed_at=at,
+        )
+    assert snapshot["ofi_3s_complete"] is True
+    assert snapshot["ofi_update_count_3s"] == 4
+    assert snapshot["ofi_3s_span_seconds"] == pytest.approx(2.2)
+    assert snapshot["ofi_update_count_1s"] == 3
+    assert snapshot["ofi_ready"] is True
+
+
+@pytest.mark.parametrize("source", ["ws", "ws_full"])
+def test_runner_uses_same_tick_ws_quote_book_for_temporal_ofi(source: str) -> None:
+    """Sparse callbacks may borrow ONLY the matching authoritative FULL book."""
+    runner = object.__new__(StrategyRunner)
+    runner._temporal_ofi = TemporalOfiAccumulator()
+    runner._logger = logging.getLogger("test_runner_temporal_ofi")
+    live_quote: dict[str, object] = {}
+    runner._data_hub = SimpleNamespace(
+        get_quote=lambda symbol, allow_pull=False: (
+            dict(live_quote) if symbol == SYMBOL and not allow_pull else None
+        )
+    )
+    snapshot: dict[str, object] = {}
+    for version, buy_qty in ((1, 100.0), (2, 140.0), (3, 160.0)):
+        ts_ms = 1791500000000 + version * 200
+        live_quote.clear()
+        live_quote.update(
+            {
+                **_tick(version=version, buy=buy_qty, sell=100.0),
+                "source": source,
+                "instrument_token": 123,
+                "timestamp_ms": ts_ms,
+            }
+        )
+        snapshot = runner._with_temporal_ofi(
+            SYMBOL,
+            {
+                "symbol": SYMBOL,
+                "source": source,
+                "instrument_token": 123,
+                "quote_update_version": version,
+                "timestamp_ms": ts_ms,
+                "ltp": 100.0,
+            },
+            observed_at=10.0 + version * 0.2,
+        )
+
+    assert snapshot["ofi_ready"] is True
+    assert snapshot["ofi_update_count_1s"] == 2
+    assert snapshot["ofi_1s"] == pytest.approx(60.0)
+    assert "depth" not in snapshot
+
+
+@pytest.mark.parametrize("invalid", ["version", "timestamp", "source", "token"])
+def test_runner_rejects_mismatched_quote_book_for_temporal_ofi(invalid: str) -> None:
+    """A later, stale, polling or foreign-token quote cannot supply live OFI."""
+    runner = object.__new__(StrategyRunner)
+    runner._temporal_ofi = TemporalOfiAccumulator()
+    runner._logger = logging.getLogger("test_runner_temporal_ofi")
+    live_quote: dict[str, object] = {}
+    runner._data_hub = SimpleNamespace(
+        get_quote=lambda symbol, allow_pull=False: dict(live_quote)
+    )
+    for version, buy_qty in ((1, 100.0), (2, 140.0), (3, 160.0)):
+        ts_ms = 1791500000000 + version * 200
+        live_quote.clear()
+        live_quote.update(
+            {
+                **_tick(version=version, buy=buy_qty, sell=100.0),
+                "source": "rest" if invalid == "source" else "ws",
+                "instrument_token": 456 if invalid == "token" else 123,
+                "timestamp_ms": ts_ms + (2000 if invalid == "timestamp" else 0),
+                "quote_update_version": version + (1 if invalid == "version" else 0),
+            }
+        )
+        snapshot = runner._with_temporal_ofi(
+            SYMBOL,
+            {
+                "symbol": SYMBOL,
+                "source": "ws",
+                "instrument_token": 123,
+                "quote_update_version": version,
+                "timestamp_ms": ts_ms,
+                "ltp": 100.0,
+            },
+            observed_at=10.0 + version * 0.2,
+        )
+        assert snapshot["ofi_ready"] is False
+        assert snapshot["ofi_update_count_1s"] == 0
 
 
 def test_runner_ofi_deduplicates_versions_and_resets_after_gap() -> None:
@@ -260,3 +365,75 @@ def test_late_update_does_not_replace_fresher_ofi_baseline() -> None:
     assert late["ofi_ready"] is False
     assert current["ofi_event"] == 20.0
     assert current["ofi_1s"] == 60.0
+
+
+def test_sparse_ws_book_does_not_destroy_recent_verified_ofi_history() -> None:
+    """Interleaved LTP-only ticks must not erase verified FULL book transitions."""
+    accumulator = TemporalOfiAccumulator()
+    baseline = _tick(version=1, buy=100, sell=100)
+    baseline["source"] = "ws"
+    accumulator.update(SYMBOL, baseline, update_version=1, observed_at=10.0)
+    sparse = {"source": "ws", "ltp": 100.1}
+    unavailable = accumulator.update(SYMBOL, sparse, update_version=2, observed_at=10.1)
+    assert unavailable["ofi_ready"] is False
+    assert unavailable["ofi_update_count_1s"] == 0
+    for version, ts, quantity in ((3, 10.2, 140), (4, 10.4, 160)):
+        book = _tick(version=version, buy=quantity, sell=100)
+        book["source"] = "ws"
+        result = accumulator.update(
+            SYMBOL, book, update_version=version, observed_at=ts
+        )
+    assert result["ofi_ready"] is True
+    assert result["ofi_update_count_1s"] == 2
+    assert result["ofi_1s"] == pytest.approx(60.0)
+
+
+def test_poll_quote_never_counts_as_temporal_ws_order_flow() -> None:
+    accumulator = TemporalOfiAccumulator()
+    first = _tick(version=1, buy=100, sell=100)
+    first["source"] = "ws"
+    accumulator.update(SYMBOL, first, update_version=1, observed_at=10.0)
+    poll = _tick(version=2, buy=500, sell=100)
+    poll["source"] = "poll"
+    untrusted = accumulator.update(SYMBOL, poll, update_version=2, observed_at=10.1)
+    assert untrusted["ofi_ready"] is False
+    assert untrusted["ofi_update_count_1s"] == 0
+    for version, ts, quantity in ((3, 10.2, 140), (4, 10.4, 160)):
+        book = _tick(version=version, buy=quantity, sell=100)
+        book["source"] = "ws"
+        result = accumulator.update(
+            SYMBOL, book, update_version=version, observed_at=ts
+        )
+    assert result["ofi_ready"] is True
+    assert result["ofi_update_count_1s"] == 2
+    assert result["ofi_1s"] == pytest.approx(60.0)
+
+
+def test_live_underlying_context_does_not_pick_a_side_from_conflicting_sources(
+    monkeypatch,
+) -> None:
+    """A fresh spot/future disagreement must not be reduced to spot-first bias."""
+    monkeypatch.setattr("nifty_scalper_bot.strategies.runner.time.time", lambda: 1000.0)
+    runner = object.__new__(StrategyRunner)
+    runner._strategy_manager = SimpleNamespace(
+        _latest_context_snapshots={
+            "spot_context": {
+                "role": "spot_context",
+                "timestamp": 999.9,
+                "direction_bias": "CE",
+                "underlying_direction_confidence": 0.8,
+            },
+            "futures_context": {
+                "role": "futures_context",
+                "timestamp": 999.9,
+                "direction_bias": "PE",
+                "underlying_direction_confidence": 0.8,
+            },
+        },
+        _live_context_max_age_seconds=lambda: 5.0,
+    )
+    result = runner._underlying_context_from_strategy_manager()
+    assert result["spot_fresh"] is True
+    assert result["futures_fresh"] is True
+    assert result["direction_context_conflict"] is True
+    assert result.get("underlying_direction_bias") not in {"CE", "PE"}

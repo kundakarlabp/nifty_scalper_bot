@@ -1,5 +1,18 @@
+"""Causal, futures-led NIFTY opening-range breakout implementation.
+
+Responsibilities:
+- Build ORB evidence from completed futures candles and selected option quotes.
+- Track one setup per breakout and admit momentum or a later confirmed retest.
+- Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
+  retest candle without reviving permanently invalid breakouts.
+
+Boundaries: No spot-volume proxy, option-led direction, or future-candle access.
+Safety: Missing data fail closed; immutable breakout failures remain terminal.
+"""
+
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, time, timedelta, timezone
 from typing import Any, Mapping
@@ -23,7 +36,8 @@ _MARKET_OPEN = time(hour=9, minute=15)
 
 def _env_float(name: str, default: float) -> float:
     try:
-        return float(os.getenv(name, str(default)) or default)
+        value = float(os.getenv(name, str(default)) or default)
+        return value if math.isfinite(value) else float(default)
     except (TypeError, ValueError):
         return float(default)
 
@@ -40,9 +54,14 @@ def _coerce_datetime(value: Any) -> datetime | None:
         result = value
     elif isinstance(value, (int, float)):
         number = float(value)
+        if not math.isfinite(number):
+            return None
         if number > 10_000_000_000:
             number /= 1000.0
-        result = datetime.fromtimestamp(number, tz=timezone.utc)
+        try:
+            result = datetime.fromtimestamp(number, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     elif isinstance(value, str) and value.strip():
         try:
             result = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
@@ -59,7 +78,8 @@ def _safe_float(value: Any) -> float | None:
     try:
         if value is None:
             return None
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 
@@ -83,6 +103,31 @@ class ORBProStrategy(EliteStrategy):
         self._cfg = config
         self._events: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._last_bar_by_key: dict[tuple[str, str, str], datetime] = {}
+        # Diagnostic only; never changes whether a setup can generate a vote.
+        self.last_structural_failure_reasons: tuple[str, ...] = ()
+
+    def _recoverable_structural_context_gap(self) -> bool:
+        """Only a dynamic slope disagreement may be retried on the same bar.
+
+        Breakout volume, penetration and opening-range geometry are immutable
+        completed-bar evidence. They must remain terminal rejections.
+        """
+        return self.last_structural_failure_reasons == ("futures_vwap_slope_alignment",)
+
+    def notify_entry_accepted(self, side: str, *, setup_id: str | None = None) -> None:
+        """Consume an ORB setup only after the canonical entry-accepted callback."""
+        if not setup_id:
+            return
+        for key, event in self._events.items():
+            if key[2] != str(side or "").upper():
+                continue
+            breakout_ts = event.get("breakout_timestamp")
+            if not isinstance(breakout_ts, datetime):
+                continue
+            event_id = f"orbv2:{key[0]}:{key[1]}:{key[2]}:{breakout_ts.isoformat()}"
+            if setup_id == event_id:
+                event["status"] = "EMITTED"
+                return
 
     def get_required_indicators(self) -> set[str]:
         """Return strategy-facing option and underlying context requirements."""
@@ -120,7 +165,10 @@ class ORBProStrategy(EliteStrategy):
             high = _safe_float(raw.get("high"))
             low = _safe_float(raw.get("low"))
             close = _safe_float(raw.get("close"))
-            volume = _safe_float(raw.get("volume")) or 0.0
+            volume_value = _safe_float(raw.get("volume"))
+            if raw.get("volume") is not None and volume_value is None:
+                continue
+            volume = volume_value if volume_value is not None else 0.0
             if ts is None or None in {open_price, high, low, close}:
                 continue
             assert (
@@ -129,7 +177,11 @@ class ORBProStrategy(EliteStrategy):
                 and low is not None
                 and close is not None
             )
-            if min(open_price, high, low, close) <= 0:
+            if (
+                min(open_price, high, low, close) <= 0
+                or volume < 0
+                or not (low <= open_price <= high and low <= close <= high)
+            ):
                 continue
             completed.append(
                 {
@@ -190,6 +242,25 @@ class ORBProStrategy(EliteStrategy):
         if not underlying_symbol:
             return None
         rows = self._read_completed_bars(underlying_symbol)
+        raw_anchor = (
+            indicators.get("latest_bar_ts")
+            or indicators.get("bar_timestamp")
+            or indicators.get("setup_candle_timestamp")
+        )
+        option_anchor = _coerce_datetime(raw_anchor)
+        if raw_anchor not in (None, "") and option_anchor is None:
+            return None
+        if option_anchor is not None:
+            # A faster futures feed cannot authorize an earlier option observation.
+            rows = [row for row in rows if row["timestamp"] <= option_anchor]
+            if not rows:
+                return None
+            lag_seconds = (option_anchor - rows[-1]["timestamp"]).total_seconds()
+            max_lag_seconds = max(
+                60.0, _env_float("ORB_UNDERLYING_MAX_LAG_SECONDS", 120.0)
+            )
+            if lag_seconds > max_lag_seconds:
+                return None
         if len(rows) < 2:
             return None
 
@@ -215,6 +286,10 @@ class ORBProStrategy(EliteStrategy):
             row for row in rows if session_open <= row["timestamp"] <= latest_ts
         ]
         if len(session_rows) < 2:
+            return None
+        # Replayed or rehydrated duplicate minutes can fabricate a previous
+        # close and a breakout despite otherwise complete minute coverage.
+        if len({row["timestamp"] for row in session_rows}) != len(session_rows):
             return None
 
         # Minute bars are timestamped by bar start, therefore a 15-minute OR
@@ -270,6 +345,7 @@ class ORBProStrategy(EliteStrategy):
         snapshot: Mapping[str, Any],
         *,
         side: str,
+        strict_retest_wick: bool,
     ) -> dict[str, Any] | None:
         """Recover only a breakout that could still be awaiting its first retest.
 
@@ -341,6 +417,7 @@ class ORBProStrategy(EliteStrategy):
                         side=side,
                         boundary=boundary,
                         tolerance=breakout_tolerance,
+                        strict_retest_wick=strict_retest_wick,
                     )
                     is not None
                 ):
@@ -374,15 +451,20 @@ class ORBProStrategy(EliteStrategy):
         side: str,
         boundary: float,
         tolerance: float,
+        strict_retest_wick: bool = False,
     ) -> str | None:
-        """Classify one completed underlying bar against an active ORB event."""
+        """Classify a completed bar; strict intrabar breach is research-only."""
         close = float(row["close"])
         if side == "CE":
+            if strict_retest_wick and float(row["low"]) < boundary - tolerance:
+                return "INVALIDATED"
             if close < boundary - tolerance:
                 return "INVALIDATED"
             if float(row["low"]) <= boundary + tolerance and close >= boundary:
                 return "RETESTED"
         else:
+            if strict_retest_wick and float(row["high"]) > boundary + tolerance:
+                return "INVALIDATED"
             if close > boundary + tolerance:
                 return "INVALIDATED"
             if float(row["high"]) >= boundary - tolerance and close <= boundary:
@@ -448,14 +530,24 @@ class ORBProStrategy(EliteStrategy):
         event: Mapping[str, Any],
         branch: str,
         retest_timestamp: datetime | None,
+        strict_retest_wick: bool,
     ) -> EliteSignal | None:
-        option_atr = max(float(indicators.get("atr") or 0.0), current_price * 0.01, 1.0)
+        self.last_structural_failure_reasons = ()
+        option_atr = max(
+            _safe_float(indicators.get("atr")) or 0.0, current_price * 0.01, 1.0
+        )
         max_stop_pct = max(0.5, _env_float("ORB_PREMIUM_STOP_MAX_PCT", 8.0)) / 100.0
         atr_stop = max(0.5, _env_float("ORB_PREMIUM_STOP_ATR_MULT", 0.75) * option_atr)
         premium_stop_distance = min(atr_stop, max(0.5, current_price * max_stop_pct))
         stop_loss = max(0.05, current_price - premium_stop_distance)
+        # The minimum tradable stop price may cap the actual risk distance.
+        # Reward and metadata must use that distance, not the requested one.
+        premium_stop_distance = current_price - stop_loss
         target_rr = max(1.0, _env_float("ORB_TARGET_RR", 1.8))
         target = current_price + premium_stop_distance * target_rr
+        if not (0.0 < stop_loss < current_price < target and math.isfinite(target)):
+            self._no_vote("orb_invalid_premium_stop_geometry")
+            return None
 
         boundary = float(event["boundary"])
         current_underlying_atr = float(snapshot["atr"])
@@ -511,8 +603,53 @@ class ORBProStrategy(EliteStrategy):
             indicators=indicators,
         )
         reasons.append("retest_hold" if branch == "retest" else "momentum_acceptance")
+        # Report each independently missing prerequisite. The rejection and
+        # trading policy remain unchanged; backtests can attribute the funnel.
+        required_reasons = (
+            "underlying_direction_alignment",
+            "underlying_volume_confirmation",
+            "normalized_breakout_penetration",
+            "balanced_opening_range",
+            "futures_vwap_slope_alignment",
+        )
+        self.last_structural_failure_reasons = tuple(
+            reason for reason in required_reasons if reason not in reasons
+        )
         context_fresh = indicators.get("context_fresh") is not False
         if not setup_pass or not context_fresh:
+            failed_requirements = self.last_structural_failure_reasons
+            if not context_fresh:
+                failed_requirements += ("underlying_context_stale",)
+            # Explain the first actual breakout/retest rejection with the
+            # completed futures evidence. Do not change the admission gate.
+            LOGGER.info(
+                "ORB_STRUCTURAL_EVIDENCE_REJECTED symbol=%s side=%s underlying=%s "
+                "bar_ts=%s failed_requirements=%s volume_ratio=%.4f "
+                "penetration_atr=%.4f opening_range_atr=%.4f "
+                "range_atr_bounds=(%.4f,%.4f) futures_vwap_slope=%s",
+                symbol,
+                side,
+                snapshot["symbol"],
+                snapshot["current_ts"].isoformat(),
+                failed_requirements,
+                breakout_volume_ratio,
+                breakout_penetration_atr,
+                opening_range_atr,
+                balanced_min,
+                balanced_max,
+                indicators.get("futures_vwap_slope"),
+                extra={
+                    "event": "ORB_STRUCTURAL_EVIDENCE_REJECTED",
+                    "symbol": symbol,
+                    "side": side,
+                    "underlying": snapshot["symbol"],
+                    "failed_requirements": failed_requirements,
+                    "volume_ratio": breakout_volume_ratio,
+                    "penetration_atr": breakout_penetration_atr,
+                    "opening_range_atr": opening_range_atr,
+                    "futures_vwap_slope": indicators.get("futures_vwap_slope"),
+                },
+            )
             self._no_vote(
                 "orb_structural_contract_not_passed"
                 if not setup_pass
@@ -521,6 +658,18 @@ class ORBProStrategy(EliteStrategy):
             return None
 
         breakout_ts = event["breakout_timestamp"]
+        # Completed-bar excursion records the depth of the retest; it is
+        # observable even in the unchanged baseline and is never a live gate.
+        retest_excursion_atr: float | None = None
+        if branch == "retest":
+            excursion_points = (
+                boundary - float(snapshot["current"]["low"])
+                if side == "CE"
+                else float(snapshot["current"]["high"]) - boundary
+            )
+            retest_excursion_atr = round(
+                max(0.0, excursion_points) / breakout_underlying_atr, 4
+            )
         source = str(snapshot["source"])
         setup_id = (
             f"orbv2:{snapshot['session_date']}:{snapshot['symbol']}:{side}:"
@@ -559,6 +708,8 @@ class ORBProStrategy(EliteStrategy):
             ),
             "entry_branch": branch,
             "retest_confirmed": branch == "retest",
+            "retest_wick_research_guard": strict_retest_wick,
+            "underlying_retest_wick_excursion_atr": retest_excursion_atr,
             "retest_timestamp": (
                 retest_timestamp.timestamp() if retest_timestamp else None
             ),
@@ -618,15 +769,31 @@ class ORBProStrategy(EliteStrategy):
         position: Any | None = None,
     ) -> EliteSignal | None:
         del position
+        self.last_structural_failure_reasons = ()
         self._no_vote("stale_or_invalid_data")
-        if current_price <= 0 or bool(indicators.get("stale_data_used")):
+        if (
+            not math.isfinite(current_price)
+            or current_price <= 0.05
+            or bool(indicators.get("stale_data_used"))
+        ):
             return None
         side = self._side_from_symbol(symbol)
         if not side:
             self._no_vote("invalid_option_contract_side")
             return None
         regime = normalize_regime(indicators.get("regime"))
-        if regime in {MarketRegime.RANGE, MarketRegime.LOW_ACTIVITY}:
+        # An opening-range breakout can begin in a RANGE regime. Measure that
+        # hypothesis only in offline SHADOW replay; LIVE/PAPER keep the exact
+        # original veto until forward evidence justifies a separate promotion.
+        research_range_transition = (
+            regime is MarketRegime.RANGE
+            and os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "SHADOW"
+            and _env_bool("ORB_RESEARCH_ALLOW_RANGE_TRANSITION", False)
+        )
+        if (
+            regime in {MarketRegime.RANGE, MarketRegime.LOW_ACTIVITY}
+            and not research_range_transition
+        ):
             self._no_vote("non_breakout_regime")
             return None
 
@@ -640,13 +807,29 @@ class ORBProStrategy(EliteStrategy):
             self._no_vote("orb_entry_window_expired")
             return None
 
+        # Missing completed futures candles can manufacture an apparent
+        # breakout or conceal a failed retest. A backfill may restore the
+        # current bar without burning its once-per-bar evaluation identity.
+        post_range_rows = {
+            bar["timestamp"]
+            for bar in snapshot["rows"]
+            if snapshot["cutoff"] <= bar["timestamp"] <= snapshot["current_ts"]
+        }
+        elapsed_minutes = int(
+            (snapshot["current_ts"] - snapshot["cutoff"]).total_seconds() // 60
+        )
+        if any(
+            snapshot["cutoff"] + timedelta(minutes=minute) not in post_range_rows
+            for minute in range(elapsed_minutes + 1)
+        ):
+            self._no_vote("orb_post_range_data_gap")
+            return None
+
         key = (str(snapshot["session_date"]), str(snapshot["symbol"]), side)
         current_ts = snapshot["current_ts"]
         if self._last_bar_by_key.get(key) == current_ts:
             self._no_vote("orb_bar_already_evaluated")
             return None
-        self._last_bar_by_key[key] = current_ts
-
         direction = str(
             indicators.get("underlying_direction_bias")
             or indicators.get("direction_bias")
@@ -655,6 +838,26 @@ class ORBProStrategy(EliteStrategy):
         if direction in {"CE", "PE"} and direction != side:
             self._no_vote("underlying_direction_conflict_fail_closed")
             return None
+        if direction not in {"CE", "PE"}:
+            self._no_vote("underlying_direction_unavailable")
+            return None
+        # Asynchronous required context can become usable later on this
+        # completed bar. Do not consume its identity or invalidate the event.
+        if indicators.get("context_fresh") is False:
+            self._no_vote("underlying_context_stale")
+            return None
+        if _safe_float(indicators.get("futures_vwap_slope")) is None:
+            self._no_vote("orb_futures_vwap_slope_unavailable")
+            return None
+        # This ablation is enabled only in offline SHADOW research, never by
+        # a flag alone in LIVE/PAPER or in the normal SHADOW baseline.
+        strict_retest_wick = os.getenv(
+            "EXECUTION_MODE", "SHADOW"
+        ).strip().upper() == "SHADOW" and _env_bool(
+            "ORB_RESEARCH_STRICT_RETEST_WICK", False
+        )
+        # Do not burn this bar while asynchronous direction context is unusable.
+        self._last_bar_by_key[key] = current_ts
 
         orb_high = float(snapshot["orb_high"])
         orb_low = float(snapshot["orb_low"])
@@ -694,6 +897,7 @@ class ORBProStrategy(EliteStrategy):
             event = self._recover_unconfirmed_breakout(
                 snapshot,
                 side=side,
+                strict_retest_wick=strict_retest_wick,
             )
             if event is not None:
                 self._events[key] = event
@@ -770,8 +974,15 @@ class ORBProStrategy(EliteStrategy):
                     event=event,
                     branch="momentum",
                     retest_timestamp=None,
+                    strict_retest_wick=strict_retest_wick,
                 )
                 if signal is None:
+                    if self._recoverable_structural_context_gap():
+                        # Keep this completed-bar event awaiting a future causal
+                        # retest; never re-emit same-bar momentum on recovery.
+                        self._last_bar_by_key.pop(key, None)
+                        self._no_vote("orb_futures_vwap_slope_not_aligned")
+                        return None
                     event["status"] = "CONTRACT_REJECTED"
                     transition_setup(
                         SetupStage.CONTRACT_REJECTED,
@@ -782,7 +993,6 @@ class ORBProStrategy(EliteStrategy):
                         reason="orb_structural_contract_rejected",
                     )
                     return None
-                event["status"] = "EMITTED"
                 return signal
             transition_setup(
                 SetupStage.CONFIRMING,
@@ -836,6 +1046,7 @@ class ORBProStrategy(EliteStrategy):
                 side=side,
                 boundary=boundary,
                 tolerance=event_tolerance,
+                strict_retest_wick=strict_retest_wick,
             )
             if prior_resolution is not None:
                 break
@@ -874,11 +1085,15 @@ class ORBProStrategy(EliteStrategy):
             side=side,
             boundary=boundary,
             tolerance=event_tolerance,
+            strict_retest_wick=strict_retest_wick,
         )
         invalidated = current_resolution == "INVALIDATED"
         retest = current_ts > breakout_ts and current_resolution == "RETESTED"
         if invalidated:
             event["status"] = "INVALIDATED"
+            # An invalidating return inside the range releases this event;
+            # only a later, fresh crossing can form another breakout.
+            self._events.pop(key, None)
             transition_setup(
                 SetupStage.INVALIDATED,
                 strategy="ORBPro",
@@ -902,8 +1117,15 @@ class ORBProStrategy(EliteStrategy):
             event=event,
             branch="retest",
             retest_timestamp=current_ts,
+            strict_retest_wick=strict_retest_wick,
         )
         if signal is None:
+            if self._recoverable_structural_context_gap():
+                # Recheck only this same completed retest bar as asynchronous
+                # context arrives; never replay the retest on a later bar.
+                self._last_bar_by_key.pop(key, None)
+                self._no_vote("orb_futures_vwap_slope_not_aligned")
+                return None
             event["status"] = "CONTRACT_REJECTED"
             transition_setup(
                 SetupStage.CONTRACT_REJECTED,
@@ -914,7 +1136,6 @@ class ORBProStrategy(EliteStrategy):
                 reason="orb_structural_contract_rejected",
             )
             return None
-        event["status"] = "EMITTED"
         return signal
 
 

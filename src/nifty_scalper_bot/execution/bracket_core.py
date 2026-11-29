@@ -8,6 +8,24 @@ Runtime role:
   stop-loss and take-profit for each open position.
 - Supports ATR trailing, multi-target exits (TP1/TP2), partial scaling, and
   orphan/position resync.
+- LIVE executable bid/ask cache ages from broker event time, never receipt time.
+- _record_trade_quality_shadow separates cached top bids from same-tick
+  full-lot, timestamp-attested bid evidence for research only; never controls stops.
+- _is_replayed_protection_tick permanently vetoes provably pre-fill or
+  out-of-order exchange events, retaining legitimate same-second updates.
+- _range_vwap_underlying_exit_action reuses the existing protective/target exit
+  dispatcher with a verified active futures cache and frozen session-VWAP
+  invalidation/target carried through the canonical TradePlan provenance.
+- _time_stop_action enforces the Range VWAP strategy-specific maximum hold
+  regardless of the optional global stalled-position time-stop setting.
+- Reconciles later cumulative entry fills via _reconcile_active_entry_vwap
+  without resetting the original trade clock, protective ratchet or exit state.
+- Broker order completion cannot close a residual position; emergency market
+  flatten verifies signed net residual after terminal cancellation.
+- LIVE bracket-specific flatness checks require exact broker product identity.
+- reconcile_symbol_flat has an opt-in broker-filled-stop settlement mode for
+  ghost cleanup: journal a proven protective exit before removing the bracket;
+  defer on missing fill or unresolved ledger accounting.
 
 Position in the pipeline:
     execution/order_manager.py -> THIS FILE (bracket_manager.py)
@@ -22,6 +40,12 @@ Owns / does NOT own:
 Safe-edit notes:
 - Live money and thread-sensitive (RLock-guarded). Preserve locking and the
   exit-trigger logic; a missed/duplicated exit is a real financial risk.
+- Initial exchange stop placement remains unverified until exact broker readback;
+  an ambiguous failed amend requires reconciliation before another modify.
+- Linked-portfolio group exits are currently broker-truth diagnostic only;
+  this owner never blindly submits a portfolio leg or claims flat by intent.
+- Every ordered protection tick is assessed even when second-resolution Kite
+  exchange timestamps repeat; a failed deferred exit must not kill the worker.
 """
 
 from __future__ import annotations
@@ -39,6 +63,7 @@ import os
 import tempfile
 from nifty_scalper_bot.config.env_utils import parse_float_env, parse_int_env
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import math
 from pathlib import Path
 
@@ -63,6 +88,7 @@ from typing import (
 from nifty_scalper_bot.utils.log_throttle import log_throttled as log_throttled_live
 from nifty_scalper_bot.utils.logging import get_logger
 from nifty_scalper_bot.utils.symbols import normalize_symbol
+from nifty_scalper_bot.execution.exchange_stop_proof import verify_exchange_stop_order
 from nifty_scalper_bot.execution.position_snapshot import (
     PositionSnapshot,
     PositionSnapshotError,
@@ -70,6 +96,10 @@ from nifty_scalper_bot.execution.position_snapshot import (
 )
 
 from nifty_scalper_bot.execution.readiness import resolve_quote_bid_ask_spread
+from nifty_scalper_bot.utils.pricing import (
+    canonical_stop_limit_prices,
+    configured_stop_limit_buffer_pct,
+)
 
 try:
     from nifty_scalper_bot.risk.cost_model import (
@@ -146,6 +176,9 @@ def _normalize_bracket_side(side: str) -> str:
 
 _FILLED_STATUSES = {"FILLED", "COMPLETE", "COMPLETED"}
 _CANCELLED_STATUSES = {"CANCELLED", "REJECTED", "CANCELED"}
+_ENTRY_WITH_FILL_EVIDENCE_STATUSES = _FILLED_STATUSES | _CANCELLED_STATUSES | {
+    "OPEN", "PARTIAL", "PARTIAL_FILLED", "PARTIALLY FILLED", "PARTIALLY_FILLED",
+}
 _TERMINAL_OWNERSHIP_STATES = {"CLOSED", "EXIT_FILLED", "EXIT_RECONCILED_FLAT"}
 
 
@@ -183,20 +216,13 @@ def _existing_owner(
 STALE_TICK_ARM_WINDOW_SEC = 5.0
 
 
-def tick_exchange_epoch(tick: Mapping[str, Any]) -> float | None:
-    """Return broker event time, then explicit receipt time, as epoch seconds."""
-    raw = tick.get("exchange_timestamp") or tick.get("timestamp")
-    if raw is not None:
-        if hasattr(raw, "timestamp"):
-            try:
-                return float(raw.timestamp())
-            except (TypeError, ValueError, OSError):
-                pass
-        elif isinstance(raw, (int, float)):
-            value = float(raw)
-            return value / 1000.0 if value > 1e12 else value
-
+def tick_exchange_epoch(
+    tick: Mapping[str, Any], *, allow_receipt: bool = True
+) -> float | None:
+    """Read event epoch; receipt fallback is for legacy protection routing only."""
     for key in (
+        "exchange_timestamp",
+        "timestamp",
         "last_trade_time",
         "last_traded_time",
         "last_trade_timestamp",
@@ -204,17 +230,34 @@ def tick_exchange_epoch(tick: Mapping[str, Any]) -> float | None:
         "received_ts",
         "received_time",
     ):
-        value = tick.get(key)
-        if hasattr(value, "timestamp"):
+        if not allow_receipt and key.startswith("received_"):
+            break
+        raw = tick.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        if isinstance(raw, str):
             try:
-                return float(value.timestamp())
-            except (TypeError, ValueError, OSError):
+                parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            except ValueError:
                 continue
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            epoch = float(value)
-            return epoch / 1000.0 if epoch > 1e12 else epoch
+            # Never guess the timezone of an ambiguous string.
+            if parsed.tzinfo is None:
+                continue
+            value = parsed.timestamp()
+        elif isinstance(raw, (int, float)):
+            value = float(raw)
+            if value > 1e12:
+                value /= 1000.0
+        elif hasattr(raw, "timestamp"):
+            try:
+                value = float(raw.timestamp())
+            except (TypeError, ValueError, OSError, OverflowError):
+                continue
+        else:
+            continue
+        if math.isfinite(value) and value > 0.0:
+            return value
     return None
-
 
 _PROTECTIVE_EXIT_REASON_TOKENS = (
     "HARD_SL_BREACH",
@@ -341,6 +384,7 @@ class BracketState:
     trade_lifecycle_id: str | None = None
     linked_exit_order_ids: list[str] = field(default_factory=list)
     exchange_stop_order_id: str | None = None
+    exchange_stop_quantity: int = 0
     exchange_stop_trigger_price: float | None = None
     exchange_stop_limit_price: float | None = None
     exchange_stop_triggered_at: float | None = None
@@ -492,6 +536,7 @@ class BracketState:
             "trade_provenance": dict(self.trade_provenance),
             "linked_exit_order_ids": list(self.linked_exit_order_ids),
             "exchange_stop_order_id": self.exchange_stop_order_id,
+            "exchange_stop_quantity": self.exchange_stop_quantity,
             "exchange_stop_trigger_price": self.exchange_stop_trigger_price,
             "exchange_stop_limit_price": self.exchange_stop_limit_price,
             "exchange_stop_triggered_at": self.exchange_stop_triggered_at,
@@ -621,7 +666,8 @@ class BracketManager:
         if SafeATRProvider and indicator_engine:
             self._atr_provider = SafeATRProvider(indicator_engine, max_cache_age=60.0)
         self._recent_ticks: Dict[str, deque] = {}
-        # symbol -> (bid, ask, captured_at). Stop breach must be judged on the
+        # symbol -> (bid, ask, event time in LIVE; receipt time in replay).
+        # Stop breach must be judged on the
         # side the position is actually liquidated into, not on LTP.
         self._exit_quotes: Dict[str, tuple[float, float, float]] = {}
         self._exit_quote_max_age = max(
@@ -643,6 +689,9 @@ class BracketManager:
         self._trail_notify_sl: Dict[str, float] = {}
         self._tick_error_logged: Dict[str, bool] = {}
         self._throttle_log_at: Dict[str, float] = {}
+        # Broker orderbook follow-up for partially filled active entries.
+        self._partial_entry_probe_next_at: Dict[str, float] = {}
+        self._partial_entry_terminal_orders: set[str] = set()
         self._lock = _RLOCK_CLASS()
         self._reconcile_lock = threading.Lock()
         self._exit_dispatch_scheduled: set[str] = set()
@@ -742,12 +791,8 @@ class BracketManager:
         self._exchange_protective_stop_enabled = _env_bool(
             "EXCHANGE_PROTECTIVE_STOP_ENABLED", True
         )
-        self._exchange_protective_stop_limit_buffer_pct = max(
-            0.1,
-            parse_float_env(
-                os.getenv("EXCHANGE_PROTECTIVE_STOP_LIMIT_BUFFER_PCT"),
-                5.0,
-            ),
+        self._exchange_protective_stop_limit_buffer_pct = (
+            configured_stop_limit_buffer_pct()
         )
         self._exchange_protective_stop_grace_seconds = max(
             0.25,
@@ -790,6 +835,9 @@ class BracketManager:
         # Serialize broker-side SL modifications: multiple trailing owners can
         # otherwise acknowledge out of order and weaken the resting exchange stop.
         self._exchange_stop_modify_mutex = threading.RLock()
+        # Broker status probes belong on the watchdog, not the market-data
+        # callback. Throttle unsettled modifications by exchange order ID.
+        self._exchange_stop_verify_next_at: Dict[str, float] = {}
         self._watchdog_thread = threading.Thread(
             target=self._watchdog_exit_loop,
             name="bracket-watchdog",
@@ -809,6 +857,32 @@ class BracketManager:
                 values.append(value)
         return values or [1.0, 2.0, 5.0]
 
+    def _exchange_stop_protection_degraded(self, bracket: BracketState) -> bool:
+        """Block new live exposure only when protective broker truth is uncertain."""
+        reason = str(bracket.exchange_stop_degraded_reason or "")
+        requires_reconciliation = reason.startswith(
+            (
+                "placement_",
+                "broker_stop_",
+                "restore_",
+                "quantity_unknown",
+                "invalid_stop_limit_prices",
+                "modify_failed",
+                "modify_unavailable",
+                "cancel_unconfirmed",
+                "cancel_unavailable",
+                "cancel_preflight_unverified",
+            )
+        )
+        return bool(
+            requires_reconciliation
+            and self._exchange_protective_stop_enabled
+            and self._is_live_execution()
+            and bracket.active
+            and bracket.entry_confirmed
+            and bracket.remaining_quantity > 0
+        )
+
     def has_unresolved_exit(self) -> bool:
         """Return whether persistence, recovery, or an exit lifecycle blocks entries."""
         if self._persistence_degraded_reason or self._recovery_degraded_reason:
@@ -823,7 +897,11 @@ class BracketManager:
         with self._lock:
             return any(
                 bracket.remaining_quantity > 0
-                and (bracket.exit_pending or bracket.exit_state in unresolved)
+                and (
+                    bracket.exit_pending
+                    or bracket.exit_state in unresolved
+                    or self._exchange_stop_protection_degraded(bracket)
+                )
                 for bracket in self._brackets.values()
             )
 
@@ -837,6 +915,8 @@ class BracketManager:
             for bracket in self._brackets.values():
                 if bracket.remaining_quantity <= 0:
                     continue
+                if self._exchange_stop_protection_degraded(bracket):
+                    return bracket.bracket_id
                 if bracket.exit_pending or bracket.exit_state.startswith("EXIT_"):
                     if bracket.exit_state not in {
                         BracketExitLifecycle.EXIT_FILLED.value,
@@ -973,11 +1053,28 @@ class BracketManager:
             try:
                 pending: list[tuple[BracketState, dict[str, Any]]] = []
                 reconcile_candidates: list[BracketState] = []
+                stop_verify_candidates: list[BracketState] = []
                 with self._lock:
                     for bracket in self._brackets.values():
                         if bracket.exit_state == BracketExitLifecycle.CLOSED.value:
                             continue
                         reconcile_candidates.append(bracket)
+                        stop_id = str(bracket.exchange_stop_order_id or "")
+                        if (
+                            stop_id
+                            and bracket.active
+                            and bracket.entry_confirmed
+                            and bracket.remaining_quantity > 0
+                            and not bracket.exit_pending
+                            and not bracket.exit_executed
+                            and bracket.exchange_stop_degraded_reason
+                        ):
+                            due = self._exchange_stop_verify_next_at.get(stop_id, 0.0)
+                            if time.monotonic() >= due:
+                                self._exchange_stop_verify_next_at[stop_id] = (
+                                    time.monotonic() + 2.0
+                                )
+                                stop_verify_candidates.append(bracket)
                         ltp = float(bracket.last_ltp or 0.0)
                         if bracket.exit_pending and bracket.remaining_quantity > 0:
                             pending.append(
@@ -1017,24 +1114,37 @@ class BracketManager:
                             exec_px, exec_src = self._executable_exit_price(
                                 bracket, ltp
                             )
-                            pending.append(
-                                (
-                                    bracket,
-                                    {
-                                        "type": "SL",
-                                        "price": ltp,
-                                        "qty": bracket.remaining_quantity,
-                                        "trigger_price": exec_px,
-                                        "trigger_price_source": exec_src,
-                                        "reason": (
-                                            f"WATCHDOG_HARD_SL trigger={exec_px:.2f} "
-                                            f"src={exec_src}"
-                                        ),
-                                    },
-                                )
-                            )
+                            action = {
+                                "type": "SL",
+                                "price": ltp,
+                                "qty": bracket.remaining_quantity,
+                                "trigger_price": exec_px,
+                                "trigger_price_source": exec_src,
+                                "reason": (
+                                    f"WATCHDOG_HARD_SL trigger={exec_px:.2f} "
+                                    f"src={exec_src}"
+                                ),
+                            }
+                            if exec_src in {"bid", "ask"}:
+                                # Cached quote receipt time, not an exchange tick timestamp.
+                                quote = self._exit_quotes.get(bracket.symbol)
+                                if quote is not None:
+                                    action["bid"] = quote[0]
+                                    action["ask"] = quote[1]
+                                    action["quote_received_at"] = quote[2]
+                                    action["quote_age_ms"] = round(
+                                        max(0.0, time.time() - quote[2]) * 1000, 1
+                                    )
+                            pending.append((bracket, action))
                 for bracket in reconcile_candidates:
                     self._reconcile_pending_entry(bracket)
+                for bracket in stop_verify_candidates:
+                    # The order may have become TRIGGER PENDING after the
+                    # immediate post-modify read returned MODIFY PENDING.
+                    # Reconcile through the one broker-stop mutex so ratchets
+                    # and status proofs cannot cross in flight.
+                    with self._exchange_stop_modify_mutex:
+                        self._confirm_exchange_protective_stop(bracket)
                 if pending:
                     self._log_throttled(
                         "critical",
@@ -1100,34 +1210,89 @@ class BracketManager:
             return True, None
 
     def _reconcile_pending_entry(self, bracket: BracketState) -> None:
-        if bracket.entry_confirmed or bracket.monitoring_only:
+        """Protect broker partial fills, including cancelled remainders.
+
+        An active partial bracket continues polling the broker orderbook at
+        most once per two seconds until the entry is complete or terminal.
+        Repeated cumulative snapshots must not reactivate an unchanged fill.
+        """
+        if bracket.monitoring_only:
+            return
+        order_id = str(bracket.entry_order_id)
+        requested = int(bracket.requested_entry_quantity or bracket.quantity or 0)
+        active_partial = (
+            bracket.entry_confirmed
+            and bracket.active
+            and int(bracket.quantity or 0) < requested
+            and bracket.remaining_quantity > 0
+            and order_id not in self._partial_entry_terminal_orders
+        )
+        if bracket.entry_confirmed and not active_partial:
             return
         age = time.time() - float(bracket.created_at or 0.0)
         if age < self._pending_entry_reconcile_after_sec:
             return
-        status, status_known = self._broker_entry_order_status(
-            bracket.entry_order_id
-        )
-        status_text = str(status.get("status") or "").upper()
-        if status_text in _FILLED_STATUSES:
+        if active_partial:
+            now = time.monotonic()
+            if now < self._partial_entry_probe_next_at.get(order_id, 0.0):
+                return
+            self._partial_entry_probe_next_at[order_id] = now + 2.0
+
+        status, status_known = self._broker_entry_order_status(order_id)
+        status_text = str(status.get("status") or "").strip().upper()
+        if status_known and status_text in _ENTRY_WITH_FILL_EVIDENCE_STATUSES:
             filled_qty = self._extract_status_filled_quantity(status)
             fill_price = self._extract_status_fill_price(status)
-            if filled_qty > 0 and fill_price is not None:
-                self.confirm_entry_fill(
-                    bracket.entry_order_id,
-                    fill_price,
+            if filled_qty > requested > 0:
+                self._recovery_degraded_reason = "entry_fill_exceeds_request"
+                LOGGER.critical(
+                    "ENTRY_FILL_EXCEEDS_REQUEST entry_order_id=%s symbol=%s "
+                    "requested=%s broker_filled=%s",
+                    order_id,
+                    bracket.symbol,
+                    requested,
                     filled_qty,
                 )
                 return
-            LOGGER.warning(
-                "PENDING_ENTRY_FILL_EVIDENCE_INCOMPLETE entry_order_id=%s "
-                "symbol=%s status=%s filled_qty=%s fill_price=%s",
-                bracket.entry_order_id,
-                bracket.symbol,
-                status_text,
-                filled_qty,
-                fill_price,
-            )
+            if (
+                filled_qty > 0
+                and fill_price is not None
+                and math.isfinite(float(fill_price))
+                and fill_price > 0
+            ):
+                if (
+                    not bracket.entry_confirmed
+                    or filled_qty > int(bracket.quantity or 0)
+                    or abs(fill_price - float(bracket.entry_price)) > 1e-8
+                ):
+                    self.confirm_entry_fill(order_id, fill_price, filled_qty)
+                    LOGGER.info(
+                        "BROKER_PARTIAL_ENTRY_RECONCILED entry_order_id=%s "
+                        "symbol=%s status=%s broker_filled=%s avg_price=%.2f",
+                        order_id,
+                        bracket.symbol,
+                        status_text,
+                        filled_qty,
+                        fill_price,
+                    )
+                if status_text in _CANCELLED_STATUSES:
+                    self._partial_entry_terminal_orders.add(order_id)
+                return
+            if status_text in _FILLED_STATUSES:
+                LOGGER.warning(
+                    "PENDING_ENTRY_FILL_EVIDENCE_INCOMPLETE entry_order_id=%s "
+                    "symbol=%s status=%s filled_qty=%s fill_price=%s",
+                    order_id,
+                    bracket.symbol,
+                    status_text,
+                    filled_qty,
+                    fill_price,
+                )
+                return
+
+        if bracket.entry_confirmed:
+            if status_text in _CANCELLED_STATUSES:
+                self._partial_entry_terminal_orders.add(order_id)
             return
         terminal_unfilled = status_text in _CANCELLED_STATUSES
         authoritatively_absent = (
@@ -1137,23 +1302,27 @@ class BracketManager:
         )
         if not (terminal_unfilled or authoritatively_absent):
             return
-        if not self._position_flat_for_symbol(bracket.symbol):
+        if not self._position_flat_for_symbol(
+            bracket.symbol,
+            product=bracket.product if self._is_live_execution() else None,
+        ):
             return
         LOGGER.warning(
-            "PENDING_ENTRY_RECONCILED_FLAT entry_order_id=%s symbol=%s order_status=%s age_s=%.1f",
-            bracket.entry_order_id,
+            "PENDING_ENTRY_RECONCILED_FLAT entry_order_id=%s symbol=%s "
+            "order_status=%s age_s=%.1f",
+            order_id,
             bracket.symbol,
             status_text or "ABSENT",
             age,
             extra={
                 "event": "PENDING_ENTRY_RECONCILED_FLAT",
-                "entry_order_id": bracket.entry_order_id,
+                "entry_order_id": order_id,
                 "symbol": bracket.symbol,
                 "order_status": status_text or "ABSENT",
                 "age_seconds": age,
             },
         )
-        self.unregister_bracket(bracket.entry_order_id)
+        self.unregister_bracket(order_id)
 
     def _log_throttled(
         self,
@@ -1629,6 +1798,105 @@ class BracketManager:
         )
         return True
 
+    def _reconcile_active_entry_vwap(
+        self, order_id: str, fill_price: float, filled_qty: int | None
+    ) -> bool:
+        """Reconcile a later cumulative fill without a second activation.
+
+        The broker may update the cumulative entry VWAP after a partial fill.
+        Do not reset the original fill time, executable price extrema, stop
+        ratchet, or a concurrent EXIT_PENDING state. Never loosen the existing
+        virtual stop when the average-price correction moves its anchor.
+        """
+        with self._lock:
+            bracket = self._brackets.get(order_id)
+            if bracket is None or not bracket.entry_confirmed:
+                return False
+            qty_before = int(bracket.quantity or 0)
+            self._reconcile_entry_fill_quantity(bracket, filled_qty)
+            old_price = float(bracket.entry_price or 0.0)
+            try:
+                new_price = float(fill_price)
+            except (TypeError, ValueError, OverflowError):
+                new_price = 0.0
+            price_changed = (
+                math.isfinite(new_price)
+                and new_price > 0
+                and abs(new_price - old_price) > 1e-9
+            )
+            if price_changed:
+                old_stop = float(bracket.sl_trigger_price or 0.0)
+                old_initial_stop = float(
+                    bracket.initial_sl_trigger_price or old_stop
+                )
+                mode = str(
+                    (bracket.trade_provenance or {}).get("bracket_anchor_mode")
+                    or "distance"
+                ).lower()
+                delta = new_price - old_price
+                if mode == "distance":
+                    if old_initial_stop > 0:
+                        bracket.initial_sl_trigger_price = _round_to_tick(
+                            old_initial_stop + delta
+                        )
+                    if old_stop > 0:
+                        proposed_stop = _round_to_tick(old_stop + delta)
+                        bracket.sl_trigger_price = (
+                            max(old_stop, proposed_stop)
+                            if bracket.side == "BUY"
+                            else min(old_stop, proposed_stop)
+                        )
+                    if bracket.tp_trigger_price > 0:
+                        bracket.tp_trigger_price = _round_to_tick(
+                            bracket.tp_trigger_price + delta
+                        )
+                    for level in bracket.tp_levels:
+                        if not level.executed and level.price > 0:
+                            level.price = _round_to_tick(level.price + delta)
+                bracket.entry_price = new_price
+                bracket.entry_fill_price = new_price
+            if not price_changed and int(bracket.quantity or 0) == qty_before:
+                return True
+            bracket.updated_at = time.time()
+            LOGGER.info(
+                "BRACKET_CUMULATIVE_ENTRY_RECONCILED order_id=%s symbol=%s "
+                "quantity=%s previous_quantity=%s entry_vwap=%s old_vwap=%s "
+                "stop=%s exit_state=%s",
+                order_id,
+                bracket.symbol,
+                bracket.quantity,
+                qty_before,
+                bracket.entry_price,
+                old_price,
+                bracket.sl_trigger_price,
+                bracket.exit_state,
+            )
+            self._log_bracket_event(
+                "BRACKET_CUMULATIVE_ENTRY_RECONCILED",
+                bracket,
+                meta={
+                    "prior_qty": qty_before,
+                    "current_qty": bracket.quantity,
+                    "prior_vwap": old_price,
+                    "current_vwap": bracket.entry_price,
+                    "stop": bracket.sl_trigger_price,
+                },
+            )
+            try:
+                self.save_state()
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.critical(
+                    "BRACKET_CUMULATIVE_ENTRY_PERSIST_FAILED "
+                    "order_id=%s symbol=%s error=%s",
+                    order_id,
+                    bracket.symbol,
+                    exc,
+                )
+        # Outside the bracket lock, retain the existing exchange order ID
+        # and resize it for an increased broker-confirmed position quantity.
+        self._ensure_exchange_protective_stop(bracket)
+        return True
+
     def confirm_entry_fill(
         self, order_id: str, fill_price: float, filled_qty: int | None = None
     ) -> None:
@@ -1648,6 +1916,8 @@ class BracketManager:
         Raises:
             None.
         """
+        if self._reconcile_active_entry_vwap(order_id, fill_price, filled_qty):
+            return
         with self._lock:
             bracket = self._brackets.get(order_id)
             if not bracket:
@@ -1823,7 +2093,12 @@ class BracketManager:
         self, symbol: str, atr: float = 0.0, volume: float = 0.0
     ) -> None:
         """Feed external calculations (ATR) into the manager."""
-        if atr > 0:
+        try:
+            atr_value = float(atr)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if math.isfinite(atr_value) and atr_value > 0:
+            atr = atr_value
             # Update Legacy Cache
             self._current_atr[symbol] = atr
             # Feed Safe Provider if available
@@ -1851,7 +2126,7 @@ class BracketManager:
 
     def _trail_activation_r(self, bracket: BracketState) -> float:
         try:
-            return float(
+            activation = float(
                 bracket.trailing_config.get(
                     "breakeven_activation_r",
                     os.getenv("TRAIL_BREAKEVEN_ACTIVATION_R", 0.60),
@@ -1859,6 +2134,7 @@ class BracketManager:
             )
         except (TypeError, ValueError):
             return 0.60
+        return activation if math.isfinite(activation) and activation > 0 else 0.60
 
     def _trailing_executable_state(
         self, bracket: BracketState, ltp: float
@@ -1968,6 +2244,151 @@ class BracketManager:
         self._sync_exchange_protective_stop(target_bracket)
         return True
 
+    def _record_trade_quality_shadow(
+        self,
+        bracket: BracketState,
+        ltp: float,
+        *,
+        tick: Mapping[str, Any] | None = None,
+        exchange_ts: float | None = None,
+    ) -> None:
+        """Store read-only bids; separately attest FULL, fresh, whole-lot depth.
+
+        This uses only the SAME tick already entering the stop owner. A cached
+        bid or favorable LTP without attested depth remains observational only.
+        The method cannot block hard stops, submit orders or upgrade readiness.
+        """
+        try:
+            price, source = self._executable_exit_price(bracket, ltp)
+            now = time.time()
+            config = bracket.trailing_config
+            path = config.setdefault("_research_executable_path", [])
+            if not isinstance(path, list):
+                return
+            previous = path[-1] if path else None
+            must_keep = bool(
+                price <= float(bracket.sl_trigger_price or 0.0)
+                if bracket.side == "BUY"
+                else price >= float(bracket.sl_trigger_price or 0.0)
+            )
+            if (
+                previous is not None
+                and now - float(previous["ts"]) < 0.20
+                and not must_keep
+            ):
+                return
+            if len(path) >= 2048:
+                config["_research_executable_path_truncated"] = True
+                del path[:256]
+            quote = self._exit_quotes.get(bracket.symbol)
+            observed_bid = (
+                float(quote[0])
+                if source == "bid" and quote is not None
+                else None
+            )
+            observed_ask = (
+                float(quote[1])
+                if source == "bid" and quote is not None
+                else None
+            )
+            captured_at = (
+                float(quote[2])
+                if source == "bid" and quote is not None
+                else None
+            )
+            required_qty = int(bracket.remaining_quantity or 0)
+            top_bid_qty = None
+            full_lot_proven = False
+            market_age_ms = None
+            # A genuine exchange event must carry the canonical aware clock;
+            # wall-clock receive time or a naive broker datetime cannot prove
+            # when the bid was available. Retain uncertainty as uncertainty.
+            if (
+                source == "bid"
+                and bracket.side == "BUY"
+                and isinstance(tick, Mapping)
+                and exchange_ts is not None
+                and tick.get("source_timestamp_valid") is True
+                and str(tick.get("timestamp_source") or "") in {
+                    "exchange_timestamp", "last_trade_time",
+                    "last_traded_time", "last_trade_timestamp",
+                    "exchange_update_time", "last_price_time",
+                }
+                and str(tick.get("source") or "").lower() in {
+                    "ws", "ws_full", "websocket", "websocket_full",
+                }
+                and normalize_symbol(str(tick.get("symbol") or ""))
+                == bracket.symbol
+            ):
+                stamp = tick.get("timestamp")
+                if isinstance(stamp, str):
+                    stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if isinstance(stamp, datetime) and stamp.tzinfo is not None:
+                    event_epoch = stamp.timestamp()
+                    market_age_ms = round((now - event_epoch) * 1000.0, 2)
+                    depth = tick.get("depth")
+                    buy = depth.get("buy") if isinstance(depth, Mapping) else None
+                    level = (
+                        buy[0]
+                        if isinstance(buy, list) and buy
+                        and isinstance(buy[0], Mapping)
+                        else None
+                    )
+                    if level is not None:
+                        try:
+                            top_bid_qty = float(level.get("quantity"))
+                            depth_bid = float(level.get("price"))
+                            tick_ltp = float(
+                                tick.get("ltp") or tick.get("last_price")
+                            )
+                            resolved_bid, resolved_ask, _, _ = (
+                                resolve_quote_bid_ask_spread(tick)
+                            )
+                            full_lot_proven = bool(
+                                required_qty > 0
+                                and top_bid_qty >= required_qty
+                                and math.isfinite(top_bid_qty)
+                                and depth_bid > 0
+                                and math.isfinite(depth_bid)
+                                and observed_bid is not None
+                                and observed_ask is not None
+                                and abs(depth_bid - observed_bid) < 0.001
+                                and resolved_bid is not None
+                                and resolved_ask is not None
+                                and abs(resolved_bid - observed_bid) < 0.001
+                                and abs(resolved_ask - observed_ask) < 0.001
+                                and abs(tick_ltp - ltp) < 0.001
+                                and abs(event_epoch - float(exchange_ts)) <= 0.001
+                                and 0 <= market_age_ms <= 2000.0
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            full_lot_proven = False
+            observation = {
+                "ts": round(now, 4),
+                "bid": observed_bid,
+                "ask": observed_ask,
+                "source": source,
+                "quote_age_ms": (
+                    round(max(0.0, (now - captured_at) * 1000.0), 2)
+                    if captured_at is not None
+                    else None
+                ),
+                "market_age_ms": market_age_ms,
+                "full_lot_bid_proven": full_lot_proven,
+                "top_bid_qty": top_bid_qty,
+                "required_qty": required_qty,
+                "ltp": round(float(ltp), 4),
+                "virtual_stop": round(float(bracket.sl_trigger_price or 0.0), 4),
+                "exchange_stop": getattr(bracket, "exchange_stop_trigger_price", None),
+            }
+            path.append(observation)
+            config["_research_last_quote"] = observation
+        except Exception:  # noqa: BLE001 - telemetry cannot prevent an exit
+            LOGGER.debug(
+                "TRADE_QUALITY_SHADOW_CAPTURE_UNAVAILABLE symbol=%s",
+                bracket.symbol, exc_info=True,
+            )
+
     # --------------------------------------------------------------------------
     # 3. EXECUTION LOGIC (The "Sniper")
     # --------------------------------------------------------------------------
@@ -1979,6 +2400,7 @@ class BracketManager:
         exchange_ts: float | None = None,
         *,
         defer_submission: bool = False,
+        tick: Mapping[str, Any] | None = None,
     ) -> None:
         """Process one tick through trailing and hard SL/TP evaluation.
 
@@ -2004,7 +2426,14 @@ class BracketManager:
         if not relevant_ids:
             return
 
-        if ltp <= 0:
+        # Reject NaN/Inf before they can mutate last_ltp, extrema,
+        # stop-cross checks or trailing watermarks. The broker-resident
+        # protective SL and independent watchdog remain active.
+        try:
+            ltp = float(ltp)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(ltp) or ltp <= 0:
             return
 
         # ═══════════════════════════════════════════════════════════
@@ -2020,12 +2449,8 @@ class BracketManager:
                 # pre-fill/replayed signal tick — never evaluate it against
                 # this bracket. Bounded window so clock skew cannot suppress
                 # genuine SL/TP evaluation beyond the first seconds.
-                if (
-                    b is not None
-                    and exchange_ts is not None
-                    and b.entry_fill_ts is not None
-                    and exchange_ts < b.entry_fill_ts
-                    and (now_ts - b.entry_fill_ts) <= STALE_TICK_ARM_WINDOW_SEC
+                if b is not None and self._is_replayed_protection_tick(
+                    b, exchange_ts, now_ts
                 ):
                     self._log_throttled(
                         "debug",
@@ -2081,16 +2506,26 @@ class BracketManager:
             time_stop_progress_crossed = False
             # Keep all bracket field mutations atomic against watchdog reads.
             with self._lock:
-                if tick_id is not None and bracket.last_processed_tick_id == tick_id:
-                    continue
+                # Kite FULL exchange timestamps are second-resolution: a
+                # changed price or depth update within the same second is a
+                # new protective event, not a duplicate. Existing exit latches
+                # and monotonic broker ratchets own idempotency.
                 if tick_id is not None:
                     bracket.last_processed_tick_id = tick_id
+                    bracket.trailing_config["_last_protection_exchange_ts"] = (
+                        float(exchange_ts)
+                    )
                 # Track previous tick for jump/cross stop-loss detection.
                 bracket.previous_ltp = float(
                     bracket.last_ltp or bracket.entry_price or ltp
                 )
                 bracket.last_ltp = ltp
                 old_committed_sl = float(bracket.sl_trigger_price or 0.0)
+                # Hot-path shadow capture is O(1), cache-only, and never
+                # feeds back into the broker/stop/target decision.
+                self._record_trade_quality_shadow(
+                    bracket, ltp, tick=tick, exchange_ts=exchange_ts
+                )
 
                 # Update high/low water marks (atomic operations)
                 if bracket.side == "BUY":
@@ -2202,6 +2637,44 @@ class BracketManager:
             ]
         )
 
+    def linked_portfolio_exit_convergence(self, parent_id: str) -> dict[str, Any]:
+        """Determine broker-confirmed group exit blockers without placing orders.
+
+        Group short legs must be reduced before the protective long wings.
+        No individual bracket is allowed to infer group flatness from an order
+        acknowledgement, a pending cancellation, or a stale local position.
+        """
+        result: dict[str, Any] = {
+            "parent_id": str(parent_id or ""),
+            "exit_converged": False,
+            "reason": "linked_bracket_position_owner_missing",
+            "cancel_order_ids": [],
+            "exit_intents": [],
+            "live_exit_dispatch_allowed": False,
+        }
+        owner = getattr(self.order_manager, "_positions", None)
+        planner = getattr(owner, "linked_portfolio_recovery_plan", None)
+        if not callable(planner):
+            return result
+        try:
+            plan = planner(parent_id)
+        except Exception:  # noqa: BLE001 - broker truth is uncertain
+            result["reason"] = "linked_bracket_broker_reconciliation_failed"
+            return result
+        state = str(plan.get("state") or "")
+        result["reason"] = str(plan.get("reason") or "linked_bracket_unverified")
+        result["cancel_order_ids"] = list(plan.get("cancel_order_ids") or ())
+        intents = list(plan.get("group_exit_intents") or ())
+        result["exit_intents"] = intents
+        if state in {"RECONCILIATION_REQUIRED", "CANCEL_THEN_RECONCILE"}:
+            result["exit_intents"] = []
+            return result
+        # 'all flat' is only observed from the authoritative complete broker
+        # snapshot and is not enough to certify exit order ownership.
+        if not intents and state == "BROKER_PORTFOLIO_OBSERVED":
+            result["reason"] = "linked_bracket_fills_not_exit_reconciled"
+        return result
+
     def eod_flatten_all(
         self,
         reason: str = "EOD_FLATTEN_1524",
@@ -2235,15 +2708,89 @@ class BracketManager:
             )
             self._fire_exits_batch(exits_to_fire)
 
+    @staticmethod
+    def _is_replayed_protection_tick(
+        bracket: BracketState, exchange_ts: float | None, now_ts: float
+    ) -> bool:
+        """Reject pre-fill and older exchange events without losing same-second ticks."""
+        if exchange_ts is None:
+            return False
+        try:
+            event_epoch = float(exchange_ts)
+        except (TypeError, ValueError, OverflowError):
+            return True
+        if not math.isfinite(event_epoch):
+            return True
+        config = bracket.trailing_config
+        try:
+            previous = float(config.get("_last_protection_exchange_ts") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            previous = 0.0
+        if math.isfinite(previous) and previous > 0 and event_epoch < previous - 0.001:
+            return True
+        if bracket.entry_fill_ts is None:
+            return False
+        try:
+            fill_epoch = float(bracket.entry_fill_ts)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(fill_epoch) or event_epoch >= fill_epoch:
+            return False
+        # A tick from an earlier exchange second is definitely pre-fill even
+        # if queued for more than the short startup grace period. Fractional
+        # exchange timestamps can likewise prove the event preceded the fill.
+        if event_epoch < math.floor(fill_epoch) or not event_epoch.is_integer():
+            return True
+        # Kite often stamps several updates with the same whole second.
+        # During initial arming keep the existing conservative pre-fill veto;
+        # afterwards allow updates that cannot be ordered within that second.
+        return now_ts - fill_epoch <= STALE_TICK_ARM_WINDOW_SEC
+
     def _capture_exit_quote(self, symbol: str, tick: Mapping[str, Any]) -> bool:
-        """Cache executable bid/ask from a full tick and report capture success."""
+        """Cache executable bid/ask only from an eligible post-fill event."""
+        # Cache receipt time alone cannot make an old exchange event safe:
+        # the watchdog consumes this quote even when core.on_tick rejects it.
+        live = self._is_live_execution()
+        event_epoch = tick_exchange_epoch(tick, allow_receipt=not live)
+        now_ts = time.time()
+        if live:
+            # Receipt-only clocks cannot attest an executable live book.
+            if event_epoch is None or not (
+                0.0 <= now_ts - event_epoch <= self._exit_quote_max_age
+            ):
+                return False
+            captured_at = event_epoch
+        else:
+            # Preserve broker-free replay's virtual exchange clock.
+            captured_at = now_ts
+        if event_epoch is not None:
+            with self._lock:
+                for entry_id in self._symbol_map.get(symbol, ()):
+                    bracket = self._brackets.get(entry_id)
+                    if (
+                        bracket is not None
+                        and bracket.entry_confirmed
+                        and bracket.remaining_quantity > 0
+                        and self._is_replayed_protection_tick(
+                            bracket, event_epoch, now_ts
+                        )
+                    ):
+                        return False
         try:
             bid, ask, _spread, source = resolve_quote_bid_ask_spread(tick)
         except Exception:  # noqa: BLE001 - a malformed tick must not stop exits
             return False
-        if source == "missing" or not bid or not ask or bid <= 0 or ask < bid:
+        if (
+            source == "missing"
+            or bid is None
+            or ask is None
+            or not math.isfinite(float(bid))
+            or not math.isfinite(float(ask))
+            or bid <= 0
+            or ask < bid
+        ):
             return False
-        self._exit_quotes[symbol] = (float(bid), float(ask), time.time())
+        self._exit_quotes[symbol] = (float(bid), float(ask), captured_at)
         return True
 
     def _executable_exit_price(
@@ -2260,7 +2807,12 @@ class BracketManager:
         if quote is None:
             return float(ltp), "ltp"
         bid, ask, captured_at = quote
-        if (time.time() - captured_at) > self._exit_quote_max_age:
+        if (
+            not math.isfinite(float(bid))
+            or not math.isfinite(float(ask))
+            or not math.isfinite(float(captured_at))
+            or (time.time() - captured_at) > self._exit_quote_max_age
+        ):
             return float(ltp), "ltp_stale_quote"
         price = bid if bracket.side == "BUY" else ask
         if price <= 0:
@@ -2379,6 +2931,10 @@ class BracketManager:
                     "reason": "HARD_TP_BREACH",
                 }
 
+        range_exit = self._range_vwap_underlying_exit_action(bracket, ltp)
+        if range_exit is not None:
+            return range_exit
+
         time_stop = self._time_stop_action(bracket, ltp)
         if time_stop is not None:
             return time_stop
@@ -2464,7 +3020,7 @@ class BracketManager:
                         )
                     )
                     LOGGER.warning(
-                        "%s trade_lifecycle_id=%s entry_order_id=%s symbol=%s quantity=%s entry_price=%s ltp=%s bid=%s ask=%s old_sl=%s new_sl=%s tp=%s exit_reason=%s exit_state=%s tick_timestamp=%s",
+                        "%s trade_lifecycle_id=%s entry_order_id=%s symbol=%s quantity=%s entry_price=%s ltp=%s bid=%s ask=%s old_sl=%s new_sl=%s tp=%s exit_reason=%s exit_state=%s tick_timestamp=%s quote_received_at=%s quote_age_ms=%s",
                         event,
                         bracket.trade_lifecycle_id,
                         bracket.entry_order_id,
@@ -2485,6 +3041,8 @@ class BracketManager:
                             else bracket.exit_state
                         ),
                         action.get("tick_timestamp"),
+                        action.get("quote_received_at"),
+                        action.get("quote_age_ms"),
                         extra={
                             "event": event,
                             "trade_lifecycle_id": bracket.trade_lifecycle_id,
@@ -2508,6 +3066,8 @@ class BracketManager:
                                 else bracket.exit_state
                             ),
                             "tick_timestamp": action.get("tick_timestamp"),
+                            "quote_received_at": action.get("quote_received_at"),
+                            "quote_age_ms": action.get("quote_age_ms"),
                         },
                     )
 
@@ -2534,6 +3094,28 @@ class BracketManager:
                 except Exception as exc:  # noqa: BLE001 - exits remain mandatory
                     self._mark_persistence_degraded("exit_trigger_persist_failed", exc)
                 self._process_exit_state(bracket, action, now=time.time())
+            except Exception as exc:  # noqa: BLE001 - preserve exit worker liveness
+                # A broker lookup can raise before or after an order request.
+                # Keep its intent unresolved; never assume flat or retry an
+                # uncertain broker submission merely because a callback failed.
+                if item is not None:
+                    failed_bracket = item[0]
+                    with self._lock:
+                        failed_bracket.exit_pending = True
+                        failed_bracket.last_exit_error = (
+                            f"exit_dispatch_exception:{type(exc).__name__}"
+                        )
+                        failed_bracket.updated_at = time.time()
+                    self._log_throttled(
+                        "error",
+                        f"exit_dispatch_exception:{failed_bracket.bracket_id}",
+                        5.0,
+                        "BRACKET_EXIT_DISPATCH_FAILED bracket_id=%s symbol=%s "
+                        "error_type=%s unresolved=True",
+                        failed_bracket.bracket_id,
+                        failed_bracket.symbol,
+                        type(exc).__name__,
+                    )
             finally:
                 if item is not None:
                     with self._lock:
@@ -2732,6 +3314,7 @@ class BracketManager:
             qty,
             reason,
         )
+        decision_before = getattr(self.order_manager, "_last_order_decision", None)
         submit = self.submit_exit_order(
             symbol=symbol,
             qty=qty,
@@ -2907,6 +3490,73 @@ class BracketManager:
                         submit.error_message,
                     )
                     self._escalate_exit_locked(bracket, "fatal_or_retry_exhausted")
+
+        # The old exchange stop was retired before this alternative exit.
+        # Only a proven *pre-broker* rejection permits restoring protection:
+        # an attempted/uncertain broker exit may still execute, so rearming
+        # then could create a second SELL and reverse the position.
+        decision_raw = getattr(self.order_manager, "_last_order_decision", None)
+        decision = decision_raw if isinstance(decision_raw, Mapping) else {}
+        if (
+            not submit.accepted
+            and decision_raw is not decision_before
+            and decision.get("broker_attempted") is False
+            and self._is_live_execution()
+            and self._exchange_protective_stop_enabled
+            and not bracket.exchange_stop_order_id
+            and bracket.exit_state
+            != BracketExitLifecycle.EXIT_FAILED_ESCALATED.value
+            and not getattr(bracket, "_market_escalation_fired", False)
+        ):
+            try:
+                signed_qty = self._authoritative_position_snapshot().quantity_for(
+                    bracket.symbol, product=bracket.product
+                )
+                expected_qty = int(bracket.remaining_quantity) * (
+                    1 if bracket.side == "BUY" else -1
+                )
+                if signed_qty != expected_qty or expected_qty == 0:
+                    raise PositionSnapshotError("residual_quantity_or_side_unverified")
+                broker = getattr(self.order_manager, "_broker", None)
+                fetch_orders = getattr(broker, "get_orders", None)
+                orders = fetch_orders() if callable(fetch_orders) else None
+                if not isinstance(orders, list) or any(
+                    not isinstance(order, Mapping) for order in orders
+                ):
+                    raise ValueError("broker_orderbook_unavailable_for_rearm")
+                reducing_side = "SELL" if bracket.side == "BUY" else "BUY"
+                for order in orders:
+                    order_symbol = normalize_symbol(
+                        str(order.get("tradingsymbol") or order.get("symbol") or "")
+                    )
+                    order_product = str(order.get("product") or "").upper()
+                    order_side = str(
+                        order.get("transaction_type") or order.get("side") or ""
+                    ).upper()
+                    status = str(order.get("status") or "").upper()
+                    if (
+                        order_symbol == normalize_symbol(bracket.symbol)
+                        and order_product in {"", str(bracket.product).upper()}
+                        and order_side == reducing_side
+                        and status not in {
+                            "COMPLETE", "CANCELLED", "CANCELED", "REJECTED"
+                        }
+                    ):
+                        raise ValueError("competing_reducing_order_prevents_rearm")
+                rearmed = bool(self._ensure_exchange_protective_stop(bracket))
+                if not rearmed:
+                    LOGGER.critical(
+                        "EXIT_PREBROKER_REARM_UNVERIFIED bracket_id=%s symbol=%s",
+                        bracket.bracket_id,
+                        bracket.symbol,
+                    )
+            except Exception as exc:  # noqa: BLE001 - never infer protection
+                LOGGER.critical(
+                    "EXIT_PREBROKER_REARM_BLOCKED bracket_id=%s symbol=%s error_type=%s",
+                    bracket.bracket_id,
+                    bracket.symbol,
+                    type(exc).__name__,
+                )
         self._reconcile_exit_state(bracket, requested_by="post_submit")
 
     def _retry_delay_for_attempt(self, attempt: int) -> float:
@@ -3020,16 +3670,53 @@ class BracketManager:
                     bracket.bracket_id,
                     stuck_order_id,
                 )
+            # A partially filled cancelled exit can leave fewer contracts
+            # than the bracket's last recorded quantity. A second SELL for
+            # the old size could open an unintended short position.
+            try:
+                signed_qty = int(
+                    self._authoritative_position_snapshot().quantity_for(symbol)
+                )
+            except Exception as exc:  # noqa: BLE001 - unknown is not a quantity
+                LOGGER.critical(
+                    "EXIT_ESCALATION_RESIDUAL_UNVERIFIED bracket_id=%s symbol=%s "
+                    "reason=broker_positions_unavailable error_type=%s",
+                    bracket.bracket_id,
+                    symbol,
+                    type(exc).__name__,
+                )
+                return
+            if signed_qty == 0:
+                self._reconcile_exit_state(
+                    bracket, requested_by="escalation_cancelled_flat"
+                )
+                return
+            direction_matches = (
+                signed_qty > 0 if bracket.side == "BUY" else signed_qty < 0
+            )
+            residual_qty = abs(signed_qty)
+            if not direction_matches or residual_qty > qty:
+                LOGGER.critical(
+                    "EXIT_ESCALATION_RESIDUAL_MISMATCH bracket_id=%s symbol=%s "
+                    "broker_signed_qty=%s bracket_qty=%s expected_side=%s",
+                    bracket.bracket_id,
+                    symbol,
+                    signed_qty,
+                    qty,
+                    side,
+                )
+                return
             with self._lock:
+                bracket.remaining_quantity = residual_qty
                 bracket.exit_order_id = None
                 bracket.pending_exit_order_id = None
-            if not symbol or qty <= 0:
+            if not symbol or residual_qty <= 0:
                 return
             try:
                 order_id = self.order_manager.place_order(
                     symbol=symbol,
                     side=side,
-                    quantity=qty,
+                    quantity=residual_qty,
                     order_type="MARKET",
                     tag=f"EXIT_MKT_{bracket.bracket_id[:8]}",
                     check_risk=False,
@@ -3058,7 +3745,7 @@ class BracketManager:
                     bracket.bracket_id,
                     symbol,
                     order_id,
-                    qty,
+                    residual_qty,
                 )
             else:
                 LOGGER.critical(
@@ -3081,11 +3768,17 @@ class BracketManager:
         try:
             symbol = str(tick.get("symbol") or "")
             ltp = tick.get("last_price") or tick.get("ltp")
-            if not symbol or not isinstance(ltp, (int, float)):
+            if (
+                not symbol
+                or not isinstance(ltp, (int, float))
+                or isinstance(ltp, bool)
+                or not math.isfinite(float(ltp))
+                or ltp <= 0
+            ):
                 return
             exchange_ts = tick_exchange_epoch(tick)
             self._capture_exit_quote(normalize_symbol(symbol), tick)
-            self.on_tick(symbol, float(ltp), exchange_ts)
+            self.on_tick(symbol, float(ltp), exchange_ts, tick=tick)
         except Exception as e:
             LOGGER.error("Failure in BracketManager.on_tick_event: %s", e)
 
@@ -3319,6 +4012,88 @@ class BracketManager:
         # Never let an implausible cost estimate swallow the whole stop band.
         return min(cost, entry * 0.02)
 
+    def _range_vwap_underlying_exit_action(
+        self, bracket: BracketState, ltp: float
+    ) -> dict[str, Any] | None:
+        """Exit a verified VWAP pilot when its frozen futures thesis resolves.
+
+        Read only the existing active-futures cache; never query the broker
+        synchronously on the protective exit path. An absent, rotated or stale
+        futures quote cannot veto the ordinary option stop/target/time stop.
+        """
+        proof = bracket.trade_provenance or {}
+        if (
+            proof.get("setup_name") != "session_vwap_reentry_live"
+            or bracket.side != "BUY"
+            or bracket.remaining_quantity <= 0
+        ):
+            return None
+        source = self._market_data
+        # DataHub is the runtime facade; its existing cached-only resolver
+        # is named get_active_futures_symbol. Keep direct-MDM compatibility.
+        active = getattr(source, "get_active_futures_symbol", None)
+        if not callable(active):
+            active = getattr(source, "get_active_nifty_future_symbol_cached", None)
+        if not callable(active):
+            active = getattr(
+                getattr(source, "_mdm", None),
+                "get_active_nifty_future_symbol_cached",
+                None,
+            )
+        cached_ltp = getattr(source, "get_cached_ltp", None)
+        if not callable(active) or not callable(cached_ltp):
+            return None
+        # This independent age signal is optional; the canonical cached_ltp
+        # max_age_seconds check below is mandatory even when it is absent.
+        age_getter = getattr(source, "time_since_last_tick", None)
+        if not callable(age_getter):
+            age_getter = getattr(
+                getattr(source, "_mdm", None), "time_since_last_tick", None
+            )
+        symbol = str(proof.get("range_futures_contract") or "")
+        side = str(proof.get("range_futures_side") or "").upper()
+        if not symbol or side not in {"CE", "PE"}:
+            return None
+        try:
+            if normalize_symbol(active()) != normalize_symbol(symbol):
+                return None
+            target = float(proof["range_futures_target"])
+            invalidation = float(proof["range_futures_invalidation"])
+            if callable(age_getter):
+                age = float(age_getter(symbol))
+                if not math.isfinite(age) or not 0 <= age <= 2.0:
+                    return None
+            future_price = cached_ltp(
+                symbol, max_age_seconds=2.0, require_ws=False
+            )
+            current = float(future_price)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if (
+            not all(math.isfinite(v) and v > 0 for v in (target, invalidation, current))
+            or (side == "CE" and invalidation >= target)
+            or (side == "PE" and target >= invalidation)
+        ):
+            return None
+        at_target = current >= target if side == "CE" else current <= target
+        at_stop = current <= invalidation if side == "CE" else current >= invalidation
+        if not at_target and not at_stop:
+            return None
+        return {
+            "decision": (
+                BracketTickDecision.EXIT_STOP.value
+                if at_stop else BracketTickDecision.EXIT_TARGET.value
+            ),
+            "type": "SL" if at_stop else "FINAL_TP",
+            "price": ltp,
+            "qty": bracket.remaining_quantity,
+            "reason": (
+                "HARD_SL_BREACH RANGE_VWAP_FUTURES_INVALIDATION"
+                if at_stop else "RANGE_VWAP_FUTURES_TARGET"
+            ),
+            "trigger_price_source": "active_future_cached_ltp",
+        }
+
     def _time_stop_action(
         self, bracket: BracketState, ltp: float
     ) -> dict[str, Any] | None:
@@ -3329,13 +4104,33 @@ class BracketManager:
         The trade is closed once it has been held past LIFECYCLE_TIME_STOP_MIN
         without ever reaching TIME_STOP_MIN_PROGRESS_R of its initial risk.
         """
-        if self._time_stop_seconds <= 0 or bracket.remaining_quantity <= 0:
+        if bracket.remaining_quantity <= 0:
             return None
         opened_at = float(bracket.entry_fill_ts or 0.0)
         if opened_at <= 0:
             return None
         held = time.time() - opened_at
-        if held < self._time_stop_seconds:
+        # The explicit Range VWAP maximum is independent of the shared
+        # stalled-position time-stop, which operators may disable or lengthen.
+        # A VWAP mean-reversion trade is a time-limited thesis. Reuse this
+        # canonical reduce-only exit path even when it briefly reached +0.5R,
+        # instead of holding past the decay window used to price its entry.
+        provenance = bracket.trade_provenance or {}
+        if provenance.get("setup_name") == "session_vwap_reentry_live":
+            try:
+                max_minutes = float(provenance["range_option_hold_minutes"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                max_minutes = 0.0
+            if math.isfinite(max_minutes) and 5.0 <= max_minutes <= 30.0:
+                if held >= max_minutes * 60.0:
+                    return {
+                        "decision": BracketTickDecision.EXIT_STOP.value,
+                        "type": "TIME_STOP",
+                        "price": ltp,
+                        "qty": bracket.remaining_quantity,
+                        "reason": f"RANGE_VWAP_MAX_HOLD held={int(held)}s",
+                    }
+        if self._time_stop_seconds <= 0 or held < self._time_stop_seconds:
             return None
         entry = float(bracket.entry_price or 0.0)
         initial_sl = float(bracket.initial_sl_trigger_price or bracket.sl_trigger_price or 0.0)
@@ -3592,8 +4387,10 @@ class BracketManager:
                 elif hasattr(self._atr_provider, "get_atr"):
                     snapshot = self._atr_provider.get_atr(symbol)
                     atr_value = getattr(snapshot, "value", snapshot)
-                if atr_value is not None and float(atr_value) > 0:
-                    return float(atr_value)
+                if atr_value is not None:
+                    candidate = float(atr_value)
+                    if math.isfinite(candidate) and candidate > 0:
+                        return candidate
             except Exception as exc:  # noqa: BLE001 - hot path must retain SL/TP checks
                 self._log_throttled(
                     "warning",
@@ -3843,11 +4640,27 @@ class BracketManager:
         ask: float | None = None
         ltp: float | None = None
         fallback = False
+        quote_age_ms: float | None = None
         if protective:
             configured = self._exit_protective_order_mode
             mode = (
                 "MARKET" if configured not in {"AGGRESSIVE_LIMIT", "LIMIT"} else "LIMIT"
             )
+            if mode == "MARKET":
+                # Use only an already-captured, fresh WS book for execution
+                # evidence. Never make a broker/data call in a hard-stop exit.
+                cached = getattr(self, "_exit_quotes", {}).get(symbol)
+                if cached is not None:
+                    cached_bid, cached_ask, captured_at = cached
+                    age_s = time.time() - captured_at
+                    if (
+                        0.0 <= age_s <= self._exit_quote_max_age
+                        and math.isfinite(cached_bid)
+                        and math.isfinite(cached_ask)
+                        and 0.0 < cached_bid <= cached_ask
+                    ):
+                        bid, ask = float(cached_bid), float(cached_ask)
+                        quote_age_ms = round(age_s * 1000.0, 3)
             if configured == "AGGRESSIVE_LIMIT":
                 bid, ask, ltp = self._extract_exit_quote(symbol)
                 tick_size = 0.05
@@ -3964,6 +4777,7 @@ class BracketManager:
                 "bid": bid,
                 "ask": ask,
                 "ltp": ltp,
+                "quote_age_ms": quote_age_ms,
                 "fallback": fallback,
             },
         )
@@ -4016,6 +4830,7 @@ class BracketManager:
             bracket.exit_arrival_price = float(executable or ltp or 0.0) or None
             bracket.exit_quote_bid = float(bid or 0.0) or None
             bracket.exit_quote_ask = float(ask or 0.0) or None
+            bracket.exit_quote_age_ms = pricing_meta.get("quote_age_ms")
             bracket.exit_order_type = str(order_type or "").upper() or None
             bracket.exit_market_fallback = bool(pricing_meta.get("fallback"))
         if pricing_meta.get("quote_missing"):
@@ -4267,7 +5082,10 @@ class BracketManager:
                             self._escalate_exit_locked(
                                 bracket, "broker_order_rejected_or_cancelled"
                             )
-            flat = self._position_flat_for_symbol(bracket.symbol)
+            flat = self._position_flat_for_symbol(
+                bracket.symbol,
+                product=bracket.product if self._is_live_execution() else None,
+            )
         except Exception as exc:  # noqa: BLE001 - broker reconciliation boundary
             with self._lock:
                 bracket.last_exit_error = f"reconcile_failed:{type(exc).__name__}:{exc}"
@@ -4295,6 +5113,30 @@ class BracketManager:
             filled,
         )
         if filled:
+            if self._is_live_execution() and not flat:
+                # An exchange order can be COMPLETE while the position still
+                # carries residual exposure, or the broker net snapshot is
+                # temporarily unavailable. Order fill is not flatness proof.
+                with self._lock:
+                    bracket.exit_pending = True
+                    bracket.position_flat_confirmed = False
+                    bracket.last_exit_error = "filled_order_position_not_proven_flat"
+                LOGGER.critical(
+                    "EXIT_FILLED_POSITION_UNRESOLVED bracket_id=%s symbol=%s "
+                    "order_id=%s filled_qty=%s reason=broker_not_proven_flat",
+                    bracket.bracket_id,
+                    bracket.symbol,
+                    order_id,
+                    filled_qty,
+                    extra={
+                        "event": "EXIT_FILLED_POSITION_UNRESOLVED",
+                        "bracket_id": bracket.bracket_id,
+                        "symbol": bracket.symbol,
+                        "order_id": order_id,
+                        "filled_qty": filled_qty,
+                    },
+                )
+                return False
             self._log_bracket_event(
                 "EXIT_FILLED",
                 bracket,
@@ -4383,16 +5225,52 @@ class BracketManager:
         )
         result: Mapping[str, Any] = {}
         if callable(getter):
-            history = getter(order_id)
+            try:
+                history = getter(order_id)
+            except Exception as exc:  # noqa: BLE001 - orderbook may still prove state
+                LOGGER.warning(
+                    "BROKER_ORDER_HISTORY_UNAVAILABLE order_id=%s error_type=%s",
+                    order_id,
+                    type(exc).__name__,
+                )
+                history = None
             if isinstance(history, Mapping):
                 result = history
-                if str(history.get("status") or "").strip().upper() not in {
-                    "", "UNKNOWN"
-                }:
-                    return history
+                state = str(history.get("status") or "").strip().upper()
+                if state not in {"", "UNKNOWN"}:
+                    # Nonterminal history can omit stop identity and geometry.
+                    # Only a complete broker record counts as protective proof.
+                    # Terminal states remain authoritative: never override a
+                    # cancellation or fill with an earlier OPEN orderbook row.
+                    required = (
+                        "order_id",
+                        "exchange",
+                        "tradingsymbol",
+                        "transaction_type",
+                        "product",
+                        "order_type",
+                        "quantity",
+                        "trigger_price",
+                    )
+                    complete = all(
+                        history.get(name) not in (None, "") for name in required
+                    ) and (
+                        str(history.get("order_type") or "").upper() != "SL"
+                        or history.get("price") not in (None, "")
+                    )
+                    if state not in {"OPEN", "TRIGGER PENDING"} or complete:
+                        return history
         getter = getattr(broker, "get_orders", None) if broker is not None else None
         if callable(getter):
-            orders = getter()
+            try:
+                orders = getter()
+            except Exception as exc:  # noqa: BLE001 - unknown is not terminal
+                LOGGER.warning(
+                    "BROKER_ORDERBOOK_UNAVAILABLE order_id=%s error_type=%s",
+                    order_id,
+                    type(exc).__name__,
+                )
+                return result
             # Broker orderbooks are lists; a missing/malformed response is not
             # proof of cancellation or of a fill (also protects mock adapters).
             if not isinstance(orders, (list, tuple)):
@@ -4432,7 +5310,7 @@ class BracketManager:
                 value = float(status.get(key) or 0.0)
             except (TypeError, ValueError):
                 continue
-            if value > 0:
+            if math.isfinite(value) and value > 0:
                 return value
         return None
 
@@ -4453,13 +5331,15 @@ class BracketManager:
                     )
                 ),
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
 
-    def _position_flat_for_symbol(self, symbol: str) -> bool:
+    def _position_flat_for_symbol(
+        self, symbol: str, *, product: str | None = None
+    ) -> bool:
         """Return flatness only from the canonical authoritative snapshot."""
         try:
-            return self._authoritative_position_quantity(symbol) == 0
+            return self._authoritative_position_quantity(symbol, product=product) == 0
         except Exception as exc:  # noqa: BLE001
             LOGGER.error(
                 "EXIT_POSITION_SNAPSHOT_INVALID symbol=%s error=%s",
@@ -4665,11 +5545,13 @@ class BracketManager:
             status="FILLED" if closed else result.status.upper(),
         )
 
-    def _verify_position_closed(self, symbol: str) -> bool:
+    def _verify_position_closed(
+        self, symbol: str, *, product: str | None = None
+    ) -> bool:
         """Return true only when a complete authoritative snapshot proves flatness."""
         normalized = normalize_symbol(symbol)
         try:
-            return self._authoritative_position_quantity(normalized) == 0
+            return self._authoritative_position_quantity(normalized, product=product) == 0
         except Exception as exc:  # noqa: BLE001
             LOGGER.error(
                 "POSITION_FLAT_VERIFY_FAILED symbol=%s error=%s",
@@ -4741,7 +5623,10 @@ class BracketManager:
                         True, False, str(order_id), 0, reason, status="UNFILLED"
                     )
 
-            position_closed = self._verify_position_closed(bracket.symbol)
+            position_closed = self._verify_position_closed(
+                bracket.symbol,
+                product=bracket.product if self._is_live_execution() else None,
+            )
             if not position_closed:
                 LOGGER.critical(
                     "MARKET_FALLBACK_POSITION_OPEN symbol=%s order_id=%s",
@@ -4890,9 +5775,12 @@ class BracketManager:
             BracketExitLifecycle.EXIT_RECONCILED_FLAT.value,
         }
         with self._lock:
-            for entry_id in self._symbol_map.get(symbol_key, []):
-                bracket = self._brackets.get(entry_id)
-                if bracket is None or bracket.remaining_quantity <= 0:
+            # The bracket dictionary is authoritative. A delayed/failed reverse
+            # index update must never classify a live protected trade as an orphan.
+            for bracket in self._brackets.values():
+                if normalize_symbol(str(bracket.symbol or "")) != symbol_key:
+                    continue
+                if bracket.remaining_quantity <= 0:
                     continue
                 if bracket.monitoring_only or bracket.position_flat_confirmed:
                     continue
@@ -4918,14 +5806,13 @@ class BracketManager:
         has_valid_stop = False
         all_closed = True
         with self._lock:
-            for entry_id in list(self._symbol_map.get(symbol_key, [])):
-                bracket = self._brackets.get(entry_id)
-                if bracket is None:
-                    continue
-                bracket_ids.append(entry_id)
+            # Use the same authoritative owners as is_symbol_managed().
+            # _symbol_map is an optimization, never the source of safety truth.
+            for entry_id, bracket in self._brackets.items():
                 bracket_symbol = normalize_symbol(getattr(bracket, "symbol", ""))
                 if bracket_symbol != symbol_key:
                     continue
+                bracket_ids.append(entry_id)
                 remaining = int(getattr(bracket, "remaining_quantity", 0) or 0)
                 quantity = int(getattr(bracket, "quantity", 0) or 0)
                 qty = remaining if remaining > 0 else quantity
@@ -5014,7 +5901,9 @@ class BracketManager:
         with self._lock:
             return self._brackets.get(entry_id)
 
-    def reconcile_symbol_flat(self, symbol: str) -> int:
+    def reconcile_symbol_flat(
+        self, symbol: str, *, settle_filled_stop: bool = False
+    ) -> int:
         """Drop all brackets for a symbol the broker now reports as flat.
 
         Called when broker reconciliation finds a position closed externally
@@ -5044,6 +5933,60 @@ class BracketManager:
                             bracket.exchange_stop_order_id,
                         )
                         continue
+                    if outcome == "filled" and settle_filled_stop:
+                        # Ghost reconciliation can run immediately after a
+                        # protective SL fills. Never unregister its bracket
+                        # before the canonical exit/fill-ledger/journal path
+                        # records the proven sell. A missing broker fill price
+                        # must preserve the bracket for a subsequent retry.
+                        already_closed = bool(
+                            bracket.exit_state == BracketExitLifecycle.CLOSED.value
+                            and bracket.exit_executed
+                            and int(bracket.remaining_quantity or 0) == 0
+                        )
+                        if not already_closed:
+                            stop_status = self._get_broker_order_status(
+                                str(bracket.exchange_stop_order_id)
+                            )
+                            fill_qty = self._extract_status_filled_quantity(stop_status)
+                            fill_price = self._extract_status_fill_price(stop_status)
+                            if (
+                                fill_qty < int(bracket.remaining_quantity or 0)
+                                or fill_price is None
+                            ):
+                                LOGGER.warning(
+                                    "BRACKET_FLAT_CLEANUP_DEFERRED_INCOMPLETE_STOP_FILL "
+                                    "bracket_id=%s order_id=%s filled_qty=%s remaining=%s",
+                                    bracket.bracket_id,
+                                    bracket.exchange_stop_order_id,
+                                    fill_qty,
+                                    bracket.remaining_quantity,
+                                    extra={
+                                        "event": "BRACKET_FLAT_CLEANUP_DEFERRED_INCOMPLETE_STOP_FILL",
+                                        "bracket_id": bracket.bracket_id,
+                                        "symbol": bracket.symbol,
+                                    },
+                                )
+                                continue
+                        converged = already_closed or self._promote_filled_exchange_stop(
+                            bracket, reason="exchange_protective_stop_fill"
+                        )
+                        if not converged or str(bracket.bracket_id) in getattr(
+                            self, "_ledger_blocked", {}
+                        ):
+                            LOGGER.warning(
+                                "BRACKET_FLAT_CLEANUP_DEFERRED_EXIT_ACCOUNTING "
+                                "bracket_id=%s symbol=%s stop_order_id=%s",
+                                bracket.bracket_id,
+                                bracket.symbol,
+                                bracket.exchange_stop_order_id,
+                                extra={
+                                    "event": "BRACKET_FLAT_CLEANUP_DEFERRED_EXIT_ACCOUNTING",
+                                    "bracket_id": bracket.bracket_id,
+                                    "symbol": bracket.symbol,
+                                },
+                            )
+                            continue
                 self.unregister_bracket(eid)
                 removed += 1
             except Exception:  # noqa: BLE001
@@ -5120,6 +6063,27 @@ class BracketManager:
         meta: Mapping[str, object] | None = None,
     ) -> None:
         """Queue one bracket event using the bracket's durable trade provenance."""
+        if event_type == "TRAIL_UPDATED" and meta is not None:
+            # Persist a bounded virtual-stop trail in bracket state. The
+            # broker orderbook separately decides whether a ratchet is proven.
+            # Journal availability must not determine whether history survives.
+            with self._lock:
+                records = bracket.trailing_config.setdefault("trail_history", [])
+                if not isinstance(records, list):
+                    records = []
+                records.append(
+                    {
+                        "timestamp": time.time(),
+                        "old_sl": meta.get("old_sl"),
+                        "new_sl": meta.get("new_sl"),
+                        "ltp": meta.get("ltp"),
+                        "revision": meta.get("trail_revision"),
+                        "source": meta.get("source"),
+                        "exchange_order_id": bracket.exchange_stop_order_id,
+                        "broker_confirmed": False,
+                    }
+                )
+                bracket.trailing_config["trail_history"] = records[-64:]
         journal = self._trade_journal
         if journal is None:
             return
@@ -5199,25 +6163,149 @@ class BracketManager:
         trigger_price: float,
     ) -> tuple[float, float]:
         """Return broker-compatible trigger/limit prices for one protective SL."""
-        trigger = _round_to_tick(max(float(trigger_price), 0.05))
-        buffer = self._exchange_protective_stop_limit_buffer_pct / 100.0
-        if bracket.side == "BUY":
-            limit_price = _round_to_tick(max(0.05, trigger * (1.0 - buffer)))
-            if limit_price >= trigger:
-                limit_price = _round_to_tick(max(0.05, trigger - 0.05))
-        else:
-            limit_price = _round_to_tick(trigger * (1.0 + buffer))
-            if limit_price <= trigger:
-                limit_price = _round_to_tick(trigger + 0.05)
-        return trigger, limit_price
+        return canonical_stop_limit_prices(
+            trigger_price,
+            "SELL" if bracket.side == "BUY" else "BUY",
+            buffer_pct=self._exchange_protective_stop_limit_buffer_pct,
+        )
 
     def _clear_exchange_stop_locked(self, bracket: BracketState) -> None:
         bracket.exchange_stop_order_id = None
+        bracket.exchange_stop_quantity = 0
         bracket.exchange_stop_trigger_price = None
         bracket.exchange_stop_limit_price = None
         bracket.exchange_stop_triggered_at = None
         bracket.exchange_stop_degraded_reason = None
         bracket.exchange_stop_modify_count = 0
+
+    def _confirm_exchange_protective_stop(self, bracket: BracketState) -> bool:
+        """Broker orderbook, not the placement ID, confirms resident protection."""
+        with self._lock:
+            order_id = str(bracket.exchange_stop_order_id or "").strip()
+            requested_qty = int(bracket.exchange_stop_quantity or 0)
+        if not order_id:
+            return False
+        try:
+            evidence = self._get_broker_order_status(order_id)
+        except Exception as exc:  # noqa: BLE001 - broker evidence can be delayed
+            LOGGER.warning(
+                "EXCHANGE_PROTECTIVE_STOP_STATUS_ERROR order_id=%s error=%s",
+                order_id,
+                type(exc).__name__,
+            )
+            evidence = {}
+        status = str(evidence.get("status") or "").strip().upper()
+        broker_qty = evidence.get("quantity")
+        confirmed, reason = verify_exchange_stop_order(
+            evidence,
+            order_id=order_id,
+            symbol=bracket.symbol,
+            entry_side=bracket.side,
+            product=bracket.product,
+            quantity=requested_qty,
+            trigger_price=bracket.exchange_stop_trigger_price,
+            limit_price=bracket.exchange_stop_limit_price,
+        )
+        with self._lock:
+            if str(bracket.exchange_stop_order_id or "") != order_id:
+                return False
+            prior_reason = bracket.exchange_stop_degraded_reason
+            bracket.exchange_stop_degraded_reason = reason
+            bracket.updated_at = time.time()
+            trail_proven = False
+            if confirmed:
+                # A virtual trail is not an exchange ratchet until orderbook
+                # fields match. Attribute proof to its exact stop revision.
+                history = (getattr(bracket, "trailing_config", None) or {}).get(
+                    "trail_history", []
+                )
+                if isinstance(history, list):
+                    for record in reversed(history):
+                        if not isinstance(record, dict):
+                            continue
+                        if record.get("exchange_order_id") != order_id:
+                            continue
+                        try:
+                            matching = abs(
+                                float(record.get("new_sl"))
+                                - float(bracket.exchange_stop_trigger_price)
+                            ) <= 1e-6
+                        except (TypeError, ValueError):
+                            matching = False
+                        if matching:
+                            if not record.get("broker_confirmed"):
+                                record["broker_confirmed"] = True
+                                record["broker_confirmed_at"] = time.time()
+                                trail_proven = True
+                            break
+        if confirmed:
+            # Only an exact broker-orderbook readback may promote an adaptive
+            # virtual proposal to the owner of acknowledged protection.
+            with self._lock:
+                config = getattr(bracket, "trailing_config", None)
+                pending = (
+                    config.get("_adaptive_profit_pending_confirmation")
+                    if isinstance(config, dict)
+                    else None
+                )
+                if (
+                    isinstance(pending, Mapping)
+                    and str(pending.get("order_id") or "") == order_id
+                    and bracket.exchange_stop_trigger_price is not None
+                ):
+                    try:
+                        proposed = float(pending.get("stop"))
+                        proven = float(bracket.exchange_stop_trigger_price)
+                    except (TypeError, ValueError):
+                        proposed = 0.0
+                        proven = 0.0
+                    if proposed > 0 and abs(proven - proposed) <= 0.025:
+                        config["_adaptive_profit_has_ratcheted"] = True
+                        config["_adaptive_profit_confirmed_order_id"] = order_id
+                        config.pop("_adaptive_profit_pending_confirmation", None)
+                        provenance = getattr(bracket, "trade_provenance", None)
+                        if isinstance(provenance, dict):
+                            trace = provenance.get("adaptive_profit_lock")
+                            if isinstance(trace, dict):
+                                trace["broker_orderbook_confirmed_stop"] = proven
+        if confirmed and (prior_reason or trail_proven):
+            LOGGER.info(
+                "EXCHANGE_PROTECTIVE_STOP_RECONCILED order_id=%s symbol=%s "
+                "trigger=%s quantity=%s prior_reason=%s",
+                order_id,
+                bracket.symbol,
+                bracket.exchange_stop_trigger_price,
+                requested_qty,
+                prior_reason,
+                extra={
+                    "event": "EXCHANGE_PROTECTIVE_STOP_RECONCILED",
+                    "order_id": order_id,
+                    "symbol": bracket.symbol,
+                },
+            )
+            with suppress(Exception):
+                self.save_state()
+        if not confirmed:
+            LOGGER.critical(
+                "EXCHANGE_PROTECTIVE_STOP_UNVERIFIED order_id=%s symbol=%s "
+                "status=%s expected_qty=%s broker_qty=%s reason=%s",
+                order_id,
+                bracket.symbol,
+                status or "UNKNOWN",
+                requested_qty,
+                broker_qty,
+                reason,
+                extra={
+                    "event": "EXCHANGE_PROTECTIVE_STOP_UNVERIFIED",
+                    "order_id": order_id,
+                    "symbol": bracket.symbol,
+                    "status": status or "UNKNOWN",
+                    "expected_qty": requested_qty,
+                    "broker_qty": broker_qty,
+                    "reason": reason,
+                },
+            )
+        return confirmed
 
     def _ensure_exchange_protective_stop(self, bracket: BracketState) -> bool:
         """Prevent concurrent entry-fill callbacks from placing duplicate broker SLs."""
@@ -5238,14 +6326,38 @@ class BracketManager:
         ):
             return False
         with self._lock:
-            if bracket.exchange_stop_order_id:
-                return True
-            trigger, limit_price = self._exchange_stop_prices(
-                bracket,
-                bracket.sl_trigger_price,
-            )
+            existing_stop = bool(bracket.exchange_stop_order_id)
             qty = int(bracket.remaining_quantity)
-            side = "SELL" if bracket.side == "BUY" else "BUY"
+            if not existing_stop:
+                trigger, limit_price = self._exchange_stop_prices(
+                    bracket,
+                    bracket.sl_trigger_price,
+                )
+                side = "SELL" if bracket.side == "BUY" else "BUY"
+                if (side == "SELL" and limit_price >= trigger) or (
+                    side == "BUY" and limit_price <= trigger
+                ):
+                    bracket.exchange_stop_degraded_reason = "invalid_stop_limit_prices"
+                    LOGGER.critical(
+                        "EXCHANGE_PROTECTIVE_STOP_INVALID_PRICES symbol=%s "
+                        "trigger=%s limit=%s",
+                        bracket.symbol,
+                        trigger,
+                        limit_price,
+                    )
+                    return False
+        if existing_stop:
+            recorded_qty = int(bracket.exchange_stop_quantity or 0)
+            if recorded_qty <= 0:
+                # Legacy restored stops lack quantity provenance. Retain the
+                # existing order and require broker reconciliation; do not
+                # guess its size or place a duplicate.
+                with self._lock:
+                    bracket.exchange_stop_degraded_reason = "quantity_unknown"
+                return False
+            if recorded_qty == qty:
+                return self._confirm_exchange_protective_stop(bracket)
+            return self._sync_exchange_protective_stop_serialized(bracket)
         try:
             order_id = self.order_manager.place_order(
                 symbol=bracket.symbol,
@@ -5310,17 +6422,24 @@ class BracketManager:
         stop_id = str(order_id)
         with self._lock:
             bracket.exchange_stop_order_id = stop_id
+            bracket.exchange_stop_quantity = qty
             bracket.exchange_stop_trigger_price = trigger
             bracket.exchange_stop_limit_price = limit_price
             bracket.exchange_stop_triggered_at = None
-            bracket.exchange_stop_degraded_reason = None
+            # Placement acceptance is not broker-resident stop proof.
+            # Keep the entry gate blocked until orderbook verification succeeds.
+            bracket.exchange_stop_degraded_reason = "broker_stop_placement_unverified"
             bracket.exchange_stop_modify_count = 0
             if stop_id not in bracket.linked_exit_order_ids:
                 bracket.linked_exit_order_ids.append(stop_id)
             self._order_to_entry[stop_id] = bracket.entry_order_id
             bracket.updated_at = time.time()
-        LOGGER.info(
-            "EXCHANGE_PROTECTIVE_STOP_ARMED bracket_id=%s order_id=%s "
+        confirmed = self._confirm_exchange_protective_stop(bracket)
+        LOGGER.log(
+            logging.INFO if confirmed else logging.CRITICAL,
+            ("EXCHANGE_PROTECTIVE_STOP_ARMED" if confirmed
+             else "EXCHANGE_PROTECTIVE_STOP_SUBMITTED_UNVERIFIED")
+            + " bracket_id=%s order_id=%s "
             "symbol=%s side=%s qty=%s trigger=%s limit=%s",
             bracket.bracket_id,
             stop_id,
@@ -5330,7 +6449,11 @@ class BracketManager:
             trigger,
             limit_price,
             extra={
-                "event": "EXCHANGE_PROTECTIVE_STOP_ARMED",
+                "event": (
+                    "EXCHANGE_PROTECTIVE_STOP_ARMED"
+                    if confirmed
+                    else "EXCHANGE_PROTECTIVE_STOP_SUBMITTED_UNVERIFIED"
+                ),
                 "bracket_id": bracket.bracket_id,
                 "order_id": stop_id,
                 "symbol": bracket.symbol,
@@ -5342,7 +6465,7 @@ class BracketManager:
         )
         with suppress(Exception):
             self.save_state()
-        return True
+        return confirmed
 
     def _sync_exchange_protective_stop(self, bracket: BracketState) -> bool:
         """Serialize canonical exchange-stop ratchets across trailing callbacks."""
@@ -5364,12 +6487,42 @@ class BracketManager:
             order_id = str(bracket.exchange_stop_order_id or "").strip()
             if not order_id:
                 return False
+            # A broker may report the old trigger with TRIGGER PENDING, not
+            # only MODIFY PENDING, while an accepted amendment propagates.
+            # Every unverified broker-stop status/geometry must be reconciled
+            # before another modification can be sent to this order ID.
+            unsettled_broker_stop = str(
+                bracket.exchange_stop_degraded_reason or ""
+            ).startswith(("broker_stop_", "modify_failed"))
+            recorded_qty = int(bracket.exchange_stop_quantity or 0)
+            quantity_repair_needed = (
+                recorded_qty > 0
+                and int(bracket.remaining_quantity) != recorded_qty
+            )
+        broker_proven = not unsettled_broker_stop
+        if unsettled_broker_stop:
+            broker_proven = self._confirm_exchange_protective_stop(bracket)
+            if not broker_proven and not quantity_repair_needed:
+                return False
+        with self._lock:
+            if str(bracket.exchange_stop_order_id or "") != order_id:
+                return False
             current_trigger = float(bracket.exchange_stop_trigger_price or 0.0)
+            # A late partial fill changes the held quantity immediately.
+            # Updating coverage on the SAME broker order ID takes precedence
+            # over optional price improvements. Until prior broker geometry
+            # is verified, preserve the recorded stop price in that resize.
+            requested_sl = bracket.sl_trigger_price if broker_proven else current_trigger
             trigger, limit_price = self._exchange_stop_prices(
                 bracket,
-                bracket.sl_trigger_price,
+                requested_sl,
             )
             modify_count = max(0, int(bracket.exchange_stop_modify_count or 0))
+            desired_quantity = int(bracket.remaining_quantity)
+            recorded_quantity = int(bracket.exchange_stop_quantity or 0)
+            quantity_changed = (
+                recorded_quantity > 0 and desired_quantity != recorded_quantity
+            )
             max_modifications = self._exchange_protective_stop_max_modifications
             min_delta = max(
                 self._exchange_protective_stop_min_ratchet_points,
@@ -5383,10 +6536,19 @@ class BracketManager:
                 (bracket.side == "BUY" and trigger <= current_trigger)
                 or (bracket.side == "SELL" and trigger >= current_trigger)
             ):
-                return False
+                if not quantity_changed:
+                    return False
+                # A quantity-only modification must never loosen broker SL.
+                trigger, limit_price = self._exchange_stop_prices(
+                    bracket, current_trigger
+                )
             delta = abs(trigger - current_trigger)
 
-            if current_trigger > 0.0 and delta + 1e-9 < min_delta:
+            if (
+                current_trigger > 0.0
+                and delta + 1e-9 < min_delta
+                and not quantity_changed
+            ):
                 LOGGER.debug(
                     "EXCHANGE_PROTECTIVE_STOP_COALESCED order_id=%s symbol=%s "
                     "current_trigger=%s desired_trigger=%s delta=%.4f min_delta=%.4f",
@@ -5410,7 +6572,7 @@ class BracketManager:
                 )
                 return False
 
-            if modify_count >= max_modifications:
+            if modify_count >= max_modifications and not quantity_changed:
                 bracket.exchange_stop_degraded_reason = "modify_budget_exhausted"
                 bracket.updated_at = time.time()
                 LOGGER.warning(
@@ -5443,13 +6605,10 @@ class BracketManager:
                 bracket.exchange_stop_degraded_reason = "modify_unavailable"
             return False
         try:
-            modified = bool(
-                modifier(
-                    order_id,
-                    trigger_price=trigger,
-                    price=limit_price,
-                )
-            )
+            changes = {"trigger_price": trigger, "price": limit_price}
+            if quantity_changed:
+                changes["quantity"] = desired_quantity
+            modified = bool(modifier(order_id, **changes))
         except Exception as exc:  # noqa: BLE001
             modified = False
             LOGGER.error(
@@ -5461,16 +6620,20 @@ class BracketManager:
             )
         with self._lock:
             if modified:
+                # An accepted modify response is not exchange protection.
+                # Keep the stop explicitly degraded until exact orderbook proof
+                # promotes this revision in _confirm_exchange_protective_stop.
+                bracket.exchange_stop_quantity = desired_quantity
                 bracket.exchange_stop_trigger_price = trigger
                 bracket.exchange_stop_limit_price = limit_price
                 bracket.exchange_stop_modify_count = modify_count + 1
-                bracket.exchange_stop_degraded_reason = None
+                bracket.exchange_stop_degraded_reason = "broker_stop_modify_unverified"
             else:
                 bracket.exchange_stop_degraded_reason = "modify_failed"
             bracket.updated_at = time.time()
         if modified:
             LOGGER.info(
-                "EXCHANGE_PROTECTIVE_STOP_RATCHETED order_id=%s symbol=%s "
+                "EXCHANGE_PROTECTIVE_STOP_MODIFY_SUBMITTED order_id=%s symbol=%s "
                 "trigger=%s limit=%s count=%s/%s",
                 order_id,
                 bracket.symbol,
@@ -5479,7 +6642,7 @@ class BracketManager:
                 modify_count + 1,
                 max_modifications,
                 extra={
-                    "event": "EXCHANGE_PROTECTIVE_STOP_RATCHETED",
+                    "event": "EXCHANGE_PROTECTIVE_STOP_MODIFY_SUBMITTED",
                     "order_id": order_id,
                     "symbol": bracket.symbol,
                     "trigger_price": trigger,
@@ -5488,9 +6651,122 @@ class BracketManager:
                     "max_modifications": max_modifications,
                 },
             )
+        confirmed = self._confirm_exchange_protective_stop(bracket) if modified else False
+        if confirmed:
+            LOGGER.info(
+                "EXCHANGE_PROTECTIVE_STOP_RATCHET_CONFIRMED order_id=%s symbol=%s",
+                order_id,
+                bracket.symbol,
+                extra={
+                    "event": "EXCHANGE_PROTECTIVE_STOP_RATCHET_CONFIRMED",
+                    "order_id": order_id,
+                    "symbol": bracket.symbol,
+                },
+            )
         with suppress(Exception):
             self.save_state()
-        return modified
+        return confirmed
+
+    def _exchange_stop_filled_in_tradebook(
+        self, bracket: BracketState, order_id: str
+    ) -> bool:
+        """Prove a complete exchange stop fill from unique broker trade IDs.
+
+        An unknown order status is never treated as cancelled. A partial fill,
+        absent tradebook, or an unknown stop quantity is insufficient proof.
+        """
+        expected = int(bracket.exchange_stop_quantity or 0)
+        broker = getattr(self.order_manager, "_broker", None)
+        getter = getattr(broker, "get_order_trades", None)
+        if expected <= 0 or not callable(getter):
+            return False
+        try:
+            trades = getter(order_id)
+        except Exception as exc:  # noqa: BLE001 - broker proof unavailable
+            LOGGER.warning(
+                "EXCHANGE_STOP_TRADEBOOK_UNAVAILABLE order_id=%s error=%s",
+                order_id,
+                exc,
+            )
+            return False
+        if not isinstance(trades, (list, tuple)):
+            return False
+        seen: set[str] = set()
+        filled = 0
+        for trade in trades:
+            if not isinstance(trade, Mapping) or str(trade.get("order_id") or "") != order_id:
+                continue
+            trade_id = str(trade.get("trade_id") or "").strip()
+            if not trade_id or trade_id in seen:
+                continue
+            seen.add(trade_id)
+            try:
+                quantity = int(trade.get("quantity") or 0)
+            except (TypeError, ValueError):
+                return False
+            if quantity <= 0:
+                return False
+            filled += quantity
+        if filled != expected:
+            return False
+        LOGGER.info(
+            "EXCHANGE_PROTECTIVE_STOP_FILL_PROVEN_BY_TRADES order_id=%s "
+            "symbol=%s filled_qty=%s",
+            order_id,
+            bracket.symbol,
+            filled,
+        )
+        return True
+
+    def _prior_day_mis_stop_expired_at_broker(
+        self, bracket: BracketState, order_id: str
+    ) -> bool:
+        """Prove an old regular DAY stop cannot still be active at Kite.
+
+        Requires a prior-session MIS entry, a fresh broker-flat position, and
+        an uncached current-day broker orderbook that excludes the exact ID.
+        Never use this fallback for same-day, NRML, or unknown broker state.
+        """
+        if bracket.product != "MIS":
+            return False
+        broker = getattr(self.order_manager, "_broker", None)
+        get_orders = getattr(broker, "get_orders", None)
+        if not callable(get_orders):
+            return False
+        try:
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+            timestamps = [float(bracket.created_at)]
+            if bracket.entry_fill_ts is not None:
+                timestamps.append(float(bracket.entry_fill_ts))
+            if any(
+                value <= 0
+                or datetime.fromtimestamp(value, tz=now.tzinfo).date() >= now.date()
+                for value in timestamps
+            ):
+                return False
+            if self._authoritative_position_quantity(
+                bracket.symbol, product=bracket.product
+            ) != 0:
+                return False
+            orders = get_orders(allow_cache_fallback=False)
+        except Exception:  # noqa: BLE001 - missing broker proof is not expiry
+            return False
+        if not isinstance(orders, list) or any(
+            not isinstance(order, Mapping) for order in orders
+        ):
+            return False
+        if any(
+            str(order.get("order_id") or order.get("id") or "") == order_id
+            for order in orders
+        ):
+            return False
+        LOGGER.info(
+            "EXCHANGE_PROTECTIVE_DAY_STOP_EXPIRED_CONFIRMED order_id=%s "
+            "symbol=%s broker_flat=True fresh_day_orderbook=True",
+            order_id,
+            bracket.symbol,
+        )
+        return True
 
     def _retire_exchange_protective_stop(
         self,
@@ -5504,6 +6780,17 @@ class BracketManager:
         if not order_id:
             return "absent"
 
+        # A completed prior-session MIS/DAY bracket can outlive Kite's
+        # per-order history: its old order ID returns HTTP 404 the next day.
+        # Check fresh, uncached broker orders AND broker-flat exposure before
+        # calling the historical ID endpoint. Never apply this to same-day
+        # orders, NRML positions, an open broker stop, or unavailable evidence.
+        if (
+            reason == "broker_position_flat"
+            and self._prior_day_mis_stop_expired_at_broker(bracket, order_id)
+        ):
+            return "expired"
+
         status = self._get_broker_order_status(order_id)
         status_text = str((status or {}).get("status") or "").strip().upper()
         if status_text in _FILLED_STATUSES:
@@ -5513,6 +6800,22 @@ class BracketManager:
                 self._clear_exchange_stop_locked(bracket)
                 bracket.updated_at = time.time()
             return "cancelled"
+        if (
+            reason == "broker_position_flat"
+            and status_text in {"", "UNKNOWN"}
+            and self._exchange_stop_filled_in_tradebook(bracket, order_id)
+        ):
+            return "filled"
+
+        # A prior-day regular MIS/DAY order cannot remain exchange-active.
+        # Require a fresh broker snapshot and uncached day orderbook before
+        # pruning a legacy bracket with unavailable historical fill records.
+        if (
+            reason == "broker_position_flat"
+            and status_text in {"", "UNKNOWN"}
+            and self._prior_day_mis_stop_expired_at_broker(bracket, order_id)
+        ):
+            return "expired"
 
         # The same broker order may already be the confirmed terminal exit,
         # even when a later order-status lookup returns UNKNOWN (e.g. after
@@ -5543,6 +6846,22 @@ class BracketManager:
             )
             return "filled"
 
+        # Do not disarm an exchange stop when neither history nor the exact
+        # broker orderbook proves that it is presently working.  An unknown
+        # status followed by a successful cancel can create a naked position.
+        if status_text not in {"OPEN", "TRIGGER PENDING"}:
+            with self._lock:
+                bracket.exchange_stop_degraded_reason = (
+                    f"cancel_preflight_unverified:{status_text or 'unknown'}"
+                )
+            LOGGER.critical(
+                "EXCHANGE_STOP_CANCEL_PREFLIGHT_UNVERIFIED order_id=%s symbol=%s status=%s",
+                order_id,
+                bracket.symbol,
+                status_text or "UNKNOWN",
+            )
+            return "unresolved"
+
         cancel = getattr(self.order_manager, "cancel_order", None)
         if not callable(cancel):
             with self._lock:
@@ -5564,6 +6883,12 @@ class BracketManager:
         status = self._get_broker_order_status(order_id)
         status_text = str((status or {}).get("status") or "").strip().upper()
         if status_text in _FILLED_STATUSES:
+            return "filled"
+        if (
+            reason == "broker_position_flat"
+            and status_text in {"", "UNKNOWN"}
+            and self._exchange_stop_filled_in_tradebook(bracket, order_id)
+        ):
             return "filled"
         if status_text in _CANCELLED_STATUSES:
             with self._lock:
@@ -5619,7 +6944,13 @@ class BracketManager:
                 return False
             bracket.exit_order_id = order_id
             bracket.pending_exit_order_id = order_id
-            bracket.exit_reason = reason
+            bracket.exit_order_type = "SL"
+            # Broker-confirmed stop fill, not a competing local exit intent,
+            # is the authoritative terminal exit classification.
+            if reason and reason != "exchange_protective_stop_fill":
+                bracket.trade_provenance = dict(bracket.trade_provenance or {})
+                bracket.trade_provenance["stop_fill_prior_intent"] = reason
+            bracket.exit_reason = "exchange_protective_stop_fill"
             bracket.exit_pending = True
             bracket.exit_in_progress = False
             bracket.exit_submission_inflight = False
@@ -5659,6 +6990,26 @@ class BracketManager:
                 self._clear_exchange_stop_locked(bracket)
                 bracket.updated_at = time.time()
             return False
+
+        # A rearmed stop remains the sole reducing order during exit backoff,
+        # but its broker fill must still be recognized immediately.
+        with self._lock:
+            waiting_for_exit = not (
+                bracket.exit_order_id or bracket.pending_exit_order_id
+            ) and (
+                (
+                    bracket.next_exit_attempt_at is not None
+                    and now < float(bracket.next_exit_attempt_at)
+                )
+                or (
+                    bracket.exit_state
+                    == BracketExitLifecycle.EXIT_FAILED_ESCALATED.value
+                    and not self._exit_continue_retry_after_escalation
+                )
+            )
+            if waiting_for_exit:
+                self._log_exit_pending_summary_locked(bracket, now)
+                return True
 
         upper_reason = str(reason or "").upper()
         hard_stop = any(
@@ -5747,9 +7098,11 @@ class BracketManager:
             raise PositionSnapshotError("broker get_positions is unavailable")
         return decode_position_snapshot(getter())
 
-    def _authoritative_position_quantity(self, symbol: str) -> int:
+    def _authoritative_position_quantity(
+        self, symbol: str, *, product: str | None = None
+    ) -> int:
         snapshot = self._authoritative_position_snapshot()
-        return abs(int(snapshot.quantity_for(normalize_symbol(symbol))))
+        return abs(int(snapshot.quantity_for(normalize_symbol(symbol), product=product)))
 
     def _decode_restored_bracket(
         self,
@@ -5854,6 +7207,9 @@ class BracketManager:
             ],
             exchange_stop_order_id=(
                 str(payload.get("exchange_stop_order_id") or "").strip() or None
+            ),
+            exchange_stop_quantity=max(
+                0, int(payload.get("exchange_stop_quantity") or 0)
             ),
             exchange_stop_trigger_price=(
                 finite_float(
@@ -6140,6 +7496,28 @@ class BracketManager:
                     self._exit_order_open_since = parsed_open_since
             self._clear_persistence_degraded()
             self._recovery_degraded_reason = None
+            if self._exchange_protective_stop_enabled and self._is_live_execution():
+                for restored in temp_brackets.values():
+                    if (
+                        not restored.active
+                        or not restored.entry_confirmed
+                        or restored.remaining_quantity <= 0
+                    ):
+                        continue
+                    if not restored.exchange_stop_order_id:
+                        restored.exchange_stop_degraded_reason = (
+                            "restore_missing_exchange_stop"
+                        )
+                        LOGGER.critical(
+                            "BRACKET_RESTORE_STOP_UNVERIFIED entry_id=%s "
+                            "symbol=%s reason=restore_missing_exchange_stop",
+                            restored.entry_order_id,
+                            restored.symbol,
+                        )
+                    else:
+                        # Do not trust persisted order IDs/quantities. Read back
+                        # broker order status; never place another SELL on restart.
+                        self._confirm_exchange_protective_stop(restored)
             LOGGER.info(
                 "BRACKET_STATE_RESTORED count=%s path=%s",
                 len(temp_brackets),

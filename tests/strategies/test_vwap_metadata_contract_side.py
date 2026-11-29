@@ -1,10 +1,18 @@
 import inspect
 
+import pytest
+
 from nifty_scalper_bot.core.strategy_manager import signal_to_evidence
 from nifty_scalper_bot.strategies.elite_strategies.config_models import (
     VWAPProStrategyConfig,
 )
 from nifty_scalper_bot.strategies.elite_strategies.vwap_pro import VWAPProStrategy
+
+
+@pytest.fixture(autouse=True)
+def _preserve_legacy_vwap_contract_profile(monkeypatch):
+    """Existing indicator-contract cases intentionally test the rollback profile."""
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "false")
 
 
 class _DummyEngine:
@@ -43,6 +51,135 @@ def _indicators(**updates):
     return payload
 
 
+def test_live_vwap_rejects_impossible_option_ohlc_before_arming_thesis(
+    monkeypatch,
+):
+    """Malformed premium candles must never create a reclaim or continuation."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    for invalid in (
+        {"high": 102.0},
+        {"low": 101.0},
+        {"open": 105.0},
+        {"low": -1.0},
+        {"high": 99.0, "low": 101.0},
+    ):
+        strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+        signal = strategy._evaluate_signal(
+            "NFO:NIFTY26FEB22500CE",
+            _indicators(**invalid, futures_volume_ratio=1.2),
+            103.0,
+        )
+        assert signal is None, invalid
+        assert strategy.last_no_vote_reason == "invalid_option_candle_geometry"
+        assert strategy._thesis_anchor_by_scope == {}
+
+
+def test_live_vwap_blocks_untraded_option_candle_despite_strong_futures_volume(
+    monkeypatch,
+):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("VWAP_ALLOW_PENETRATION_ONLY_ENTRY", "false")
+    for volume in (0.0, -1.0):
+        strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+        signal = strategy._evaluate_signal(
+            "NFO:NIFTY26FEB22500CE",
+            _indicators(
+                volume=volume,
+                avg_volume=900.0,
+                futures_volume_ratio=1.2,
+            ),
+            103.0,
+        )
+        assert signal is None
+        assert strategy.last_no_vote_reason == "option_candle_no_trades"
+        # A stale untraded premium touch must not prime the next signal.
+        assert strategy._thesis_anchor_by_scope == {}
+
+
+def test_live_vwap_penetration_opt_in_does_not_bypass_traded_premium(monkeypatch):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("VWAP_ALLOW_PENETRATION_ONLY_ENTRY", "true")
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+
+    signal = strategy._evaluate_signal(
+        "NFO:NIFTY26FEB22500CE",
+        _indicators(
+            close=100.80,
+            open=99.80,
+            high=100.85,
+            low=99.50,
+            volume=0.0,
+            avg_volume=0.0,
+            futures_volume_ratio=1.2,
+        ),
+        100.80,
+    )
+
+    assert signal is None
+    assert strategy.last_no_vote_reason == "option_candle_no_trades"
+    assert strategy._thesis_anchor_by_scope == {}
+
+
+def test_live_vwap_futures_confirmation_preserved_on_thin_traded_option(monkeypatch):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+    signal = strategy._evaluate_signal(
+        "NFO:NIFTY26FEB22500CE",
+        _indicators(
+            volume=10.0,
+            avg_volume=900.0,
+            futures_volume_ratio=1.2,
+        ),
+        103.0,
+    )
+
+    assert signal is not None
+    assert signal.metadata["volume_confirmation_source"] == "futures"
+
+
+def test_live_vwap_skips_invalid_primary_reference_and_uses_valid_session(
+    monkeypatch,
+):
+    """An invalid exchange VWAP must not mask a valid session reference."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    for invalid_value in (float("nan"), float("inf"), -10.0, 0.0):
+        strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+        signal = strategy._evaluate_signal(
+            "NFO:NIFTY26FEB22500CE",
+            _indicators(
+                exchange_vwap=invalid_value,
+                session_vwap=100.0,
+                vwap=95.0,
+            ),
+            103.0,
+        )
+        assert signal is not None
+        assert signal.metadata["vwap"] == 100.0
+        assert signal.metadata["vwap_reference_source"] == "session_vwap"
+        assert signal.metadata["premium_above_vwap"] is True
+
+
+def test_live_vwap_with_only_nonfinite_or_nonpositive_references_fails_closed(
+    monkeypatch,
+):
+    """NaN VWAP must never become an apparently valid entry thesis."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+
+    signal = strategy._evaluate_signal(
+        "NFO:NIFTY26FEB22500CE",
+        _indicators(
+            exchange_vwap=float("nan"),
+            session_vwap=float("inf"),
+            vwap=-1.0,
+        ),
+        103.0,
+    )
+
+    assert signal is None
+    assert strategy.last_no_vote_reason == "missing_vwap"
+
+
 def test_vwap_metadata_contract_side_and_structural_setup_present():
     strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
     signal = strategy._evaluate_signal(
@@ -70,8 +207,8 @@ def test_live_vwap_rejects_threshold_pass_from_small_noise(monkeypatch):
             open=100.04,
             high=100.10,
             low=99.90,
-            volume=0.0,
-            avg_volume=0.0,
+            volume=1000.0,
+            avg_volume=900.0,
             futures_volume_ratio=1.2,
         ),
         100.05,
@@ -93,8 +230,8 @@ def test_live_vwap_rejects_penetration_only_by_default(monkeypatch):
             open=99.80,
             high=100.85,
             low=99.50,
-            volume=0.0,
-            avg_volume=0.0,
+            volume=1000.0,
+            avg_volume=900.0,
             futures_volume_ratio=1.2,
         ),
         100.80,
@@ -116,8 +253,8 @@ def test_vwap_penetration_only_requires_explicit_opt_in(monkeypatch):
             open=99.80,
             high=100.85,
             low=99.50,
-            volume=0.0,
-            avg_volume=0.0,
+            volume=1000.0,
+            avg_volume=900.0,
             futures_volume_ratio=1.2,
         ),
         100.80,
@@ -127,6 +264,83 @@ def test_vwap_penetration_only_requires_explicit_opt_in(monkeypatch):
     assert signal.metadata["penetration_confirmed"] is True
     assert signal.metadata["setup_type"] == "vwap_penetration"
     assert signal.metadata["vwap_event_confirmed"] is True
+
+
+def test_live_vwap_bearish_or_doji_hold_is_not_bullish_continuation(monkeypatch):
+    """Holding above VWAP is insufficient when premium cannot close bullish."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("VWAP_ALLOW_PENETRATION_ONLY_ENTRY", "false")
+    symbol = "NFO:NIFTY26FEB22500CE"
+
+    for open_price in (104.0, 103.0):
+        strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+        reset_signal = strategy._evaluate_signal(
+            symbol,
+            _indicators(
+                open=100.0,
+                high=101.0,
+                low=98.0,
+                close=99.0,
+                futures_volume_ratio=1.2,
+            ),
+            99.0,
+        )
+        assert reset_signal is None
+        assert strategy.last_no_vote_reason == "vwap_thesis_reset"
+
+        signal = strategy._evaluate_signal(
+            symbol,
+            _indicators(
+                latest_bar_ts=BAR_TS + 60,
+                open=open_price,
+                high=105.0,
+                low=102.0,
+                close=103.0,
+                futures_volume_ratio=1.2,
+            ),
+            103.0,
+        )
+
+        assert signal is None
+        assert strategy.last_no_vote_reason == "vwap_penetration_only_disabled"
+
+
+def test_live_vwap_bullish_hold_remains_valid_without_momentum_body(monkeypatch):
+    """A traded bullish hold still qualifies without meeting body momentum."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("VWAP_ALLOW_PENETRATION_ONLY_ENTRY", "false")
+    symbol = "NFO:NIFTY26FEB22500CE"
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+
+    reset_signal = strategy._evaluate_signal(
+        symbol,
+        _indicators(
+            open=100.0,
+            high=101.0,
+            low=98.0,
+            close=99.0,
+            futures_volume_ratio=1.2,
+        ),
+        99.0,
+    )
+    assert reset_signal is None
+
+    signal = strategy._evaluate_signal(
+        symbol,
+        _indicators(
+            latest_bar_ts=BAR_TS + 60,
+            open=102.5,
+            high=104.0,
+            low=102.0,
+            close=103.0,
+            futures_volume_ratio=1.2,
+        ),
+        103.0,
+    )
+    assert signal is not None
+    assert signal.metadata["setup_type"] == "vwap_continuation"
+    assert signal.metadata["continuation_hold_confirmed"] is True
+    assert signal.metadata["momentum_continuation_confirmed"] is False
 
 
 def test_vwap_reclaim_momentum_has_distinct_structural_subtype(monkeypatch):
@@ -160,6 +374,8 @@ def test_vwap_default_strong_trend_distance_cap_is_three_atr(monkeypatch):
 
 def test_vwap_futures_slope_uses_bps_floor(monkeypatch):
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    # Isolate the original strict-slope contract from the new LIVE opt-in lane.
+    monkeypatch.setenv("VWAP_LIVE_NEUTRAL_SLOPE_ENABLED", "false")
     monkeypatch.setenv("VWAP_FUTURES_SLOPE_MIN_BPS", "1.0")
     strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
 
@@ -396,3 +612,25 @@ def test_vwap_has_no_unreachable_early_trend_pullback_branch():
     assert "_allow_early_trend_pullback" not in init_source
     assert "early_trend_pullback" not in evaluate_source
     assert "VWAP_PRO_ALLOW_EARLY_TREND_PULLBACK" not in init_source
+
+
+@pytest.mark.parametrize(
+    "updates,reason",
+    [
+        ({"stale_data_used": True}, "stale_or_invalid_data"),
+        ({"data_age_seconds": 46.0}, "stale_or_invalid_data"),
+        ({"context_fresh": False}, "underlying_context_stale"),
+    ],
+)
+def test_live_vwap_never_arms_thesis_from_stale_inputs(monkeypatch, updates, reason):
+    """The strategy itself must fail closed, not only downstream admission."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _DummyEngine())
+    signal = strategy._evaluate_signal(
+        "NFO:NIFTY26FEB22500CE",
+        _indicators(**updates, futures_volume_ratio=1.2),
+        103.0,
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == reason
+    assert strategy._thesis_anchor_by_scope == {}

@@ -39,19 +39,13 @@ def test_failed_auth_reprobe_keeps_latch_and_never_logs_restored(monkeypatch, ca
     assert client.authentication_status_snapshot()["generation"] == 1
     assert calls["count"] == 1
 
-    # Force the bounded reprobe window open and exercise the request boundary
-    # directly. Higher-level balance helpers intentionally have additional
-    # fail-fast guards; the defect itself is response classification inside
-    # _make_request after a permitted reprobe reaches Zerodha.
+    # Exercise the actual balance path: the HTTP boundary alone reserves a
+    # permitted re-probe, and a second 403 must never clear the latch.
     client._auth_reprobe_next = 0.0
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         with pytest.raises(BrokerAuthenticationError):
-            client._make_request(
-                "GET",
-                "/user/margins/equity",
-                operation_label="auth.reprobe.regression",
-            )
+            client.get_available_balance("equity")
 
     assert calls["count"] == 2
     assert client.auth_invalid is True
@@ -64,15 +58,10 @@ def test_failed_auth_reprobe_keeps_latch_and_never_logs_restored(monkeypatch, ca
     client._client.close()
 
 
-def test_public_instrument_success_cannot_restore_auth_latch(
-    monkeypatch, caplog
-) -> None:
+def test_instrument_dump_cannot_restore_auth_latch(monkeypatch, caplog) -> None:
+    """Unauthenticated instrument dumps are not proof that a Kite token recovered."""
     client = ZerodhaKiteClient(api_key="k", access_token="t")
     calls: list[str] = []
-    auth_states: list[dict] = []
-    client.set_auth_failure_callback(
-        lambda snapshot: auth_states.append(dict(snapshot))
-    )
 
     def fake_request(method, url, **kwargs):  # noqa: ANN001
         calls.append(url)
@@ -110,6 +99,7 @@ def test_public_instrument_success_cannot_restore_auth_latch(
         client.get_available_balance("equity")
     assert client.auth_invalid is True
 
+    reprobe_next = client._auth_reprobe_next
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         instrument_response = client._make_request(
@@ -121,19 +111,19 @@ def test_public_instrument_success_cannot_restore_auth_latch(
 
     assert instrument_response.status_code == 200
     assert client.auth_invalid is True
+    assert client._auth_reprobe_next == reprobe_next
     assert not any(
         getattr(record, "event", "") == "ZERODHA_AUTH_RESTORED"
         or "ZERODHA_AUTH_RESTORED" in record.getMessage()
         for record in caplog.records
     )
 
+    client._auth_reprobe_next = 0.0
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         assert client.get_profile()["user_id"] == "AB1234"
 
     assert client.auth_invalid is False
-    assert auth_states[0]["valid"] is False
-    assert auth_states[-1]["valid"] is True
     assert calls == [
         "/user/margins/equity",
         "/instruments/NFO",
@@ -144,4 +134,43 @@ def test_public_instrument_success_cannot_restore_auth_latch(
         or "ZERODHA_AUTH_RESTORED" in record.getMessage()
         for record in caplog.records
     )
+    client._client.close()
+
+
+def test_balance_reprobe_recovers_with_fresh_margin(monkeypatch) -> None:
+    client = ZerodhaKiteClient(api_key="k", access_token="t")
+    calls = []
+
+    def fake_request(method, url, **kwargs):  # noqa: ANN001
+        calls.append(url)
+        if len(calls) == 1:
+            status, payload = 403, {
+                "status": "error",
+                "error_type": "TokenException",
+                "message": "Invalid access_token",
+            }
+        else:
+            status, payload = 200, {
+                "status": "success",
+                "data": {
+                    "net": 15000.0,
+                    "available": {"cash": 15000.0, "live_balance": 15000.0},
+                },
+            }
+        return httpx.Response(
+            status,
+            json=payload,
+            request=httpx.Request(method, "https://api.kite.trade" + url),
+        )
+
+    monkeypatch.setattr(client._client, "request", fake_request)
+    with pytest.raises(BrokerAuthenticationError):
+        client.get_available_balance()
+    with pytest.raises(BrokerAuthenticationError):
+        client.get_available_balance()
+    assert len(calls) == 1
+    client._auth_reprobe_next = 0.0
+    assert client.get_available_balance() == 15000.0
+    assert client.auth_invalid is False
+    assert len(calls) == 2
     client._client.close()

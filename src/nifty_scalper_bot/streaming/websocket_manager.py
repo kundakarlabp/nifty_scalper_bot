@@ -2,16 +2,21 @@
 
 Runtime role:
 - WebSocket token transport: set_tokens/subscribe/unsubscribe/reconnect replay.
+- Preserve KiteTicker host-local naive event time as an aware instant at ingress.
 - Consumes clean token sets from MDM.
+- set_order_update_callback delivers Kite account order postbacks serially to
+  the canonical order owner off the market tick thread.
 - Must not contain futures/options business logic."""
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import random
+import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, time as dtime
 from enum import Enum
@@ -28,6 +33,7 @@ from nifty_scalper_bot.utils.logging import get_logger
 from nifty_scalper_bot.utils.smart_symbol import is_nse_trading_day
 
 TickCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+OrderUpdateCallback = Callable[[dict[str, Any]], None]
 
 
 class ConnectionState(Enum):
@@ -118,6 +124,10 @@ class WebSocketManager:
         self._tokens: set[int] = {int(token) for token in (tokens or [])}
         self._on_tick_callback = on_tick_callback or on_tick
         self._on_error_callback = on_error
+        self._on_order_update_callback: OrderUpdateCallback | None = None
+        self._order_update_lock = threading.Lock()
+        self._order_update_slots = threading.BoundedSemaphore(128)
+        self._order_update_executor: ThreadPoolExecutor | None = None
         self._loop = loop
 
         self._base_backoff = float(base_backoff_seconds)
@@ -157,9 +167,6 @@ class WebSocketManager:
         self._circuit = _CircuitState()
         self._fallback_start_callback: Callable[[], None] | None = None
         self._fallback_stop_callback: Callable[[], None] | None = None
-        self._auth_invalid_provider: Callable[[], bool] | None = None
-        self._access_token_provider: Callable[[], str | None] | None = None
-        self._last_auth_reconnect_suppressed_mono = 0.0
         self._fallback_active = False
         self._first_tick_logged = False
         self._subscription_log_tokens: set[int] = set()
@@ -190,6 +197,60 @@ class WebSocketManager:
             self._logger.warning("WS|Replacing existing tick callback")
         self._on_tick_callback = callback
 
+    def set_order_update_callback(self, callback: OrderUpdateCallback | None) -> None:
+        """Route broker postbacks to the existing order owner, not the tick bus."""
+        self._on_order_update_callback = callback
+
+    def _deliver_order_update(
+        self, callback: OrderUpdateCallback, payload: dict[str, Any]
+    ) -> None:
+        try:
+            callback(payload)
+        except Exception as exc:  # noqa: BLE001 - REST remains authoritative
+            self._logger.error(
+                "WS_BROKER_ORDER_UPDATE_FAILED order_id=%s error_type=%s",
+                payload.get("order_id"),
+                type(exc).__name__,
+                extra={"event": "WS_BROKER_ORDER_UPDATE_FAILED"},
+            )
+        finally:
+            self._order_update_slots.release()
+
+    def _on_order_update(self, ws: Any, update: Any) -> None:
+        """Dispatch Kite order postbacks serially without blocking its tick thread."""
+        if (
+            (self._ticker is not None and ws is not self._ticker)
+            or self._shutdown
+            or self._manual_disconnect
+        ):
+            return
+        callback = self._on_order_update_callback
+        if not callable(callback) or not isinstance(update, dict):
+            return
+        if not str(update.get("order_id") or "").strip():
+            return
+        if not self._order_update_slots.acquire(blocking=False):
+            self._logger.error(
+                "WS_BROKER_ORDER_UPDATE_BACKLOG_FULL broker_reconciliation_required",
+                extra={"event": "WS_BROKER_ORDER_UPDATE_BACKLOG_FULL"},
+            )
+            return
+        try:
+            with self._order_update_lock:
+                if self._order_update_executor is None:
+                    self._order_update_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="kite-order-updates"
+                    )
+                self._order_update_executor.submit(
+                    self._deliver_order_update, callback, dict(update)
+                )
+        except RuntimeError:
+            self._order_update_slots.release()
+            self._logger.error(
+                "WS_BROKER_ORDER_UPDATE_DISPATCH_UNAVAILABLE reconcile_required",
+                extra={"event": "WS_BROKER_ORDER_UPDATE_DISPATCH_UNAVAILABLE"},
+            )
+
     def set_fallback_callbacks(
         self,
         *,
@@ -200,49 +261,6 @@ class WebSocketManager:
 
         self._fallback_start_callback = on_start
         self._fallback_stop_callback = on_stop
-
-    def set_auth_state_provider(self, provider: Callable[[], bool] | None) -> None:
-        """Wire broker-auth truth used only to suppress futile reconnects."""
-        self._auth_invalid_provider = provider
-
-    def set_access_token_provider(
-        self, provider: Callable[[], str | None] | None
-    ) -> None:
-        """Wire current access-token lookup without making WS own credentials."""
-        self._access_token_provider = provider
-
-    def _broker_auth_invalid(self) -> bool:
-        provider = self._auth_invalid_provider
-        if provider is None:
-            return False
-        try:
-            return bool(provider())
-        except Exception:
-            # Auth-provider telemetry must never crash the transport. Execution
-            # remains independently fail-closed at broker/readiness boundaries.
-            return False
-
-    def _refresh_access_token_from_provider(self) -> None:
-        provider = self._access_token_provider
-        if provider is None:
-            return
-        try:
-            raw = provider()
-        except Exception:
-            return
-        token = str(raw or "").strip()
-        if ":" in token:
-            token = token.split(":", 1)[-1].strip()
-        if token and token != self._access_token:
-            self._access_token = token
-            self._logger.info(
-                "WS_ACCESS_TOKEN_GENERATION_REFRESHED token_length=%d",
-                len(token),
-                extra={
-                    "event": "WS_ACCESS_TOKEN_GENERATION_REFRESHED",
-                    "token_length": len(token),
-                },
-            )
 
     def _make_ticker_close_safe(self, ticker: Any | None = None) -> None:
         """Make ticker.close best-effort at the transport boundary."""
@@ -321,6 +339,11 @@ class WebSocketManager:
             self._ticker = None
             if ticker is not None:
                 await asyncio.to_thread(ticker.close)
+            with self._order_update_lock:
+                executor = self._order_update_executor
+                self._order_update_executor = None
+            if executor is not None:
+                executor.shutdown(wait=False)
         except Exception as e:
             self._logger.error("Failure in disconnect: %s", e)
             raise
@@ -352,6 +375,11 @@ class WebSocketManager:
         """Args: none; Returns: none; Raises: RuntimeError."""
 
         try:
+            # Mark intent synchronously: KiteTicker may deliver a late 1006
+            # before the asynchronously scheduled disconnect() begins.
+            self._manual_disconnect = True
+            self._shutdown = True
+            self._running = False
             if self._loop is None:
                 return
             safe_task(self.disconnect())
@@ -434,12 +462,25 @@ class WebSocketManager:
         return False
 
     def resubscribe(self, tokens: list[int]) -> None:
-        """Compatibility replay helper that delegates token-set reconciliation."""
+        """Reassert a subset of subscriptions without replacing the full token set.
+
+        set_tokens reconciles the entire token universe. A symbol-level retry
+        must not pass a partial universe to it, since that unsubscribes every
+        other active instrument, including selected options.
+        """
 
         try:
-            if not tokens:
+            requested = {int(token) for token in tokens if int(token) > 0}
+            if not requested:
                 return
-            self.set_tokens(tokens)
+            # New tokens are additions, not a replacement of existing intent.
+            existing = sorted(requested & self._tokens)
+            missing = sorted(requested - self._tokens)
+            if missing:
+                self.add_tokens(missing)
+            ticker = self._ticker
+            if existing and ticker is not None and self._connected.is_set():
+                self._schedule_blocking(lambda: self._subscribe_full(ticker, existing))
         except Exception as e:
             self._logger.error("WebSocket resubscribe failed: %s", e, exc_info=True)
 
@@ -546,8 +587,6 @@ class WebSocketManager:
             "last_tick_age_s": last_tick_age,
             "last_pong_age_s": last_pong_age,
             "circuit_open": bool(self._circuit_is_open()),
-            "stream_health": self._stream_health,
-            "auth_blocked": bool(self._broker_auth_invalid()),
         }
 
     async def _connect_once(self, reason: str) -> None:
@@ -557,26 +596,7 @@ class WebSocketManager:
             async with self._connect_lock:
                 if self._shutdown or self._manual_disconnect:
                     return
-                if self._broker_auth_invalid():
-                    self._stream_health = "auth_blocked"
-                    self._state = ConnectionState.DISCONNECTED
-                    self._connected.clear()
-                    self._logger.warning(
-                        "WS_CONNECT_SUPPRESSED reason=broker_auth_invalid "
-                        "requested_reason=%s",
-                        reason,
-                        extra={
-                            "event": "WS_CONNECT_SUPPRESSED",
-                            "reason": "broker_auth_invalid",
-                            "requested_reason": reason,
-                        },
-                    )
-                    return
-                if (
-                    self._connected.is_set()
-                    and self._ticker is not None
-                    and self._tokens
-                ):
+                if self._connected.is_set() and self._ticker is not None and self._tokens:
                     self._logger.info(
                         "WS_CONNECT_SKIPPED already_connected reason=%s tokens=%d",
                         reason,
@@ -589,7 +609,7 @@ class WebSocketManager:
                         },
                     )
                     return
-
+        
                 self._state = ConnectionState.CONNECTING
                 self._connected.clear()
                 self._connect_started_mono = time.monotonic()
@@ -644,23 +664,6 @@ class WebSocketManager:
             async with self._reconnect_lock:
                 if self._shutdown or self._manual_disconnect:
                     return
-                if self._broker_auth_invalid():
-                    now = time.monotonic()
-                    if now - self._last_auth_reconnect_suppressed_mono >= 30.0:
-                        self._last_auth_reconnect_suppressed_mono = now
-                        self._logger.warning(
-                            "WS_RECONNECT_SUPPRESSED reason=broker_auth_invalid "
-                            "requested_reason=%s",
-                            reason,
-                            extra={
-                                "event": "WS_RECONNECT_SUPPRESSED",
-                                "reason": "broker_auth_invalid",
-                                "requested_reason": reason,
-                            },
-                        )
-                    self._stream_health = "auth_blocked"
-                    self._state = ConnectionState.DISCONNECTED
-                    return
                 if self._reconnect_task is not None and not self._reconnect_task.done():
                     return
                 self._state = ConnectionState.RECONNECTING
@@ -674,9 +677,6 @@ class WebSocketManager:
         try:
             while not self._shutdown and not self._manual_disconnect:
                 if self._connected.is_set():
-                    return
-                if self._broker_auth_invalid():
-                    self._stream_health = "auth_blocked"
                     return
                 if self._circuit_is_open():
                     await asyncio.sleep(min(self._heartbeat_interval, 1.0))
@@ -730,35 +730,14 @@ class WebSocketManager:
                     return
                 now = time.monotonic()
 
-                if not self._connected.is_set():
-                    if self._broker_auth_invalid():
-                        self._stream_health = "auth_blocked"
-                        continue
-                    if (
-                        self._running
-                        and self._is_within_trading_window()
-                        and (
-                            self._reconnect_task is None or self._reconnect_task.done()
-                        )
-                    ):
-                        self._schedule_reconnect("auth_or_transport_recovered")
-                        continue
-
                 # --- PRODUCTION SAFETY BLOCK: Handshake timeout detection. ---
                 if (
                     self._state == ConnectionState.CONNECTING
                     and self._connect_started_mono > 0.0
                     and (now - self._connect_started_mono) > self._handshake_timeout
                 ):
-                    recent_tick_age = (
-                        (now - self._last_tick_mono)
-                        if self._last_tick_mono > 0.0
-                        else None
-                    )
-                    if (
-                        recent_tick_age is not None
-                        and recent_tick_age <= self._stale_threshold
-                    ):
+                    recent_tick_age = (now - self._last_tick_mono) if self._last_tick_mono > 0.0 else None
+                    if recent_tick_age is not None and recent_tick_age <= self._stale_threshold:
                         self._connected.set()
                         self._state = ConnectionState.CONNECTED
                         self._stream_health = "healthy"
@@ -863,7 +842,6 @@ class WebSocketManager:
 
     def _build_ticker(self) -> KiteTicker:
         """Build a close-safe ticker from the configured transport factory."""
-        self._refresh_access_token_from_provider()
         if self._ticker_factory is not None:
             ticker = self._ticker_factory()
         else:
@@ -880,6 +858,7 @@ class WebSocketManager:
         ticker.on_ticks = self._on_ticks
         ticker.on_error = self._on_error
         ticker.on_close = self._on_close
+        ticker.on_order_update = self._on_order_update
         if hasattr(ticker, "on_pong"):
             ticker.on_pong = self._on_pong
         if self._on_tick_callback is None:
@@ -901,6 +880,8 @@ class WebSocketManager:
         """Args: ws/response; Returns: none; Raises: none."""
 
         try:
+            if self._ticker is not None and ws is not self._ticker:
+                return
             del response
             self._last_pong_mono = time.monotonic()
             self._state = ConnectionState.CONNECTING
@@ -927,12 +908,34 @@ class WebSocketManager:
 
     def _on_ticks(self, ws: Any, ticks: Any) -> None:
         """Route each WebSocket batch through exactly one market-data ingress."""
-        del ws
+        if self._ticker is not None and ws is not self._ticker:
+            return
         if not ticks:
             return
         if not isinstance(ticks, list):
             self._logger.error("Invalid ticks payload type: %s", type(ticks))
             return
+
+        # KiteTicker builds naive datetimes with datetime.fromtimestamp(),
+        # representing the host's LOCAL time, not necessarily NSE/IST time.
+        # Make their instant explicit before shared market-time normalization.
+        # Copy only affected ticks so raw packet evidence stays unchanged.
+        normalized_ticks = ticks
+        for index, tick in enumerate(ticks):
+            if not isinstance(tick, dict):
+                continue
+            corrected = tick
+            for field in ("exchange_timestamp", "last_trade_time", "timestamp"):
+                stamp = tick.get(field)
+                if isinstance(stamp, datetime) and stamp.tzinfo is None:
+                    if corrected is tick:
+                        corrected = tick.copy()
+                    corrected[field] = stamp.astimezone()
+            if corrected is not tick:
+                if normalized_ticks is ticks:
+                    normalized_ticks = list(ticks)
+                normalized_ticks[index] = corrected
+        ticks = normalized_ticks
 
         market_data_manager = getattr(self, "_market_data_manager", None)
         process_ticks = getattr(market_data_manager, "process_ticks", None)
@@ -1013,6 +1016,8 @@ class WebSocketManager:
         """Args: ws/payload; Returns: none; Raises: none."""
 
         try:
+            if self._ticker is not None and _ws is not self._ticker:
+                return
             self._last_pong_mono = time.monotonic()
             if not self._connected.is_set():
                 self._connected.set()
@@ -1024,6 +1029,19 @@ class WebSocketManager:
         """Args: ws/code/reason; Returns: none; Raises: none."""
 
         try:
+            if self._ticker is not None and _ws is not self._ticker:
+                return
+            if self._shutdown or self._manual_disconnect:
+                self._connected.clear()
+                self._state = ConnectionState.DISCONNECTED
+                self._stream_health = "idle"
+                self._logger.info(
+                    "WEBSOCKET_SHUTDOWN_ERROR_IGNORED code=%s reason=%s",
+                    code,
+                    reason,
+                    extra={"event": "WEBSOCKET_SHUTDOWN_ERROR_IGNORED", "code": code},
+                )
+                return
             self._logger.error("Failure in websocket: code=%s reason=%s", code, reason)
             self._connected.clear()
             self._state = ConnectionState.DISCONNECTED
@@ -1050,6 +1068,19 @@ class WebSocketManager:
         """Args: ws/code/reason; Returns: none; Raises: none."""
 
         try:
+            if self._ticker is not None and _ws is not self._ticker:
+                return
+            if self._shutdown or self._manual_disconnect:
+                self._connected.clear()
+                self._state = ConnectionState.DISCONNECTED
+                self._stream_health = "idle"
+                self._logger.info(
+                    "WEBSOCKET_SHUTDOWN_CLOSE_IGNORED code=%s reason=%s",
+                    code,
+                    reason,
+                    extra={"event": "WEBSOCKET_SHUTDOWN_CLOSE_IGNORED", "code": code},
+                )
+                return
             self._logger.info(
                 "Condition met: websocket_closed code=%s reason=%s", code, reason
             )

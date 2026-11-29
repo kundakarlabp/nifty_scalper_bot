@@ -1,8 +1,12 @@
-"""Bounded system-control helpers for low-memory Lightsail recovery.
+"""Purpose: Provide bounded Lightsail restart/update controls for operators.
 
-These helpers intentionally expose only a tiny allow-list of operations needed by
-remote operator surfaces: restart the trading engine and restart the lightweight
-console. Instance shutdown is intentionally not performed from the web process.
+Responsibilities:
+- restart_bot and restart_deployer invoke permitted system services.
+- queue_validated_restart routes requested updates to the release mechanism.
+- ControlResult exposes explicit success/failure without masking command errors.
+
+Boundaries: Operator control does not own strategy/order logic or host secrets.
+Safety: Never treat an accepted restart request as a verified new release.
 """
 from __future__ import annotations
 
@@ -10,6 +14,7 @@ from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import Any
 
@@ -33,24 +38,34 @@ def _valid_service_name(service: str) -> bool:
     return bool(service and _SERVICE.fullmatch(service))
 
 
-def _popen(command: list[str]) -> None:
-    subprocess.Popen(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-
-
 def restart_service(service: str, *, action: str) -> ControlResult:
+    """Confirm systemd accepted the queued restart, not merely that sudo spawned."""
     if not _valid_service_name(service):
         return ControlResult(False, action, f"invalid systemd service name: {service!r}")
-    command = ("sudo", "systemctl", "restart", "--no-block", service)
+    command = ("sudo", "-n", "systemctl", "restart", "--no-block", service)
     try:
-        _popen(list(command))
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=8,
+        )
     except Exception as exc:  # noqa: BLE001 - operator boundary
-        return ControlResult(False, action, f"restart failed: {type(exc).__name__}: {exc}", command)
-    return ControlResult(True, action, f"restart requested for {service}", command)
+        return ControlResult(
+            False, action, f"restart failed: {type(exc).__name__}", command
+        )
+    if result.returncode != 0:
+        # Do not forward sudo error output, which may contain host-local paths.
+        return ControlResult(
+            False,
+            action,
+            f"systemd rejected restart (exit {result.returncode})",
+            command,
+        )
+    return ControlResult(
+        True, action, f"restart accepted by systemd for {service}", command
+    )
 
 
 def restart_bot() -> ControlResult:
@@ -62,6 +77,47 @@ def restart_deployer() -> ControlResult:
     return restart_service(
         os.getenv("BOT_DEPLOY_SERVICE_NAME", "niftybot-autodeploy.service"),
         action="restart_deployer",
+    )
+
+
+def queue_validated_restart() -> ControlResult:
+    """Queue an engine restart only through the validated release runner.
+
+    LIVE new entries are held during the broker-flat release handoff.
+    Pending orders, open positions or unavailable broker proof defer the
+    restart and are automatically rechecked on the next release timer.
+    """
+    action = "restart_bot"
+    config = Path(os.getenv("NIFTYBOT_CONFIG_DIR", "/home/ubuntu/.config/niftybot"))
+    marker = config / "auto_release_restart_pending"
+    if not config.is_dir() or config.is_symlink():
+        return ControlResult(False, action, "restart marker directory unavailable")
+    descriptor = None
+    try:
+        descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return ControlResult(False, action, "restart marker is not a regular file")
+        os.fchmod(descriptor, 0o600)
+    except OSError:
+        return ControlResult(False, action, "restart marker could not be written")
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+    triggered = restart_deployer()
+    if not triggered.ok:
+        return ControlResult(
+            False,
+            action,
+            f"restart marker saved; deployment trigger failed: {triggered.message}",
+            triggered.command,
+        )
+    return ControlResult(
+        True,
+        action,
+        "Validated restart queued; engine will restart only after confirmed "
+        "broker-flat and terminal-order handoff",
+        triggered.command,
     )
 
 
@@ -113,6 +169,7 @@ __all__ = [
     "instance_stop_disabled",
     "memory_snapshot",
     "restart_bot",
+    "queue_validated_restart",
     "restart_console",
     "restart_deployer",
     "restart_service",

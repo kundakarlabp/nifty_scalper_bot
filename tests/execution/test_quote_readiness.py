@@ -193,38 +193,190 @@ def test_max_quote_age_seconds_invalid_non_empty_uses_default(monkeypatch):
     )
 
 
-def test_tick_age_prefers_explicit_receive_age_over_event_timestamp(monkeypatch):
-    import nifty_scalper_bot.execution.quote_readiness as quote_readiness
+def test_tick_age_prefers_real_quote_timestamp_over_stale_cached_age(monkeypatch):
+    import nifty_scalper_bot.execution.readiness as readiness
 
-    monkeypatch.setattr(quote_readiness.time, "time", lambda: 1_800_000_000.0)
+    monkeypatch.setattr(readiness.time, "time", lambda: 1_800_000_000.0)
     age_ms = resolve_tick_age_ms(
         {
-            "tick_age_ms": 125.0,
-            "last_tick_ts_ms": 1_799_999_000_000.0,
+            "tick_age_ms": 2_287_265.0,
+            "last_tick_ts_ms": 1_799_999_999_500.0,
         }
     )
 
-    assert age_ms == 125.0
+    assert age_ms == 500.0
 
 
-def test_explicit_one_sided_depth_cannot_satisfy_depth_required_execution() -> None:
+def test_future_dated_broker_tick_cannot_prove_fresh_quote(monkeypatch):
+    import nifty_scalper_bot.execution.readiness as readiness
+
+    monkeypatch.setattr(readiness.time, "time", lambda: 1_800_000_000.0)
+    payload = {
+        "last_tick_ts_ms": 1_800_000_000_500.0,
+        "tick_age_ms": 100,
+        "bid": 99.9,
+        "ask": 100.1,
+        "depth_available": True,
+        "tradable_quote": True,
+    }
+    assert resolve_tick_age_ms(payload) is None
     result = evaluate_execution_quote(
         "NFO:NIFTY26JUN24000CE",
-        {
-            "bid": 99.9,
-            "ask": 100.1,
-            "tick_age_ms": 100,
-            "timestamp_quality": "exchange",
-            "depth_available": True,
-            "depth_two_sided": False,
-            "tradable_quote": True,
-        },
+        payload,
         live_mode=True,
         max_tick_age_ms=2500,
         max_spread_pct=0.75,
         require_depth=True,
     )
-
     assert result.allowed is False
-    assert result.reason == "quote_depth_missing"
-    assert result.depth_available is False
+    assert result.reason == "tick_age_missing"
+
+
+def test_nonfinite_option_bid_ask_cannot_prove_executable_quote():
+    quote = {"bid": 99.9, "ask": 100.1, "ltp": 100.0, "tick_age_ms": 100}
+    for field in ("bid", "ask"):
+        for value in (float("inf"), float("-inf"), float("nan")):
+            invalid = {**quote, field: value}
+            bid, ask, _spread, _source = resolve_quote_bid_ask_spread(invalid)
+            assert bid is None and ask is None
+            assert (
+                evaluate_quote_readiness(
+                    "NFO:NIFTY26JUN24000CE",
+                    invalid,
+                    require_fresh=True,
+                    max_age_s=2.5,
+                    max_spread_pct=0.75,
+                ).tradable_quote_ready
+                is False
+            )
+
+
+def test_flagged_one_sided_depth_cannot_satisfy_full_book_requirement():
+    payload = {
+        "bid": 99.9,
+        "ask": 100.1,
+        "quote_age_s": 0.1,
+        "depth_available": True,
+        "tradable_quote": True,
+        "depth": {
+            "buy": [{"price": 99.9, "quantity": 65}],
+            "sell": [],
+        },
+    }
+    readiness = evaluate_execution_quote(
+        "NFO:NIFTY26JUN24000CE",
+        payload,
+        live_mode=True,
+        max_tick_age_ms=2500,
+        max_spread_pct=1.0,
+        require_depth=True,
+    )
+    assert readiness.allowed is False
+    assert readiness.reason == "quote_depth_missing"
+    assert readiness.depth_available is False
+
+
+def test_receipt_only_timestamp_and_explicit_hard_veto_block_live_quote():
+    payload = {
+        "ltp": 100.0,
+        "bid": 99.9,
+        "ask": 100.1,
+        "quote_age_s": 0.1,
+        "tradable_quote": True,
+        "timestamp_quality": "received_at",
+    }
+    symbol = "NFO:NIFTY26JUN24000CE"
+    rejected = evaluate_execution_quote(
+        symbol,
+        payload,
+        live_mode=True,
+        max_tick_age_ms=2500,
+        max_spread_pct=1.0,
+        require_depth=False,
+    )
+    assert rejected.allowed is False
+    assert rejected.reason == "timestamp_quality_unusable"
+
+    payload["timestamp_quality"] = "exchange"
+    payload["hard_readiness_eligible"] = False
+    rejected = evaluate_execution_quote(
+        symbol,
+        payload,
+        live_mode=True,
+        max_tick_age_ms=2500,
+        max_spread_pct=1.0,
+        require_depth=False,
+    )
+    assert rejected.allowed is False
+    assert rejected.reason == "quote_not_tradable"
+
+
+def test_current_bid_ask_spread_overrides_stale_cached_spread_percentage():
+    symbol = "NFO:NIFTY26JUN24000CE"
+    payload = {
+        "ltp": 100.0,
+        "bid": 99.0,
+        "ask": 101.0,
+        "spread_pct": 0.1,
+        "tick_age_ms": 100,
+        "timestamp_quality": "exchange",
+        "tradable_quote": True,
+    }
+    result = evaluate_execution_quote(
+        symbol,
+        payload,
+        live_mode=True,
+        max_tick_age_ms=2500,
+        max_spread_pct=1.0,
+        require_depth=False,
+    )
+    assert result.allowed is False
+    assert result.reason == "spread_too_wide"
+    assert result.spread_pct == 2.0
+
+
+def test_runtime_and_execution_share_event_age_authority(monkeypatch):
+    import nifty_scalper_bot.execution.readiness as readiness
+
+    monkeypatch.setattr(readiness.time, "time", lambda: 1_800_000_000.0)
+    symbol = "NFO:NIFTY26JUN24000CE"
+    quote = {
+        "ltp": 100.0,
+        "bid": 99.9,
+        "ask": 100.1,
+        "tradable_quote": True,
+        "tick_age_ms": 100,
+    }
+    for key in ("last_tick_ts_ms", "timestamp_ms"):
+        for stamp, allowed in (
+            (1_800_000_000_500.0, False),
+            (1_799_999_990_000.0, False),
+            (1_799_999_999_500.0, True),
+        ):
+            payload = {**quote, key: stamp}
+            runtime = evaluate_quote_readiness(symbol, payload, max_age_s=2.5)
+            execution = evaluate_execution_quote(
+                symbol,
+                payload,
+                live_mode=True,
+                max_tick_age_ms=2500,
+                max_spread_pct=1.0,
+                require_depth=False,
+            )
+            assert runtime.tradable_quote_ready is allowed
+            assert execution.allowed is allowed
+
+
+def test_negative_age_is_not_fresh_market_evidence():
+    assert resolve_tick_age_ms({"tick_age_ms": -100}) is None
+    assert resolve_tick_age_ms({"quote_age_s": -0.1}) is None
+
+
+def test_readonly_mapping_keeps_canonical_quote_age(monkeypatch):
+    from types import MappingProxyType
+
+    import nifty_scalper_bot.execution.readiness as readiness
+
+    monkeypatch.setattr(readiness.time, "time", lambda: 1_800_000_000.0)
+    quote = MappingProxyType({"last_tick_ts_ms": 1_799_999_999_500.0})
+    assert resolve_tick_age_ms(quote) == 500.0

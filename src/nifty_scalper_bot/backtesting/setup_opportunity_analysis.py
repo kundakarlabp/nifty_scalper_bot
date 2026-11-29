@@ -1,8 +1,13 @@
 """Research-only setup opportunity and counterfactual outcome analysis.
 
-This module is intentionally outside the live trading path. It consumes persisted
-runner decisions and already-recorded market observations; it never generates a
-signal, infers direction, changes a threshold, sizes an order, or routes execution.
+Responsibilities: Deduplicate structural decisions and first-observed
+RangeVWAP futures excursions across restarts; preserve their original contract,
+decision context and chronological forward-path provenance.
+Boundaries: Consumes persisted decisions and observed quotes; never places orders.
+Counterfactual stratification uses one row per unique setup and never promotes
+unlabelled or thinly labelled strata into profitability claims.
+Safety: Later blocked candidates cannot overwrite an approved setup identity;
+mixed or unverifiable option-contract quote paths cannot imply trade outcomes.
 """
 
 from __future__ import annotations
@@ -12,6 +17,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+
+from nifty_scalper_bot.utils.symbols import normalize_symbol
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,16 +33,19 @@ class CanonicalSetupOpportunity:
     side: str
     first_seen_ts: float
     last_seen_ts: float
+    decision_ts: float
     decision_count: int
     approved: bool
     final_reason: str
     regime: str
     research_context: Mapping[str, Any]
+    observed_stages: tuple[str, ...] = ()
+    blocked_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class ForwardPathLabel:
-    """Executable-side counterfactual path label for one option-buy opportunity."""
+    """Observed-bid path diagnostic, not proof of executable broker fills."""
 
     observation_count: int
     horizon_seconds: float
@@ -130,6 +140,8 @@ def canonicalize_setup_opportunities(
             .strip()
             .upper()
         )
+        if not strategy or side not in {"CE", "PE"}:
+            continue
         key = f"{strategy}:{side}:{setup_id}"
         grouped.setdefault(key, []).append((ts, row, context))
 
@@ -161,16 +173,40 @@ def canonicalize_setup_opportunities(
         }
         if len(strategies) != 1 or len(sides) != 1:
             continue
-        last_ts, last_row, last_context = sample[-1]
+        last_ts, _, last_context = sample[-1]
+        approved_rows = [
+            item for item in sample if item[1].get("event_name") == "candidate.approved"
+        ]
+        # Keep the latest approval's contract/context together with its outcome;
+        # a later rejection on a rotated contract is not the approved trade.
+        outcome_ts, outcome_row, outcome_context = (
+            approved_rows[-1] if approved_rows else sample[-1]
+        )
         setup_id = str(
             last_context.get("setup_id") or last_context.get("setup_structure_id") or ""
         ).strip()
-        event = str(last_row.get("event_name") or "").strip()
         final_reason = str(
-            last_row.get("reason_code") or last_row.get("final_reason") or "unknown"
+            outcome_row.get("reason_code")
+            or outcome_row.get("final_reason")
+            or "unknown"
         ).strip()
+        observed_stage_values: set[str] = set()
+        blocked_reason_values: set[str] = set()
+        for _, row, context in sample:
+            stage = str(
+                context.get("decision_stage") or context.get("rejection_stage") or ""
+            ).strip()
+            if stage:
+                observed_stage_values.add(stage)
+            if row.get("event_name") == "candidate.blocked":
+                reason = str(
+                    row.get("reason_code") or row.get("final_reason") or "unknown"
+                ).strip()
+                blocked_reason_values.add(reason)
+        observed_stages = tuple(sorted(observed_stage_values))
+        blocked_reasons = tuple(sorted(blocked_reason_values))
         symbol = str(
-            last_row.get("selected_candidate") or last_row.get("symbol") or ""
+            outcome_row.get("selected_candidate") or outcome_row.get("symbol") or ""
         ).strip()
         opportunities.append(
             CanonicalSetupOpportunity(
@@ -182,15 +218,264 @@ def canonicalize_setup_opportunities(
                 side=next(iter(sides)),
                 first_seen_ts=sample[0][0],
                 last_seen_ts=last_ts,
+                decision_ts=outcome_ts,
                 decision_count=len(sample),
-                approved=event == "candidate.approved",
+                approved=bool(approved_rows),
                 final_reason=final_reason,
-                regime=str(last_context.get("regime") or "").strip().upper(),
-                research_context=dict(last_context),
+                regime=str(outcome_context.get("regime") or "").strip().upper(),
+                research_context=dict(outcome_context),
+                observed_stages=observed_stages,
+                blocked_reasons=blocked_reasons,
             )
         )
     opportunities.sort(key=lambda item: (item.first_seen_ts, item.opportunity_id))
     return tuple(opportunities)
+
+
+def canonicalize_range_excursions(
+    observations: Sequence[Mapping[str, Any]],
+    decisions: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Use the first causal futures-excursion observation, across restarts.
+
+    Do not cherry-pick a later option/quote after seeing a reversal. Only
+    same-evaluation economic evidence can license a modeled comparison.
+    """
+    grouped: dict[str, list[tuple[float, Mapping[str, Any]]]] = {}
+    for row in observations:
+        identity = str(row.get("excursion_id") or "")
+        future = str(row.get("futures_symbol") or "")
+        side = str(row.get("side") or "")
+        first_bar_identity = str(row.get("excursion_first_bar") or "")
+        basis = row.get("excursion_basis", "session_vwap")
+        expected_identity = (
+            f"{future}:{side}:LOCAL:{first_bar_identity}"
+            if basis == "rolling_vwap"
+            else f"{future}:{side}:{first_bar_identity}"
+        )
+        if (
+            not future.startswith("NFO:")
+            or not future.endswith("FUT")
+            or side not in {"CE", "PE"}
+            or not first_bar_identity
+            or basis not in ("session_vwap", "rolling_vwap")
+            or identity != expected_identity
+            or (
+                basis == "rolling_vwap"
+                and (
+                    row.get("local_range_state") != "RANGE"
+                    or row.get("local_reclaim_side") != side
+                    or row.get("structural_qualified") is not False
+                )
+            )
+        ):
+            continue
+        try:
+            ts = _timestamp(row.get("decision_at"), field="excursion decision")
+            first_ts = _timestamp(first_bar_identity, field="first outside bar")
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not first_ts < ts or ts - first_ts > 375 * 60:
+            continue
+        grouped.setdefault(identity, []).append((ts, row))
+
+    decision_rows: dict[str, list[tuple[float, Mapping[str, Any]]]] = {}
+    for row in decisions:
+        identity = str(row.get("excursion_id") or "")
+        if identity not in grouped:
+            continue
+        try:
+            ts = _timestamp(row.get("decision_at"), field="stage decision")
+        except (TypeError, ValueError, OverflowError):
+            continue
+        decision_rows.setdefault(identity, []).append((ts, row))
+
+    unique: list[dict[str, Any]] = []
+    for identity, samples in grouped.items():
+        samples.sort(key=lambda item: item[0])
+        first_ts, first = samples[0]
+        side = str(first["side"])
+        future = str(first["futures_symbol"])
+        symbol = normalize_symbol(str(first.get("symbol") or ""))
+        conflicts = any(
+            str(row.get("futures_symbol")) != future
+            or str(row.get("side")) != side
+            or normalize_symbol(str(row.get("symbol") or "")) != symbol
+            for _, row in samples
+        )
+        basis = first.get("excursion_basis", "session_vwap")
+        # A rolling-only research observation cannot inherit session entry risk.
+        stage_events = (
+            sorted(decision_rows.get(identity, ()), key=lambda it: it[0])
+            if basis == "session_vwap"
+            else []
+        )
+        reasons = list(
+            dict.fromkeys(
+                str(row.get("reason") or "unavailable") for _, row in stage_events
+            )
+        )
+        # Only the exact original evaluation timestamp may establish its risk.
+        # Even a 1-second-later evaluation may use a different executable ask.
+        same_decision = [
+            (ts, row)
+            for ts, row in stage_events
+            if abs(ts - first_ts) < 0.001
+            and normalize_symbol(str(row.get("symbol") or "")) == symbol
+        ]
+        economics = [
+            row
+            for _, row in same_decision
+            if row.get("reason") in {"cost_eligible", "signal_emitted"}
+            and row.get("modeled_stop_risk") is not None
+            and row.get("modeled_net_rr") is not None
+        ]
+        risk = economics[-1] if economics else {}
+        try:
+            stop_risk = float(risk["modeled_stop_risk"])
+            net_rr = float(risk["modeled_net_rr"])
+            if not (math.isfinite(stop_risk) and math.isfinite(net_rr)):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            stop_risk, net_rr = None, None
+        initial_rejection = next(
+            (
+                str(row.get("reason"))
+                for _, row in same_decision
+                if row.get("reason") not in {"cost_eligible", "signal_emitted"}
+            ),
+            str(first.get("structural_reason") or "decision_not_captured"),
+        )
+        unique.append(
+            {
+                "excursion_id": identity,
+                "excursion_basis": basis,
+                "decision_timestamp": first_ts,
+                "futures_symbol": future,
+                "side": side,
+                "symbol": symbol,
+                "regime": first.get("regime"),
+                "regime_raw": first.get("regime_raw"),
+                "regime_gate_allowed": first.get("regime_gate_allowed"),
+                "shadow_transition_candidate": first.get("shadow_transition_candidate"),
+                "local_range_candidate": first.get("local_range_candidate"),
+                "local_range_state": first.get("local_range_state"),
+                "local_range_evidence_fraction": first.get(
+                    "local_range_evidence_fraction"
+                ),
+                "local_reclaim_side": first.get("local_reclaim_side"),
+                "local_range_confirmed_in_trend": first.get(
+                    "local_range_confirmed_in_trend"
+                ),
+                "local_rolling_center_slope_bps_per_min": first.get(
+                    "local_rolling_center_slope_bps_per_min"
+                ),
+                "local_range_session_vwap_setup": first.get(
+                    "local_range_session_vwap_setup"
+                ),
+                "structural_reason": first.get("structural_reason"),
+                "structural_qualified": first.get("structural_qualified") is True,
+                "first_rejection_reason": initial_rejection,
+                "observed_decision_reasons": reasons,
+                "same_decision_signal_emitted": any(
+                    row.get("reason") == "signal_emitted" for _, row in same_decision
+                ),
+                "modeled_stop_risk": stop_risk,
+                "modeled_net_rr": net_rr,
+                "quote": first.get("quote"),
+                "center_gap_atr": first.get("center_gap_atr"),
+                "session_vwap": first.get("session_vwap"),
+                "rolling_center": first.get("rolling_center"),
+                "futures_atr": first.get("futures_atr"),
+                "range_width_atr": first.get("range_width_atr"),
+                "volatility_ratio": first.get("volatility_ratio"),
+                "directional_efficiency": first.get("directional_efficiency"),
+                "duplicate_restart_observations": len(samples) - 1,
+                "contract_identity_conflicted": conflicts,
+                "entry_evidence_from_first_observation_only": True,
+            }
+        )
+    unique.sort(key=lambda row: (row["decision_timestamp"], row["excursion_id"]))
+    return unique
+
+
+def summarize_contextual_label_coverage(
+    opportunities: Sequence[CanonicalSetupOpportunity],
+    post_cost_labels: Mapping[str, float],
+    *,
+    min_labelled: int = 5,
+) -> dict[str, Any]:
+    """Stratify only independent setups; unresolved labels remain explicit."""
+    from collections import defaultdict
+    from zoneinfo import ZoneInfo
+
+    if min_labelled < 1:
+        raise ValueError("min_labelled must be positive")
+    groups: dict[tuple[str, str], list[CanonicalSetupOpportunity]] = defaultdict(list)
+    for item in opportunities:
+        context = item.research_context
+        hour = (
+            datetime.fromtimestamp(item.first_seen_ts, timezone.utc)
+            .astimezone(ZoneInfo("Asia/Kolkata"))
+            .strftime("%H")
+        )
+        fields = {
+            "strategy": item.strategy,
+            "regime": item.regime or "UNKNOWN",
+            "entry_hour_ist": hour,
+            "volatility_regime": str(
+                context.get("volatility_regime") or "UNKNOWN"
+            ).upper(),
+        }
+        for key, value in fields.items():
+            groups[(key, value)].append(item)
+
+    results: list[dict[str, Any]] = []
+    for (dimension, value), items in sorted(groups.items()):
+        labelled: list[tuple[CanonicalSetupOpportunity, float]] = []
+        for item in items:
+            raw = post_cost_labels.get(item.opportunity_id)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                observation = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(observation):
+                labelled.append((item, observation))
+        enough = len(labelled) >= min_labelled
+        results.append(
+            {
+                "dimension": dimension,
+                "value": value,
+                "unique_setups": len(items),
+                "labelled_setups": len(labelled),
+                "unlabelled_setups": len(items) - len(labelled),
+                "approved_labelled": sum(item.approved for item, _ in labelled),
+                "blocked_labelled": sum(not item.approved for item, _ in labelled),
+                "label_coverage_fraction": (
+                    round(len(labelled) / len(items), 4) if items else 0.0
+                ),
+                "mean_post_cost_r": (
+                    round(sum(label for _, label in labelled) / len(labelled), 6)
+                    if enough
+                    else None
+                ),
+                "descriptive_only": True,
+                "reason": (
+                    "descriptive_only_no_causal_gate_effect_claim"
+                    if enough
+                    else "insufficient_independent_post_cost_labels"
+                ),
+            }
+        )
+    return {
+        "basis": "unique_setup_identity_not_repeated_votes",
+        "source": "independently_supplied_post_cost_labels",
+        "minimum_labels_for_descriptive_mean": min_labelled,
+        "strata": results,
+        "causal_gate_effect_verified": False,
+    }
 
 
 def label_forward_option_buy_path(
@@ -202,8 +487,12 @@ def label_forward_option_buy_path(
     horizon_seconds: float,
     price_field: str = "bid",
     target_price: float | None = None,
+    expected_symbol: str | None = None,
 ) -> ForwardPathLabel | None:
-    """Label a hypothetical long-option path using executable-side observations."""
+    """Label one option-bid path; reject mixed or mismatched contract quotes.
+
+    This is a quote-level diagnostic, not broker fill or depth proof.
+    """
 
     start = float(decision_ts)
     entry = float(entry_price)
@@ -220,8 +509,12 @@ def label_forward_option_buy_path(
     target = float(target_price) if target_price is not None else None
     if target is not None and (not math.isfinite(target) or target <= entry):
         raise ValueError("target_price must be finite and above entry_price")
+    expected = normalize_symbol(expected_symbol) if expected_symbol is not None else ""
+    if expected_symbol is not None and not expected:
+        raise ValueError("expected_symbol must identify an option contract")
 
     path: list[tuple[float, float]] = []
+    observed_symbols: set[str] = set()
     for row in observations:
         try:
             ts = _timestamp(row.get("timestamp"), field="observation timestamp")
@@ -233,8 +526,11 @@ def label_forward_option_buy_path(
             continue
         if not math.isfinite(price) or price <= 0 or ts < start or ts > start + horizon:
             continue
+        observed_symbols.add(normalize_symbol(str(row.get("symbol") or "")))
         path.append((ts, price))
-    if not path:
+    if not path or len(observed_symbols) != 1:
+        return None
+    if expected_symbol is not None and observed_symbols != {expected}:
         return None
     path.sort(key=lambda item: item[0])
     favorable = [(price - entry, ts) for ts, price in path]
@@ -313,6 +609,7 @@ __all__ = [
     "CanonicalSetupOpportunity",
     "ExperimentRecord",
     "ForwardPathLabel",
+    "canonicalize_range_excursions",
     "canonicalize_setup_opportunities",
     "label_forward_option_buy_path",
     "validate_experiment_record",

@@ -48,6 +48,7 @@ class SimulatedOrder:
     average_price: float = 0.0
     tag: str | None = None
     intent: str | None = None
+    stop_triggered: bool = False
 
     @property
     def remaining_quantity(self) -> int:
@@ -171,11 +172,45 @@ class SimulatedBroker:
     def query_orders(self) -> list[SimulatedOrder]:
         return list(self.orders.values())
 
+    def get_orders(self) -> list[dict[str, Any]]:
+        """Expose the real broker's complete orderbook shape to LIVE simulation.
+
+        The canonical reducing-order guard must run unchanged in simulations;
+        omitted orderbook interfaces must not disable that safety check.
+        """
+        return [
+            {
+                **self._response(order),
+                "tradingsymbol": order.symbol.removeprefix("NFO:"),
+                "exchange": "NFO",
+                "product": "MIS",
+                "status": order.status.replace("_", " "),
+            }
+            for order in self.orders.values()
+        ]
+
     def query_trades(self) -> list[SimulatedTrade]:
         return list(self.trades)
 
     def query_positions(self) -> dict[str, int]:
         return dict(self.positions)
+
+    def get_positions(self) -> list[dict[str, Any]]:
+        """Mirror the production net-position contract for LIVE simulation."""
+        return [
+            {
+                "tradingsymbol": symbol,
+                "quantity": quantity,
+                "product": "MIS",
+                "average_price": float(self._entry_cost.get(symbol, 0.0)),
+                "last_price": float(
+                    self._last_quotes.get(symbol, (0.0, 0.0, 0.0))[2]
+                    or self._entry_cost.get(symbol, 0.0)
+                ),
+            }
+            for symbol, quantity in self.positions.items()
+            if quantity != 0
+        ]
 
     def query_holdings(self) -> list[Any]:
         return []
@@ -260,21 +295,40 @@ class SimulatedBroker:
             return ask <= float(order.price)
         if order.side == "SELL" and order.order_type == "LIMIT":
             return bid >= float(order.price)
-        if order.side == "SELL" and order.order_type in {"SL", "SL-M"}:
-            stop = float(
-                order.trigger_price if order.trigger_price is not None else order.price
+        if order.order_type in {"SL", "SL-M"}:
+            if order.trigger_price is None or float(order.trigger_price) <= 0:
+                return False
+            stop = float(order.trigger_price)
+            crossed = (
+                (bid <= stop or ltp <= stop)
+                if order.side == "SELL"
+                else (ask >= stop or ltp >= stop)
             )
-            return bid <= stop or ltp <= stop
+            if crossed and not order.stop_triggered:
+                order.stop_triggered = True
+                order.status = "OPEN"
+                self._emit(order, stop_triggered=True)
+            if not order.stop_triggered:
+                return False
+            if order.order_type == "SL-M":
+                return True
+            # Activation converts an SL into a resting LIMIT; a gap past the
+            # limit MUST NOT fabricate a fill at the old stop price.
+            if order.price is None or float(order.price) <= 0:
+                return False
+            return (
+                bid >= float(order.price)
+                if order.side == "SELL"
+                else ask <= float(order.price)
+            )
         return False
 
     def _fill_price(
         self, order: SimulatedOrder, bid: float, ask: float, ltp: float
     ) -> float:
-        return (
-            ask
-            if order.side == "BUY" and order.order_type == "MARKET"
-            else float(order.price or bid)
-        )
+        if order.order_type in {"MARKET", "SL", "SL-M"}:
+            return ask if order.side == "BUY" else bid
+        return float(order.price or (ask if order.side == "BUY" else bid))
 
     def _emit(self, order: SimulatedOrder, **payload: Any) -> None:
         update = {

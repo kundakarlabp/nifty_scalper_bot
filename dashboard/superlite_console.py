@@ -1,4 +1,13 @@
-"""Read-only, bounded and low-overhead Streamlit review console."""
+"""Purpose: Render the low-memory read-only Streamlit operations console.
+
+Responsibilities:
+- status_snapshot, service_health_snapshot and recent_events fetch bounded data.
+- render shows readiness, engine health, bounded P&L and a read-only scorecard.
+- Display labels distinguish missing evidence from confirmed broker state.
+
+Boundaries: Console does not run strategy, orders or release activation.
+Safety: A responsive UI is not proof that the live trading engine is ready.
+"""
 from __future__ import annotations
 
 import html
@@ -7,6 +16,7 @@ import os
 import re
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
@@ -18,7 +28,19 @@ from nifty_scalper_bot.admin_install_proof_display import install_proof_display
 
 IST = ZoneInfo("Asia/Kolkata")
 ADMIN_API = os.getenv("BOT_ADMIN_API_URL", "http://127.0.0.1:8081").rstrip("/")
-ADMIN_PUBLIC = os.getenv("BOT_ADMIN_PUBLIC_URL", "http://15.206.3.6:8081/admin")
+_configured_admin = os.getenv("BOT_ADMIN_PUBLIC_URL", "").strip()
+_parsed_admin = urllib.parse.urlsplit(_configured_admin)
+_public_ip = os.getenv("BOT_PUBLIC_IP", "65.0.255.84").strip() or "65.0.255.84"
+# Never direct a broker token to a legacy plain-HTTP port or retired IP.
+# Honor explicit custom HTTPS hostnames.
+if (
+    not _configured_admin
+    or _parsed_admin.scheme != "https"
+    or _parsed_admin.hostname in {"15.206.3.6", _public_ip}
+):
+    ADMIN_PUBLIC = f"https://{_public_ip}/admin#session"
+else:
+    ADMIN_PUBLIC = _configured_admin
 SERVICE = os.getenv("BOT_SERVICE_NAME", "niftybot")
 LOW_MEMORY_MODE = os.getenv("BOT_CONSOLE_LOW_MEMORY_MODE", "true").strip().lower() in {"1", "true", "yes", "on"}
 STATUS_TTL = max(3, int(os.getenv("BOT_CONSOLE_STATUS_TTL_SECONDS", "10" if LOW_MEMORY_MODE else "6")))
@@ -49,18 +71,42 @@ def _get_json(path: str) -> dict:
         return {"engine_http_status": "ADMIN API UNREACHABLE"}
 
 
-def _post(path: str) -> bool:
+def _post(path: str) -> tuple[bool, str]:
+    """Read the operator service's actual verdict, not its HTTP redirect."""
+    request = urllib.request.Request(
+        ADMIN_API + path,
+        data=b"",
+        method="POST",
+        headers={"Accept": "application/json"},
+    )
     try:
-        request = urllib.request.Request(ADMIN_API + path, data=b"", method="POST")
-        with urllib.request.urlopen(request, timeout=2.5):
-            return True
-    except (OSError, urllib.error.URLError, TimeoutError):
-        return False
+        with urllib.request.urlopen(request, timeout=5.0) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return False, f"Control rejected (HTTP {exc.code})"
+        return False, str(
+            payload.get("message") or f"Control rejected (HTTP {exc.code})"
+        )
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+        return False, "Admin control service unreachable or invalid response"
+    if not isinstance(payload, dict):
+        return False, "Admin returned invalid control response"
+    ok = payload.get("ok") is True and payload.get("state") == "queued"
+    return ok, str(payload.get("message") or "Unknown request status")
 
 
 @st.cache_data(ttl=STATUS_TTL, show_spinner=False)
 def status_snapshot() -> dict:
     return _get_json("/admin/api/status")
+
+
+@st.cache_data(ttl=STATUS_TTL, show_spinner=False)
+def service_health_snapshot() -> dict:
+    """Read only independent host-local HTTP liveness, not trading readiness."""
+    return _get_json("/admin/api/service-health")
 
 
 @st.cache_data(ttl=EVENT_TTL, show_spinner=False)
@@ -180,16 +226,26 @@ row_limit = controls[4].selectbox("Rows", row_choices, index=1)
 trade_only = controls[5].toggle("Trade events", value=False)
 controls[6].link_button("Open admin", ADMIN_PUBLIC, width="stretch")
 
-ops = st.columns([1, 1, 2.5], gap="small")
-if ops[0].button("Restart bot", type="primary", width="stretch"):
+ops = st.columns([1.1, 1.2, 1.1, 2.3], gap="small")
+if ops[0].button("Queue engine restart", type="secondary", width="stretch"):
     st.cache_data.clear()
-    st.toast("Bot restart requested" if _post("/admin/restart") else "Restart request failed")
-ops[1].link_button("Hard admin", ADMIN_PUBLIC, width="stretch")
-ops[2].caption("For a fully frozen bot, use this independent console or the Admin page. Instance stop remains outside the bot UI to avoid accidental host shutdown.")
+    accepted, message = _post("/admin/restart")
+    (st.info if accepted else st.error)(message)
+if ops[1].button("Check GitHub update", type="primary", width="stretch"):
+    st.cache_data.clear()
+    accepted, message = _post("/admin/update")
+    (st.info if accepted else st.error)(message)
+ops[2].link_button("Paste request token", ADMIN_PUBLIC, width="stretch")
+ops[3].caption(
+    "Controls request the validated deployment service. "
+    "Updates and restarts can interrupt LIVE position and stop management. "
+    "A queued request is not a completed deployment."
+)
 
 
 def render() -> None:
     status = status_snapshot()
+    services = service_health_snapshot()
     rows_all = recent_events()
     rows = filter_events(rows_all, event_type, query)
     if trade_only:
@@ -202,6 +258,23 @@ def render() -> None:
     proof = status.get("install_proof") or {}
     proof_status = status.get("install_proof_display") or install_proof_display(proof)
     pnl_total, closed = pnl_summary(rows_all)
+    strategy = status.get("strategy_readiness") or {}
+    orb = strategy.get("ORBPro") or {}
+    smc = strategy.get("SMC") or {}
+    vwap = strategy.get("VWAPPro") or {}
+    vwap_ce = vwap.get("ce") or {}
+    vwap_pe = vwap.get("pe") or {}
+    vwap_target = vwap.get("required_bars") or "?"
+    orb_label = (
+        "EVALUATED (RECENT)"
+        if orb.get("state") == "RANGE_EVALUATED_RECENTLY"
+        else "WAITING / UNKNOWN"
+    )
+    smc_label = (
+        "AWAITING CONFIRMATION"
+        if smc.get("state") in {"AWAITING_CONFIRMATION", "RECENT_CONFIRMATION_WAIT"}
+        else smc.get("state") or "UNKNOWN"
+    )
     primary = status.get("primary_blocker") or next((b for b in status.get("blockers", []) if b), "—")
     engine_status = engine_display_status(status)
     broker_state = status.get("broker_authenticated")
@@ -228,20 +301,75 @@ def render() -> None:
         + card("Visible events", len(rows))
         + card("Trade events", sum(row.get("type") == "TRADE" for row in rows))
         + card("Signal events", sum(row.get("type") == "SIGNAL" for row in rows))
-        + card("Running", status.get("running") or "—")
-        + card("Remote", status.get("remote") or "—", "warn" if status.get("stale") else "")
+        + card("Engine SHA", status.get("running") or "—")
+        + card(
+            "Cached main",
+            status.get("remote") or "—",
+            "warn" if status.get("stale") else "",
+        )
         + '</div><div class="cards">'
         + card("ATM", selected.get("atm") or "—")
         + card("Selected CE", selected.get("ce") or "—")
         + card("Selected PE", selected.get("pe") or "—")
         + card("Mode", status.get("mode") or status.get("execution_mode") or "—")
         + card("Selected source", status.get("selected_source") or "—")
+        + card(
+            "Updater",
+            (status.get("updater") or {}).get("state") or "unknown",
+            "warn" if status.get("stale") else "",
+        )
+        + '</div><div class="cards">'
+        + card("ORB range", orb_label)
+        + card("SMC setup", smc_label)
+        + card(
+            "VWAP history",
+            f"CE {vwap_ce.get('usable_bars', '?')} / {vwap_target}"
+            f" · PE {vwap_pe.get('usable_bars', '?')} / {vwap_target}",
+            "warn" if vwap.get("state") == "WARMING" else "",
+        )
+        + card("Strategy evidence", "RECENT / READ-ONLY")
         + "</div>" + feed_html(rows),
         unsafe_allow_html=True,
     )
     st.download_button("Download current filtered events", csv_bytes(rows), file_name=f"niftybot-events-{datetime.now(IST):%Y%m%d-%H%M}.csv", mime="text/csv", width="stretch")
+    with st.expander("Decision and risk scorecard (current engine)", expanded=False):
+        scorecard = status.get("trade_scorecard") or {}
+        if scorecard.get("available"):
+            generated = scorecard.get("candidate_generated_since_start")
+            approved = scorecard.get("candidate_approved_since_start")
+            risk_pct = scorecard.get("per_trade_risk_pct")
+            metrics = st.columns(3)
+            metrics[0].metric(
+                "Candidates since engine start",
+                generated if generated is not None else "Unknown",
+            )
+            metrics[1].metric(
+                "Approved since engine start",
+                approved if approved is not None else "Unknown",
+            )
+            metrics[2].metric(
+                "Effective per-trade risk",
+                f"{risk_pct}%" if risk_pct is not None else "Unknown",
+            )
+            st.json(scorecard)
+        else:
+            st.warning("Current engine scorecard evidence unavailable.")
+        st.caption(
+            "Strategy evaluations and rejection occurrences are not unique trades. "
+            "This snapshot is not a session P&L or realized expectancy report. "
+            "Use the canonical completed-trade journal for cost-inclusive outcomes."
+        )
     with st.expander("Hardening install proof", expanded=False):
         st.json({"display": proof_status, "install_proof": proof})
+    with st.expander("Service liveness (host-local)", expanded=False):
+        if services:
+            st.json(services)
+            st.caption(
+                "Local HTTP liveness does not verify public firewall reachability "
+                "or broker/trading readiness."
+            )
+        else:
+            st.warning("Admin service probe unavailable; liveness is unknown.")
     with st.expander("Technical status", expanded=False):
         st.json(status)
 

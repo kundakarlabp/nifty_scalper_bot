@@ -5,8 +5,14 @@ Runtime role:
   execution, risk, notifications) in one place.
 - Owns the startup sequence: broker auth, instrument load, subsystem bring-up,
   the data-hydration/readiness pipeline, and the live-arming gate.
+- Recovers failed broker auth/funds through fresh authenticated margins, while
+  requiring independent post-recovery position reconciliation before rearming.
 - Computes the canonical readiness/arming decision (history + quote freshness)
-  and pushes it to the runner.
+  and pushes it to the runner, synchronizing DataHub and regime indicator
+  readiness as genuine selected-option history becomes sufficient or regresses.
+- Requires both selected sides for evaluation, but recognizes independently
+  verified, affordable near-ATM basket candidates for execution readiness.
+- Wires the canonical completed-spot regime path, with aligned futures volume.
 
 Position in the pipeline (authoritative runtime path):
     THIS FILE (app.py)
@@ -1338,12 +1344,21 @@ def _emit_option_symbol_pipeline_status(
             )
             if token is not None:
                 broker_ws_token_requested = any(token in s for s in token_candidates)
-                broker_ws_token_active = any(
-                    token in s
-                    for s in (
-                        getattr(mdm, "_subscribed_tokens", set()),
-                        getattr(mdm, "_active_tokens", set()),
-                    )
+                # The broker's accepted current-generation WS tick is the
+                # authoritative proof. Internal _active_tokens/_subscribed_tokens
+                # are optional manager implementation details and were reporting
+                # False even while fresh, confirmed option ticks were flowing.
+                confirmed: set[int] = getattr(mdm, "_confirmed_subscriptions", set())
+                desired: set[int] = getattr(mdm, "_desired_tokens", set())
+                ws_age_getter = getattr(mdm, "time_since_last_live_ws_tick", None)
+                live_ws_age_s = (
+                    ws_age_getter(symbol) if callable(ws_age_getter) else None
+                )
+                broker_ws_token_active = bool(
+                    token in confirmed
+                    and token in desired
+                    and live_ws_age_s is not None
+                    and 0.0 <= float(live_ws_age_s) <= 5.0
                 )
         except Exception:
             pass
@@ -4377,6 +4392,34 @@ def _compute_indicator_readiness(ctx: BotContext) -> bool:
     return False
 
 
+def _sync_indicator_readiness(ctx: BotContext, *, data_hard_ready: bool) -> bool:
+    """Refresh the startup-only hub flag from current canonical runtime readiness."""
+    ready = bool(data_hard_ready and _compute_indicator_readiness(ctx))
+    hub = getattr(ctx, "data_hub", None)
+    previous = getattr(hub, "indicators_ready", None)
+    hub_writable = hub is not None and (
+        hasattr(hub, "indicators_ready") or hasattr(hub, "__dict__")
+    )
+    if hub_writable and hub is not None:
+        hub.indicators_ready = ready
+    regime = getattr(ctx, "market_regime_manager", None)
+    if regime is not None and (
+        hasattr(regime, "indicators_ready") or hasattr(regime, "__dict__")
+    ):
+        regime.indicators_ready = ready
+    if hub_writable and previous is not ready:
+        LOGGER.info(
+            "INDICATOR_READINESS_SYNC ready=%s source=runtime_recompute",
+            ready,
+            extra={
+                "event": "INDICATOR_READINESS_SYNC",
+                "ready": ready,
+                "source": "runtime_recompute",
+            },
+        )
+    return ready
+
+
 def _build_canonical_active_basket(
     *,
     instrument_manager: InstrumentManager | None,
@@ -5165,34 +5208,13 @@ def apply_broker_auth_failure_to_context(
     ctx.broker_ready = False
     ctx.broker_balance_valid = False
     ctx.broker_balance_error = reason
+    ctx.position_reconciliation_completed = False
+    ctx.position_reconciliation_completed_at = None
     ctx.live_orders_armed = False
     ctx.execution_armed = False
     ctx.trading_ready = False
     ctx.live_block_reason = "broker_auth_invalid"
     ctx.execution_block_reason = "broker_auth_invalid"
-
-
-def apply_broker_auth_recovery_to_context(
-    ctx: Any,
-    snapshot: Mapping[str, Any] | None,
-) -> None:
-    """Clear only auth/session blockers after authenticated broker recovery."""
-
-    snapshot = snapshot or {}
-    if snapshot.get("valid") is not True:
-        return
-    ctx.broker_auth_invalid = False
-    ctx.broker_auth_error = None
-    ctx.broker_auth_invalid_at = None
-    ctx.broker_session_invalid = False
-    ctx.broker_ready = True
-    # Authentication recovery does not prove current funds/reconciliation and
-    # never re-arms orders by itself. Those gates must independently recover.
-    for attr in ("live_block_reason", "execution_block_reason"):
-        value = str(getattr(ctx, attr, "") or "")
-        if value == "broker_auth_invalid" or value.endswith(":broker_auth_invalid"):
-            setattr(ctx, attr, None)
-    ctx.runtime_readiness_recomputed_mono = 0.0
 
 
 def initialize_components(settings: Settings | None = None) -> BotContext:
@@ -5844,9 +5866,9 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
     ):
         os.environ.setdefault(env_key, env_default)
 
-    regime_symbol = "NIFTY"
-    if poll_symbols:
-        regime_symbol = poll_symbols[0]
+    # Use the canonical NIFTY spot context, never whichever option or
+    # instrument happens to appear first in a polling configuration.
+    regime_symbol = "NSE:NIFTY"
 
     market_regime_detector = MarketRegimeDetector()
     market_regime_manager = MarketRegimeManager(
@@ -5855,6 +5877,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         indicators=indicator_engine,
         regime_settings={
             "symbol": regime_symbol,
+            "require_completed_evidence": True,
             "update_interval_sec": 60,
             "atr_trend_threshold": 1.5,
             "vol_threshold": 25.0,
@@ -5862,30 +5885,8 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         },
     )
 
-    # Wire Regime Detector to Stream
-    try:
-        if hasattr(data_hub, "subscribe_ticks") and hasattr(
-            market_regime_detector, "ingest_tick"
-        ):
-            callback = cast(
-                Callable[[dict[str, Any]], None],
-                market_regime_detector.ingest_tick,
-            )
-            data_hub.subscribe_ticks(regime_symbol, callback)
-            LOGGER.debug(f"Regime detector subscribed via DataHub to {regime_symbol}")
-
-        elif hasattr(streamer, "register_handler") and hasattr(
-            market_regime_detector, "ingest_tick"
-        ):
-            streamer.register_handler(market_regime_detector.ingest_tick)
-            LOGGER.debug(f"Regime detector subscribed via Streamer to {regime_symbol}")
-
-    except Exception as exc:
-        LOGGER.error(
-            "Regime detector tick subscription failed",
-            extra={"event": "regime_subscription_failed", "symbol": regime_symbol},
-            exc_info=exc,
-        )
+    # RegimeManager refreshes the completed-candle snapshot. Raw quote ticks
+    # must not publish a competing directional regime or refresh its timestamp.
     data_dir = os.getenv("DATA_DIR", "data")
     persistent_state = PersistentStateManager(base_path=Path(data_dir))
 
@@ -6190,6 +6191,15 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
 
         except Exception as exc:
             LOGGER.error(f"Failed to initialize BracketManager: {exc}")
+
+    # KiteTicker postbacks share the existing authenticated market-data socket.
+    # The canonical OrderManager journals every update and processes only known
+    # orders; unknown/manual orders remain with broker-position reconciliation.
+    order_postback_binding = getattr(
+        websocket_manager, "set_order_update_callback", None
+    )
+    if callable(order_postback_binding):
+        order_postback_binding(order_manager.on_broker_stream_update)
 
     if risk_state is not None:
 
@@ -6608,6 +6618,24 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
             strategy_runner.notify_entry_order_failed
         )
     market_data_manager.subscribe_bars(strategy_runner.ingest_historical_bar)
+
+    # Passive OHLCV parity must fire on closed canonical bars, even when no
+    # strategy is evaluated. Subscribe after the runner so its indicator
+    # projection has the first opportunity to ingest the same finalized bar.
+    from nifty_scalper_bot.core.research_observability import (
+        observe_completed_selected_pair,
+    )
+
+    def _audit_selected_bar(bar: dict[str, Any]) -> None:
+        try:
+            observe_completed_selected_pair(strategy_manager, bar, market_data_manager)
+        except Exception as exc:  # noqa: BLE001 - observation cannot block orders
+            LOGGER.warning(
+                "OPTION_PARITY_OBSERVER_FAILED error_type=%s",
+                type(exc).__name__,
+            )
+
+    market_data_manager.subscribe_bars(_audit_selected_bar)
     strategy_runner.restore_trades(persistent_state.load_trades())
     settings.enable_live = bool(live_toggle_env or live_simulation_mode)
     mandatory_paper = not live_possible
@@ -7034,18 +7062,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
     ):
         market_data_manager.replay_metadata_provider = _replay_metadata
 
-    def _on_broker_auth_state(snapshot: Mapping[str, Any]) -> None:
-        if snapshot.get("valid") is True:
-            apply_broker_auth_recovery_to_context(ctx, snapshot)
-            LOGGER.warning(
-                "BROKER_AUTH_RESTORED_PROPAGATED generation=%s",
-                snapshot.get("generation"),
-                extra={
-                    "event": "BROKER_AUTH_RESTORED_PROPAGATED",
-                    "generation": snapshot.get("generation"),
-                },
-            )
-            return
+    def _on_broker_auth_failure(snapshot: Mapping[str, Any]) -> None:
         apply_broker_auth_failure_to_context(ctx, snapshot)
         reason = str(snapshot.get("reason") or "broker_auth_invalid")
         LOGGER.error(
@@ -7061,7 +7078,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
 
     set_auth_callback = getattr(broker_client, "set_auth_failure_callback", None)
     if callable(set_auth_callback):
-        set_auth_callback(_on_broker_auth_state)
+        set_auth_callback(_on_broker_auth_failure)
     if startup_broker_auth_error is not None:
         apply_broker_auth_failure_to_context(
             ctx,
@@ -8726,6 +8743,60 @@ async def _ensure_strategy_runner_started(ctx: BotContext, *, reason: str) -> No
     LOGGER.warning("STRATEGY_RUNNER_START_SKIPPED reason=no_start_or_run_method")
 
 
+async def _refresh_broker_funds_for_rearm(ctx: BotContext) -> None:
+    """Recover only auth/funds evidence, never arm orders or assert flatness."""
+    auth_blocked = bool(getattr(ctx, "broker_auth_invalid", False))
+    if not auth_blocked and getattr(ctx, "broker_balance_valid", None) is not False:
+        return
+    provider = getattr(ctx, "broker_client", None)
+    broker = getattr(provider, "client", getattr(provider, "_broker", provider))
+    read_balance = getattr(broker, "get_available_balance", None)
+    read_auth = getattr(broker, "authentication_status_snapshot", None)
+    if not callable(read_balance) or not callable(read_auth):
+        return
+    segment = (os.getenv("BROKER_MARGIN_SEGMENT", "equity") or "equity").lower()
+    if segment not in {"equity", "commodity"}:
+        segment = "equity"
+    before = read_auth()
+    try:
+        balance = float(await asyncio.to_thread(read_balance, segment=segment))
+    except (BrokerAuthenticationError, BrokerBalanceUnavailableError):
+        return
+    except (TypeError, ValueError, OverflowError):
+        return
+    after = read_auth()
+    if (
+        after.get("valid") is not True
+        or after.get("generation") != before.get("generation")
+        or not math.isfinite(balance)
+        or balance < 0.0
+    ):
+        return
+    if auth_blocked:
+        # A pre-recovery or concurrently running reconcile is not new proof.
+        if getattr(ctx, "position_reconciliation_active_run_ids", set()):
+            return
+        ctx.position_reconciliation_completed = False
+        ctx.position_reconciliation_completed_at = None
+        ctx.broker_auth_invalid = False
+        ctx.broker_auth_error = None
+        ctx.broker_auth_invalid_at = None
+    ctx.broker_balance_valid = True
+    ctx.broker_balance_error = None
+    ctx.last_valid_broker_balance = balance
+    ctx.last_valid_broker_balance_at = datetime.now(timezone.utc)
+    ctx.runtime_readiness_recomputed_mono = 0.0
+    # If another broker request invalidated auth while evidence was applied,
+    # restore the existing fail-closed state. Never clear a session/risk veto.
+    latest = read_auth()
+    if latest.get("valid") is not True or latest.get("generation") != after.get(
+        "generation"
+    ):
+        apply_broker_auth_failure_to_context(ctx, latest)
+        return
+    LOGGER.info("BROKER_FUNDS_REVERIFIED generation=%s", after.get("generation"))
+
+
 async def _live_readiness_rearm_loop(ctx: BotContext) -> None:
     """Re-arm LIVE trading when market opens. Args: ctx. Returns: none. Raises: none."""
 
@@ -8778,6 +8849,7 @@ async def _live_readiness_rearm_loop(ctx: BotContext) -> None:
                 await asyncio.sleep(max(0.0, post_close - float(interval_seconds)))
                 continue
             rearm_sleep_logged = False
+            await _refresh_broker_funds_for_rearm(ctx)
             mdm = getattr(ctx, "market_data_manager", None)
             basket = (
                 getattr(ctx, "active_contract_basket", None)
@@ -9219,6 +9291,12 @@ async def _ensure_symbol_runtime_history_canonical(
             phase=policy.phase,
             reason=reason,
             minimum_only=policy.minimum_only,
+            # A stale/gapped cache can have enough bars. Count-only cache
+            # sufficiency must not bypass an explicitly requested repair.
+            force=(
+                policy.phase == "recovery"
+                and reason in {"history_stale", "recovery_gap_fill"}
+            ),
         )
         if getattr(hydration, "failure_reason", None):
             failure_reason = str(hydration.failure_reason)
@@ -9445,17 +9523,29 @@ async def _ensure_active_basket_history(
     reqs = getattr(ctx, "history_hydration_requirement_by_symbol", {})
     cooldown = _runtime_hydration_cooldown_seconds()
     now_mono = time_module.monotonic()
-    for symbol, spec in requirements.items():
+    context_quality_repair_started = False
+    for symbol, spec in sorted(
+        requirements.items(), key=lambda item: not item[1]["gating"]
+    ):
         required = int(spec["required"])
         role = str(spec["role"])
         status = build_symbol_hydration_status(ctx, symbol, role, required)
         mdm_short = int(status.mdm_bars or 0) < required
         runner_short = int(status.runner_bars or 0) < required
         indicator_short = int(status.indicator_bars or 0) < required
-        quality_gating = bool(spec["gating"])
-        stale = quality_gating and required > 0 and not bool(status.latest_bar_fresh)
+        # Non-gating option context can become an execution candidate. Repair
+        # its stale/gapped history only with a current tradable quote, after
+        # required symbols, and at most once per readiness pass.
+        repair_context = bool(
+            role == "option_context"
+            and get_market_state() == MarketState.OPEN
+            and status.live_tick_fresh
+            and status.tradable_quote
+        )
+        quality_repair = bool(spec["gating"]) or repair_context
+        stale = quality_repair and required > 0 and not bool(status.latest_bar_fresh)
         gap = (
-            quality_gating
+            quality_repair
             and required > 0
             and not bool(status.recent_window_contiguous)
         )
@@ -9498,6 +9588,17 @@ async def _ensure_active_basket_history(
             ):
                 result[symbol] = {"skipped": True, "reason": "cooldown"}
                 continue
+            if repair_context and ensure_reason in {
+                "history_stale",
+                "recovery_gap_fill",
+            }:
+                if context_quality_repair_started:
+                    result[symbol] = {
+                        "skipped": True,
+                        "reason": "context_quality_repair_budget",
+                    }
+                    continue
+                context_quality_repair_started = True
             attempts[symbol] = now_mono
             reqs[symbol] = required
             hydration_phase = (
@@ -9514,6 +9615,9 @@ async def _ensure_active_basket_history(
                 phase=hydration_phase,
                 reason=ensure_reason,
                 minimum_only=False,
+                # Bypass the MDM count-only early return for genuine quality
+                # repairs; the rearm-loop cooldown still bounds REST calls.
+                force=ensure_reason in {"history_stale", "recovery_gap_fill"},
             )
             result[symbol] = hydration
             if getattr(hydration, "failure_reason", None):
@@ -10099,28 +10203,62 @@ async def _recompute_and_push_runtime_readiness(
     if selected_pe:
         execution_ready_by_symbol[str(selected_pe)] = bool(pe_exec_ready)
     selected_options_data_exec_ready = bool(
-        ce_market_exec_ready and pe_market_exec_ready
+        ce_market_exec_ready or pe_market_exec_ready
     )
-    all_selected_options_exec_ready = bool(
-        selected_options_data_exec_ready and execution_capacity_ready
-    )
+    if live_mode and basket_hard_ready:
+        # The ATM pair still owns context/evaluation readiness. An alternative
+        # may contribute execution capacity only under the existing runner
+        # near-ATM policy, with its own token, delivery, history and quote proof.
+        eligible = getattr(
+            getattr(ctx, "strategy_runner", None),
+            "_live_entry_candidate_eligibility",
+            None,
+        )
+        for symbol in option_symbols:
+            if symbol in execution_ready_by_symbol or not callable(eligible):
+                continue
+            side = symbol[-2:]
+            if side not in {"CE", "PE"}:
+                continue
+            status = statuses.get(symbol)
+            expected_token = (selection.token_by_symbol or {}).get(symbol)
+            allowed, _, _ = eligible(symbol)
+            if not (
+                allowed
+                and status is not None
+                and expected_token is not None
+                and expected_token > 0
+                and status.token == expected_token
+                and status.ready_for_execution
+                and status.live_tick_fresh
+                and status.tradable_quote
+                and _runner_delivery_ready(symbol)
+            ):
+                continue
+            selected_options_data_exec_ready = True
+            decision = _minimum_lot_capacity(symbol, status)
+            execution_ready_by_symbol[symbol] = bool(
+                decision is not None and decision.determinate and decision.affordable
+            )
+        execution_capacity_ready = any(execution_ready_by_symbol.values())
+    selected_option_exec_ready = any(execution_ready_by_symbol.values())
     live_orders_armed = bool(
         live_mode
         and market_open
         and evaluation_ready
         and context_exec_ready
         and broker_ready
-        and all_selected_options_exec_ready
+        and selected_option_exec_ready
         and not pipeline_overloaded
     )
     missing = []
     if pipeline_overloaded:
         missing.append("data_pipeline_overloaded")
     if live_mode and selected_options_data_exec_ready and not execution_capacity_ready:
-        capacity_decisions = [
-            item for item in (ce_affordability, pe_affordability) if item is not None
-        ]
-        if capacity_decisions and all(item.determinate for item in capacity_decisions):
+        capacity_decisions = list(affordability_by_symbol.values())
+        if capacity_decisions and all(
+            item.get("determinate") for item in capacity_decisions
+        ):
             missing.append("minimum_lot_unaffordable")
         else:
             missing.append("execution_capacity_unavailable")
@@ -10172,18 +10310,22 @@ async def _recompute_and_push_runtime_readiness(
             missing.append("ce_exec_bars_missing")
         if pe_bars < option_execution_min_bars:
             missing.append("pe_exec_bars_missing")
-    if ce_status and not ce_status.tradable_quote:
-        missing.append("selected_ce_quote_missing")
-    if pe_status and not pe_status.tradable_quote:
-        missing.append("selected_pe_quote_missing")
-    if ce_status and not ce_status.depth_available:
-        missing.append("selected_ce_depth_missing")
-    if pe_status and not pe_status.depth_available:
-        missing.append("selected_pe_depth_missing")
-    if (ce_status and not ce_status.tradable_quote) or (
-        pe_status and not pe_status.tradable_quote
-    ):
-        missing.append("selected_option_bid_ask_missing")
+    # A failed quote on the opposite side cannot disable a fully verified
+    # candidate. Its symbol-specific readiness stays False, and final order
+    # preflight still independently rejects that option's stale/absent quote.
+    if not selected_option_exec_ready:
+        if ce_status and not ce_status.tradable_quote:
+            missing.append("selected_ce_quote_missing")
+        if pe_status and not pe_status.tradable_quote:
+            missing.append("selected_pe_quote_missing")
+        if ce_status and not ce_status.depth_available:
+            missing.append("selected_ce_depth_missing")
+        if pe_status and not pe_status.depth_available:
+            missing.append("selected_pe_depth_missing")
+        if (ce_status and not ce_status.tradable_quote) or (
+            pe_status and not pe_status.tradable_quote
+        ):
+            missing.append("selected_option_bid_ask_missing")
     if not runner_running:
         missing.append("runner_not_running")
     if live_mode:
@@ -10251,7 +10393,7 @@ async def _recompute_and_push_runtime_readiness(
         },
         live_mode=live_mode,
         evaluation_ready=evaluation_ready,
-        execution_ready=all_selected_options_exec_ready
+        execution_ready=selected_option_exec_ready
         and context_exec_ready
         and broker_ready
         and not pipeline_overloaded
@@ -10272,6 +10414,9 @@ async def _recompute_and_push_runtime_readiness(
     )
     ctx.data_hard_ready = data_hard_ready
     ctx.evaluation_ready = evaluation_ready
+    # Startup may set DataHub.indicators_ready=False before selected options
+    # collect enough bars; refresh it whenever live readiness is recomputed.
+    _sync_indicator_readiness(ctx, data_hard_ready=data_hard_ready)
     ctx.live_orders_armed = live_orders_armed
     ctx.trading_ready = evaluation_ready
     ctx.live_block_reason = block_reason
@@ -10326,7 +10471,7 @@ async def _recompute_and_push_runtime_readiness(
         normalized_decision.secondary_blockers,
         bool(data_hard_ready),
         bool(evaluation_ready),
-        bool(all_selected_options_exec_ready),
+        bool(selected_option_exec_ready),
         bool(live_orders_armed),
         extra={
             "event": "READINESS_BLOCKER_SUMMARY",
@@ -10339,7 +10484,7 @@ async def _recompute_and_push_runtime_readiness(
             "market_mode": get_runtime_market_mode(),
             "data_hard_ready": bool(data_hard_ready),
             "evaluation_ready": bool(evaluation_ready),
-            "execution_ready": bool(all_selected_options_exec_ready),
+            "execution_ready": bool(selected_option_exec_ready),
             "live_orders_armed": bool(live_orders_armed),
         },
     )
@@ -12661,25 +12806,49 @@ async def startup_sequence(ctx: BotContext) -> None:
                         mdm_history_count = len(
                             ctx.market_data_manager.get_ohlc_bars(canonical_sym) or []
                         )
-                    LOGGER.info(
-                        "RUNNER_HISTORY_CONSISTENCY symbol=%s mdm_bars=%d indicator_bars=%d consistent=%s",
+                    # Counts establish readiness, never content consistency.
+                    history_ready = bool(
+                        runner_history_count >= required_bars
+                        and mdm_history_count >= required_bars
+                        and getattr(sync_result, "success", False)
+                    )
+                    parity_reader = getattr(
+                        ctx.strategy_runner, "inspect_recent_canonical_history", None
+                    )
+                    parity_report: dict[str, Any] = {"status": "unavailable"}
+                    if callable(parity_reader):
+                        try:
+                            parity_report = parity_reader(canonical_sym, last_n=5)
+                        except Exception as exc:
+                            parity_report = {
+                                "status": "unavailable",
+                                "reason": type(exc).__name__,
+                            }
+                    parity_status = str(parity_report.get("status") or "unavailable")
+                    history_consistent = history_ready and parity_status == "match"
+                    history_log = (
+                        LOGGER.warning if parity_status == "mismatch" else LOGGER.info
+                    )
+                    history_log(
+                        "RUNNER_HISTORY_CONSISTENCY symbol=%s mdm_bars=%d "
+                        "indicator_bars=%d ready=%s parity=%s consistent=%s "
+                        "first_mismatch=%s",
                         canonical_sym,
                         mdm_history_count,
                         runner_history_count,
-                        bool(
-                            runner_history_count >= required_bars
-                            and mdm_history_count >= required_bars
-                        ),
+                        history_ready,
+                        parity_status,
+                        history_consistent,
+                        parity_report.get("first_mismatch"),
                         extra={
                             "event": "RUNNER_HISTORY_CONSISTENCY",
                             "symbol": canonical_sym,
                             "mdm_bars": mdm_history_count,
                             "indicator_bars": runner_history_count,
-                            # runner_history_count >= required_bars and mdm_history_count >= required_bars
-                            "consistent": bool(
-                                runner_history_count >= required_bars
-                                and mdm_history_count >= required_bars
-                            ),
+                            "ready": history_ready,
+                            "parity_status": parity_status,
+                            "consistent": history_consistent,
+                            "first_mismatch": parity_report.get("first_mismatch"),
                         },
                     )
                     LOGGER.info(
@@ -13555,6 +13724,46 @@ async def startup_sequence(ctx: BotContext) -> None:
             }
             option_universe_controller = UniverseController()
             option_universe_controller.update(dynamic_option_symbols)
+            from nifty_scalper_bot.core.vwap_history_prewarm import VwapHistoryPrewarmer
+
+            # VWAP's 50-bar warm-up is independent of the 30-bar execution floor.
+            # These best-effort tasks use the existing canonical MDM history owner.
+            try:
+                _vwap_ema_target = max(
+                    50, int(float(os.getenv("VWAP_EMA_PERIOD", "50") or "50"))
+                )
+            except (TypeError, ValueError, OverflowError):
+                _vwap_ema_target = 50
+            vwap_prewarmer = VwapHistoryPrewarmer(target_bars=_vwap_ema_target)
+
+            def _vwap_cached_bars(sym: str) -> int:
+                mdm = ctx.market_data_manager
+                runner = ctx.strategy_runner
+                if mdm is None or runner is None:
+                    return 0
+                try:
+                    mdm_count = len(mdm.get_ohlc_bars(sym) or [])
+                    runner_count = runner.runner_history_count(sym)
+                    indicator_count = runner.indicator_history_count(sym)
+                    return min(int(mdm_count), int(runner_count), int(indicator_count))
+                except (AttributeError, TypeError, ValueError):
+                    return 0
+
+            async def _vwap_preload(sym: str, target: int) -> object:
+                selected = sym in {
+                    getattr(ctx, "selected_ce", None),
+                    getattr(ctx, "selected_pe", None),
+                }
+                return await ensure_symbol_runtime_history(
+                    ctx,
+                    sym,
+                    role="selected_option" if selected else "option_context",
+                    phase="dynamic_update",
+                    reason="vwap_adjacent_prewarm",
+                    required_bars=30,
+                    target_bars=target,
+                )
+
             # Symbols waiting for enough MDM bars before being added to runner.
 
             async def _option_universe_sync_loop() -> None:
@@ -13745,6 +13954,11 @@ async def startup_sequence(ctx: BotContext) -> None:
                                             else "option_context"
                                         )
                                     )
+                                    if role == "option_context":
+                                        # Count failed fetches too: a transient
+                                        # error must not immediately duplicate
+                                        # the broker request in the prewarmer.
+                                        vwap_prewarmer.note_attempt(sym)
                                     runtime = await ensure_symbol_runtime_history(
                                         ctx,
                                         sym,
@@ -13928,6 +14142,28 @@ async def startup_sequence(ctx: BotContext) -> None:
 
                         dynamic_option_symbols = latest_symbols
 
+                        # Background history top-up for selected CE/PE and their
+                        # nearby same-expiry contracts; no wait in this loop and
+                        # no changes to SMC/ORB execution readiness.
+                        if (
+                            market_open
+                            and ctx.market_data_manager
+                            and ctx.strategy_runner
+                        ):
+                            _prewarm_symbols = vwap_prewarmer.schedule(
+                                incoming_ce or getattr(ctx, "selected_ce", "") or "",
+                                incoming_pe or getattr(ctx, "selected_pe", "") or "",
+                                latest_symbols,
+                                completed_bars=_vwap_cached_bars,
+                                hydrate=_vwap_preload,
+                            )
+                            if _prewarm_symbols:
+                                LOGGER.info(
+                                    "VWAP_PREWARM_SCHEDULED symbols=%s target_bars=%d",
+                                    ",".join(_prewarm_symbols),
+                                    vwap_prewarmer.target_bars,
+                                )
+
                         # Universe summary + per-symbol pipeline status after
                         # a dynamic-universe mutation so operators can see
                         # where each option sits in the live lifecycle.
@@ -13960,6 +14196,18 @@ async def startup_sequence(ctx: BotContext) -> None:
                                         atm_strike=commit_atm_strike,
                                     )
                                 )
+                                if selection_changed and committed_ce and committed_pe:
+                                    # Telemetry-only: abandoned contracts must
+                                    # not leave stale approved setups. Execution
+                                    # ownership and admission remain unchanged.
+                                    from nifty_scalper_bot.strategies import (
+                                        setup_lifecycle as lifecycle,
+                                    )
+
+                                    registry = lifecycle.SETUP_LIFECYCLE
+                                    registry.expire_unselected_option_setups(
+                                        committed_ce, committed_pe
+                                    )
                                 for _sym in dict.fromkeys(
                                     [*add_symbols, committed_ce, committed_pe]
                                 ):
@@ -14031,6 +14279,14 @@ async def startup_sequence(ctx: BotContext) -> None:
                                     pe_bars >= _symbol_history_requirement(ctx),
                                 )
                                 if committed_ce and committed_pe:
+                                    # Restore callback edges before readiness.
+                                    # Avoid waiting for the periodic rearm cycle.
+                                    _ensure_selected_option_runtime_delivery(
+                                        ctx,
+                                        selected_ce=committed_ce,
+                                        selected_pe=committed_pe,
+                                        reason="dynamic_basket_committed",
+                                    )
                                     await _recompute_and_push_runtime_readiness(
                                         ctx,
                                         reason="dynamic_basket_committed",
@@ -15194,6 +15450,7 @@ async def startup_sequence(ctx: BotContext) -> None:
                     try:
                         if is_market_open():
                             await _reconcile_state(ctx, source="periodic_health")
+                            await _refresh_live_readiness_after_reconcile(ctx)
                         else:
                             _inner = getattr(
                                 ctx.broker_client,
@@ -15579,6 +15836,28 @@ def _should_reconcile_now(ctx: BotContext) -> bool:
         return False
     except Exception:  # noqa: BLE001 - never let the guard break the loop
         return True
+
+
+async def _refresh_live_readiness_after_reconcile(ctx: BotContext) -> None:
+    """Recheck a disarmed entry gate immediately after broker truth is refreshed."""
+    if (
+        bool(getattr(ctx, "live_orders_armed", False))
+        or bool(getattr(ctx, "position_reconciliation_failed", False))
+        or not _reconciliation_is_fresh(ctx)
+    ):
+        return
+    try:
+        await _recompute_and_push_runtime_readiness(
+            ctx, reason="post_position_reconcile"
+        )
+    except Exception:
+        # A failed recheck must not kill the broker-reconciliation worker.
+        ctx.live_orders_armed = False
+        ctx.execution_armed = False
+        LOGGER.exception(
+            "POST_RECONCILE_READINESS_RECHECK_FAILED",
+            extra={"event": "POST_RECONCILE_READINESS_RECHECK_FAILED"},
+        )
 
 
 def _reconciliation_sleep_seconds(ctx: BotContext, *, market_open: bool) -> float:
@@ -16135,10 +16414,29 @@ async def _reconcile_state(ctx: BotContext, *, source: str = "unknown") -> None:
                                 f"👻 GHOST BRACKET DETECTED: {ghost_sym} has protection but no Open Position. "
                                 "Performing Safety Cleanup..."
                             )
-                            # Force kill the bracket so it doesn't misfire and open a new trade
-                            bm.manual_override_close(
-                                ghost_sym, reason="State Reconciliation (Ghost)"
-                            )
+                            # A broker-filled exchange stop can make the
+                            # local position flat before the bracket's exit
+                            # journal has converged. Do not unregister it via
+                            # manual_override_close: that loses the exact exit
+                            # identity, fill price and completed-trade record.
+                            reconcile_flat = getattr(bm, "reconcile_symbol_flat", None)
+                            if not callable(reconcile_flat):
+                                LOGGER.error(
+                                    "GHOST_SWEEP_DEFERRED_MISSING_RECONCILER symbol=%s",
+                                    ghost_sym,
+                                )
+                                continue
+                            reconcile_flat(ghost_sym, settle_filled_stop=True)
+                            if bm.is_symbol_managed(ghost_sym):
+                                LOGGER.warning(
+                                    "GHOST_SWEEP_EXIT_ACCOUNTING_PENDING symbol=%s",
+                                    ghost_sym,
+                                    extra={
+                                        "event": "GHOST_SWEEP_EXIT_ACCOUNTING_PENDING",
+                                        "symbol": ghost_sym,
+                                    },
+                                )
+                                continue
                             LOGGER.warning(
                                 "STALE_BRACKET_RECONCILED_FLAT symbol=%s",
                                 ghost_sym,

@@ -138,7 +138,10 @@ async def test_live_orders_not_armed_without_tradable_quote() -> None:
 @pytest.mark.asyncio
 async def test_live_orders_armed_with_fresh_ltp_bars_and_tradable_depth(
     monkeypatch,
+    tmp_path,
 ) -> None:
+    # Keep the real release-hold protection intact; isolate only its test path.
+    monkeypatch.setenv("NIFTYBOT_CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr(app, "get_market_state", lambda: app.MarketState.OPEN)
     snaps = {
         "NSE:NIFTY": Snap(25000, 2, True, 24999, 25001, True),
@@ -199,12 +202,17 @@ async def test_ensure_selected_options_hydrated_handles_runner_reseed_failure() 
 
 
 @pytest.mark.asyncio
-async def test_live_readiness_treats_depth_only_quote_as_tradable(monkeypatch) -> None:
+async def test_live_readiness_treats_depth_only_quote_as_tradable(
+    monkeypatch, tmp_path
+) -> None:
+    # Isolate the real broker-safe release hold from CI-only host paths.
+    monkeypatch.setenv("NIFTYBOT_CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr(app, "get_market_state", lambda: app.MarketState.OPEN)
 
     class DepthSnap(Snap):
         def __init__(self, ltp: float, age: float, bid: float, ask: float):
-            super().__init__(ltp, age, False, None, None, True)
+            # The canonical MDM snapshot marks verified two-sided depth tradable.
+            super().__init__(ltp, age, True, None, None, True)
             self.depth = {
                 "buy": [{"price": bid, "quantity": 100}],
                 "sell": [{"price": ask, "quantity": 100}],

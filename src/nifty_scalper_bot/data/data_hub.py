@@ -4,6 +4,8 @@ Runtime role:
 - Single read surface that strategies/execution use to access ticks, quotes,
   OHLC, open interest, and active-basket context.
 - Delegates all data access to MarketDataManager; binds to the MDM tick bus.
+- set_active_bracket_symbols forwards the canonical held-option protection set
+  to MDM, including across ATM basket rotation; it owns no subscription list.
 
 Position in the pipeline:
     data/market_data_manager.py → THIS FILE (data_hub.py)
@@ -12,6 +14,12 @@ Position in the pipeline:
 Owns / does NOT own:
 - Owns: convenience read/derive helpers (e.g. quote bid/ask/spread, greeks) and
   a thin store for non-history state.
+- get_option_contract_metadata reads the broker-dump option row without pulls.
+- get_option_model_snapshot: return same-quote NIFTY option expiry, lot and
+  spot-referenced model Greeks using the broker instrument resolver and the
+  existing options_math Black-Scholes/IV functions; fail closed on absent data.
+- _price_option_model: shared internal pricing helper for lazy cached Greeks
+  and the VWAP live snapshot; correct canonical pricing keyword conventions.
 - Does NOT own: price history (MDM is the sole owner — DataHub stores none), and
   does NOT select contracts or infer active futures/options independently.
 
@@ -26,6 +34,7 @@ Safe-edit notes:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import threading
@@ -34,7 +43,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from math import sqrt
+from math import isfinite, sqrt
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Mapping, Optional
 
 import pandas as pd
@@ -62,6 +71,7 @@ _UNUSABLE_TIMESTAMP_QUALITIES = {
     "unknown",
     "invalid",
     "received_at",
+    "received_at_fallback",
 }
 _WS_SOURCES = {"ws", "ws_full", "full", "websocket", "stream"}
 _QUOTE_IDENTITY_KEYS = (
@@ -765,8 +775,17 @@ class DataHub:
         stamped["exchange_symbol"] = symbol
         token = self._token_from_symbol(symbol)
         if token is not None:
-            stamped["instrument_token"] = token
-            stamped["token"] = token
+            observed_token = stamped.get("instrument_token")
+            if observed_token is None:
+                observed_token = stamped.get("token")
+            if observed_token is not None and str(observed_token) != str(token):
+                # Never relabel an old basket quote as the new contract.
+                stamped["quote_identity_token_mismatch"] = True
+                stamped["tradable_quote"] = False
+                stamped["hard_readiness_eligible"] = False
+            else:
+                stamped["instrument_token"] = token
+                stamped["token"] = token
         version = self.quote_update_version(symbol)
         if version is not None:
             stamped["quote_update_version"] = int(version)
@@ -793,13 +812,7 @@ class DataHub:
     def _token_from_symbol(self, symbol: str) -> int | None:
         """Resolve instrument token from symbol aliases. Args: symbol. Returns: token. Raises: none."""
         normalized = self._canonical_quote_symbol(symbol)
-        token = self._token_by_symbol.get(normalized)
-        if token is not None:
-            try:
-                return int(token)
-            except Exception:
-                return None
-
+        # The canonical MDM mapping can rotate before this facade receives a tick.
         mdm = getattr(self, "_mdm", None)
         for attr in ("_token_by_symbol", "_symbol_to_token"):
             mapping = getattr(mdm, attr, None)
@@ -810,6 +823,13 @@ class DataHub:
                         return int(token)
                     except Exception:
                         return None
+
+        token = self._token_by_symbol.get(normalized)
+        if token is not None:
+            try:
+                return int(token)
+            except Exception:
+                return None
 
         resolver = getattr(self, "_resolver", None)
         for method_name in ("token_for_symbol", "resolve_token", "get_token", "instrument_token"):
@@ -1066,19 +1086,34 @@ class DataHub:
                 tick["timestamp_ms"] = timestamp_ms
                 timestamp_source = str(tick.get("timestamp_source") or "").lower()
                 timestamp_quality = str(tick.get("timestamp_quality") or "").lower()
-                if not timestamp_quality:
+                if timestamp_source in {
+                    "received_at",
+                    "received_ts",
+                    "received_time",
+                    "received_at_fallback",
+                }:
+                    timestamp_quality = "received_at"
+                elif not timestamp_quality:
                     timestamp_quality = (
                         "exchange" if "exchange" in timestamp_source else "broker"
                     )
-                    tick["timestamp_quality"] = timestamp_quality
-                tick.setdefault("hard_readiness_eligible", True)
+                tick["timestamp_quality"] = timestamp_quality
+                if timestamp_quality in _UNUSABLE_TIMESTAMP_QUALITIES:
+                    tick["hard_readiness_eligible"] = False
+                    tick["tradable_quote"] = False
+                else:
+                    tick.setdefault("hard_readiness_eligible", True)
                 tick.setdefault("quote_source", tick.get("source"))
                 tick.setdefault("exchange_symbol", symbol)
                 tick.setdefault("quote_identity_timestamp_source", timestamp_quality)
                 return tick
 
         tick = dict(payload)
-        timestamp_quality = _timestamp_quality(tick)
+        timestamp_quality = (
+            "invalid"
+            if tick.get("source_timestamp_valid") is False
+            else _timestamp_quality(tick)
+        )
         symbol = str(tick.get("symbol") or "").strip()
         token_raw = tick.get("instrument_token") or tick.get("token")
         price_raw = tick.get("ltp") or tick.get("last_price") or tick.get("price")
@@ -1097,19 +1132,6 @@ class DataHub:
             received_at = float(tick.get("received_at") or time.time())
         except Exception:
             received_at = time.time()
-        try:
-            received_timestamp_ms = float(
-                tick.get("received_timestamp_ms") or (received_at * 1000.0)
-            )
-        except (TypeError, ValueError):
-            received_timestamp_ms = received_at * 1000.0
-        try:
-            received_monotonic_ns = int(
-                tick.get("received_monotonic_ns")
-                or int(self._monotonic() * 1_000_000_000)
-            )
-        except (TypeError, ValueError):
-            received_monotonic_ns = int(self._monotonic() * 1_000_000_000)
         bid, ask, spread_pct, bid_ask_source = resolve_quote_bid_ask_spread(tick)
         if bid is not None and ask is not None:
             tick.setdefault("bid", bid)
@@ -1122,27 +1144,16 @@ class DataHub:
             tick.setdefault("bid_ask_source", bid_ask_source)
         depth = tick.get("depth")
         if isinstance(depth, Mapping):
-            buy_levels = depth.get("buy")
-            sell_levels = depth.get("sell")
-            depth_two_sided = bool(buy_levels and sell_levels)
-            tick["depth_available"] = bool(depth)
-            tick["depth_two_sided"] = depth_two_sided
-            tick.setdefault(
-                "depth_complete_5x5",
-                bool(
-                    isinstance(buy_levels, list)
-                    and isinstance(sell_levels, list)
-                    and len(buy_levels) >= 5
-                    and len(sell_levels) >= 5
-                ),
-            )
+            tick["depth_available"] = bool(depth.get("buy") and depth.get("sell"))
         else:
             tick.setdefault("depth_available", False)
-            tick.setdefault("depth_two_sided", False)
-        if bid is not None and ask is not None and bid > 0 and ask > bid:
-            tick["tradable_quote"] = True
-        else:
-            tick.setdefault("tradable_quote", False)
+        tick["tradable_quote"] = bool(
+            bid is not None
+            and ask is not None
+            and bid > 0
+            and ask > bid
+            and tick.get("tradable_quote") is not False
+        )
         if timestamp_quality in _UNUSABLE_TIMESTAMP_QUALITIES:
             tick["synthetic_timestamp"] = True
             tick["hard_readiness_eligible"] = False
@@ -1159,15 +1170,8 @@ class DataHub:
                 "last_price": price,
                 "timestamp": ts_iso,
                 "timestamp_ms": ts_ms,
-                "event_timestamp_ms": (
-                    ts_ms
-                    if timestamp_quality not in _UNUSABLE_TIMESTAMP_QUALITIES
-                    else None
-                ),
                 "timestamp_quality": timestamp_quality,
                 "received_at": received_at,
-                "received_timestamp_ms": received_timestamp_ms,
-                "received_monotonic_ns": received_monotonic_ns,
             }
         )
         return to_json_safe(self._stamp_quote_identity(symbol, tick))
@@ -1241,6 +1245,30 @@ class DataHub:
             exc,
         )
 
+    @staticmethod
+    def _price_option_model(
+        *, spot: float, strike: float, ttm: float, premium: float, is_call: bool
+    ) -> tuple[float, dict[str, float]]:
+        """Reuse canonical Black-Scholes and IV conventions for both consumers."""
+        iv = implied_volatility(
+            spot=spot,
+            strike=strike,
+            ttm=ttm,
+            rate=0.06,
+            option_price=premium,
+            is_call=is_call,
+        )
+        if not isfinite(iv) or iv <= 0:
+            raise ValueError("unpriceable_option_iv")
+        return iv, black_scholes_greeks(
+            spot=spot,
+            strike=strike,
+            ttm=ttm,
+            rate=0.06,
+            vol=iv,
+            is_call=is_call,
+        )
+
     def _capture_option_metrics(
         self, symbol: str, tick: Tick, *, derive_missing: bool = True
     ) -> None:
@@ -1284,40 +1312,20 @@ class DataHub:
         if ttm_years <= 0:
             return
         try:
-            iv = implied_volatility(
-                price=float(ltp),
-                S=float(spot),
-                K=float(strike),
-                t=float(ttm_years),
-                r=0.06,
-                flag="c" if is_call else "p",
+            iv, greeks = self._price_option_model(
+                spot=float(spot),
+                strike=float(strike),
+                ttm=float(ttm_years),
+                premium=float(ltp),
+                is_call=is_call,
             )
-        except Exception:  # noqa: BLE001
-            return
-        if iv is None or iv <= 0:
+        except (TypeError, ValueError, OverflowError, ZeroDivisionError):
             return
         self._iv_cache[symbol] = float(iv)
-        try:
-            self._greeks_cache[symbol] = black_scholes_greeks(
-                S=float(spot),
-                K=float(strike),
-                t=float(ttm_years),
-                r=0.06,
-                sigma=float(iv),
-                flag="c" if is_call else "p",
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        self._greeks_cache[symbol] = dict(greeks)
 
-    def _parse_option_symbol(
-        self, symbol: str
-    ) -> tuple[str, datetime, float, bool] | None:
-        """Resolve option identity from broker instrument metadata.
-
-        Expiry is deliberately not reconstructed from the trading symbol. Weekly
-        and monthly contracts both use the resolver's broker-dump row, keeping
-        contract dates aligned with the InstrumentManager/contract SSOT.
-        """
+    def get_option_contract_metadata(self, symbol: str) -> Mapping[str, Any] | None:
+        """Read the resolver's option row; never fetch or infer a contract."""
         metadata_owner = self._resolver
         lookup = getattr(metadata_owner, "lookup", None)
         if not callable(lookup):
@@ -1330,6 +1338,21 @@ class DataHub:
         except Exception:  # noqa: BLE001 - optional analytics must stay non-gating
             return None
         if not isinstance(row, Mapping):
+            return None
+        side = str(row.get("instrument_type") or "").strip().upper()
+        return row if side in {"CE", "PE"} else None
+
+    def _parse_option_symbol(
+        self, symbol: str
+    ) -> tuple[str, datetime, float, bool] | None:
+        """Resolve option identity from broker instrument metadata.
+
+        Expiry is deliberately not reconstructed from the trading symbol. Weekly
+        and monthly contracts both use the resolver's broker-dump row, keeping
+        contract dates aligned with the InstrumentManager/contract SSOT.
+        """
+        row = self.get_option_contract_metadata(symbol)
+        if row is None:
             return None
 
         raw_expiry = row.get("expiry")
@@ -1359,63 +1382,6 @@ class DataHub:
         )
         return base, expiry, strike, side == "CE"
 
-    @staticmethod
-    def _source_authority(payload: Mapping[str, Any]) -> int:
-        """Rank transport authority without converting it into a strategy score."""
-        source = str(payload.get("source") or "").strip().lower()
-        quality = str(payload.get("timestamp_quality") or "").strip().lower()
-        if source in _WS_SOURCES and quality not in _UNUSABLE_TIMESTAMP_QUALITIES:
-            return 3
-        if source == "mdm_replay":
-            return 2
-        if source in {"poll", "rest", "rest_poll", "fallback", "quote", "rest_quote"}:
-            return 1
-        return 0
-
-    @staticmethod
-    def _payload_subscription_generation(payload: Mapping[str, Any]) -> int | None:
-        raw = payload.get("subscription_generation")
-        if raw is None:
-            raw = payload.get("_mdm_subscription_generation")
-        try:
-            return None if raw is None else int(raw)
-        except (TypeError, ValueError):
-            return None
-
-    def _incoming_quote_has_higher_authority(
-        self,
-        current: Mapping[str, Any] | None,
-        incoming: Mapping[str, Any],
-    ) -> bool:
-        """Return whether incoming evidence should outrank timestamp ordering."""
-        if not isinstance(current, Mapping):
-            return False
-        current_generation = self._payload_subscription_generation(current)
-        incoming_generation = self._payload_subscription_generation(incoming)
-        if current_generation is not None and incoming_generation is not None:
-            if incoming_generation > current_generation:
-                return True
-            if incoming_generation < current_generation:
-                return False
-        current_quality = str(current.get("timestamp_quality") or "").strip().lower()
-        incoming_quality = str(incoming.get("timestamp_quality") or "").strip().lower()
-        current_source = str(current.get("source") or "").strip().lower()
-        incoming_source = str(incoming.get("source") or "").strip().lower()
-        if (
-            current_source
-            in {"poll", "rest", "rest_poll", "fallback", "quote", "rest_quote"}
-            and incoming_source in _WS_SOURCES
-            and incoming_quality not in _UNUSABLE_TIMESTAMP_QUALITIES
-        ):
-            # REST is degraded-feed fallback; current-generation live WS should
-            # reclaim quote authority even if its last-trade timestamp is older.
-            return True
-        return bool(
-            current_quality in _UNUSABLE_TIMESTAMP_QUALITIES
-            and incoming_quality not in _UNUSABLE_TIMESTAMP_QUALITIES
-            and self._source_authority(incoming) > self._source_authority(current)
-        )
-
     def _ingest_tick_impl(self, tick: Tick) -> None:
         canonical_tick = (
             self._canonicalize_tick_payload(tick) if isinstance(tick, Mapping) else None
@@ -1434,56 +1400,44 @@ class DataHub:
         source = str(tick.get("source", "ws") or "ws").lower()
         if source == "rest":
             source = "poll"
-        ts_iso, ts_ms = self._coerce_tick_timestamp(tick.get("timestamp"))
+        # MDM already validated and serialized canonical tick timestamps.
+        # Re-parsing the same ISO string with pandas on every subscribed tick
+        # adds unnecessary processing to the synchronous runner callback.
+        canonical_ms = _runtime_tick_timestamp_ms(tick)
+        canonical_iso = tick.get("timestamp")
+        if canonical_ms is not None and isinstance(canonical_iso, str):
+            try:
+                parsed = datetime.fromisoformat(canonical_iso.replace("Z", "+00:00"))
+                if (
+                    parsed.tzinfo is None
+                    or parsed.year < 2020
+                    or abs(parsed.timestamp() * 1000.0 - canonical_ms) > 1.0
+                ):
+                    raise ValueError("tick timestamp identity mismatch")
+                ts_iso, ts_ms = canonical_iso, canonical_ms
+            except (OverflowError, ValueError):
+                ts_iso, ts_ms = self._coerce_tick_timestamp(canonical_iso)
+        else:
+            ts_iso, ts_ms = self._coerce_tick_timestamp(canonical_iso)
         now_ms = self._now() * 1000.0
         mono_now = self._monotonic()
 
         with self._lock:
-            current_quote = self._quotes.get(symbol)
-            current_generation = (
-                self._payload_subscription_generation(current_quote)
-                if isinstance(current_quote, Mapping)
-                else None
-            )
-            incoming_generation = self._payload_subscription_generation(tick)
-            if (
-                current_generation is not None
-                and incoming_generation is not None
-                and incoming_generation < current_generation
-            ):
-                LOGGER.debug(
-                    "DATAHUB_TICK_REJECTED reason=older_subscription_generation "
-                    "symbol=%s current_generation=%s incoming_generation=%s",
-                    symbol,
-                    current_generation,
-                    incoming_generation,
-                    extra={
-                        "event": "DATAHUB_TICK_REJECTED",
-                        "reason": "older_subscription_generation",
-                        "symbol": symbol,
-                        "current_generation": current_generation,
-                        "incoming_generation": incoming_generation,
-                    },
-                )
-                return
-            higher_authority = self._incoming_quote_has_higher_authority(
-                current_quote, tick
-            )
-            if not higher_authority and self._should_drop_stale_tick(
-                symbol, ts_ms, now_ms, mono_now
-            ):
-                LOGGER.warning(
-                    "stale_tick_dropped symbol=%s age_ms=%.1f",
-                    symbol,
-                    now_ms - ts_ms,
-                )
+            if self._should_drop_stale_tick(symbol, ts_ms, now_ms, mono_now):
+                LOGGER.warning("stale_tick_dropped symbol=%s age_ms=%.1f", symbol, now_ms - ts_ms)
                 return
             last_ts = self._last_ts.get(symbol, 0.0)
             last_arr = self._last_arrival.get(symbol, 0.0)
             last_ws = self._last_ws_arrival.get(symbol, 0.0)
-            if ts_ms < last_ts and not higher_authority:
-                return
-            if ts_ms == last_ts and now_ms <= last_arr and not higher_authority:
+            deliver_older_ws = False
+            if ts_ms < last_ts:
+                # Replay/cache authority can stamp a newer synthetic event time
+                # than subsequent live WS ticks. Still deliver those WS ticks to
+                # Runner so entry evaluation does not stop after startup replay.
+                if source not in _WS_SOURCES:
+                    return
+                deliver_older_ws = True
+            if (not deliver_older_ws) and ts_ms == last_ts and now_ms <= last_arr:
                 return
             if source == "poll" and (now_ms - last_ws) < self._poll_block_ms:
                 return
@@ -1497,36 +1451,34 @@ class DataHub:
             if token is not None:
                 canonical_tick["instrument_token"] = token
                 canonical_tick["token"] = token
-                self._ticks[token] = canonical_tick
-                self._token_quotes[token] = canonical_tick
-                self._token_by_symbol[symbol] = token
-                self._symbol_by_token[token] = symbol
+                if not deliver_older_ws:
+                    self._ticks[token] = canonical_tick
+                    self._token_quotes[token] = canonical_tick
+                    self._token_by_symbol[symbol] = token
+                    self._symbol_by_token[token] = symbol
             first_seen = symbol not in self._quotes
-            self._quotes[symbol] = canonical_tick
-            self._last_ts[symbol] = ts_ms
-            self._last_arrival[symbol] = now_ms
-            self._last_arrival_mono[symbol] = mono_now
+            if not deliver_older_ws:
+                self._quotes[symbol] = canonical_tick
+                self._last_ts[symbol] = ts_ms
+                self._last_arrival[symbol] = now_ms
+                self._last_arrival_mono[symbol] = mono_now
             if source in _WS_SOURCES:
                 self._last_ws_arrival[symbol] = now_ms
                 self._last_global_ws_arrival = now_ms
-                self._set_subscription_state(
-                    symbol,
-                    SubscriptionState.LIVE,
-                    reason="first_live_tick" if first_seen else "live_tick",
-                    token=token,
-                )
+                if not deliver_older_ws:
+                    self._set_subscription_state(
+                        symbol,
+                        SubscriptionState.LIVE,
+                        reason="first_live_tick" if first_seen else "live_tick",
+                        token=token,
+                    )
             elif source in {"poll", "rest"}:
                 self._last_poll_arrival[symbol] = now_ms
             self._stale_candidates[symbol] = 0
-            self._quote_update_versions[symbol] = (
-                int(self._quote_update_versions.get(symbol, 0)) + 1
-            )
-            canonical_tick["quote_update_version"] = int(
-                self._quote_update_versions.get(symbol, 0)
-            )
-            token_value = canonical_tick.get("instrument_token") or canonical_tick.get(
-                "token"
-            )
+            if not deliver_older_ws:
+                self._quote_update_versions[symbol] = int(self._quote_update_versions.get(symbol, 0)) + 1
+            canonical_tick["quote_update_version"] = int(self._quote_update_versions.get(symbol, 0))
+            token_value = canonical_tick.get("instrument_token") or canonical_tick.get("token")
             token_int = None
             try:
                 token_int = int(token_value) if token_value is not None else None
@@ -1578,10 +1530,33 @@ class DataHub:
             ) + 1
             self._last_datahub_runner_delivery_at = time.monotonic()
         for callback in subscribers:
+            callback_start = time.perf_counter()
             try:
                 callback(dict(canonical_tick))
             except Exception as exc:  # noqa: BLE001
                 self._log_listener_failure(exc)
+            finally:
+                callback_ms = (time.perf_counter() - callback_start) * 1000.0
+                if callback_ms >= 50.0:
+                    callback_name = str(
+                        getattr(callback, "__qualname__", type(callback).__name__)
+                    )
+                    cooldown = getattr(self, "_slow_callback_log_at", None)
+                    if cooldown is None:
+                        cooldown = {}
+                        self._slow_callback_log_at = cooldown
+                    key = (symbol, callback_name)
+                    now_mono = time.monotonic()
+                    if now_mono - cooldown.get(key, 0.0) >= 30.0:
+                        cooldown[key] = now_mono
+                        LOGGER.warning(
+                            "DATAHUB_LISTENER_SLOW symbol=%s callback=%s "
+                            "duration_ms=%.1f source=%s",
+                            symbol,
+                            callback_name,
+                            callback_ms,
+                            source,
+                        )
         self._mark_quotes_dirty()
         self.checkpoint_quotes()
 
@@ -2382,43 +2357,66 @@ class DataHub:
         mdm_fn = getattr(self._mdm, "get_available_balance", None)
         if callable(mdm_fn):
             try:
-                return mdm_fn(force=force)
-            except TypeError:
                 try:
-                    return mdm_fn()
-                except Exception as exc:  # noqa: BLE001
-                    LOGGER.debug("get_available_balance fallback failed: %s", exc)
+                    raw = mdm_fn(force=force)
+                except TypeError:
+                    raw = mdm_fn()
             except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("get_available_balance delegate failed: %s", exc)
-        snapshot = self.get_account_snapshot(force=False)
+                LOGGER.warning("get_available_balance delegate failed: %s", exc)
+                # A failed broker refresh must not turn an old cached margin
+                # figure into an apparently verified positive balance.
+                return None
+            if inspect.isawaitable(raw):
+                closer = getattr(raw, "close", None)
+                if callable(closer):
+                    closer()
+                return None
+            try:
+                value = float(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                return None
+            if value is not None and isfinite(value) and value >= 0:
+                return value
+            return None
+
+        snapshot = self.get_account_snapshot(force=force)
         for key in ("available", "available_cash", "net", "cash"):
             value = snapshot.get(key)
             try:
-                if value is not None:
-                    return float(value)
+                numeric = float(value) if value is not None else None
             except (TypeError, ValueError):
                 continue
+            if numeric is not None and isfinite(numeric) and numeric >= 0:
+                return numeric
         return None
 
     def get_account_snapshot(self, *, force: bool = False) -> Dict[str, Any]:
         mdm = self._mdm
         cached = getattr(mdm, "_account_snapshot", None)
-        if isinstance(cached, dict):
-            snapshot = dict(cached)
-        else:
-            snapshot = {}
+        snapshot = dict(cached) if isinstance(cached, dict) else {}
         refresher = getattr(mdm, "get_account_snapshot", None)
-        if callable(refresher):
+        if not callable(refresher):
+            return {} if force else snapshot
+        # The MDM snapshot accessor may be async. Never manufacture an
+        # unawaited coroutine or certify its old cache as a force-refresh.
+        if inspect.iscoroutinefunction(refresher):
+            return {} if force else snapshot
+        try:
             try:
-                return dict(refresher(force=force) or snapshot)
+                result = refresher(force=force)
             except TypeError:
-                try:
-                    return dict(refresher() or snapshot)
-                except Exception:  # noqa: BLE001
-                    return snapshot
-            except Exception:  # noqa: BLE001
-                return snapshot
-        return snapshot
+                result = refresher()
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("get_account_snapshot delegate failed: %s", exc)
+            return {} if force else snapshot
+        if inspect.isawaitable(result):
+            closer = getattr(result, "close", None)
+            if callable(closer):
+                closer()
+            return {} if force else snapshot
+        if isinstance(result, Mapping) and result:
+            return dict(result)
+        return {} if force else snapshot
 
     def is_ready(self, symbol: Optional[Any] = None) -> bool:
         mdm_fn = getattr(self._mdm, "is_ready", None)
@@ -2479,6 +2477,88 @@ class DataHub:
             except (TypeError, ValueError):
                 continue
         return None
+
+    def get_option_model_snapshot(
+        self,
+        symbol: str,
+        *,
+        spot_price: float | None,
+        bid: float | None,
+        ask: float | None,
+    ) -> dict[str, Any]:
+        """Price the *current* quote against broker-owned contract metadata.
+
+        Reuse the existing instrument resolver and options_math implementation.
+        Cached Greeks have no guaranteed quote/spot provenance, so a live
+        range-reversion decision must not silently reuse that cache. This
+        method never fetches a quote or changes the active contract basket.
+        """
+        parsed = self._parse_option_symbol(symbol)
+        if parsed is None:
+            return {}
+        base, expiry, strike, is_call = parsed
+        if base != "NIFTY":
+            return {}
+        if spot_price is None or bid is None or ask is None:
+            return {}
+        try:
+            row = self.get_option_contract_metadata(symbol)
+            if row is None:
+                return {}
+            lot_size = int(row["lot_size"])
+            spot, best_bid, best_ask = float(spot_price), float(bid), float(ask)
+            if (
+                lot_size <= 0
+                or any(not isfinite(x) for x in (spot, best_bid, best_ask))
+                or spot <= 0
+                or best_bid <= 0
+                or best_ask <= best_bid
+            ):
+                return {}
+            now_ts = float(self._now())
+            ttm = (expiry.timestamp() - now_ts) / 31557600.0
+            ist = timezone(timedelta(hours=5, minutes=30))
+            remaining_days = (
+                expiry.date() - datetime.fromtimestamp(now_ts, tz=ist).date()
+            ).days
+            if remaining_days <= 0 or ttm <= 0:
+                return {}
+            iv, model = self._price_option_model(
+                spot=spot,
+                strike=strike,
+                ttm=ttm,
+                premium=(best_bid + best_ask) / 2.0,
+                is_call=is_call,
+            )
+            if iv >= 5:
+                return {}
+            if any(
+                not isfinite(float(model[key])) for key in ("delta", "theta", "vega")
+            ):
+                return {}
+        except (
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+        ):
+            return {}
+        return {
+            "days_to_expiry": remaining_days,
+            "lot_size": lot_size,
+            "delta": float(model["delta"]),
+            "delta_underlying": "NIFTY_SPOT",
+            # options_math reports annual theta and vega per *unit* IV.
+            "theta": float(model["theta"]) / 365.0,
+            "theta_period": "calendar_day",
+            "vega_per_iv_point": float(model["vega"]) / 100.0,
+            "vega_convention": "per_iv_percentage_point",
+            "range_option_model_source": "live_spot_bid_ask_black_scholes",
+            "range_option_model_iv": iv,
+            "range_option_contract_expiry": expiry.date().isoformat(),
+        }
 
     def get_greeks(self, symbol: str) -> dict[str, float] | None:
         normalized = self._canonical_quote_symbol(symbol)
@@ -2662,6 +2742,30 @@ class DataHub:
         except Exception as exc:  # noqa: BLE001
             LOGGER.debug("DataHub MDM delegate %s failed: %s", name, exc)
             return default
+
+    def set_active_bracket_symbols(self, symbols: Iterable[str]) -> None:
+        """Forward the bracket owner's full held-symbol set to MDM.
+
+        Unlike the ATM basket, protected contract subscriptions must survive
+        selection rotation until the broker-confirmed bracket is closed.
+        """
+        owned = tuple(str(symbol) for symbol in symbols if str(symbol or "").strip())
+        setter = getattr(self._mdm, "set_active_bracket_symbols", None)
+        if not callable(setter):
+            LOGGER.error(
+                "DATAHUB_BRACKET_SYMBOL_SYNC_UNAVAILABLE held_count=%s",
+                len(owned),
+            )
+            return
+        try:
+            setter(owned)
+        except Exception as exc:  # noqa: BLE001 - avoid silent data loss
+            LOGGER.error(
+                "DATAHUB_BRACKET_SYMBOL_SYNC_FAILED held_count=%s error_type=%s",
+                len(owned),
+                type(exc).__name__,
+            )
+            raise
 
     @property
     def ws_connected(self) -> bool:

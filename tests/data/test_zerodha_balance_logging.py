@@ -16,7 +16,7 @@ from nifty_scalper_bot.utils.errors import (
 
 def test_balance_refresh_logs_amount_fields(caplog) -> None:
     client = ZerodhaKiteClient(api_key='k', access_token='t')
-    client.get_account_margins = lambda segment='equity': {
+    client.get_account_margins = lambda segment='equity', **kwargs: {
         'equity': {
             'net': 125000.0,
             'available': {
@@ -52,7 +52,7 @@ def test_balance_refresh_unchanged_is_debug(monkeypatch, caplog) -> None:
             },
         }
     }
-    client.get_account_margins = lambda segment='equity': payload
+    client.get_account_margins = lambda segment='equity', **kwargs: payload
 
     with caplog.at_level(logging.INFO):
         client.get_available_balance('equity')
@@ -141,7 +141,7 @@ def test_invalid_balance_payload_and_non_finite_raise_typed_errors() -> None:
 def test_no_live_env_balance_fallback(monkeypatch) -> None:
     monkeypatch.setenv("RISK_CAPITAL", "1000000")
     client = ZerodhaKiteClient(api_key="k", access_token="t")
-    def fail_account_margins(segment="equity"):  # noqa: ANN001
+    def fail_account_margins(segment="equity", **kwargs):  # noqa: ANN001
         raise RuntimeError("broker down")
 
     client.get_account_margins = fail_account_margins

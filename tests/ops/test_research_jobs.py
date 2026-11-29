@@ -135,7 +135,7 @@ def test_systemd_launcher_uses_independent_transient_service(tmp_path, monkeypat
     assert "--unit=niftybot-research-worker.service" in launch
     assert "--collect" in launch
     assert "--service-type=exec" in launch
-    assert "--property=RuntimeMaxSec=2100s" in launch
+    assert "--property=RuntimeMaxSec=3900s" in launch
     assert "--property=CPUWeight=5" in launch
     assert "--property=IOWeight=10" in launch
     assert "--property=OOMScoreAdjust=500" in launch
@@ -424,8 +424,9 @@ def test_admin_research_report_exposes_vwap_comparison(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("ledger_error", [False, True])
+@pytest.mark.parametrize("retained_sessions", [0, 5, 7])
 def test_worker_completes_component_research_without_claiming_live_parity(
-    tmp_path, monkeypatch, ledger_error
+    tmp_path, monkeypatch, ledger_error, retained_sessions
 ):
     import io
     from types import SimpleNamespace
@@ -473,14 +474,60 @@ def test_worker_completes_component_research_without_claiming_live_parity(
         return {"saved_requests": 4, "empty_requests": [], "failed_requests": []}
 
     monkeypatch.setattr("scripts.archive_kite_history.archive_history", collect)
-    monkeypatch.setattr(
-        "nifty_scalper_bot.backtesting.strategy_research.run_archived_research",
-        lambda directory: {
+    if retained_sessions:
+        retained_dates = [
+            "2026-09-29",
+            "2026-09-30",
+            "2026-10-01",
+            "2026-10-05",
+            "2026-10-06",
+            "2026-10-07",
+            "2026-10-08",
+        ][:retained_sessions]
+        monkeypatch.setattr(
+            "scripts.archive_kite_history.historical_cache_inventory",
+            lambda *args, **kwargs: {
+                "promotion_eligible": False,
+                "valid_cached_files": 14,
+                "corrupt_or_untrusted_files": 1,
+                "synchronized_contract_minutes": 165978,
+                "staged_session_dates": retained_dates,
+                "orb_opening_range_ready_staged_session_dates": retained_dates[:1],
+                "orb_opening_range_incomplete_staged_session_dates": retained_dates[1:],
+                "orb_opening_range_missing_futures_minutes": {
+                    day: 0 if index == 0 else 15
+                    for index, day in enumerate(retained_dates)
+                },
+                "staging_rejections": {"2026-09-28": "historical_spot_unavailable"},
+            },
+        )
+    else:
+        retained_dates = []
+    mock_research_calls = []
+
+    def mock_research(directory):
+        mock_research_calls.append(directory)
+        return {
             "scope": "active_contract_strategy_components",
             "evidence_label": "RESEARCH_CANDIDATE",
             "coverage": {},
-            "scenarios": [],
-        },
+            "scenarios": [
+                {
+                    "slippage_bps_per_side": 10.0,
+                    "strategies": {
+                        "ORBPro": {
+                            "metrics": {"trade_count": 1, "net_pnl": 12.5},
+                            "data_quality": {"unresolved_exit_count": 2},
+                            "entry_funnel": {"signals_emitted": 3},
+                        }
+                    },
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.backtesting.strategy_research.run_archived_research",
+        mock_research,
     )
     monkeypatch.setattr(
         "nifty_scalper_bot.backtesting.strategy_research.run_orb_comparison",
@@ -492,6 +539,15 @@ def test_worker_completes_component_research_without_claiming_live_parity(
     monkeypatch.setattr(
         "nifty_scalper_bot.backtesting.strategy_research.run_vwap_comparison",
         lambda directory: {
+            "candidates": [],
+            "selection": {"promotion_eligible": False},
+        },
+    )
+    monkeypatch.setattr(
+        "nifty_scalper_bot.backtesting.strategy_research.run_entry_confirmation_comparison",
+        lambda directory: {
+            "scope": "paired_three_strategy_entry_confirmation_component_ablation",
+            "candidate_count": 3,
             "candidates": [],
             "selection": {"promotion_eligible": False},
         },
@@ -535,6 +591,14 @@ def test_worker_completes_component_research_without_claiming_live_parity(
     request = validate_request({"id": "real-job"}, today=date(2026, 10, 2))
     result = worker.run_worker(request, tmp_path / "empty.env")
     assert captures[0][0] == ["NSE:NIFTY 50", "NFO:NIFTY26OCTFUT", "NFO:CE", "NFO:PE"]
+    assert result["historical_contract_selection"] == {
+        "scope": "current_master_only_not_past_point_in_time_universe",
+        "research_option_cap": 32,
+        "option_symbols_requested": 2,
+        "expired_contracts_recovered": False,
+        "historical_quote_depth_available": False,
+        "live_basket_cap_unchanged": True,
+    }
     assert result["state"] == "partial"
     assert result["backtest_completed"] is True
     assert result["component_backtest_completed"] is True
@@ -545,7 +609,68 @@ def test_worker_completes_component_research_without_claiming_live_parity(
     assert (tmp_path / "data/research/real-job/orb_comparison.json").is_file()
     assert result["vwap_comparison"]["selection"]["promotion_eligible"] is False
     assert (tmp_path / "data/research/real-job/vwap_comparison.json").is_file()
+    assert result["entry_confirmation_comparison"]["candidate_count"] == 3
+    assert (
+        result["entry_confirmation_comparison"]["selection"]["promotion_eligible"]
+        is False
+    )
+    comparison_path = (
+        tmp_path / "data/research/real-job/entry_confirmation_comparison.json"
+    )
+    assert comparison_path.is_file()
     assert result["live_equivalent"] is False
+    assert result["historical_synchronized_contract_minutes"] == (
+        165978 if retained_sessions else 0
+    )
+    assert result["retained_cache_coverage"]["staged_session_dates"] == retained_dates
+    assert (
+        result["retained_cache_coverage"][
+            "orb_opening_range_ready_staged_session_dates"
+        ]
+        == retained_dates[:1]
+    )
+    assert (
+        result["retained_cache_coverage"][
+            "orb_opening_range_incomplete_staged_session_dates"
+        ]
+        == retained_dates[1:]
+    )
+    assert result["retained_cache_coverage"]["promotion_eligible"] is False
+    assert result["retained_cache_coverage"][
+        "orb_opening_range_missing_futures_minutes"
+    ] == {day: 0 if index == 0 else 15 for index, day in enumerate(retained_dates)}
+    assert len(result["retained_session_research"]) == min(5, retained_sessions)
+    assert result["retained_session_research_deferred"] == max(0, retained_sessions - 5)
+    assert len(mock_research_calls) == 1 + min(5, retained_sessions)
+    for session in result["retained_session_research"]:
+        assert session["promotion_eligible"] is False
+        assert session["orb_opening_range_complete"] is (
+            session["session_date"] == retained_dates[0]
+        )
+        assert session["orb_opening_range_missing_futures_minutes"] == (
+            0 if session["orb_opening_range_complete"] else 15
+        )
+        assert session["scenarios"][0]["strategies"]["ORBPro"] == {
+            "signals_emitted": 3,
+            "resolved_trades": 1,
+            "unresolved_trades": 2,
+            "modeled_net_pnl": 12.5,
+        }
+        saved = tmp_path / "data/research/real-job" / session["report"]
+        assert saved.is_file()
+        recorded = json.loads(saved.read_text())
+        assert recorded["promotion_eligible"] is False
+        assert (
+            recorded["orb_opening_range_complete"]
+            is session["orb_opening_range_complete"]
+        )
+        assert (
+            recorded["orb_opening_range_missing_futures_minutes"]
+            == session["orb_opening_range_missing_futures_minutes"]
+        )
+    inventory_file = tmp_path / "data/research/real-job/historical_cache_inventory.json"
+    assert inventory_file.is_file()
+    assert json.loads(inventory_file.read_text())["promotion_eligible"] is False
     assert result["backtest_scope"] == "active_contract_strategy_components"
     assert (tmp_path / "data/research/real-job/strategy_bar_research.json").is_file()
     if ledger_error:
@@ -556,7 +681,7 @@ def test_worker_completes_component_research_without_claiming_live_parity(
 
 @pytest.mark.parametrize(
     ("mode", "expected_timeout"),
-    [("all", 3600), ("components", 2100), ("runtime", 1800)],
+    [("all", 5400), ("components", 3900), ("runtime", 1800)],
 )
 def test_updater_waits_with_mode_aware_budget(
     tmp_path, monkeypatch, mode, expected_timeout
@@ -636,7 +761,7 @@ def test_updater_records_worker_timeout_or_unexpected_exit(
     assert bool(killed) is timeout
     if timeout:
         assert result["timed_out_stage"] == "runtime_replay"
-        assert result["worker_timeout_seconds"] == 3600
+        assert result["worker_timeout_seconds"] == 5400
         assert result["completed_trade_analysis"] == "completed_trade_analysis.json"
 
 
@@ -726,16 +851,22 @@ def test_recorded_replay_budget_exhaustion_is_partial_not_completed(
     monkeypatch.setattr(
         "nifty_scalper_bot.config.paths.get_data_dir", lambda: tmp_path / "data"
     )
-    clock = iter([0.0, 1.0, 1501.0])
+    # This test targets deadline bookkeeping, not archive parsing.
+    monkeypatch.setattr(
+        "nifty_scalper_bot.ops.research_jobs.partition_replay_runs",
+        lambda path, destination: [("0123456789abcdef0123456789abcdef", path)],
+    )
+    clock = iter([0.0, 1.0, 2.0, 1501.0])
     monkeypatch.setattr(
         "nifty_scalper_bot.ops.research_jobs.time.monotonic",
         lambda: next(clock),
     )
 
     def replay(command, **kwargs):
+        assert kwargs["timeout"] == 1498.0
         output = Path(command[command.index("--output") + 1])
-        (output / "report.json").write_text(
-            json.dumps({"events_processed": 10}),
+        (output / "paired-comparison.json").write_text(
+            json.dumps({"state": "MODELED_COMPARISON_ONLY", "stress": []}),
             encoding="utf-8",
         )
         return SimpleNamespace(returncode=0)
@@ -783,3 +914,63 @@ def test_runtime_mode_is_bounded_and_requires_no_operator_login(tmp_path, monkey
     ]
     with pytest.raises(ValueError):
         validate_request({"id": "bad", "mode": "shell"})
+
+
+def test_recorded_replay_exposes_sanitized_child_failure_in_status(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.ops.research_jobs import run_recorded_replays
+
+    archive = tmp_path / "data/replay_archive"
+    archive.mkdir(parents=True)
+    session = archive / "2026-09-30.jsonl"
+    session.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "nifty_scalper_bot.config.paths.get_data_dir", lambda: tmp_path / "data"
+    )
+    monkeypatch.setattr(
+        "nifty_scalper_bot.ops.research_jobs.partition_replay_runs",
+        lambda path, destination: [("0123456789abcdef0123456789abcdef", path)],
+    )
+
+    def failed_replay(command, **kwargs):
+        del kwargs
+        output = Path(command[command.index("--output") + 1])
+        (output / "paired-comparison.json").write_text(
+            json.dumps(
+                {
+                    "state": "BLOCKED",
+                    "blocker": "paired_replay_worker_failed",
+                    "worker_error_code": "replay_session_incomplete",
+                    "failed_scenario": {
+                        "policy": "baseline",
+                        "slippage_bps": 10,
+                    },
+                    "stress": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.ops.research_jobs.subprocess.run", failed_replay
+    )
+    request = validate_request(
+        {"id": "worker-diagnosis", "mode": "runtime", "days": 1},
+        today=date(2026, 10, 1),
+    )
+    report = run_recorded_replays(tmp_path, request)
+    assert report["state"] == "blocked"
+    assert report["completed_sessions"] == 0
+    assert report["failed_sessions"] == 1
+    failure = report["sessions"][0]
+    assert failure["error_code"] == "paired_replay_worker_failed"
+    assert failure["worker_error_code"] == "replay_session_incomplete"
+    assert failure["failed_scenario"] == {
+        "policy": "baseline",
+        "slippage_bps": 10,
+    }

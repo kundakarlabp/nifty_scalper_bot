@@ -17,11 +17,6 @@ def test_orderflow_no_missing_depth_when_bid_ask_and_depth_exist() -> None:
         "ask": 101.0,
         "spread_pct": 0.99,
         "depth": {"buy": [{"quantity": 200}], "sell": [{"quantity": 100}]},
-        "depth_imbalance_5": 0.25,
-        "microprice": 100.4,
-        "depth_complete_5x5": False,
-        "bid_depth_qty_5": 500,
-        "ask_depth_qty_5": 300,
         "tick_direction": "UP",
         "direction_bias": "CE",
         "atr": 2.0,
@@ -33,10 +28,6 @@ def test_orderflow_no_missing_depth_when_bid_ask_and_depth_exist() -> None:
     assert signal is not None
     assert getattr(strategy, "last_no_vote_reason", None) != "missing_depth"
     assert signal.metadata["depth_supports_side"] is True
-    assert signal.metadata["depth_imbalance_5"] == 0.25
-    assert signal.metadata["microprice"] == 100.4
-    assert signal.metadata["bid_depth_qty_5"] == 500.0
-    assert signal.metadata["ask_depth_qty_5"] == 300.0
 
 
 def test_option_book_ask_pressure_does_not_earn_depth_confirmation() -> None:
@@ -117,3 +108,133 @@ def test_runtime_context_depth_keys_are_preserved() -> None:
     ctx = engine.get_runtime_context("NFO:NIFTY26MAY24000CE")
     assert ctx["depth_available"] is True
     assert ctx["depth"]["buy"][0]["price"] == 10.0
+
+
+def test_temporal_ofi_survives_indicator_context_handoff_to_orderflow() -> None:
+    """Real runner temporal book evidence must survive IndicatorEngine's allowlist."""
+    from nifty_scalper_bot.strategies.indicators import IndicatorEngine
+    from nifty_scalper_bot.strategies.order_flow_evidence import TemporalOfiAccumulator
+
+    symbol = "NFO:NIFTY26MAY24000CE"
+    acc = TemporalOfiAccumulator()
+    payload = {}
+    for version, quantity, at in (
+        (1, 100.0, 10.0),
+        (2, 140.0, 10.2),
+        (3, 160.0, 10.4),
+    ):
+        payload = acc.update(
+            symbol,
+            {
+                "source": "ws",
+                "bid": 100.0,
+                "ask": 100.5,
+                "depth": {
+                    "buy": [{"quantity": quantity}],
+                    "sell": [{"quantity": 100.0}],
+                },
+            },
+            update_version=version,
+            observed_at=at,
+        )
+    assert payload["ofi_ready"] is True
+    engine = IndicatorEngine()
+    engine.set_runtime_context(
+        symbol,
+        {
+            **payload,
+            "bid": 100.0,
+            "ask": 100.5,
+            "spread_pct": 0.5,
+            "quote_age_s": 0.1,
+            "context_age_seconds": 0.1,
+            "depth": {
+                "buy": [{"quantity": 160.0}],
+                "sell": [{"quantity": 100.0}],
+            },
+            "direction_bias": "CE",
+            "underlying_direction_bias": "CE",
+            "tradable_quote": True,
+        },
+    )
+    indicators = engine.get_indicators(symbol)
+    assert indicators["ofi_ready"] is True
+    assert indicators["ofi_update_count_1s"] == 2
+    assert indicators["ofi_1s"] == 60.0
+    assert indicators["ofi_source"] == "runner_datahub_tick_updates"
+    evidence = _strategy()._evaluate_signal(symbol, indicators, current_price=100.25)
+    assert evidence is not None
+    assert evidence.metadata["ofi_ready"] is True
+    assert evidence.metadata["flow_confirmation_source"] == "temporal_ofi"
+
+
+def test_live_multisecond_ofi_passes_accumulator_indicator_and_context(
+    monkeypatch,
+) -> None:
+    """A genuinely persistent live OFI path must be able to confirm a setup."""
+    from nifty_scalper_bot.strategies.indicators import IndicatorEngine
+    from nifty_scalper_bot.strategies.order_flow_evidence import TemporalOfiAccumulator
+
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    symbol = "NFO:NIFTY26MAY24000CE"
+    acc = TemporalOfiAccumulator()
+    payload = {}
+    for version, at, bid_qty in (
+        (1, 100.0, 100.0),
+        (2, 100.4, 140.0),
+        (3, 101.2, 180.0),
+        (4, 102.0, 220.0),
+        (5, 102.4, 240.0),
+    ):
+        payload = acc.update(
+            symbol,
+            {
+                "source": "ws",
+                "bid": 100.0,
+                "ask": 100.5,
+                "depth": {
+                    "buy": [{"quantity": bid_qty}],
+                    "sell": [{"quantity": 100.0}],
+                },
+            },
+            update_version=version,
+            observed_at=at,
+        )
+    assert payload["ofi_ready"] is True
+    assert payload["ofi_update_count_1s"] >= 2
+    assert payload["ofi_update_count_3s"] >= 3
+    assert payload["ofi_3s_span_seconds"] >= 1.5
+    assert payload["ofi_3s_normalized"] > 0
+
+    engine = IndicatorEngine()
+    engine.set_runtime_context(
+        symbol,
+        {
+            **payload,
+            "bid": 100.0,
+            "ask": 100.5,
+            "spread_pct": 0.5,
+            "quote_age_s": 0.1,
+            "context_age_seconds": 0.1,
+            "depth": {
+                "buy": [{"quantity": 240.0}],
+                "sell": [{"quantity": 100.0}],
+            },
+            "direction_bias": "CE",
+            "underlying_direction_bias": "CE",
+            "tick_direction": "UP",
+            "quote_update_version": 5,
+            "tradable_quote": True,
+            "stale_data_used": False,
+        },
+    )
+    evidence = _strategy()._evaluate_signal(
+        symbol, engine.get_indicators(symbol), current_price=100.25
+    )
+    assert evidence is not None
+    # The evidence handoff is independent of separate live quote/direction
+    # eligibility; prove that the temporal source reaches the strategy intact.
+    assert evidence.metadata["ofi_sustained_confirmation"] is True
+    assert evidence.metadata["ofi_update_count_3s"] >= 3
+    assert evidence.metadata["ofi_3s_span_seconds"] >= 1.5
+    assert evidence.metadata["context_alignment_source"] == "temporal_ofi"

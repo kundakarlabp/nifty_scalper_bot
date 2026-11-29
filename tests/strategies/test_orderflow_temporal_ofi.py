@@ -44,7 +44,9 @@ def _indicators(
         "ofi_1s_normalized": ofi_value,
         "ofi_3s_normalized": ofi_value,
         "ofi_update_count_1s": 2,
-        "ofi_update_count_3s": 2,
+        "ofi_update_count_3s": 3,
+        "ofi_3s_span_seconds": 2.0,
+        "ofi_3s_complete": True,
         "ofi_source": "runner_datahub_tick_updates",
         "queue_imbalance_top": (buy - sell) / max(buy + sell, 1.0),
         "_expected_support": supports,
@@ -139,9 +141,84 @@ def test_orderflow_context_log_exposes_microstructure_diagnostics(
     assert extra["ofi_ready"] is True
     assert extra["ofi_1s_normalized"] == 0.50
     assert extra["ofi_update_count_1s"] == 2
+    assert extra["ofi_3s_normalized"] == 0.50
+    assert extra["ofi_update_count_3s"] == 3
+    assert extra["ofi_3s_span_seconds"] == 2.0
+    assert extra["ofi_sustained_confirmation"] is True
+    assert extra["context_alignment_block_reason"] is None
     assert extra["ofi_unavailable_reason"] is None
     assert extra["depth_imbalance"] == signal.metadata["depth_imbalance"]
     assert extra["strong_depth_conflicts_side"] is False
+
+
+def test_live_short_ofi_cannot_authorize_vwap_or_orb_entry_context(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    strategy = _strategy()
+    indicators = _indicators(buy=300.0, sell=100.0, ofi_value=3.14, supports=True)
+    indicators.pop("_expected_support")
+    # Two book events can flip the one-second imbalance instantly.
+    indicators["ofi_update_count_3s"] = 2
+    indicators["ofi_3s_span_seconds"] = 0.15
+
+    signal = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+
+    assert signal is not None
+    assert signal.metadata["ofi_supports_side"] is True
+    assert signal.metadata["ofi_sustained_confirmation"] is False
+    assert signal.metadata["effective_context_alignment"] is False
+    assert (
+        signal.metadata["context_alignment_block_reason"]
+        == "ofi_3s_insufficient_coverage"
+    )
+    assert signal.metadata["context_alignment_source"] is None
+    assert signal.metadata["effective_context_conflict"] is False
+
+
+def test_live_opposing_three_second_flow_cannot_confirm_positive_one_second(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    strategy = _strategy()
+    indicators = _indicators(buy=300.0, sell=100.0, ofi_value=0.50, supports=True)
+    indicators.pop("_expected_support")
+    indicators["ofi_3s_normalized"] = -0.40
+
+    signal = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+
+    assert signal is not None
+    assert signal.metadata["ofi_sustained_confirmation"] is False
+    assert signal.metadata["effective_context_alignment"] is False
+    assert signal.metadata["context_alignment_block_reason"] == "ofi_3s_not_aligned"
+
+
+def test_live_strong_depth_without_ofi_requires_distinct_temporal_snapshots(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.0, supports=True)
+    indicators.pop("_expected_support")
+    indicators["ofi_ready"] = False
+    indicators["tick_direction"] = "NONE"
+
+    first = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+    assert first is not None
+    assert first.metadata["context_alignment_candidate_source"] == "strong_depth"
+    assert first.metadata["effective_context_alignment"] is False
+    assert (
+        first.metadata["context_alignment_block_reason"]
+        == "depth_persistence_unconfirmed"
+    )
+
+    clock[0] = 101.2
+    indicators["quote_update_version"] = 4
+    later = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+    assert later is not None
+    assert later.metadata["effective_context_alignment"] is True
 
 
 def test_live_tick_only_depth_confirmation_needs_two_distinct_fresh_snapshots(
@@ -225,3 +302,245 @@ def test_live_depth_persistence_survives_multiple_fast_quote_versions(
     confirmed = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
     assert confirmed is not None
     assert confirmed.metadata["effective_context_alignment"] is True
+
+
+def test_recent_opposing_live_ofi_cannot_instantly_confirm_smc_context(
+    monkeypatch,
+) -> None:
+    """A one-second favourable OFI flip cannot erase a recent adverse book."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS", "15")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=105.0, sell=100.0, ofi_value=-3.43, supports=False)
+    indicators.pop("_expected_support")
+
+    opposing = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+    assert opposing is not None
+    assert opposing.metadata["effective_context_conflict"] is True
+
+    # Reproduce the observed Oct 12 transition: -3.43 at 14:15:17,
+    # then +0.47 at 14:15:29 (only 12 seconds later).
+    clock[0] = 112.0
+    indicators["ofi_1s_normalized"] = 0.47
+    indicators["quote_update_version"] = 4
+    premature = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+    assert premature is not None
+    assert premature.metadata["ofi_supports_side"] is True
+    assert premature.metadata["ofi_reversal_holdoff_active"] is True
+    assert premature.metadata["effective_context_alignment"] is False
+    assert (
+        premature.metadata["context_alignment_block_reason"] == "ofi_reversal_holdoff"
+    )
+
+    clock[0] = 115.1
+    indicators["ofi_3s_normalized"] = 0.47
+    indicators["quote_update_version"] = 5
+    recovered = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+    assert recovered is not None
+    assert recovered.metadata["ofi_reversal_holdoff_active"] is False
+    assert recovered.metadata["effective_context_alignment"] is True
+    assert recovered.metadata["context_alignment_block_reason"] is None
+
+
+def test_ofi_reversal_holdoff_does_not_modify_nonlive_confirmation(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    strategy = _strategy()
+    indicators = _indicators(buy=105.0, sell=100.0, ofi_value=-0.50, supports=False)
+    indicators.pop("_expected_support")
+    assert strategy._evaluate_signal(SYMBOL, indicators, 100.25) is not None
+    indicators["ofi_1s_normalized"] = 0.50
+    indicators["ofi_3s_normalized"] = 0.50
+    recovered = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert recovered is not None
+    assert recovered.metadata["ofi_reversal_holdoff_active"] is False
+    assert recovered.metadata["range_research_holdoff_active"] is True
+    assert recovered.metadata["effective_context_alignment"] is True
+
+
+def test_adaptive_holdoff_requires_complete_flow_and_strong_same_side_depth(
+    monkeypatch,
+) -> None:
+    """The optional 10s path must not erase a genuinely adverse 3s book."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED", "true")
+    monkeypatch.setenv("ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS", "15")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=-0.5, supports=False)
+    indicators.pop("_expected_support")
+    first = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert first is not None
+    assert first.metadata["effective_context_conflict"] is True
+
+    clock[0] = 111.0
+    indicators["quote_update_version"] = 4
+    indicators["ofi_1s_normalized"] = 0.5
+    indicators["ofi_3s_normalized"] = 0.5
+    supported = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert supported is not None
+    assert supported.metadata["ofi_reversal_holdoff_seconds"] == 10.0
+    assert supported.metadata["ofi_reversal_holdoff_active"] is False
+    assert supported.metadata["effective_context_alignment"] is True
+
+    # A one-second flip with opposing three-second flow is not eligible.
+    indicators["ofi_3s_normalized"] = -0.5
+    indicators["quote_update_version"] = 5
+    unconfirmed = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert unconfirmed is not None
+    assert unconfirmed.metadata["ofi_reversal_holdoff_seconds"] == 15.0
+    assert unconfirmed.metadata["effective_context_alignment"] is False
+
+
+def test_adaptive_holdoff_opt_out_and_neutral_depth_preserve_fifteen_seconds(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS", "15")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=-0.5, supports=False)
+    indicators.pop("_expected_support")
+    assert strategy._evaluate_signal(SYMBOL, indicators, 100.25) is not None
+
+    clock[0] = 111.0
+    indicators["ofi_1s_normalized"] = 0.5
+    indicators["ofi_3s_normalized"] = 0.5
+    indicators["quote_update_version"] = 4
+    monkeypatch.setenv("ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED", "false")
+    unchanged = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert unchanged is not None
+    assert unchanged.metadata["ofi_reversal_holdoff_seconds"] == 15.0
+    assert unchanged.metadata["ofi_reversal_holdoff_active"] is True
+
+    monkeypatch.setenv("ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED", "true")
+    indicators["depth"] = {
+        "buy": [{"quantity": 105}],
+        "sell": [{"quantity": 100}],
+    }
+    neutral = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert neutral is not None
+    assert neutral.metadata["ofi_reversal_holdoff_seconds"] == 15.0
+    assert neutral.metadata["ofi_reversal_holdoff_active"] is True
+
+
+def test_adaptive_reversal_holdoff_is_never_shorter_than_ten_seconds(
+    monkeypatch,
+) -> None:
+    """A manually short base must not make the optional experiment unsafe."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS", "5")
+    monkeypatch.setenv("ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED", "true")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=-0.5, supports=False)
+    indicators.pop("_expected_support")
+    assert strategy._evaluate_signal(SYMBOL, indicators, 100.25) is not None
+    clock[0] = 107.0
+    indicators["ofi_1s_normalized"] = 0.5
+    indicators["ofi_3s_normalized"] = 0.5
+    indicators["quote_update_version"] = 4
+    held = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert held is not None
+    assert held.metadata["ofi_reversal_holdoff_seconds"] == 10.0
+    assert held.metadata["ofi_reversal_holdoff_active"] is True
+    clock[0] = 110.5
+    indicators["quote_update_version"] = 5
+    cleared = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert cleared is not None
+    assert cleared.metadata["ofi_reversal_holdoff_seconds"] == 10.0
+    assert cleared.metadata["ofi_reversal_holdoff_active"] is False
+
+
+def test_orderflow_context_logging_ignores_numeric_churn_until_five_minutes(
+    monkeypatch,
+) -> None:
+    """High-frequency OFI and quote versions never generate INFO floods."""
+    logger = Mock()
+    monkeypatch.setattr(order_flow_module, "LOGGER", logger)
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    strategy = _strategy()
+    indicators = _indicators(buy=105.0, sell=100.0, ofi_value=0.50, supports=True)
+    indicators.pop("_expected_support")
+
+    def emitted() -> int:
+        return sum(
+            call.kwargs.get("extra", {}).get("event") == "ORDERFLOW_CONTEXT_EVIDENCE"
+            for call in logger.info.call_args_list
+        )
+
+    first = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+    assert first is not None
+    assert first.metadata["effective_context_alignment"] is True
+    assert emitted() == 1
+
+    for timestamp, version, ofi in (
+        (101.0, 4, 0.40),
+        (150.0, 5, 0.30),
+        (399.0, 6, 0.60),
+    ):
+        clock[0] = timestamp
+        indicators["quote_update_version"] = version
+        indicators["ofi_1s_normalized"] = ofi
+        indicators["ofi_3s_normalized"] = ofi
+        signal = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
+        assert signal is not None
+        assert signal.metadata["ofi_1s_normalized"] == ofi
+        assert emitted() == 1
+
+    clock[0] = 400.0
+    assert strategy._evaluate_signal(SYMBOL, indicators, 100.25) is not None
+    assert emitted() == 2
+
+    # A new contract has independent visibility at its first observation.
+    other = SYMBOL.replace("25000CE", "25050CE")
+    assert strategy._evaluate_signal(other, indicators, 100.25) is not None
+    assert emitted() == 3
+
+
+def test_orderflow_material_context_change_logs_after_one_minute(
+    monkeypatch,
+) -> None:
+    logger = Mock()
+    monkeypatch.setattr(order_flow_module, "LOGGER", logger)
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    strategy = _strategy()
+    indicators = _indicators(buy=105.0, sell=100.0, ofi_value=0.50, supports=True)
+    indicators.pop("_expected_support")
+
+    first = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert first is not None
+    assert first.metadata["effective_context_alignment"] is True
+
+    indicators["ofi_1s_normalized"] = -0.50
+    indicators["ofi_3s_normalized"] = -0.50
+    for timestamp in (101.0, 159.0):
+        clock[0] = timestamp
+        adverse = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+        assert adverse is not None
+        assert adverse.metadata["effective_context_conflict"] is True
+    assert logger.info.call_count == 1
+
+    clock[0] = 160.0
+    changed = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert changed is not None
+    assert changed.metadata["effective_context_conflict"] is True
+    assert logger.info.call_count == 2
+    assert (
+        logger.info.call_args.kwargs["extra"]["context_alignment_block_reason"]
+        == "adverse_microstructure"
+    )
+
+    clock[0] = 161.0
+    assert strategy._evaluate_signal(SYMBOL, indicators, 100.25) is not None
+    assert logger.info.call_count == 2

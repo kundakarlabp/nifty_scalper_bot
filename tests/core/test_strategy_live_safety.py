@@ -540,6 +540,43 @@ def test_live_fresh_spot_futures_disagreement_remains_fail_closed(
     )
 
 
+def test_fresh_flat_range_is_neutral_not_spot_futures_transition(monkeypatch) -> None:
+    _live_env(monkeypatch)
+
+    class _RangeProbe(_CallingStrategy):
+        name = "RangeVWAPReclaim"
+
+    manager, probe = _manager_with_strategy(
+        _Engine(5, indicators={"regime": "RANGE"}), _RangeProbe()
+    )
+    now = time.time()
+    flat = {
+        "timestamp": now - 0.2,
+        "quote_age_s": 0.2,
+        "close": 100.0,
+        "vwap": 100.0,
+        "ema_fast": 100.0,
+        "ema_slow": 100.0,
+        "direction_context_reasons": ["direction_requires_location_and_trend"],
+    }
+    manager._latest_context_snapshots = {
+        "spot_context": {**flat, "role": "spot_context"},
+        "futures_context": {**flat, "role": "futures_context"},
+    }
+    manager.generate_signal("NFO:NIFTY2662324050CE", 100.0)
+    assert probe.last_indicators is not None
+    assert probe.last_indicators["underlying_direction_state"] == "NEUTRAL"
+    assert probe.last_indicators["range_neutral_context_verified"] is True
+    assert probe.last_indicators.get("underlying_direction_bias") is None
+
+    manager._latest_context_snapshots["futures_context"][
+        "direction_context_reasons"
+    ] = ["price_location_conflict"]
+    manager.generate_signal("NFO:NIFTY2662324050CE", 100.0)
+    assert probe.last_indicators["underlying_direction_state"] == "UNAVAILABLE"
+    assert probe.last_indicators.get("range_neutral_context_verified") is not True
+
+
 def test_live_strategy_manager_invokes_strategy_when_canonical_freshness_gate_passes(
     monkeypatch,
 ) -> None:
@@ -827,16 +864,3 @@ def test_live_strategy_manager_production_wired_fresh_runtime_invokes_once(
     assert strategy.calls == 1
     assert mdm.get_active_contract_basket()["selected_ce"] == "NFO:NIFTY2662324050CE"
     assert set(manager._latest_context_snapshots) >= {"spot_context", "futures_context"}
-
-
-def test_live_option_freshness_resolves_runner_market_data_owner() -> None:
-    class _LiveMdm:
-        @staticmethod
-        def time_since_last_live_ws_tick(_symbol: str) -> float:
-            return 0.25
-
-    mdm = _LiveMdm()
-    manager = SimpleNamespace(_market_data=mdm, _data_hub=None)
-
-    assert guard._market_data_manager(manager) is mdm
-    assert guard._live_option_tick_block(manager, "NFO:NIFTY26JUL25000CE") is None

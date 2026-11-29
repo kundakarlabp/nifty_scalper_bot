@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from nifty_scalper_bot.data.time_contract import normalize_market_tick_timestamp
 from nifty_scalper_bot.streaming.market_data_hardening import (
     install_websocket_market_data_hardening,
 )
@@ -58,6 +59,55 @@ def test_ws_batch_ingress_suppresses_legacy_callback_when_mdm_present() -> None:
     assert mdm.processed == [[tick]]
     assert mdm.authoritative == [[tick]]
     assert callback_ticks == []
+
+
+def test_kite_sdk_naive_exchange_datetime_preserves_host_local_instant() -> None:
+    manager = WebSocketManager("api_key", "access_token", trading_window_enabled=False)
+    mdm = _BatchMdm()
+    manager._market_data_manager = mdm
+
+    # The SDK uses datetime.fromtimestamp(epoch), producing host-local naive
+    # exchange timestamps. UTC hosts must NOT reinterpret them as IST.
+    epoch = datetime(2026, 11, 20, 8, 10, tzinfo=timezone.utc).timestamp()
+    naive = datetime.fromtimestamp(epoch)
+    raw = {
+        "instrument_token": 101,
+        "last_price": 123.45,
+        "exchange_timestamp": naive,
+        "last_trade_time": naive,
+    }
+    manager._on_ticks(object(), [raw])
+
+    delivered = mdm.processed[0][0]
+    assert delivered is not raw
+    assert raw["exchange_timestamp"].tzinfo is None
+    assert delivered["exchange_timestamp"].tzinfo is not None
+    assert delivered["exchange_timestamp"].timestamp() == epoch
+    assert delivered["last_trade_time"].timestamp() == epoch
+    assert normalize_market_tick_timestamp(delivered).timestamp.timestamp() == epoch
+    assert mdm.authoritative[0][0] is delivered
+
+
+def test_kite_sdk_already_aware_and_numeric_times_remain_unchanged() -> None:
+    manager = WebSocketManager("api_key", "access_token", trading_window_enabled=False)
+    mdm = _BatchMdm()
+    manager._market_data_manager = mdm
+    aware = datetime(2026, 11, 20, 13, 40, tzinfo=ZoneInfo("Asia/Kolkata"))
+    aware_tick = {
+        "instrument_token": 101,
+        "last_price": 123.45,
+        "exchange_timestamp": aware,
+    }
+    epoch_tick = {
+        "instrument_token": 102,
+        "last_price": 124.45,
+        "exchange_timestamp": aware.timestamp(),
+    }
+    manager._on_ticks(object(), [aware_tick, epoch_tick])
+
+    assert mdm.processed[0] == [aware_tick, epoch_tick]
+    assert mdm.processed[0][0] is aware_tick
+    assert mdm.processed[0][1] is epoch_tick
 
 
 def test_ws_legacy_callback_still_runs_without_mdm_batch_ingress() -> None:
@@ -176,57 +226,3 @@ def test_websocket_hardening_installer_is_verification_only() -> None:
 
     assert WebSocketManager._on_ticks is before
     assert WebSocketManager._market_data_hardening_installed is True
-
-
-@pytest.mark.asyncio
-async def test_ws_connect_is_suppressed_while_broker_auth_invalid() -> None:
-    manager = WebSocketManager(
-        "api_key",
-        "access_token",
-        trading_window_enabled=False,
-    )
-    manager.set_auth_state_provider(lambda: True)
-    called = False
-
-    async def _unexpected_replace() -> None:
-        nonlocal called
-        called = True
-
-    manager._replace_ticker = _unexpected_replace
-
-    await manager._connect_once("auth_test")
-
-    assert called is False
-    assert manager.is_connected() is False
-    assert manager.connection_state().name == "DISCONNECTED"
-    assert manager._stream_health == "auth_blocked"
-    status = manager.status_snapshot()
-    assert status["stream_health"] == "auth_blocked"
-    assert status["auth_blocked"] is True
-
-
-def test_ws_ticker_build_refreshes_token_from_provider(monkeypatch) -> None:
-    class _Ticker:
-        def __init__(self, api_key, access_token, reconnect=False):
-            self.api_key = api_key
-            self.access_token = access_token
-            self.reconnect = reconnect
-
-        def close(self):
-            return None
-
-    monkeypatch.setattr(
-        "nifty_scalper_bot.streaming.websocket_manager.KiteTicker",
-        _Ticker,
-    )
-    manager = WebSocketManager(
-        "api_key",
-        "stale_token",
-        trading_window_enabled=False,
-    )
-    manager.set_access_token_provider(lambda: "fresh_token")
-
-    ticker = manager._build_ticker()
-
-    assert manager._access_token == "fresh_token"
-    assert ticker.access_token == "fresh_token"

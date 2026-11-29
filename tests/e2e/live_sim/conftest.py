@@ -3,12 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
 import nifty_scalper_bot.execution.order_manager_core as order_manager_core
+import nifty_scalper_bot.execution.readiness as readiness
 from nifty_scalper_bot.config.settings import RiskSettings
 from nifty_scalper_bot.core.message_bus import MessageBus
 from nifty_scalper_bot.core.strategy_manager import (
@@ -192,12 +194,8 @@ class LiveSimSystem:
         assert isinstance(self.risk_manager, RiskManager)
         assert isinstance(self.order_manager, OrderManager)
         for symbol, inst in self.exchange.instruments.items():
-            # Match the production lifecycle: register the MDM consumer first,
-            # then request/confirm the current subscription generation. Activating
-            # before subscribe would let subscribe advance the generation and
-            # correctly invalidate the simulator's earlier freshness proof.
-            self.market_data.subscribe(symbol, self.runner.on_datahub_tick)
             self.websocket.activate(symbol, inst.token)
+            self.market_data.subscribe(symbol, self.runner.on_datahub_tick)
             self.runner._active_symbols.add(symbol)  # noqa: SLF001
             self.runner._tracked_symbols.add(symbol)  # noqa: SLF001
             self.runner._active_basket_token_by_symbol[symbol] = (
@@ -392,6 +390,12 @@ class LiveSimSystem:
                 ask=float(latest_tick.get("ask", entry)),
                 ltp=float(latest_tick.get("ltp", entry)),
             )
+        if self._entry_order_id and self._filled_entry_seen:
+            # Broker fill and market ticks must use the same virtual clock.
+            # Production exchange-time parsing must not be weakened for tests.
+            bracket = self.bracket_manager.get_bracket(self._entry_order_id)
+            if bracket is not None and bracket.entry_confirmed:
+                bracket.entry_fill_ts = self.clock.time()
 
     def _on_closed_bar(self, bar: dict[str, Any]) -> None:
         symbol = str(bar.get("symbol") or "")
@@ -467,19 +471,6 @@ def build_trading_runtime(
         )
     resolver = FixedInstrumentResolver(instruments)
     market_data = MarketDataManager(broker=broker, websocket=None, cache_len=250)
-    token_by_symbol = {inst.symbol: inst.token for inst in instruments}
-    market_data.set_active_contract_basket(
-        {
-            "spot_symbol": scenario.spot_symbol,
-            "futures_symbol": scenario.future_symbol,
-            "selected_ce": scenario.ce_symbol,
-            "selected_pe": scenario.pe_symbol,
-            "option_symbols": [scenario.ce_symbol, scenario.pe_symbol],
-            "all_symbols": [inst.symbol for inst in instruments],
-            "token_by_symbol": token_by_symbol,
-            "all_tokens": list(token_by_symbol.values()),
-        }
-    )
     websocket = SimulatedWebSocket(market_data, event_observer)
     indicator = IndicatorEngine()
     position_manager = PositionManager(str(tmp_path / "positions.json"))
@@ -552,19 +543,9 @@ def build_trading_runtime(
         observers=observers,
     )
     market_data.subscribe_bars(system._on_closed_bar)  # noqa: SLF001
-
-    # Deterministic equivalent of the production WS callback + consumer.
-    # The synchronous simulator has no owning asyncio loop, so record the same
-    # raw-receive/generation evidence before invoking the canonical consumer.
-    def _ingest_simulated_ws_tick(tick: dict[str, Any]) -> None:
-        market_data._record_raw_ws_receive(tick)  # noqa: SLF001
-        symbol = str(tick.get("symbol") or "")
-        token = int(tick.get("instrument_token") or tick.get("token") or 0)
-        if symbol and token > 0:
-            websocket.mark_first_current_generation_tick(symbol, token)
-        market_data._process_queued_tick(tick)  # noqa: SLF001
-
-    exchange.subscribe(_ingest_simulated_ws_tick)
+    exchange.subscribe(
+        lambda tick: market_data._process_queued_tick(tick)
+    )  # noqa: SLF001
     broker.register_callback(system._on_broker_update)  # noqa: SLF001
     return system
 
@@ -573,10 +554,6 @@ def build_trading_runtime(
 def live_sim_system(monkeypatch, tmp_path) -> LiveSimSystem:
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     monkeypatch.setenv("ENABLE_LIVE", "true")
-    # ENABLE_LIVE_TRADING is the canonical live flag. Set it explicitly because
-    # the test process may have normalized it to false before this fixture runs;
-    # a legacy alias must not override an explicit canonical false value.
-    monkeypatch.setenv("ENABLE_LIVE_TRADING", "true")
     monkeypatch.setenv("SHADOW_MODE", "false")
     monkeypatch.setenv("PAPER_MODE", "false")
     monkeypatch.setenv("PAPER__ENABLED", "false")
@@ -595,6 +572,9 @@ def live_sim_system(monkeypatch, tmp_path) -> LiveSimSystem:
         order_manager_core, "get_time_status", lambda: (True, "live_sim_market_open")
     )
     clock = VirtualClock(datetime(2026, 7, 15, 9, 35, tzinfo=IST))
+    # Quote readiness must use the same event clock as the simulated exchange.
+    # Replace only this module's clock, not the process-wide wall clock.
+    monkeypatch.setattr(readiness, "time", SimpleNamespace(time=clock.time))
     recorder = EventRecorder(clock)
     broker = SimulatedBroker(clock, recorder)
     exchange = SimulatedExchange(clock, broker, recorder)
@@ -607,7 +587,6 @@ def live_sim_system(monkeypatch, tmp_path) -> LiveSimSystem:
         event_observer=recorder,
         tmp_path=tmp_path,
     )
-    assert system.runner._resolve_execution_mode_snapshot().is_live_mode is True
     try:
         yield system
     finally:

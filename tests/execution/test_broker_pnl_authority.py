@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 import nifty_scalper_bot.execution.broker_pnl_authority_patch as pnl_patch
+import nifty_scalper_bot.execution.pnl_session_rollover_patch as rollover_helpers
+from nifty_scalper_bot.data.rest.zerodha_client import ZerodhaKiteClient
 from nifty_scalper_bot.execution.broker_pnl_authority_patch import (
     _effective_refresh_seconds,
     _extract_account_m2m,
@@ -174,6 +176,36 @@ def test_dedicated_broker_pnl_never_overwrites_strategy_ledger(tmp_path) -> None
     assert snapshot["baseline_source"] == "zerodha_margins_m2m"
     assert snapshot["pnl_trading_date"] == manager._trading_date_ist()
     assert manager.current_pnl_reconciliation_blocker() is None
+
+
+def test_account_margin_zero_is_not_proof_of_strategy_reconciliation(tmp_path) -> None:
+    """Account-level M2M alone must not certify strategy-specific P&L."""
+    from nifty_scalper_bot.risk.risk_manager import _resolve_broker_realized_pnl
+
+    manager = PositionManager(state_file=str(tmp_path / "positions.json"))
+    manager.set_broker_client(
+        SimpleNamespace(
+            get_pnl_snapshot=lambda: {
+                "account_realized": 0.0,
+                "account_unrealized": 0.0,
+                "strategy_tradebook_realized_gross": None,
+                "strategy_tradebook_fill_count": 0,
+                "strategy_day_marked_gross": None,
+                "strategy_day_closed_gross": None,
+                "strategy_day_rows": 0,
+                "source": "zerodha_margins_m2m",
+            }
+        )
+    )
+
+    snapshot = manager.refresh_broker_pnl_diagnostic(force=True)
+
+    assert snapshot["broker_realized_evidence"] == pytest.approx(0.0)
+    assert snapshot["broker_realized_evidence_source"] == "zerodha_margins_m2m"
+    assert snapshot["status"] == "unverified"
+    assert snapshot["difference"] == pytest.approx(0.0)
+    assert _resolve_broker_realized_pnl(manager) is None
+    assert manager.get_realized_pnl() == pytest.approx(0.0)
 
 
 def test_broker_pnl_failure_preserves_local_strategy_accounting(tmp_path) -> None:
@@ -348,3 +380,33 @@ def test_tradebook_snapshot_survives_margin_endpoint_failure() -> None:
     assert snapshot["margins_error"] is not None
     assert snapshot["strategy_tradebook_realized_gross"] == pytest.approx(-65.0)
     assert snapshot["strategy_tradebook_fill_count"] == 2
+
+
+def test_broker_pnl_and_rollover_are_owned_by_native_position_manager() -> None:
+    """Importing execution must not replace PositionManager methods at runtime."""
+    native = "nifty_scalper_bot.execution.position_manager"
+    for name in (
+        "refresh_broker_pnl_diagnostic",
+        "pnl_reconciliation_snapshot",
+        "synchronize_with_broker",
+        "get_broker_account_realized_pnl",
+        "get_strategy_realized_pnl",
+    ):
+        assert PositionManager.__dict__[name].__module__ == native
+    assert PositionManager._native_broker_pnl_diagnostics
+    assert PositionManager._native_pnl_session_rollover
+
+
+def test_broker_snapshot_is_native_and_importing_execution_has_no_pnl_patches() -> None:
+    import nifty_scalper_bot.execution as execution
+
+    assert (
+        ZerodhaKiteClient.__dict__["get_pnl_snapshot"].__module__
+        == "nifty_scalper_bot.data.rest.zerodha_client"
+    )
+    assert not hasattr(execution, "_apply_broker_pnl_authority_patches")
+    assert not hasattr(execution, "_apply_pnl_session_rollover_patches")
+    assert not hasattr(pnl_patch, "apply_patches")
+    assert not hasattr(rollover_helpers, "apply_patches")
+    assert not hasattr(PositionManager, "_broker_pnl_authority_patch")
+    assert not hasattr(PositionManager, "_pnl_session_rollover_patch")

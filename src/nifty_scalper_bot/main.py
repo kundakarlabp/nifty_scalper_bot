@@ -1,11 +1,19 @@
-"""
-nifty_scalper_bot.main
+"""Purpose: Host the production FastAPI process and its trading runtime lifecycle.
 
-Production Entrypoint
-- Preserves existing bot logic
-- Prevents zombie / false-alive state
-- Fails fast on core app crash
-- ✅ FIX: Data directory permission handling
+Responsibilities: Initialize canonical settings, supervise the app background task,
+expose /livez, /readyz, /releasez and structured health/status diagnostics,
+and authenticate host-local administrative daily-risk requests,
+and provide explicit startup/shutdown management.
+Health also reports effective, read-only canonical risk settings and a safe
+allowlisted summary of the actual loaded runtime strategy profile.
+Health labels separate execution permission from observed signal pipeline activity.
+Read-only status unifies source-owned per-symbol feed proof, tick percentiles,
+strategy evidence, risk readiness, and last historical execution rejection.
+Key interfaces: lifespan, livez, readyz and trading/status handlers.
+Boundaries: This HTTP shell does not own market direction, risk or order policy;
+core/app.py orchestrates the trading components.
+Safety: A responsive HTTP server is not proof of a trading-ready broker session;
+failed startup must remain observable and must not report false readiness.
 """
 
 import asyncio
@@ -14,22 +22,24 @@ import os
 import socket
 import sys
 from contextlib import asynccontextmanager, suppress
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from nifty_scalper_bot.config.defaults import (
     DEFAULT_OPTION_EXEC_MIN_BARS as _DEFAULT_OPT_MIN_BARS,
 )
-from nifty_scalper_bot.config.env_utils import normalise_live_env_defaults
 from nifty_scalper_bot.config.paths import get_data_dir
 from nifty_scalper_bot.core.runtime_install_proof import build_runtime_install_proof
 from nifty_scalper_bot.infra.scheduled_tasks import (
     get_trade_replication_status,
     start_daily_log_archive_task,
+    start_replay_compaction_task,
+    start_runtime_heartbeat_task,
     start_trade_replication_task,
 )
 from nifty_scalper_bot.journal.trade_ledger import load_trade_ledger_rows
@@ -44,41 +54,12 @@ sys.stdout.reconfigure(line_buffering=True)
 
 
 def _load_env_file() -> None:
-    """Load .env defaults only. Args: none. Returns: None. Raises: none."""
-    search_paths = [
-        Path.cwd() / ".env",
-        Path("/app/.env"),
-        Path(__file__).resolve().parents[3] / ".env",
-        Path(__file__).resolve().parents[2] / ".env",
-    ]
+    """Initialize the canonical settings loader; never search dotenv here.
 
-    loaded_from: Path | None = None
-    for env_path in search_paths:
-        if env_path.exists() and env_path.is_file():
-            load_dotenv(dotenv_path=str(env_path), override=False)
-            loaded_from = env_path
-            break
-
-    normalise_live_env_defaults()
-
-    if loaded_from is not None:
-        print(f"✅ ENV FILE FOUND (defaults only): {loaded_from}", flush=True)
-    else:
-        print("⚠️ WARNING: No .env file found! Using system env vars only.", flush=True)
-
-    effective_keys = [
-        "ENABLE_LIVE",
-        "ENABLE_LIVE_TRADING",
-        "EXECUTION_MODE",
-        "ORDERS__ENABLE_LIVE",
-        "PAPER__ENABLED",
-        "PAPER_MODE",
-        "SHADOW_MODE",
-        "DATA_DIR",
-        "PORT",
-    ]
-    for key in effective_keys:
-        print(f"   🔧 {key} = {os.getenv(key, 'NOT_SET')}", flush=True)
+    Importing settings runs its validated, fail-closed bootstrap once per
+    process. Repeated imports cannot introduce another configuration path.
+    """
+    import_module("nifty_scalper_bot.config.settings")
 
 
 def _ensure_data_directory() -> None:
@@ -283,12 +264,21 @@ async def lifespan(app: FastAPI):
 
     replication_task = start_trade_replication_task(get_data_dir() / "trades.db")
     log_archive_task = start_daily_log_archive_task()
+    replay_compaction_task = start_replay_compaction_task()
+    heartbeat_task = start_runtime_heartbeat_task()
     task = safe_task(_run_bot_background(app))
     lag_task = safe_task(_event_loop_lag_monitor())
     yield
 
     try:
-        for running_task in (replication_task, log_archive_task, task, lag_task):
+        for running_task in (
+            replication_task,
+            log_archive_task,
+            replay_compaction_task,
+            heartbeat_task,
+            task,
+            lag_task,
+        ):
             if running_task is not None and not running_task.done():
                 running_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -375,6 +365,101 @@ def _latest_context():
         return get_latest_bot_context()
     except Exception:
         return None
+
+
+def _require_local_risk_command(request: Request, action: str) -> None:
+    """Require an unproxied loopback peer and a recent signed owner command."""
+    from nifty_scalper_bot.admin_owner_auth import verify_local_engine_command
+
+    peer = request.client.host if request.client else ""
+    if peer not in {"127.0.0.1", "::1"} or any(
+        key in request.headers for key in ("x-forwarded-for", "forwarded", "x-real-ip")
+    ):
+        raise HTTPException(status_code=403, detail="risk_control_loopback_only")
+    token = request.headers.get("x-nifty-internal-command", "")
+    if not verify_local_engine_command(token, action):
+        raise HTTPException(status_code=403, detail="risk_control_authorization_failed")
+
+
+def _risk_control_state(ctx: Any) -> dict[str, Any]:
+    """Report the actual engine risk-switch budget, not cash affordability."""
+    risk = getattr(ctx, "risk_manager", None)
+    if risk is None:
+        risk = getattr(getattr(ctx, "order_manager", None), "_risk_manager", None)
+    if risk is None:
+        raise HTTPException(status_code=503, detail="live_risk_manager_unavailable")
+    switches = getattr(risk, "_switches", None)
+    if switches is None:
+        raise HTTPException(status_code=503, detail="live_risk_switches_unavailable")
+    cap = float(switches.max_day_loss)
+    loss = float(switches.day_loss())
+    manager = getattr(risk, "position_manager", None)
+    date_reader = getattr(manager, "_trading_date_ist", None)
+    today = str(date_reader()) if callable(date_reader) else ""
+    return {
+        "trading_date": today,
+        "daily_loss_cap": round(cap, 2),
+        "day_loss_since_reset": round(loss, 2),
+        "remaining_daily_risk_budget": round(max(cap - loss, 0.0), 2),
+        "reset_applied_today": bool(
+            today and getattr(risk, "_operator_reset_trading_date", "") == today
+        ),
+        "consecutive_losses": int(switches.consecutive_losses()),
+        "cooldown_remaining_seconds": round(switches.cooldown_remaining(), 1),
+        "breaker_tripped": bool(getattr(risk, "_breaker_tripped", False)),
+        "breaker_reason": str(getattr(risk, "_breaker_reason", "") or "")[:120],
+    }
+
+
+@app.get("/internal/admin/risk/status")  # type: ignore[untyped-decorator]
+def local_risk_status(request: Request) -> dict[str, Any]:
+    _require_local_risk_command(request, "risk_status")
+    ctx = _latest_context()  # type: ignore[no-untyped-call]
+    if ctx is None:
+        raise HTTPException(status_code=503, detail="live_engine_unavailable")
+    return _risk_control_state(ctx)
+
+
+@app.post("/internal/admin/risk/reset-day")  # type: ignore[untyped-decorator]
+def local_risk_reset(request: Request) -> dict[str, Any]:
+    """One verified host-local operator rebase; no restart or broker order."""
+    _require_local_risk_command(request, "risk_reset")
+    ctx = _latest_context()  # type: ignore[no-untyped-call]
+    if ctx is None:
+        raise HTTPException(status_code=503, detail="live_engine_unavailable")
+    if (
+        not bool(getattr(ctx, "position_reconciliation_completed", False))
+        or bool(getattr(ctx, "position_reconciliation_failed", False))
+        or bool(getattr(ctx, "unprotected_broker_positions", None))
+    ):
+        raise HTTPException(status_code=409, detail="broker_reconciliation_unverified")
+    risk = getattr(ctx, "risk_manager", None)
+    if risk is None:
+        risk = getattr(getattr(ctx, "order_manager", None), "_risk_manager", None)
+    manager = getattr(risk, "position_manager", None)
+    if (
+        manager is None
+        or not callable(getattr(manager, "get_all_positions", None))
+        or not callable(getattr(manager, "get_pending_orders", None))
+    ):
+        raise HTTPException(status_code=503, detail="position_state_unavailable")
+    if manager.get_all_positions() or manager.get_pending_orders():
+        raise HTTPException(status_code=409, detail="broker_positions_or_orders_open")
+    resetter = getattr(risk, "operator_reset_daily_loss_budget", None)
+    if not callable(resetter):
+        raise HTTPException(status_code=503, detail="live_risk_manager_unavailable")
+    try:
+        result = resetter()
+    except ValueError as exc:
+        if str(exc) == "daily_risk_reset_already_applied":
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        raise HTTPException(
+            status_code=503, detail="daily_risk_state_unverified"
+        ) from None
+    except Exception:
+        LOG.exception("OPERATOR_DAILY_RISK_RESET_FAILED")
+        raise HTTPException(status_code=503, detail="daily_risk_reset_failed") from None
+    return {"state": "applied", "risk": _risk_control_state(ctx), "prior": result}
 
 
 def _context_blockers(ctx) -> list[str]:  # noqa: ANN001
@@ -502,6 +587,13 @@ def _broker_session_status(ctx):  # noqa: ANN001
         "market_data_authenticated": market_data_authenticated,
         "funds_endpoint_verified": funds_endpoint_verified,
         "order_endpoint_verified": order_endpoint_verified,
+        # Successful fills from a previous run do not prove that the
+        # current process has validated a fresh order request.
+        "order_endpoint_verification_scope": "process_local",
+        "order_endpoint_verification_state": (
+            "verified" if order_endpoint_verified else "not_yet_proven_by_live_order"
+        ),
+        "order_endpoint_verification_required_for_readiness": False,
     }
 
 
@@ -544,6 +636,451 @@ def _live_order_readiness(ctx, *, blockers=None):  # noqa: ANN001
     return {"ready": ready, "missing": list(dict.fromkeys(missing))}
 
 
+def _signal_observability(ctx: Any) -> dict[str, Any]:
+    """Return bounded, read-only strategy observability for health consumers."""
+    runner = getattr(ctx, "strategy_runner", None)
+    getter = getattr(runner, "get_status", None)
+    if not callable(getter):
+        return {}
+    try:
+        status = dict(getter() or {})
+    except Exception:
+        return {}
+    # Use the production builder's already-captured profile, not legacy YAML,
+    # and expose only strategy names/roles (never decision_environment values).
+    profile = getattr(runner, "_strategy_profile", None)
+    if not isinstance(profile, dict):
+        profile = {}
+    configured = profile.get("strategies")
+    effective_profile: dict[str, Any] = {"known": False}
+    if isinstance(configured, dict) and all(
+        isinstance(configured.get(field), list)
+        for field in ("active", "trigger_capable", "context_only")
+    ):
+        effective_profile = {
+            "known": True,
+            "version": profile.get("version"),
+            "mode": configured.get("mode"),
+            "active": list(configured["active"]),
+            "trigger_capable": list(configured["trigger_capable"]),
+            "context_only": list(configured["context_only"]),
+        }
+    # Read the same central regime authority used by the strategy manager.
+    # Without this, "non_breakout_regime" cannot be differentiated from stale
+    # or under-evidenced regime state in the production health response.
+    regime_evidence: dict[str, Any] = {}
+    strategy_manager = getattr(runner, "_strategy_manager", None)
+    regime_manager = getattr(strategy_manager, "_regime_manager", None)
+    if regime_manager is not None:
+        try:
+            stable = regime_manager.get_latest_snapshot()
+            raw_getter = getattr(regime_manager, "get_raw_snapshot", None)
+            raw = raw_getter() if callable(raw_getter) else None
+            regime_evidence = {
+                "stable_regime": getattr(stable, "regime", None),
+                "stable_symbol": getattr(stable, "symbol", None),
+                "stable_confidence": getattr(stable, "confidence", None),
+                "stable_reason": getattr(stable, "reason", None),
+                "stable_updated_at": getattr(stable, "updated_at", None),
+                "raw_regime": getattr(raw, "regime", None),
+                "raw_symbol": getattr(raw, "symbol", None),
+                "raw_confidence": getattr(raw, "confidence", None),
+                "raw_reason": getattr(raw, "reason", None),
+                "raw_updated_at": getattr(raw, "updated_at", None),
+            }
+        except Exception:
+            regime_evidence = {"diagnostic_error": "regime_snapshot_unavailable"}
+    return {
+        "regime_evidence": regime_evidence,
+        "effective_strategy_profile": effective_profile,
+        "runner_tick_count": status.get("tick_count"),
+        "phase9_evaluation_count": status.get("phase9_evaluation_count"),
+        "legacy_activity_count": status.get("legacy_activity_count"),
+        "last_tick_age_sec": status.get("last_tick_age_sec"),
+        "last_eval_age_sec": status.get("last_eval_age_sec"),
+        "runner_state": status.get("runner_state"),
+        "candidate_generated_count": status.get("candidate_generated_count"),
+        "approved_candidate_count": status.get("approved_candidate_count"),
+        "candidate_generated_window_count": status.get(
+            "candidate_generated_window_count"
+        ),
+        "approved_candidate_window_count": status.get(
+            "approved_candidate_window_count"
+        ),
+        "completed_strategy_evaluations_window": status.get(
+            "completed_strategy_evaluations_window", {}
+        ),
+        "completed_strategy_evaluations_total": status.get(
+            "completed_strategy_evaluations_total", {}
+        ),
+        "no_vote_reason_counts_by_strategy_window": status.get(
+            "no_vote_reason_counts_by_strategy_window", {}
+        ),
+        "no_vote_reason_counts_by_strategy_total": status.get(
+            "no_vote_reason_counts_by_strategy_total", {}
+        ),
+        "last_trigger_qualified_age_sec": status.get("last_trigger_qualified_age_sec"),
+        "setup_lifecycle": status.get("setup_lifecycle", {}),
+        "latest_execution_rejection": status.get("latest_execution_rejection"),
+    }
+
+
+def _no_trade_diagnostics(
+    signals: dict[str, Any], affordability: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Explain no-entry telemetry without changing live admission policy."""
+    if not signals:
+        return {"reason": "strategy_telemetry_unavailable", "basis": "unknown"}
+    evaluated = signals.get("completed_strategy_evaluations_window") or {}
+    reasons = signals.get("no_vote_reason_counts_by_strategy_window") or {}
+    basis = "recent_window"
+    if not evaluated:
+        evaluated = signals.get("completed_strategy_evaluations_total") or {}
+        reasons = signals.get("no_vote_reason_counts_by_strategy_total") or {}
+        basis = "since_start"
+    top_reasons = {}
+    reason_occurrences: dict[str, int] = {}
+    for strategy, counts in reasons.items():
+        if not isinstance(counts, dict):
+            continue
+        positive_counts = {
+            str(reason): count
+            for reason, value in counts.items()
+            if not isinstance(value, bool)
+            and isinstance(value, int)
+            and (count := value) > 0
+        }
+        if not positive_counts:
+            continue
+        reason, count = max(
+            positive_counts.items(), key=lambda item: (item[1], item[0])
+        )
+        top_reasons[str(strategy)] = {"reason": reason, "count": count}
+        for key, value in positive_counts.items():
+            reason_occurrences[key] = reason_occurrences.get(key, 0) + value
+    dominant_rejection_reasons = [
+        {"reason": key, "occurrences": count}
+        for key, count in sorted(
+            reason_occurrences.items(), key=lambda item: (-item[1], item[0])
+        )[:8]
+    ]
+    candidates = signals.get("candidate_generated_count")
+    approved = signals.get("approved_candidate_count")
+    if not evaluated:
+        reason = "awaiting_strategy_evaluations"
+    elif candidates == 0:
+        reason = "no_valid_strategy_trigger_since_start"
+    elif approved == 0:
+        reason = "candidates_not_approved_since_start"
+    else:
+        reason = "approved_candidate_seen_since_start"
+    # Cash affordability is not stop-risk affordability; report known risk
+    # failures separately rather than claiming a broker or engine outage.
+    risk_limited = sorted(
+        str(symbol)
+        for symbol, evidence in (affordability or {}).items()
+        if isinstance(evidence, dict) and evidence.get("capacity_blocker") == "risk"
+    )
+    return {
+        "reason": reason,
+        "basis": basis,
+        "strategy_evaluations": evaluated,
+        "top_no_vote_reason_by_strategy": top_reasons,
+        "dominant_rejection_reasons": dominant_rejection_reasons,
+        "rejection_counts_semantics": "per_strategy_evaluation_occurrences_not_trades",
+        "candidate_generated_since_start": candidates,
+        "candidate_approved_since_start": approved,
+        "risk_limited_contracts": risk_limited,
+        "risk_limit_is_independent_of_signal_generation": True,
+        "setup_lifecycle": signals.get("setup_lifecycle") or {},
+    }
+
+
+def _trade_pipeline_state(
+    live_orders_armed: bool, diagnostics: dict[str, Any]
+) -> dict[str, str]:
+    """Describe observed pipeline evidence, not a promise of an order."""
+    if not live_orders_armed:
+        return {"stage": "NOT_ARMED", "reason": "live_order_readiness_blocked"}
+    reason = str(diagnostics.get("reason") or "strategy_telemetry_unavailable")
+    stages = {
+        "awaiting_strategy_evaluations": "EVALUATION_PENDING",
+        "no_valid_strategy_trigger_since_start": "SIGNAL_WAITING",
+        "candidates_not_approved_since_start": "CANDIDATE_NOT_APPROVED",
+        "approved_candidate_seen_since_start": "CANDIDATE_SEEN_HISTORICALLY",
+    }
+    return {"stage": stages.get(reason, "UNKNOWN"), "reason": reason}
+
+
+def _bar_minute_identity(row):  # noqa: ANN001
+    """Canonical UTC minute key for observational candle comparison."""
+    from datetime import datetime, timezone
+
+    if isinstance(row, (datetime, str, int, float)):
+        raw = row
+    elif isinstance(row, dict):
+        raw = row.get("timestamp") or row.get("start") or row.get("date")
+    else:
+        raw = getattr(row, "timestamp", None)
+    try:
+        if isinstance(raw, datetime):
+            stamp = raw
+        elif isinstance(raw, (int, float)):
+            stamp = datetime.fromtimestamp(float(raw), timezone.utc)
+        elif isinstance(raw, str):
+            stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        else:
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _history_tail_diagnostics(ctx, symbol, *, limit=12):  # noqa: ANN001
+    """Compare recent candle identities without modifying trading readiness."""
+    size = max(1, min(16, int(limit)))
+    timestamps = {"mdm": [], "runner": [], "indicator": []}
+    mdm = getattr(ctx, "market_data_manager", None)
+    get_bars = getattr(mdm, "get_ohlc_bars", None)
+    if callable(get_bars):
+        try:
+            try:
+                mdm_rows = get_bars(symbol, limit=size) or []
+            except TypeError:
+                mdm_rows = get_bars(symbol) or []
+            timestamps["mdm"] = [
+                minute
+                for row in mdm_rows[-size:]
+                if (minute := _bar_minute_identity(row)) is not None
+            ]
+        except Exception:  # noqa: BLE001 - diagnostics only
+            pass
+
+    runner = getattr(ctx, "strategy_runner", None)
+    getter = getattr(runner, "history_tail_timestamps", None)
+    if callable(getter):
+        try:
+            payload = getter(symbol, limit=size) or {}
+            for source in ("runner", "indicator"):
+                timestamps[source] = [
+                    minute
+                    for row in (payload.get(source) or [])[-size:]
+                    if (minute := _bar_minute_identity(row)) is not None
+                ]
+        except Exception:  # noqa: BLE001 - diagnostics only
+            pass
+
+    populated = [values for values in timestamps.values() if values]
+    if len(populated) < 3:
+        classification = "identities_unavailable"
+    elif all(values == populated[0] for values in populated[1:]):
+        classification = "recent_tails_aligned"
+    else:
+        classification = "recent_tail_divergence"
+
+    # A shifted sample window or repeated minute may explain a count delta
+    # without demonstrating any live data loss. Report precise, bounded
+    # identities relative to the MDM source; never infer an execution veto.
+    all_present = all(timestamps.values())
+    duplicate_minutes = {}
+    for source, values in timestamps.items():
+        seen = set()
+        duplicates = set()
+        for minute in values:
+            if minute in seen:
+                duplicates.add(minute)
+            seen.add(minute)
+        duplicate_minutes[source] = sorted(duplicates)[:size]
+
+    latest_minute_agreement = (
+        len({max(values) for values in timestamps.values()}) == 1
+        if all_present
+        else None
+    )
+    sample_window_boundary_difference = (
+        len({min(values) for values in timestamps.values()}) > 1
+        if all_present
+        else None
+    )
+    matching_tail_suffix_bars = 0
+    if all_present:
+        for group in zip(
+            *[reversed(timestamps[source]) for source in ("mdm", "runner", "indicator")]
+        ):
+            if len(set(group)) != 1:
+                break
+            matching_tail_suffix_bars += 1
+
+    missing_vs_mdm = {}
+    extra_vs_mdm = {}
+    outside_shared_window = {}
+    latest_minute_offset = {}
+    shared_window_exists = None
+    if all_present:
+        # UTC minute identities are validated by _bar_minute_identity above.
+        # The signed offset makes latest-bar divergence explicit even when all
+        # in-window comparisons are empty after intersection clipping.
+        from datetime import datetime
+
+        mdm_latest = datetime.strptime(max(timestamps["mdm"]), "%Y-%m-%dT%H:%MZ")
+        for source in ("runner", "indicator"):
+            source_latest = datetime.strptime(
+                max(timestamps[source]), "%Y-%m-%dT%H:%MZ"
+            )
+            latest_minute_offset[source] = int(
+                (source_latest - mdm_latest).total_seconds() / 60
+            )
+
+        overlap_start = max(min(values) for values in timestamps.values())
+        overlap_end = min(max(values) for values in timestamps.values())
+        shared_window_exists = overlap_start <= overlap_end
+        if shared_window_exists:
+            shared_sets = {}
+            for source, values in timestamps.items():
+                shared_sets[source] = {
+                    minute
+                    for minute in values
+                    if overlap_start <= minute <= overlap_end
+                }
+                outside_shared_window[source] = {
+                    "older": sorted({v for v in values if v < overlap_start})[:size],
+                    "newer": sorted({v for v in values if v > overlap_end})[:size],
+                }
+            for source in ("runner", "indicator"):
+                missing_vs_mdm[source] = sorted(
+                    shared_sets["mdm"] - shared_sets[source]
+                )[:size]
+                extra_vs_mdm[source] = sorted(shared_sets[source] - shared_sets["mdm"])[
+                    :size
+                ]
+
+    return {
+        "diagnostic_only": True,
+        "classification": classification,
+        "latest_minute_agreement": latest_minute_agreement,
+        "shared_window_exists": shared_window_exists,
+        "latest_minute_offset_vs_mdm_minutes": latest_minute_offset,
+        "outside_shared_window_by_source": outside_shared_window,
+        "matching_tail_suffix_bars": matching_tail_suffix_bars,
+        "sample_window_boundary_difference": sample_window_boundary_difference,
+        "duplicate_minute_ids_by_source": duplicate_minutes,
+        "missing_vs_mdm_by_source": missing_vs_mdm,
+        "extra_vs_mdm_by_source": extra_vs_mdm,
+        "sample_size": size,
+        "latest_minute_by_source": {
+            source: max(values) if values else None
+            for source, values in timestamps.items()
+        },
+        "sampled_count_by_source": {
+            source: len(values) for source, values in timestamps.items()
+        },
+        "shared_recent_minutes": len(
+            set(timestamps["mdm"])
+            & set(timestamps["runner"])
+            & set(timestamps["indicator"])
+        ),
+    }
+
+
+def _history_count_diagnostics(history, *, ctx=None, selected=None):  # noqa: ANN001
+    """Explain historical-bar count deltas without changing readiness.
+
+    Runner retention can include a still-forming bar or distinct history range.
+    A count difference cannot establish missing candles; timestamps are needed
+    for that diagnosis. The canonical execution history floor remains unchanged.
+    """
+    required = max(1, int(history.get("required_execution_bars", 30)))
+    per_side = {}
+    for side in ("ce", "pe"):
+        counts = history.get(side, {}) or {}
+        mdm = max(0, int(counts.get("mdm", 0) or 0))
+        indicator = max(0, int(counts.get("indicator", 0) or 0))
+        runner = max(0, int(counts.get("runner", 0) or 0))
+        per_side[side] = {
+            "minimum_ready": min(mdm, indicator, runner) >= required,
+            "mdm_minus_indicator": mdm - indicator,
+            "runner_minus_indicator": runner - indicator,
+            "count_mismatch": len({mdm, indicator, runner}) != 1,
+        }
+        if (
+            per_side[side]["count_mismatch"]
+            and ctx is not None
+            and isinstance(selected, dict)
+            and selected.get(side)
+        ):
+            per_side[side]["recent_timestamp_identity"] = _history_tail_diagnostics(
+                ctx, selected[side]
+            )
+    return {
+        "diagnostic_only": True,
+        "execution_history_ready": all(
+            part["minimum_ready"] for part in per_side.values()
+        ),
+        "count_mismatch": any(part["count_mismatch"] for part in per_side.values()),
+        "per_side": per_side,
+        "interpretation": "count_delta_requires_timestamp_identity_audit",
+    }
+
+
+def _effective_risk_policy_status(ctx: Any) -> dict[str, Any]:
+    """Report the canonical LIVE risk manager's effective limits, never enforce them."""
+    import math
+
+    from nifty_scalper_bot.config.defaults import DEFAULT_LIVE_PER_TRADE_RISK_PCT
+
+    manager = getattr(ctx, "risk_manager", None) or getattr(
+        getattr(ctx, "order_manager", None), "_risk_manager", None
+    )
+    settings = getattr(manager, "settings", None)
+    try:
+        pct = float(getattr(settings, "per_trade_risk_pct"))
+        if not math.isfinite(pct) or pct < 0:
+            raise ValueError("invalid risk percentage")
+    except (TypeError, ValueError, AttributeError):
+        return {"known": False, "source": "risk_manager_unavailable"}
+
+    policy_limit = float(DEFAULT_LIVE_PER_TRADE_RISK_PCT)
+    # Live env normalization caps against the GitHub-owned policy. A value
+    # equal to the cap cannot distinguish a default from an equal override.
+    if pct < policy_limit:
+        source = "stricter_effective_setting"
+    elif pct == policy_limit:
+        source = "github_policy_or_equal_override"
+    else:
+        source = "above_github_policy_investigate"
+    validated = bool(getattr(ctx, "broker_balance_valid", False))
+    balance: float | None = None
+    try:
+        balance = float(getattr(ctx, "last_valid_broker_balance"))
+        if not validated or not math.isfinite(balance) or balance < 0:
+            raise ValueError("broker balance not currently validated")
+    except (TypeError, ValueError, AttributeError):
+        balance = None
+    switches = getattr(manager, "_switches", None)
+    daily_cap: float | None = None
+    try:
+        daily_cap = float(getattr(switches, "max_day_loss"))
+        if not math.isfinite(daily_cap) or daily_cap < 0:
+            daily_cap = None
+    except (TypeError, ValueError, AttributeError):
+        daily_cap = None
+    budget = round(balance * pct / 100.0, 2) if balance is not None else None
+    return {
+        "known": True,
+        "per_trade_risk_pct": pct,
+        "github_policy_ceiling_pct": policy_limit,
+        "source": source,
+        "validated_balance": balance,
+        "per_trade_budget_rupees": budget,
+        "max_day_loss_rupees": daily_cap,
+        "timestamp_basis": "current_runtime_snapshot",
+        "warning": "risk_above_github_policy" if pct > policy_limit else None,
+        "authority": "RiskManager",
+    }
+
+
 def _structured_runtime_status(ctx):  # noqa: ANN001
     basket = getattr(ctx, "active_contract_basket", None) or {}
 
@@ -569,6 +1106,17 @@ def _structured_runtime_status(ctx):  # noqa: ANN001
     mdm = getattr(ctx, "market_data_manager", None)
     stats_fn = getattr(mdm, "get_tick_pressure_stats", None)
     tick_pressure = stats_fn() if callable(stats_fn) else {}
+    feed_health_fn = getattr(mdm, "trading_feed_health", None)
+    try:
+        feed_health = feed_health_fn() if callable(feed_health_fn) else {}
+    except Exception as exc:
+        LOG.warning("Trading feed-health status unavailable: %s", type(exc).__name__)
+        feed_health = {"diagnostic_error": "feed_health_unavailable"}
+    history = {
+        "required_execution_bars": required,
+        "ce": _symbol_bar_counts(ctx, selected_ce),
+        "pe": _symbol_bar_counts(ctx, selected_pe),
+    }
     broker_status = _broker_session_status(ctx)
     auth_state = {
         "order_verified": "authenticated",
@@ -578,11 +1126,16 @@ def _structured_runtime_status(ctx):  # noqa: ANN001
         "unknown": "unknown",
     }.get(str(broker_status["broker_session_state"]), "unknown")
     return {
+        "effective_risk_policy": _effective_risk_policy_status(ctx),
         "selected": selected,
-        "history": {
-            "required_execution_bars": required,
-            "ce": _symbol_bar_counts(ctx, selected_ce),
-            "pe": _symbol_bar_counts(ctx, selected_pe),
+        "history": history,
+        "history_diagnostics": _history_count_diagnostics(
+            history, ctx=ctx, selected=selected
+        ),
+        "selected_execution_ready": {
+            symbol: bool(getattr(ctx, f"selected_{side}_exec_ready", False))
+            for side, symbol in (("ce", selected_ce), ("pe", selected_pe))
+            if symbol
         },
         "state": {
             "startup_ready": bool(
@@ -602,8 +1155,69 @@ def _structured_runtime_status(ctx):  # noqa: ANN001
         **broker_status,
         "event_loop_lag_ms": round(float(_EVENT_LOOP_LAG_MS), 3),
         "tick_pressure": tick_pressure,
+        "trading_feed_health": feed_health,
         "install_proof": build_runtime_install_proof(ctx),
         "build_sha": STARTUP_BUILD_SHA,
+    }
+
+
+def _readiness_rejection_timeline(
+    structured: dict[str, Any],
+    signals: dict[str, Any],
+    *,
+    live_orders_armed: bool,
+) -> dict[str, Any]:
+    """As-of snapshot of canonical stages plus last terminal execution rejection.
+
+    Entries are not a simulated event history. The terminal rejection has
+    its own occurrence time and must never override CURRENT readiness.
+    """
+    from datetime import datetime, timezone
+
+    feed = structured.get("trading_feed_health") or {}
+    state = structured.get("state") or {}
+    risk = structured.get("effective_risk_policy") or {}
+    rejection = signals.get("latest_execution_rejection")
+    return {
+        "basis": "current_stage_snapshot_plus_historical_last_rejection",
+        "as_of_utc": datetime.now(timezone.utc).isoformat(),
+        "stages": [
+            {
+                "stage": "data",
+                "ready": feed.get("trading_feed_healthy"),
+                "symbol_evidence": feed.get("required_symbol_readiness") or {},
+                "stale_required_symbols": feed.get("stale_required_symbols") or [],
+                "recovery_active": feed.get("required_symbol_recovery_active"),
+                "latency_percentiles_ms": (
+                    (structured.get("tick_pressure") or {}).get(
+                        "tick_latency_percentiles", {}
+                    )
+                ),
+            },
+            {
+                "stage": "strategy",
+                "last_eval_age_sec": signals.get("last_eval_age_sec"),
+                "candidate_generated_since_start": signals.get(
+                    "candidate_generated_count"
+                ),
+                "approved_since_start": signals.get("approved_candidate_count"),
+                "setup_lifecycle": signals.get("setup_lifecycle") or {},
+            },
+            {
+                "stage": "risk",
+                "capacity_ready": state.get("execution_capacity_ready"),
+                "policy_known": risk.get("known"),
+                "minimum_lot_affordability": (
+                    structured.get("minimum_lot_affordability") or {}
+                ),
+            },
+            {
+                "stage": "execution",
+                "live_orders_armed": bool(live_orders_armed),
+                "latest_rejection": rejection,
+                "latest_rejection_is_historical": True,
+            },
+        ],
     }
 
 
@@ -680,6 +1294,9 @@ def readyz():
 
 @app.get("/health/trading")
 def health_trading():
+    from nifty_scalper_bot.core.trading_switch import release_entry_hold_active
+
+    release_hold = release_entry_hold_active()
     ctx = _latest_context()
     if ctx is None:
         return JSONResponse(
@@ -695,9 +1312,12 @@ def health_trading():
         )
     decision = getattr(ctx, "readiness_decision", None)
     blockers = _context_blockers(ctx)
+    if release_hold and "release_entry_hold" not in blockers:
+        blockers = [*blockers, "release_entry_hold"]
     live_orders_armed = bool(
         getattr(decision, "live_orders_armed", getattr(ctx, "live_orders_armed", False))
     )
+    live_orders_armed = live_orders_armed and not release_hold
     execution_ready = bool(
         getattr(decision, "execution_ready", getattr(ctx, "execution_armed", False))
     )
@@ -713,12 +1333,25 @@ def health_trading():
     reconciliation_completed = bool(
         getattr(ctx, "position_reconciliation_completed", False)
     )
+    signal_observability = _signal_observability(ctx)
+    from nifty_scalper_bot.ops.strategy_readiness import build_strategy_readiness
+
+    strategy_readiness = build_strategy_readiness(
+        structured_status, signal_observability
+    )
+    no_trade_diagnostics = _no_trade_diagnostics(
+        signal_observability, structured_status.get("minimum_lot_affordability")
+    )
+    trade_pipeline_state = _trade_pipeline_state(
+        live_orders_armed and not blockers, no_trade_diagnostics
+    )
     return JSONResponse(
         status_code=200,
         content={
             "status": "armed" if live_orders_armed else "blocked",
             "ready": execution_ready and not blockers,
             "live_orders_armed": live_orders_armed and not blockers,
+            "release_entry_hold_active": release_hold,
             "primary_blocker": primary,
             "blockers": [b for b in blockers if b],
             "trade_replication": get_trade_replication_status(),
@@ -742,7 +1375,27 @@ def health_trading():
                 "order_endpoint_verified": structured_status.get(
                     "order_endpoint_verified"
                 ),
+                "order_endpoint_verification_scope": structured_status.get(
+                    "order_endpoint_verification_scope"
+                ),
+                "order_endpoint_verification_state": structured_status.get(
+                    "order_endpoint_verification_state"
+                ),
+                "order_endpoint_verification_required_for_readiness": (
+                    structured_status.get(
+                        "order_endpoint_verification_required_for_readiness"
+                    )
+                ),
             },
+            "signal_observability": signal_observability,
+            "strategy_readiness": strategy_readiness,
+            "readiness_rejection_timeline": _readiness_rejection_timeline(
+                structured_status,
+                signal_observability,
+                live_orders_armed=live_orders_armed and not blockers,
+            ),
+            "no_trade_diagnostics": no_trade_diagnostics,
+            "trade_pipeline_state": trade_pipeline_state,
             "live_order_readiness": live_order_readiness,
             "reconciliation": {
                 "started": bool(getattr(ctx, "position_reconciliation_started", False)),
@@ -839,6 +1492,13 @@ def trading_status():
         and isinstance(runtime_state, dict)
         and runtime_state.get("live_orders_armed")
     )
+    signal_observability = _signal_observability(ctx) if ctx is not None else {}
+    no_trade_diagnostics = _no_trade_diagnostics(
+        signal_observability, structured.get("minimum_lot_affordability")
+    )
+    trade_pipeline_state = _trade_pipeline_state(
+        can_place_live_order_now, no_trade_diagnostics
+    )
     return {
         "enable_live": enable_live,
         "research_job": read_status(
@@ -857,9 +1517,20 @@ def trading_status():
         "execution_mode": exec_mode,
         "configured_for_live": configured_for_live,
         "can_place_live_order_now": can_place_live_order_now,
-        # Compatibility key: now reflects current executable readiness rather
-        # than configuration intent.
+        # Compatibility key reports execution permission, never a signal,
+        # an order attempt or a successful fill.
         "will_trade": can_place_live_order_now,
+        "will_trade_semantics": "execution_permission_only_not_signal_or_order",
+        "trade_pipeline_state": trade_pipeline_state,
+        "readiness_rejection_timeline": _readiness_rejection_timeline(
+            structured,
+            signal_observability,
+            live_orders_armed=can_place_live_order_now,
+        ),
+        # Historical terminal rejection evidence, not a current readiness veto.
+        "latest_execution_rejection": signal_observability.get(
+            "latest_execution_rejection"
+        ),
         "engine_http_responsive": True,
         "bot_loaded": app.state.bot is not None,
         "event_loop_lag_ms": round(float(_EVENT_LOOP_LAG_MS), 3),

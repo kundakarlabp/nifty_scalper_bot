@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import pytest
 
 from nifty_scalper_bot.core.app import (
+    _refresh_broker_funds_for_rearm,
     _resolve_startup_risk_initial_balance,
     apply_broker_auth_failure_to_context,
-    apply_broker_auth_recovery_to_context,
 )
 from nifty_scalper_bot.utils.errors import BrokerBalanceUnavailableError
 
@@ -82,33 +82,44 @@ def test_auth_failure_callback_marks_context_fail_closed():
     assert ctx.execution_block_reason == "broker_auth_invalid"
 
 
-def test_auth_recovery_clears_only_auth_blockers() -> None:
+@pytest.mark.asyncio
+async def test_auth_recovery_requires_fresh_funds_and_reconciliation():
+    broker = SimpleNamespace(
+        authentication_status_snapshot=lambda: {"valid": True, "generation": 7},
+        get_available_balance=lambda **kwargs: 15000.0,
+    )
     ctx = SimpleNamespace(
+        broker_client=SimpleNamespace(client=broker),
         broker_auth_invalid=True,
-        broker_auth_error="expired",
-        broker_auth_invalid_at=object(),
-        broker_session_invalid=True,
-        broker_ready=False,
         broker_balance_valid=False,
-        broker_balance_error="expired",
+        position_reconciliation_completed=True,
+        position_reconciliation_completed_at=object(),
+        position_reconciliation_active_run_ids={"old-run"},
         live_orders_armed=False,
         execution_armed=False,
         trading_ready=False,
-        live_block_reason="execution_not_armed:broker_auth_invalid",
-        execution_block_reason="broker_auth_invalid",
-        runtime_readiness_recomputed_mono=123.0,
+        broker_session_invalid=True,
+        risk_halt=True,
     )
-
-    apply_broker_auth_recovery_to_context(ctx, {"valid": True, "generation": 8})
-
-    assert ctx.broker_auth_invalid is False
-    assert ctx.broker_auth_error is None
-    assert ctx.broker_session_invalid is False
-    assert ctx.broker_ready is True
+    await _refresh_broker_funds_for_rearm(ctx)
+    assert ctx.broker_auth_invalid is True
     assert ctx.broker_balance_valid is False
+
+    ctx.position_reconciliation_active_run_ids.clear()
+    broker.get_available_balance = lambda **kwargs: float("nan")
+    await _refresh_broker_funds_for_rearm(ctx)
+    assert ctx.broker_auth_invalid is True
+    assert ctx.broker_balance_valid is False
+
+    broker.get_available_balance = lambda **kwargs: 15000.0
+    await _refresh_broker_funds_for_rearm(ctx)
+    assert ctx.broker_auth_invalid is False
+    assert ctx.broker_balance_valid is True
+    assert ctx.last_valid_broker_balance == 15000.0
+    assert ctx.position_reconciliation_completed is False
+    assert ctx.position_reconciliation_completed_at is None
     assert ctx.live_orders_armed is False
     assert ctx.execution_armed is False
     assert ctx.trading_ready is False
-    assert ctx.live_block_reason is None
-    assert ctx.execution_block_reason is None
-    assert ctx.runtime_readiness_recomputed_mono == 0.0
+    assert ctx.broker_session_invalid is True
+    assert ctx.risk_halt is True

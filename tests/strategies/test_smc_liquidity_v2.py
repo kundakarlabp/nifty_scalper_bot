@@ -228,6 +228,8 @@ def test_opposite_side_option_structure_does_not_confirm_ce_sweep(
         "latest_bar_ts": rows[-1]["timestamp"],
         "bos_confirmed": feature == "bos",
         "choch_confirmed": feature == "choch",
+        "smc_enrichment_source": "strategy_manager_pre_strategy",
+        f"{feature}_ts_epoch": rows[-1]["timestamp"].timestamp(),
     }
     opposite_vote = opposite.generate_signal(
         CE, _indicators(**features, **{f"{feature}_side": "PE"}), 103.0
@@ -445,7 +447,7 @@ def test_volume_spike_config_is_consumed_as_structural_confirmation(
     assert "volume_confirmation" in signal.metadata["setup_reasons"]
 
 
-def test_smc_setup_leaves_independent_confirmation_to_strategy_manager(
+def test_smc_naked_trend_sweep_cannot_be_rescued_by_manager_confirmation(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
@@ -506,11 +508,8 @@ def test_smc_setup_leaves_independent_confirmation_to_strategy_manager(
         103.0,
     )
 
-    assert signal is not None
-    assert signal.metadata["requires_independent_confirmation"] is True
-    assert signal.metadata["confirmation_owner"] == "StrategyManager"
-    assert signal.metadata["smc_local_support_present"] is False
-    assert signal.metadata["smc_local_support_sources"] == []
+    assert signal is None
+    assert strategy.last_no_vote_reason == "smc_trend_corroboration_missing"
 
 
 def test_bearish_underlying_sweep_confirms_long_pe(monkeypatch) -> None:
@@ -633,3 +632,730 @@ def test_same_confirmation_bar_reuses_identity_until_entry_is_accepted(
 
     assert strategy.generate_signal(CE, indicators, 103.0) is None
     assert strategy.last_no_vote_reason == "smc_duplicate_confirmation_bar"
+
+
+def test_live_smc_rejects_stale_confirmed_setup_after_multiple_bars(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("SMC_CONFIRMED_VOTE_MAX_SECONDS", "120")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    rows.append(_bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2500))
+    assert (
+        strategy.generate_signal(
+            CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 138.60
+        )
+        is None
+    )
+    rows.append(_bar(31, open_=23984, high=24000, low=23982, close=23998, volume=2200))
+    first = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 138.60
+    )
+    assert first is not None
+
+    rows.append(_bar(32, open_=23994, high=24005, low=23992, close=24002, volume=2100))
+    within_window = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 137.0
+    )
+    assert within_window is not None
+    assert within_window.metadata["setup_id"] == first.metadata["setup_id"]
+
+    rows.extend(
+        [
+            _bar(33, open_=23995, high=24006, low=23993, close=24003),
+            _bar(34, open_=23996, high=24007, low=23994, close=24004),
+        ]
+    )
+    assert (
+        strategy.generate_signal(
+            CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 136.0
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "smc_confirmed_vote_expired"
+
+
+def test_live_smc_declining_premium_past_initial_risk_invalidates_setup(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    rows.append(_bar(30, open_=24012, high=24027, low=24009, close=24017, volume=2400))
+    strategy = _strategy(rows)
+    assert (
+        strategy.generate_signal(
+            PE, _indicators("PE", latest_bar_ts=rows[-1]["timestamp"]), 138.60
+        )
+        is None
+    )
+    rows.append(_bar(31, open_=24017, high=24019, low=23999, close=24001, volume=2200))
+    context = _indicators("PE", latest_bar_ts=rows[-1]["timestamp"])
+    signal = strategy.generate_signal(PE, context, 138.60)
+    assert signal is not None
+    assert strategy.generate_signal(PE, context, 134.65) is not None
+    assert strategy.generate_signal(PE, context, 131.55) is None
+    assert strategy.last_no_vote_reason == "smc_pre_entry_premium_invalidated"
+    # The same underlying confirmation cannot be silently re-armed.
+    assert strategy.generate_signal(PE, context, 131.55) is None
+
+
+def test_smc_contract_switch_cannot_reset_prior_option_risk_reference(
+    monkeypatch,
+) -> None:
+    """Rechecking the first PE must use its first vote price after rotation."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    rows.append(_bar(30, open_=24012, high=24027, low=24009, close=24017, volume=2400))
+    strategy = _strategy(rows)
+    assert (
+        strategy.generate_signal(
+            PE, _indicators("PE", latest_bar_ts=rows[-1]["timestamp"]), 138.60
+        )
+        is None
+    )
+    rows.append(_bar(31, open_=24017, high=24019, low=23999, close=24001, volume=2200))
+    context = _indicators("PE", latest_bar_ts=rows[-1]["timestamp"])
+    original = strategy.generate_signal(PE, context, 138.60)
+    rotated = strategy.generate_signal("NFO:NIFTY2690324050PE", context, 145.00)
+
+    assert original is not None and rotated is not None
+    assert original.metadata["setup_id"] == rotated.metadata["setup_id"]
+    assert strategy.generate_signal(PE, context, 131.55) is None
+    assert strategy.last_no_vote_reason == "smc_pre_entry_premium_invalidated"
+
+
+@pytest.mark.parametrize(
+    ("regime", "structure", "should_vote"),
+    [
+        ("RANGE", False, False),
+        ("CHOPPY", False, False),
+        ("RANGE", True, False),
+        ("TREND", False, False),
+    ],
+)
+def test_regime_aware_smc_requires_corroboration_in_ranges(
+    monkeypatch, regime: str, structure: bool, should_vote: bool
+) -> None:
+    """A naked range-market sweep must not become an option entry vote."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows, volume_spike_mult=10.0)
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=1000)
+    rows.append(sweep)
+    indicators = _indicators(
+        latest_bar_ts=sweep["timestamp"],
+        regime=regime,
+        bos_confirmed=structure,
+        choch_confirmed=False,
+        retest_confirmed=False,
+        premium_reclaim=False,
+    )
+    assert strategy.generate_signal(CE, indicators, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997, volume=1000))
+    indicators["latest_bar_ts"] = rows[-1]["timestamp"]
+    indicators["smc_enrichment_source"] = "strategy_manager_pre_strategy"
+    if structure:
+        indicators["bos_ts_epoch"] = rows[-1]["timestamp"].timestamp()
+    signal = strategy.generate_signal(CE, indicators, 103.0)
+
+    if should_vote:
+        assert signal is not None
+        assert signal.metadata["smc_regime"] in {"RANGE", "TREND"}
+        assert signal.metadata["smc_quality_corroborated"] is True
+    else:
+        assert signal is None
+        if regime == "TREND":
+            assert strategy.last_no_vote_reason == "smc_trend_corroboration_missing"
+        elif regime == "CHOPPY":
+            assert strategy.last_no_vote_reason == "smc_regime_unverified_or_inactive"
+        else:
+            assert strategy.last_no_vote_reason == (
+                "smc_range_correlated_structure_only"
+                if structure
+                else "smc_range_corroboration_missing"
+            )
+
+
+@pytest.mark.parametrize(
+    ("evidence_offset_minutes", "should_vote"),
+    [(-2, False), (0, False), (1, True), (2, False)],
+)
+def test_smc_manager_option_structure_must_follow_its_actual_sweep(
+    monkeypatch, evidence_offset_minutes: int, should_vote: bool
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows, volume_spike_mult=10.0)
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=1000)
+    rows.append(sweep)
+    indicators = _indicators(
+        latest_bar_ts=sweep["timestamp"],
+        regime="TREND",
+        bos_confirmed=True,
+        bos_side="CE",
+        bos_ts_epoch=(
+            sweep["timestamp"] + timedelta(minutes=evidence_offset_minutes)
+        ).timestamp(),
+        smc_enrichment_source="strategy_manager_pre_strategy",
+        choch_confirmed=False,
+        retest_confirmed=False,
+        premium_reclaim=False,
+    )
+    assert strategy.generate_signal(CE, indicators, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997, volume=1000))
+    indicators["latest_bar_ts"] = rows[-1]["timestamp"]
+    signal = strategy.generate_signal(CE, indicators, 103.0)
+    if should_vote:
+        assert signal is not None
+        assert signal.metadata["structure_confirmed"] is True
+        assert signal.metadata["smc_quality_corroborated"] is True
+    else:
+        assert signal is None
+        assert strategy.last_no_vote_reason == "smc_trend_corroboration_missing"
+
+
+def test_smc_manager_option_retest_and_reclaim_do_not_use_pre_sweep_bars(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows, volume_spike_mult=10.0)
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=1000)
+    rows.append(sweep)
+    stale_feature_timestamp = (sweep["timestamp"] - timedelta(minutes=1)).timestamp()
+    indicators = _indicators(
+        latest_bar_ts=sweep["timestamp"],
+        regime="RANGE",
+        bos_confirmed=False,
+        choch_confirmed=False,
+        retest_confirmed=True,
+        retest_ts_epoch=stale_feature_timestamp,
+        premium_reclaim=True,
+        premium_reclaim_ts_epoch=stale_feature_timestamp,
+        smc_enrichment_source="strategy_manager_pre_strategy",
+    )
+    assert strategy.generate_signal(CE, indicators, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997, volume=1000))
+    indicators["latest_bar_ts"] = rows[-1]["timestamp"]
+    assert strategy.generate_signal(CE, indicators, 103.0) is None
+    assert strategy.last_no_vote_reason == "smc_range_corroboration_missing"
+
+
+@pytest.mark.parametrize(
+    ("quote_age_seconds", "should_vote"),
+    [(290, True), (315, False)],
+)
+def test_smc_live_sweep_expires_by_quote_time_not_stale_bar_clock(
+    monkeypatch, quote_age_seconds: int, should_vote: bool
+) -> None:
+    """Do not extend five-minute setups using a lagging completed candle."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("SMC_CONFIRMATION_MAX_MINUTES", "5")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2400)
+    rows.append(sweep)
+    indicators = _indicators(latest_bar_ts=sweep["timestamp"])
+    assert strategy.generate_signal(CE, indicators, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997, volume=2100))
+    indicators["latest_bar_ts"] = rows[-1]["timestamp"]
+    quote_time = sweep["timestamp"] + timedelta(seconds=quote_age_seconds)
+    indicators["last_tick_ts_ms"] = int(quote_time.timestamp() * 1000)
+    signal = strategy.generate_signal(CE, indicators, 103.0)
+    if should_vote:
+        assert signal is not None
+        assert signal.metadata["sweep_age_minutes"] == pytest.approx(
+            quote_age_seconds / 60.0, abs=0.0001
+        )
+    else:
+        assert signal is None
+        assert strategy.last_no_vote_reason == "smc_sweep_expired"
+
+
+def test_impossible_futures_sweep_candle_never_arms_smc(monkeypatch) -> None:
+    """An impossible candle must not invent a sweep of a prior valid pivot."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = [
+        _bar(minute, open_=24000.0, high=24010.0, low=23990.0, close=24000.0)
+        for minute in range(30)
+    ]
+    rows[22] = _bar(22, open_=24000.0, high=24010.0, low=23980.0, close=24000.0)
+    impossible = _bar(
+        30,
+        open_=23988.0,
+        high=23960.0,
+        low=23974.0,
+        close=23984.0,
+        volume=2400.0,
+    )
+    rows.append(impossible)
+    strategy = _strategy(rows)
+
+    assert (
+        strategy.generate_signal(
+            CE,
+            _indicators(latest_bar_ts=impossible["timestamp"]),
+            102.0,
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "underlying_no_liquidity_sweep"
+
+
+@pytest.mark.parametrize(
+    ("lead_minutes", "expected_reason"),
+    [
+        (1, "smc_awaiting_confirmation"),
+        (2, "underlying_context_not_ready"),
+    ],
+)
+def test_smc_never_arms_on_completed_futures_bar_ahead_of_option(
+    monkeypatch, lead_minutes: int, expected_reason: str
+) -> None:
+    """An available future-completed bar is not past data for an older option."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    rows.append(
+        _bar(
+            30,
+            open_=23988.0,
+            high=23991.0,
+            low=23974.0,
+            close=23984.0,
+            volume=2400.0,
+        )
+    )
+    strategy = _strategy(rows)
+    option_ts = rows[-1]["timestamp"] - timedelta(minutes=lead_minutes)
+
+    signal = strategy.generate_signal(CE, _indicators(latest_bar_ts=option_ts), 102.0)
+
+    assert signal is None
+    # An earlier *real* sweep can still be pending, but the later futures bar
+    # must never create or confirm an event before the option observation.
+    assert strategy.last_no_vote_reason == expected_reason
+    assert all(event["sweep_ts"] <= option_ts for event in strategy._events.values())
+
+
+@pytest.mark.parametrize("invalid_anchor", ["not-a-timestamp", "2026-99-99"])
+def test_smc_invalid_option_bar_anchor_cannot_authorize_futures_structure(
+    monkeypatch, invalid_anchor
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    result = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=invalid_anchor), 102.0
+    )
+    assert result is None
+    assert strategy.last_no_vote_reason == "underlying_context_not_ready"
+    assert strategy._events == {}
+
+
+def test_smc_lagged_option_cannot_use_later_futures_displacement(monkeypatch) -> None:
+    """The confirmation bar must be completed before the option observation."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    rows.append(
+        _bar(
+            30,
+            open_=23988.0,
+            high=23991.0,
+            low=23974.0,
+            close=23984.0,
+            volume=2400.0,
+        )
+    )
+    assert (
+        strategy.generate_signal(
+            CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 102.0
+        )
+        is None
+    )
+    rows.append(
+        _bar(
+            31,
+            open_=23984.0,
+            high=23999.0,
+            low=23982.0,
+            close=23997.0,
+            volume=2100.0,
+        )
+    )
+
+    premature = strategy.generate_signal(
+        CE,
+        _indicators(latest_bar_ts=rows[-2]["timestamp"]),
+        103.0,
+    )
+
+    assert premature is None
+    assert strategy.last_no_vote_reason == "smc_awaiting_confirmation"
+    assert (FUTURES, "CE") in strategy._events
+    assert (
+        strategy.generate_signal(
+            CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 103.0
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    ("manager_enriched", "expected_structure_domain"),
+    [
+        (True, "option_premium"),
+        (False, None),
+    ],
+)
+def test_smc_separates_futures_setup_from_premium_structure_evidence(
+    monkeypatch, manager_enriched: bool, expected_structure_domain: str
+) -> None:
+    """Do not present option BOS as independent futures market structure."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    rows.append(
+        _bar(
+            30,
+            open_=23988.0,
+            high=23991.0,
+            low=23974.0,
+            close=23984.0,
+            volume=2400.0,
+        )
+    )
+    sweep_indicators = _indicators(latest_bar_ts=rows[-1]["timestamp"])
+    assert strategy.generate_signal(CE, sweep_indicators, 102.0) is None
+    rows.append(
+        _bar(
+            31,
+            open_=23984.0,
+            high=23999.0,
+            low=23982.0,
+            close=23997.0,
+            volume=2100.0,
+        )
+    )
+    confirmed = _indicators(
+        latest_bar_ts=rows[-1]["timestamp"],
+        bos_confirmed=True,
+        bos_side="CE",
+    )
+    if manager_enriched:
+        confirmed["smc_enrichment_source"] = "strategy_manager_pre_strategy"
+        confirmed["smc_bos_source_domain"] = "option_premium"
+        confirmed["bos_ts_epoch"] = rows[-1]["timestamp"].timestamp()
+
+    signal = strategy.generate_signal(CE, confirmed, 103.0)
+
+    assert signal is not None
+    # Unversioned historical premium structure is no longer LIVE corroboration.
+    assert signal.metadata["structure_confirmed"] is manager_enriched
+    assert signal.metadata["structure_confirmation_domain"] == (
+        expected_structure_domain
+    )
+    assert signal.metadata["source_domain"] == "underlying_price"
+    assert signal.metadata["structure_symbol"] == FUTURES
+    assert signal.metadata["confirmation_owner"] == "StrategyManager"
+
+
+def test_smc_bos_enrichment_preserves_preexisting_feature_provenance() -> None:
+    from nifty_scalper_bot.core.strategy_manager import _enrich_smc_pre_strategy
+
+    option_bars = _base_rows()
+    generated = _enrich_smc_pre_strategy(CE, {}, option_bars)
+    provided = _enrich_smc_pre_strategy(
+        CE, {"bos_confirmed": True, "choch_confirmed": True}, option_bars
+    )
+
+    assert generated["smc_bos_source_domain"] == "option_premium"
+    assert generated["smc_choch_source_domain"] == "option_premium"
+    assert provided["smc_bos_source_domain"] == "prepared_indicator_unverified"
+    assert provided["smc_choch_source_domain"] == "prepared_indicator_unverified"
+
+
+def test_smc_uses_latest_causal_futures_bar_when_feed_is_ahead(monkeypatch) -> None:
+    """A later completed futures candle must neither block nor leak into SMC."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    sweep = _bar(
+        30,
+        open_=23988.0,
+        high=23991.0,
+        low=23974.0,
+        close=23984.0,
+        volume=2400.0,
+    )
+    displacement = _bar(
+        31,
+        open_=23984.0,
+        high=23999.0,
+        low=23982.0,
+        close=23997.0,
+        volume=2100.0,
+    )
+    rows.extend([sweep, displacement])
+    strategy = _strategy(rows)
+
+    # The futures feed already contains minute 31, but the option's latest
+    # completed bar is minute 30. That must permit the sweep, not displacement.
+    premature = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=sweep["timestamp"]), 102.0
+    )
+
+    assert premature is None
+    assert strategy.last_no_vote_reason == "smc_awaiting_confirmation"
+    assert (FUTURES, "CE") in strategy._events
+    assert strategy._events[(FUTURES, "CE")]["sweep_ts"] == sweep["timestamp"]
+
+    # Once the option observation reaches minute 31, the same pre-existing
+    # sweep can receive the independent completed futures displacement.
+    confirmed = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=displacement["timestamp"]), 103.0
+    )
+    assert confirmed is not None
+    assert confirmed.metadata["sweep_timestamp"] == sweep["timestamp"]
+    assert confirmed.metadata["latest_bar_ts"] == displacement["timestamp"]
+
+
+def test_smc_causal_futures_snapshot_still_rejects_stale_history(
+    monkeypatch,
+) -> None:
+    """Selecting an earlier bar must not weaken the futures freshness cap."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    stale_option_ts = rows[-1]["timestamp"] + timedelta(minutes=4)
+
+    signal = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=stale_option_ts), 102.0
+    )
+
+    assert signal is None
+    assert strategy.last_no_vote_reason == "underlying_context_not_ready"
+    assert strategy._events == {}
+
+
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_duplicate_completed_futures_bar_cannot_satisfy_smc_warmup(
+    monkeypatch, mode: str
+) -> None:
+    """A retransmitted minute cannot count as an additional structural candle."""
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.setenv("SMC_MIN_BARS_REQUIRED", "30")
+    rows = _base_rows()[:29]
+    # 30 records, but only 29 genuine completed 1-minute candles.
+    rows.insert(10, dict(rows[10]))
+    strategy = _strategy(rows)
+
+    signal = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 102.0
+    )
+
+    assert signal is None
+    assert strategy.last_no_vote_reason == "underlying_context_not_ready"
+
+
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_conflicting_completed_futures_candles_fail_closed(
+    monkeypatch, mode: str
+) -> None:
+    """Two different completed OHLC values for one timestamp are untrusted."""
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    rows = _base_rows()
+    conflicting = dict(rows[10])
+    conflicting["high"] = float(conflicting["high"]) + 2.0
+    rows.insert(11, conflicting)
+    strategy = _strategy(rows)
+
+    signal = strategy.generate_signal(
+        CE, _indicators(latest_bar_ts=rows[-1]["timestamp"]), 102.0
+    )
+
+    assert signal is None
+    assert strategy.last_no_vote_reason == "underlying_context_not_ready"
+
+
+def test_range_smc_requires_distinct_support(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows, volume_spike_mult=1.5)
+    rows.append(_bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2400))
+    ctx = _indicators(
+        latest_bar_ts=rows[-1]["timestamp"],
+        regime="RANGE",
+        bos_confirmed=False,
+        choch_confirmed=False,
+        retest_confirmed=False,
+        premium_reclaim=False,
+    )
+    assert strategy.generate_signal(CE, ctx, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997, volume=1000))
+    ctx["latest_bar_ts"] = rows[-1]["timestamp"]
+    assert strategy.generate_signal(CE, ctx, 103.0) is not None
+
+
+def test_range_smc_accepts_timestamped_retest_reclaim(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows, volume_spike_mult=10.0)
+    rows.append(_bar(30, open_=23988, high=23991, low=23974, close=23984, volume=1000))
+    ctx = _indicators(
+        latest_bar_ts=rows[-1]["timestamp"],
+        regime="RANGE",
+        bos_confirmed=False,
+        choch_confirmed=False,
+        retest_confirmed=True,
+        premium_reclaim=True,
+        smc_enrichment_source="strategy_manager_pre_strategy",
+    )
+    assert strategy.generate_signal(CE, ctx, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997, volume=1000))
+    stamp = rows[-1]["timestamp"].timestamp()
+    ctx.update(
+        latest_bar_ts=rows[-1]["timestamp"],
+        retest_ts_epoch=stamp,
+        premium_reclaim_ts_epoch=stamp,
+    )
+    signal = strategy.generate_signal(CE, ctx, 103.0)
+    assert signal is not None
+    assert signal.metadata["smc_quality_corroborated"] is True
+
+
+def test_trend_smc_accepts_timestamped_structure_without_volume(monkeypatch) -> None:
+    """An independently dated post-sweep BOS can validate trend displacement."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows, volume_spike_mult=10.0)
+    rows.append(_bar(30, open_=23988, high=23991, low=23974, close=23984))
+    ctx = _indicators(
+        latest_bar_ts=rows[-1]["timestamp"],
+        regime="TREND",
+        bos_confirmed=True,
+        choch_confirmed=False,
+        retest_confirmed=False,
+        premium_reclaim=False,
+        smc_enrichment_source="strategy_manager_pre_strategy",
+    )
+    assert strategy.generate_signal(CE, ctx, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997))
+    ctx.update(
+        latest_bar_ts=rows[-1]["timestamp"],
+        bos_ts_epoch=rows[-1]["timestamp"].timestamp(),
+    )
+    signal = strategy.generate_signal(CE, ctx, 103.0)
+    assert signal is not None
+    assert signal.metadata["smc_quality_corroborated"] is True
+    assert "structure" in signal.metadata["smc_local_support_sources"]
+
+
+def test_trend_smc_rejects_untimed_structure_without_volume(monkeypatch) -> None:
+    """A stale or unversioned structure label cannot compensate for thin flow."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows, volume_spike_mult=10.0)
+    rows.append(_bar(30, open_=23988, high=23991, low=23974, close=23984))
+    ctx = _indicators(
+        latest_bar_ts=rows[-1]["timestamp"],
+        regime="TREND",
+        bos_confirmed=True,
+        choch_confirmed=False,
+        retest_confirmed=False,
+        premium_reclaim=False,
+        smc_enrichment_source="strategy_manager_pre_strategy",
+    )
+    assert strategy.generate_signal(CE, ctx, 102.0) is None
+    rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997))
+    ctx["latest_bar_ts"] = rows[-1]["timestamp"]
+    assert strategy.generate_signal(CE, ctx, 103.0) is None
+    assert strategy.last_no_vote_reason == "smc_trend_corroboration_missing"
+
+
+def test_live_smc_rotation_preserves_setup_id_and_stale_quote_blocks(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    rotated = CE[:-7] + "24150CE"
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2500)
+    rows.append(sweep)
+    assert (
+        strategy.generate_signal(
+            CE, _indicators(latest_bar_ts=sweep["timestamp"]), 138.60
+        )
+        is None
+    )
+    assert (FUTURES, "CE") in strategy._events
+
+    confirm = _bar(31, open_=23984, high=24000, low=23982, close=23998, volume=2200)
+    rows.append(confirm)
+    stale = _indicators(latest_bar_ts=confirm["timestamp"], stale_data_used=True)
+    assert strategy.generate_signal(rotated, stale, 138.60) is None
+    assert strategy.last_no_vote_reason == "stale_or_invalid_data"
+    assert (FUTURES, "CE") in strategy._events
+
+    fresh = _indicators(latest_bar_ts=confirm["timestamp"])
+    signal = strategy.generate_signal(rotated, fresh, 138.60)
+    assert signal is not None
+    assert signal.symbol == rotated
+    assert signal.metadata["setup_id"] == strategy._setup_id(
+        FUTURES, "CE", sweep["timestamp"]
+    )
+    # The same underlying setup cannot turn into a second independent trade
+    # merely because a different option contract is currently selected.
+    repeated = strategy.generate_signal(CE, fresh, 138.60)
+    assert repeated is not None
+    assert repeated.metadata["setup_id"] == signal.metadata["setup_id"]
+
+
+def test_live_smc_rotation_keeps_opposing_context_veto(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    rotated = CE[:-7] + "24150CE"
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2500)
+    rows.append(sweep)
+    assert (
+        strategy.generate_signal(
+            CE, _indicators(latest_bar_ts=sweep["timestamp"]), 138.60
+        )
+        is None
+    )
+    confirm = _bar(31, open_=23984, high=24000, low=23982, close=23998, volume=2200)
+    rows.append(confirm)
+    opposite = _indicators(
+        latest_bar_ts=confirm["timestamp"],
+        direction_bias="PE",
+        underlying_direction_bias="PE",
+    )
+    assert strategy.generate_signal(rotated, opposite, 138.60) is None
+    assert strategy.last_no_vote_reason == "smc_direction_conflict"
+
+
+def test_live_smc_rotated_option_cannot_rescue_invalidated_sweep(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    strategy = _strategy(rows)
+    rotated = CE[:-7] + "24150CE"
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2500)
+    rows.append(sweep)
+    assert (
+        strategy.generate_signal(
+            CE, _indicators(latest_bar_ts=sweep["timestamp"]), 138.60
+        )
+        is None
+    )
+    invalidation = _bar(
+        31, open_=23984, high=23987, low=23970, close=23972, volume=2200
+    )
+    rows.append(invalidation)
+    assert (
+        strategy.generate_signal(
+            rotated, _indicators(latest_bar_ts=invalidation["timestamp"]), 138.60
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "smc_sweep_invalidated"
