@@ -130,3 +130,24 @@ def test_raw_capture_uninitialized_or_contended_never_opens_storage(monkeypatch)
     mdm._raw_ingress_enabled = False
     mdm._capture_raw_ws_ingress({"instrument_token": 7})
     assert mdm._raw_ingress_capture_errors == 2
+
+
+def test_preloop_ingress_schedules_only_after_real_loop_attachment() -> None:
+    mdm = MarketDataManager(broker=None, websocket=None)
+    mdm.register_symbol("NSE:NIFTY", 123)
+    loop = asyncio.new_event_loop()
+    try:
+        tick = {"instrument_token": 123, "last_price": 25000.0}
+        mdm._enqueue_tick_threadsafe(tick)
+        assert mdm._pending_count_locked() == 1
+        assert mdm._tick_drain_callbacks_scheduled == 0
+        mdm.set_event_loop(loop)
+        assert mdm._tick_drain_callbacks_scheduled == 1
+        mdm._enqueue_tick_threadsafe(tick)
+        assert mdm._pending_count_locked() == 2
+        assert mdm._tick_drain_callbacks_scheduled == 1
+        loop.run_until_complete(mdm.drain_pending_ticks())
+        assert mdm._pending_count_locked() == 0
+    finally:
+        loop.run_until_complete(mdm.async_stop())
+        loop.close()

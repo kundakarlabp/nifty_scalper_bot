@@ -17,7 +17,8 @@ Runtime role:
   dispatch/await samples are per batch; individual tick samples remain per tick).
 - Restricts replay capture to the exchange session, without gating live quotes.
 - Owns native bounded ingress (including pre-loop buffering); legacy hardening
-  must not replace it. REST fallback cannot count as WebSocket receipt proof.
+  must not replace it. Buffers before loop attachment without scheduling against
+  a fictitious loop. REST fallback cannot count as WebSocket receipt proof.
 - Optional pre-queue raw receipt capture uses ReplayArchive; initialization is
   before transport start, and capture failure invalidates research only.
 
@@ -189,13 +190,6 @@ HistoryImportReason = Literal[
     "runner_seed",
     "manual",
 ]
-
-
-class _DeferredTickLoop:
-    """Loop-like sink used before asyncio startup."""
-
-    def call_soon_threadsafe(self, callback: Callable[[], None]) -> None:
-        raise RuntimeError("event loop not available yet")
 
 
 @dataclass(frozen=True)
@@ -7135,17 +7129,9 @@ class MarketDataManager:
         tick_payload.setdefault("_mdm_received_at", time.time())
 
         loop = self._main_loop
-        if loop is not None and loop.is_running():
-            self._enqueue_latest_tick_for_drain(tick_payload, loop)
-            return
-
-        # No event loop available: keep a bounded, lock-protected ingress buffer.
-        # The owning asyncio loop transfers this FIFO/coalesced buffer exactly once.
-        try:
-            self._enqueue_latest_tick_for_drain(tick_payload, _DeferredTickLoop())
+        self._enqueue_latest_tick_for_drain(tick_payload, loop)
+        if loop is None:
             self._emit_priority_summaries_if_due()
-        except Exception as exc:  # pragma: no cover — defensive
-            self._logger.debug("WS enqueue failed: %s", exc)
 
     def _raw_ingress_upstream_snapshot(self) -> dict[str, int]:
         """Return receipt counts without taking a lock on the writer thread."""
@@ -7782,7 +7768,11 @@ class MarketDataManager:
                 self._tick_queue_priority_coalesced[bucket] += 1
                 pending = self._pending_count_locked()
             self._update_pipeline_overload_locked()
-            self._schedule_tick_drain_locked(loop)
+            # Recheck ownership under the pending lock: attachment can race
+            # ingress, and a registered loop can accept callbacks while paused.
+            owner = getattr(self, "_main_loop", None) or loop
+            if owner is not None:
+                self._schedule_tick_drain_locked(owner)
 
     @staticmethod
     def _candle_raw_tick_minute(tick: Mapping[str, Any]) -> pd.Timestamp | None:
