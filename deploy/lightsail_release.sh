@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # File purpose: Validate and deploy the production AWS Lightsail release.
 # Key responsibilities: Preserve host secrets, validate candidate code, restart systemd services, verify readiness, and roll back failed bot revisions.
-# Operational constraints: Secrets live outside the Git checkout; only one deployment runs at a time; Streamlit failure must not interrupt a healthy trading engine.
+# Operational constraints: Secrets live outside the Git checkout; only one deployment runs at a time; host smoke tests are bounded before entry hold; Streamlit failure must not interrupt a healthy trading engine.
 set -euo pipefail
 
 APP_DIR="${BOT_APP_DIR:-/home/ubuntu/nifty_scalper_bot}"
@@ -953,7 +953,9 @@ for test_path in "${TARGETED_TESTS[@]}"; do
   [ -f "$CANDIDATE/$test_path" ] && EXISTING_TESTS+=("$CANDIDATE/$test_path")
 done
 if [ "${#EXISTING_TESTS[@]}" -gt 0 ]; then
-  env \
+  # A stuck broker-free smoke test must release the deployment lock without
+  # stopping the current engine or interrupting a broker-safe handoff.
+  timeout --signal=TERM --kill-after=30s 300s env \
     EXECUTION_MODE=SHADOW \
     ENABLE_LIVE=false \
     ENABLE_LIVE_TRADING=false \
@@ -963,7 +965,13 @@ if [ "${#EXISTING_TESTS[@]}" -gt 0 ]; then
     DATA_DIR="$CANDIDATE/.validation-data" \
     PYTHONPATH="$CANDIDATE/src:$CANDIDATE" \
     "$VENV/bin/python" -m pytest -q "${EXISTING_TESTS[@]}" || {
-    write_status validation_failed "focused tests failed for ${AFTER:0:7}"; exit 1;
+    validation_rc=$?
+    if [ "$validation_rc" -eq 124 ] || [ "$validation_rc" -eq 137 ]; then
+      write_status validation_failed "focused tests timed out or were killed for ${AFTER:0:7}"
+    else
+      write_status validation_failed "focused tests failed for ${AFTER:0:7}"
+    fi
+    exit 1
   }
 fi
 

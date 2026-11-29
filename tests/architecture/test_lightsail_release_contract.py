@@ -343,6 +343,24 @@ def test_release_runner_validates_and_rolls_back() -> None:
     assert 'sudo systemctl restart "$SERVICE"' in release
 
 
+def test_host_smoke_timeout_precedes_broker_handoff() -> None:
+    release = _text("deploy/lightsail_release.sh")
+    start = release.index('if [ "${#EXISTING_TESTS[@]}" -gt 0 ]; then')
+    smoke = release.index("timeout --signal=TERM --kill-after=30s 300s env", start)
+    failure = release.index(
+        'write_status validation_failed "focused tests timed out', smoke
+    )
+    handoff = release.index("if ! acquire_release_entry_hold; then", failure)
+    assert start < smoke < failure < handoff
+    result = subprocess.run(
+        ["bash", "-n", str(ROOT / "deploy/lightsail_release.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_dashboard_candidate_compilation_survives_retired_helper_removal(
     tmp_path: Path,
 ) -> None:
