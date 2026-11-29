@@ -5,6 +5,8 @@ Runtime role:
 - get_order_history preserves exact Kite order transitions for broker audit;
   get_order_status reuses that fetch for the latest authoritative status.
 - Public instrument downloads cannot clear or consume an authenticated re-probe.
+- Only the HTTP request boundary reserves a re-probe; available funds never use
+  cached margin payloads as fresh broker evidence.
 - Provides broker data to owner modules.
 - Must not own live contract selection."""
 
@@ -367,6 +369,7 @@ class ZerodhaKiteClient(BaseBrokerClient):
             self._auth_invalid_reason = safe_reason
             self._auth_invalid_at = self._log_time_fn()
             self._auth_failure_generation += 1
+            self._auth_reprobe_next = self._log_time_fn() + self._auth_reprobe_interval
             self._clear_rest_caches()
             LOGGER.error(
                 "ZERODHA_AUTH_INVALIDATED reason=%s generation=%s",
@@ -1500,7 +1503,9 @@ class ZerodhaKiteClient(BaseBrokerClient):
         )
         return cast(list[dict], response.get("data", []))
 
-    def get_account_margins(self, segment: str | None = None) -> dict[str, Any]:
+    def get_account_margins(
+        self, segment: str | None = None, *, allow_cache_fallback: bool = True
+    ) -> dict[str, Any]:
         """Return raw Zerodha account margin payload for *segment*.
 
         Args:
@@ -1580,12 +1585,13 @@ class ZerodhaKiteClient(BaseBrokerClient):
                 },
                 exc_info=exc,
             )
-            cached = self._load_rest_cache(
-                self._margins_cache.get(normalized_segment),
-                label=label,
-            )
-            if cached is not None:
-                return cast(dict[str, Any], cached)
+            if allow_cache_fallback:
+                cached = self._load_rest_cache(
+                    self._margins_cache.get(normalized_segment),
+                    label=label,
+                )
+                if cached is not None:
+                    return cast(dict[str, Any], cached)
             raise
 
     def get_margins(self, segment: str = "equity") -> dict[str, Any]:
@@ -1715,7 +1721,7 @@ class ZerodhaKiteClient(BaseBrokerClient):
         malformed broker payloads raise ``BrokerBalanceUnavailableError``.
         """
 
-        self._raise_if_authentication_latched()
+        # _make_request owns the bounded authentication re-probe.
         normalized_segment = (
             str(segment or self._default_margin_segment).strip().lower()
             or self._default_margin_segment
@@ -1728,7 +1734,9 @@ class ZerodhaKiteClient(BaseBrokerClient):
             },
         )
         try:
-            account_payload = self.get_account_margins(segment=normalized_segment)
+            account_payload = self.get_account_margins(
+                segment=normalized_segment, allow_cache_fallback=False
+            )
             summary = self._parse_account_margin_summary(
                 account_payload,
                 segment=normalized_segment,

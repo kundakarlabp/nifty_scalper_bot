@@ -5,6 +5,8 @@ Runtime role:
   execution, risk, notifications) in one place.
 - Owns the startup sequence: broker auth, instrument load, subsystem bring-up,
   the data-hydration/readiness pipeline, and the live-arming gate.
+- Recovers failed broker auth/funds through fresh authenticated margins, while
+  requiring independent post-recovery position reconciliation before rearming.
 - Computes the canonical readiness/arming decision (history + quote freshness)
   and pushes it to the runner, synchronizing DataHub and regime indicator
   readiness as genuine selected-option history becomes sufficient or regresses.
@@ -5206,6 +5208,8 @@ def apply_broker_auth_failure_to_context(
     ctx.broker_ready = False
     ctx.broker_balance_valid = False
     ctx.broker_balance_error = reason
+    ctx.position_reconciliation_completed = False
+    ctx.position_reconciliation_completed_at = None
     ctx.live_orders_armed = False
     ctx.execution_armed = False
     ctx.trading_ready = False
@@ -8739,6 +8743,60 @@ async def _ensure_strategy_runner_started(ctx: BotContext, *, reason: str) -> No
     LOGGER.warning("STRATEGY_RUNNER_START_SKIPPED reason=no_start_or_run_method")
 
 
+async def _refresh_broker_funds_for_rearm(ctx: BotContext) -> None:
+    """Recover only auth/funds evidence, never arm orders or assert flatness."""
+    auth_blocked = bool(getattr(ctx, "broker_auth_invalid", False))
+    if not auth_blocked and getattr(ctx, "broker_balance_valid", None) is not False:
+        return
+    provider = getattr(ctx, "broker_client", None)
+    broker = getattr(provider, "client", getattr(provider, "_broker", provider))
+    read_balance = getattr(broker, "get_available_balance", None)
+    read_auth = getattr(broker, "authentication_status_snapshot", None)
+    if not callable(read_balance) or not callable(read_auth):
+        return
+    segment = (os.getenv("BROKER_MARGIN_SEGMENT", "equity") or "equity").lower()
+    if segment not in {"equity", "commodity"}:
+        segment = "equity"
+    before = read_auth()
+    try:
+        balance = float(await asyncio.to_thread(read_balance, segment=segment))
+    except (BrokerAuthenticationError, BrokerBalanceUnavailableError):
+        return
+    except (TypeError, ValueError, OverflowError):
+        return
+    after = read_auth()
+    if (
+        after.get("valid") is not True
+        or after.get("generation") != before.get("generation")
+        or not math.isfinite(balance)
+        or balance < 0.0
+    ):
+        return
+    if auth_blocked:
+        # A pre-recovery or concurrently running reconcile is not new proof.
+        if getattr(ctx, "position_reconciliation_active_run_ids", set()):
+            return
+        ctx.position_reconciliation_completed = False
+        ctx.position_reconciliation_completed_at = None
+        ctx.broker_auth_invalid = False
+        ctx.broker_auth_error = None
+        ctx.broker_auth_invalid_at = None
+    ctx.broker_balance_valid = True
+    ctx.broker_balance_error = None
+    ctx.last_valid_broker_balance = balance
+    ctx.last_valid_broker_balance_at = datetime.now(timezone.utc)
+    ctx.runtime_readiness_recomputed_mono = 0.0
+    # If another broker request invalidated auth while evidence was applied,
+    # restore the existing fail-closed state. Never clear a session/risk veto.
+    latest = read_auth()
+    if latest.get("valid") is not True or latest.get("generation") != after.get(
+        "generation"
+    ):
+        apply_broker_auth_failure_to_context(ctx, latest)
+        return
+    LOGGER.info("BROKER_FUNDS_REVERIFIED generation=%s", after.get("generation"))
+
+
 async def _live_readiness_rearm_loop(ctx: BotContext) -> None:
     """Re-arm LIVE trading when market opens. Args: ctx. Returns: none. Raises: none."""
 
@@ -8791,6 +8849,7 @@ async def _live_readiness_rearm_loop(ctx: BotContext) -> None:
                 await asyncio.sleep(max(0.0, post_close - float(interval_seconds)))
                 continue
             rearm_sleep_logged = False
+            await _refresh_broker_funds_for_rearm(ctx)
             mdm = getattr(ctx, "market_data_manager", None)
             basket = (
                 getattr(ctx, "active_contract_basket", None)
