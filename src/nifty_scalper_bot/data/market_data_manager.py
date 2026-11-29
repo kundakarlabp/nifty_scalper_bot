@@ -4900,10 +4900,15 @@ class MarketDataManager:
 
         normalized = self._normalize_tick(canonical_symbol, quote, previous)
         if normalized is not None:
-            self._store_tick(canonical_symbol, normalized)
+            accepted = self._store_tick(canonical_symbol, normalized)
             _clear_quote_direct_miss(canonical_symbol)
-            return normalized
-        return {"symbol": canonical_symbol, **quote}
+            if accepted:
+                return normalized
+        # A rejected or unnormalizable REST reply cannot bypass cache authority.
+        return self.get_latest_tick(canonical_symbol) or {
+            "symbol": canonical_symbol,
+            "quote_unavailable_reason": "rest_quote_not_accepted",
+        }
 
     def probe_quote(self, symbol: str) -> dict[str, Any]:
         """Run a deep quote diagnostic across resolver, broker, and cache.
