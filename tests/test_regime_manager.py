@@ -188,11 +188,25 @@ async def test_verified_completed_session_history_feeds_range_momentum(
                 for idx in reversed(range(8))
             ]
 
+    diagnostics = []
+
+    def capture_diagnostic(_logger, key, message, *args, **kwargs):
+        if key.startswith("regime_input_verification:"):
+            diagnostics.append((message % args, kwargs["extra"]))
+
+    monkeypatch.setattr(regime_module, "log_throttled", capture_diagnostic)
     manager = MarketRegimeManager(
         MarketRegimeDetector(), indicators=HistoryIndicators()
     )
     await manager.refresh_from_indicators()
-    assert manager.get_raw_snapshot().regime == "range"
+    raw = manager.get_raw_snapshot()
+    assert raw.regime == "range"
+    message, extra = diagnostics[-1]
+    bar_timestamp = (session_now - timedelta(minutes=1)).timestamp()
+    assert extra["completed_bar_timestamp"] == bar_timestamp
+    assert extra["evaluation_timestamp"] == raw.updated_at
+    assert f"completed_bar_timestamp={bar_timestamp}" in message
+    assert f"evaluation_timestamp={raw.updated_at}" in message
 
 
 @pytest.mark.asyncio
