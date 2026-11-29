@@ -13616,7 +13616,7 @@ class MarketDataManager:
                 # or its freshness. A delayed REST reply can lose authority to
                 # a newer FULL WS quote while this fetch is in flight.
                 self._emit_tick(canonical_symbol, normalized_tick, source="rest")
-                return normalized_tick
+                return self.get_latest_tick(canonical_symbol)
             # A broker reply without a validated price is not a quote tick.
             # Do not overwrite a more complete live WS quote or renew its age.
             self._logger.warning(
