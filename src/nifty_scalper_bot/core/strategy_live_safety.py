@@ -4,10 +4,14 @@ Real LIVE mode fails closed on cold history, explicit DataHub indicator
 unreadiness, approved-signal filter bypass, and unsafe OrderFlow candidates.
 Deterministic signal identity is generated at the live-safety boundary so
 approved signals are idempotent without depending on every strategy to stamp it.
+The approved SMC freshness guard rejects stale or unproven original sweeps
+using the live wall clock; a separate opt-in VWAP continuation freshness guard
+uses that same decision-time safety boundary without a nondeterministic strategy.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from contextlib import suppress
@@ -61,11 +65,15 @@ def _metadata_true(value: Any) -> bool:
 
 
 def _indicator_bars_available(manager: Any, symbol: str) -> int:
-    getter = getattr(getattr(manager, "_indicator_engine", None), "get_history", None)
-    if not callable(getter):
-        return 0
-    with suppress(Exception):
-        return len(getter(symbol) or [])
+    indicator = getattr(manager, "_indicator_engine", None)
+    counter = getattr(indicator, "history_count", None)
+    if callable(counter):
+        with suppress(Exception):
+            return max(0, int(counter(symbol)))
+    getter = getattr(indicator, "get_history", None)
+    if callable(getter):
+        with suppress(Exception):
+            return len(getter(symbol) or [])
     return 0
 
 
@@ -582,6 +590,80 @@ def _add_identity(signal: Signal) -> Signal:
     return signal.with_metadata(**metadata)
 
 
+def _approved_smc_freshness_block(
+    signal: Signal, *, now_epoch: float
+) -> dict[str, Any] | None:
+    """Reject live SMC entries whose original sweep is no longer actionable.
+
+    A recently computed signal/quote is not proof that its underlying setup is
+    recent. Always compare the *original* sweep event against wall-clock time,
+    not the last completed candle or the latest refreshed signal timestamp.
+    """
+    if str(getattr(signal, "action", "")).upper() not in {"BUY", "SELL"}:
+        return None
+    metadata = dict(getattr(signal, "metadata", {}) or {})
+    strategy_name = metadata.get("strategy_name") or metadata.get("strategy")
+    strategy = str(strategy_name or "").strip().upper()
+    if strategy != "SMC":
+        return None
+    sweep_epoch = _coerce_epoch_seconds(metadata.get("sweep_timestamp"))
+    if sweep_epoch is None or not math.isfinite(sweep_epoch):
+        return {"reason": "live_smc_sweep_timestamp_missing"}
+    if not math.isfinite(now_epoch):
+        return {"reason": "live_smc_clock_unavailable"}
+
+    # The strategy's existing confirmation window is at most five minutes in
+    # live execution. Larger operator overrides cannot silently revive an old
+    # setup. A shorter configured window is respected.
+    try:
+        configured = float(os.getenv("SMC_CONFIRMATION_MAX_MINUTES", "5"))
+    except (TypeError, ValueError, OverflowError):
+        configured = 5.0
+    if not math.isfinite(configured):
+        configured = 5.0
+    max_age_seconds = min(max(configured, 1.0), 5.0) * 60.0
+    age_seconds = now_epoch - sweep_epoch
+    proof = {
+        "sweep_age_seconds": round(age_seconds, 3),
+        "max_sweep_age_seconds": max_age_seconds,
+    }
+    if age_seconds < -_clock_skew_tolerance_seconds():
+        return {"reason": "live_smc_sweep_future_timestamp", **proof}
+    if age_seconds > max_age_seconds:
+        return {"reason": "live_smc_sweep_expired", **proof}
+    return None
+
+
+def _approved_vwap_continuation_freshness_block(
+    signal: Signal, *, now_epoch: float
+) -> dict[str, Any] | None:
+    """Use the actual LIVE decision time for an opt-in VWAP BUY thesis expiry."""
+    if str(getattr(signal, "action", "")).upper() != "BUY":
+        return None
+    metadata = dict(getattr(signal, "metadata", {}) or {})
+    strategy = str(metadata.get("strategy_name") or metadata.get("strategy") or "")
+    if strategy.replace("_", "").strip().upper() != "VWAPPRO":
+        return None
+    if str(metadata.get("setup_type") or "") != "vwap_continuation":
+        return None
+    profile = os.getenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    if str(profile).strip().lower() not in TRUTHY:
+        return None
+
+    anchor = _coerce_epoch_seconds(metadata.get("setup_candle_timestamp"))
+    if anchor is None or not math.isfinite(anchor):
+        return {"reason": "live_vwap_thesis_timestamp_missing"}
+    if not math.isfinite(now_epoch):
+        return {"reason": "live_vwap_clock_unavailable"}
+    age = now_epoch - anchor
+    proof = {"thesis_age_seconds": round(age, 3), "max_thesis_age_seconds": 180.0}
+    if age < -_clock_skew_tolerance_seconds():
+        return {"reason": "live_vwap_thesis_future_timestamp", **proof}
+    if age > 180.0:
+        return {"reason": "live_vwap_thesis_expired", **proof}
+    return None
+
+
 def _orderflow_selected_option_block(signal: Signal) -> dict[str, Any] | None:
     metadata = dict(getattr(signal, "metadata", {}) or {})
     strategy_name = str(metadata.get("strategy_name") or metadata.get("strategy") or "")
@@ -666,8 +748,6 @@ def _final_filter(manager: Any, signal: Signal, trace_id: str | None) -> Signal 
     return signal
 
 
-
-
 def apply_patches() -> None:
     from nifty_scalper_bot.core import strategy_manager as strategy_module
 
@@ -720,6 +800,43 @@ def apply_patches() -> None:
             signal = _add_identity(signal)
             metadata = dict(getattr(signal, "metadata", {}) or {})
         candidate_symbol = normalize_symbol(getattr(signal, "symbol", ""))
+        decision_epoch = time.time()
+        freshness_block = _approved_smc_freshness_block(
+            signal, now_epoch=decision_epoch
+        )
+        if freshness_block is not None:
+            _record(
+                self,
+                candidate_symbol,
+                str(freshness_block["reason"]),
+                trace_id,
+                freshness_block,
+            )
+            LOG.warning(
+                "LIVE_SMC_FRESHNESS_BLOCK symbol=%s reason=%s details=%s",
+                candidate_symbol,
+                freshness_block["reason"],
+                freshness_block,
+            )
+            return None
+        vwap_freshness_block = _approved_vwap_continuation_freshness_block(
+            signal, now_epoch=decision_epoch
+        )
+        if vwap_freshness_block is not None:
+            _record(
+                self,
+                candidate_symbol,
+                str(vwap_freshness_block["reason"]),
+                trace_id,
+                vwap_freshness_block,
+            )
+            LOG.warning(
+                "LIVE_VWAP_THESIS_FRESHNESS_BLOCK symbol=%s reason=%s details=%s",
+                candidate_symbol,
+                vwap_freshness_block["reason"],
+                vwap_freshness_block,
+            )
+            return None
         block = _candidate_execution_block(self, candidate_symbol)
         if block is not None:
             _record(

@@ -1,29 +1,23 @@
 #!/usr/bin/env python3
 # scripts/zerodha_token_cli.py
-"""
-Automated Zerodha Kite Connect access token helper.
+"""Purpose: Maintain a legacy operator-only Zerodha session token helper.
 
-This script automates the retrieval and update of the Zerodha access token.
-If the credentials:
-  - ZERODHA_USER_ID
-  - ZERODHA_PASSWORD
-  - ZERODHA_TOTP_SECRET
-are set in .env or the system environment, the script will login programmatically
-via HTTP requests, generate the TOTP in real-time, retrieve the request_token,
-and exchange it for the daily access_token.
+Responsibilities:
+- resolve_token_env_path selects the single protected operator credential file.
+- write_env_tokens updates the three access-token aliases atomically and privately.
+- main exchanges a request token using Zerodha and stores the resulting token.
 
-If these credentials are not provided, it falls back to manual interactive mode
-where it prints the login URL and prompts the user to paste the request_token.
-
-Usage:
-  python scripts/zerodha_token_cli.py --write-env
+Boundaries: Not a broker trading, deployment, or service-restart owner.
+Safety: Never write an incidental production .env, log token fragments, or arm LIVE.
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import os
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -56,43 +50,64 @@ except ImportError:
     requests = None
 
 
-def write_env_tokens(env_path: Path, token: str) -> None:
-    """Safely updates or adds the access tokens in the .env file."""
-    keys_to_update = ["ZERODHA_ACCESS_TOKEN", "BROKER_ACCESS_TOKEN", "KITE_ACCESS_TOKEN"]
-    
-    if not env_path.exists():
-        lines = [f"{key}={token}" for key in keys_to_update]
-        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return
+def resolve_token_env_path(
+    cli_env: str | None = None,
+    *,
+    environ: dict[str, str] | None = None,
+) -> Path:
+    """Select one operator env file, refusing a different production path."""
+    variables = os.environ if environ is None else environ
+    protected = variables.get("BOT_ENV_FILE")
+    platform = variables.get("DEPLOYMENT_PLATFORM", "")
+    production = platform.strip().lower() == "aws_lightsail"
+    if production and (not protected or not Path(protected).is_absolute()):
+        raise ValueError("canonical BOT_ENV_FILE is required on production")
+    candidate = Path(cli_env or protected or ".env").expanduser()
+    if production and candidate.resolve() != Path(protected).resolve():
+        raise ValueError("only the canonical protected env file is allowed")
+    if candidate.is_symlink():
+        raise ValueError("symlinked operator env files are not accepted")
+    if production and not candidate.is_file():
+        raise ValueError("canonical protected env file is missing")
+    return candidate
 
-    content = env_path.read_text(encoding="utf-8")
-    lines = content.splitlines()
-    new_lines = []
-    
-    # Track which keys we've already written so we don't duplicate
-    written = set()
-    
+
+def write_env_tokens(env_path: Path, token: str) -> None:
+    """Atomically replace token aliases in one private regular env file."""
+    if not token or any(c in token for c in "\r\n"):
+        raise ValueError("invalid access token")
+    if env_path.is_symlink() or (env_path.exists() and not env_path.is_file()):
+        raise ValueError("expected a regular operator env file")
+    keys = ("ZERODHA_ACCESS_TOKEN", "BROKER_ACCESS_TOKEN", "KITE_ACCESS_TOKEN")
+    lines: list[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    written: set[str] = set()
+    updated: list[str] = []
     for line in lines:
-        stripped = line.strip()
-        matched_key = None
-        for key in keys_to_update:
-            if stripped.startswith(f"{key}=") or stripped.startswith(f"export {key}="):
-                matched_key = key
-                break
-        
-        if matched_key:
-            # Overwrite the existing line with the new value
-            new_lines.append(f"{matched_key}={token}")
-            written.add(matched_key)
+        raw = line.strip().removeprefix("export ").strip()
+        name = raw.partition("=")[0].strip()
+        if name in keys and "=" in raw:
+            if name not in written:
+                updated.append(f"{name}={token}")
+                written.add(name)
         else:
-            new_lines.append(line)
-            
-    # Append any keys that weren't already in the file
-    for key in keys_to_update:
-        if key not in written:
-            new_lines.append(f"{key}={token}")
-            
-    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            updated.append(line)
+    updated.extend(f"{name}={token}" for name in keys if name not in written)
+
+    # Preserve valid env lines; never truncate the protected file in-place.
+    # New inode is private (0600) before it holds any token bytes.
+    fd, temp_path = tempfile.mkstemp(prefix=".nifty-token-", dir=env_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write("\n".join(updated) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, env_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def get_automated_request_token(
@@ -197,82 +212,130 @@ def get_automated_request_token(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--env", default=".env", help="Path to .env file (default: ./.env)")
+    ap.add_argument("--env", help="Canonical protected broker environment file")
+    ap.add_argument("--write-env", action="store_true", default=True)
+    ap.add_argument("--request-token", help="One-time Zerodha request token")
     ap.add_argument(
-        "--write-env", action="store_true", default=True, help="Write access tokens to the environment file"
+        "--recover-saved-token",
+        action="store_true",
+        help="Reverify today's already-saved token and queue the guarded restart",
     )
-    ap.add_argument("--request-token", help="Provide request_token manually to skip login")
     args = ap.parse_args()
+    if args.recover_saved_token and args.request_token:
+        ap.error("choose either --recover-saved-token or --request-token")
 
-    env_path = Path(args.env)
-    if env_path.exists():
-        load_dotenv(env_path)
-
-    # Load API Credentials
-    api_key = os.getenv("ZERODHA_API_KEY") or os.getenv("KITE_API_KEY") or os.getenv("BROKER_API_KEY")
-    api_secret = os.getenv("ZERODHA_API_SECRET") or os.getenv("KITE_API_SECRET") or os.getenv("BROKER_API_SECRET")
-    
-    if not api_key or not api_secret:
-        print("❌ Error: ZERODHA_API_KEY and ZERODHA_API_SECRET must be configured in environment or .env file.", file=sys.stderr)
-        sys.exit(1)
-
-    request_token = args.request_token
-
-    # Check for automated login credentials if request_token wasn't passed directly
-    if not request_token:
-        user_id = os.getenv("ZERODHA_USER_ID") or os.getenv("KITE_USER_ID")
-        password = os.getenv("ZERODHA_PASSWORD") or os.getenv("KITE_PASSWORD")
-        totp_secret = os.getenv("ZERODHA_TOTP_SECRET") or os.getenv("KITE_TOTP_SECRET")
-        
-        if user_id and password and totp_secret:
-            request_token = get_automated_request_token(user_id, password, totp_secret, api_key)
-            if not request_token:
-                print("⚠️ Automated login failed. Falling back to manual mode...", file=sys.stderr)
-        else:
-            print("ℹ️ Automated login credentials not complete (needs USER_ID, PASSWORD, and TOTP_SECRET).")
-
-    # Manual fallback
-    if not request_token:
-        kite = KiteConnect(api_key=api_key)
-        login_url = kite.login_url()
-        print("\n=== MANUAL LOGIN REQUIRED ===")
-        print("1. Open this URL in your web browser:")
-        print(f"   {login_url}")
-        print("2. Login and complete the 2FA on the Zerodha page.")
-        print("3. You will be redirected to an address (e.g. 127.0.0.1:8000/?status=success&request_token=xyz).")
-        try:
-            request_token = input("4. Enter the 'request_token' parameter value: ").strip()
-        except KeyboardInterrupt:
-            print("\nAborted.")
-            sys.exit(1)
-
-    if not request_token:
-        print("❌ Error: No request token supplied.", file=sys.stderr)
-        sys.exit(1)
-
-    # 4. Exchange Request Token for Access Token
-    print("Exchanging request token for session...")
     try:
-        kite = KiteConnect(api_key=api_key)
-        session_data = kite.generate_session(request_token, api_secret=api_secret)
-    except Exception as exc:
-        print(f"❌ Failed to exchange request token with Zerodha: {exc}", file=sys.stderr)
-        sys.exit(1)
+        env_path = resolve_token_env_path(args.env)
+    except ValueError as exc:
+        sys.exit(f"Token helper configuration refused: {exc}")
+    if env_path.is_file():
+        # The protected file takes precedence over stale interactive-shell values.
+        load_dotenv(env_path, override=True)
 
-    access_token = session_data.get("access_token")
-    if not access_token:
-        print("❌ Error: Zerodha session generation did not return an access token.", file=sys.stderr)
-        sys.exit(1)
+    api_key = (
+        os.getenv("BROKER_API_KEY")
+        or os.getenv("ZERODHA_API_KEY")
+        or os.getenv("KITE_API_KEY")
+    )
+    api_secret = (
+        os.getenv("BROKER_API_SECRET")
+        or os.getenv("ZERODHA_API_SECRET")
+        or os.getenv("KITE_API_SECRET")
+    )
+    if not api_key or not api_secret:
+        sys.exit("Broker API key/secret missing from protected environment")
+    key_aliases = ("BROKER_API_KEY", "ZERODHA_API_KEY", "KITE_API_KEY")
+    if len({os.getenv(k) for k in key_aliases if os.getenv(k)}) > 1:
+        sys.exit("Conflicting broker API-key aliases; refusing session rotation")
+    secret_aliases = ("BROKER_API_SECRET", "ZERODHA_API_SECRET", "KITE_API_SECRET")
+    if len({os.getenv(k) for k in secret_aliases if os.getenv(k)}) > 1:
+        sys.exit("Conflicting broker API-secret aliases; refusing session rotation")
 
-    print(f"✅ Successfully authenticated! Access Token: {access_token[:6]}...{access_token[-6:]}")
-
-    if args.write_env:
+    kite = KiteConnect(api_key=api_key)
+    if args.recover_saved_token:
+        access_token = (
+            os.getenv("BROKER_ACCESS_TOKEN")
+            or os.getenv("ZERODHA_ACCESS_TOKEN")
+            or os.getenv("KITE_ACCESS_TOKEN")
+        )
+        if not access_token:
+            sys.exit("No saved broker access token available to recover")
+    else:
+        request_token = args.request_token
+        if not request_token:
+            user_id = os.getenv("ZERODHA_USER_ID") or os.getenv("KITE_USER_ID")
+            password = os.getenv("ZERODHA_PASSWORD") or os.getenv("KITE_PASSWORD")
+            totp_secret = os.getenv("ZERODHA_TOTP_SECRET") or os.getenv(
+                "KITE_TOTP_SECRET"
+            )
+            if user_id and password and totp_secret:
+                request_token = get_automated_request_token(
+                    user_id, password, totp_secret, api_key
+                )
+            if not request_token:
+                print("Open the official Zerodha login URL:", kite.login_url())
+                request_token = input("Enter the one-time request token: ").strip()
+        if not request_token:
+            sys.exit("No request token supplied")
         try:
-            write_env_tokens(env_path, access_token)
-            print(f"✅ Successfully wrote access tokens to {env_path.resolve()}")
+            access_token = kite.generate_session(
+                request_token, api_secret=api_secret
+            ).get("access_token")
         except Exception as exc:
-            print(f"❌ Failed to write token to {env_path}: {exc}", file=sys.stderr)
-            sys.exit(1)
+            sys.exit(f"Zerodha session exchange failed: {type(exc).__name__}")
+        if not access_token:
+            sys.exit("Zerodha did not return an access token")
+
+    # A successful token exchange alone is not sufficient. Authenticate the
+    # actual runtime API key and owner's broker account before persisting proof.
+    kite.set_access_token(access_token)
+    try:
+        profile = kite.profile()
+        verified_user = str(profile.get("user_id") or "").strip()
+        if not verified_user:
+            raise ValueError("missing broker owner")
+        production = (
+            os.getenv("DEPLOYMENT_PLATFORM", "").strip().lower() == "aws_lightsail"
+        )
+        expected_owner = (
+            os.getenv("ADMIN_ZERODHA_USER_ID")
+            or os.getenv("ZERODHA_USER_ID")
+            or os.getenv("KITE_USER_ID")
+            or ""
+        ).strip()
+        owner_mismatch = not expected_owner or not hmac.compare_digest(
+            verified_user, expected_owner
+        )
+        if production and owner_mismatch:
+            raise ValueError("owner account mismatch")
+        segment = os.getenv("BROKER_MARGIN_SEGMENT", "equity").strip().lower()
+        if segment not in {"equity", "commodity"}:
+            raise ValueError("invalid broker margin segment")
+        margins = kite.margins(segment)
+        available = margins.get("available") if isinstance(margins, dict) else None
+        if not isinstance(available, dict) or not any(
+            available.get(k) is not None for k in ("cash", "live_balance")
+        ):
+            raise ValueError("broker balance not verifiable")
+    except Exception as exc:
+        sys.exit(f"Saved session not verified: {type(exc).__name__}")
+
+    print("Zerodha owner and broker funds verified; no credentials displayed.")
+    if not args.write_env:
+        return
+    if production:
+        # Reuse the admin's canonical atomic token writer, fresh proof and
+        # broker-flat validated release. Never restart systemd directly.
+        os.environ["BOT_ENV_FILE"] = str(env_path.resolve())
+        from nifty_scalper_bot.admin_dashboard import _activate_access_token
+
+        result = _activate_access_token(access_token)
+        print(result.message)
+        if not result.ok:
+            sys.exit("Token saved but guarded restart could not be queued")
+    else:
+        write_env_tokens(env_path, access_token)
+        print("Access token aliases stored in the selected environment file.")
 
 
 if __name__ == "__main__":

@@ -4,11 +4,38 @@
 """Event-driven strategy runner: the evaluation loop that turns data into orders.
 
 Runtime role:
-- Runs strategy evaluation over the active basket symbols using cached bars and
-  live quotes; applies readiness, regime, and quality gates.
+- Receives DataHub or market-data callbacks and evaluates the active basket
+  using cached bars, live quotes, readiness, regime, and quality gates.
+- Profiles slow tick stages without moving position protection off the ordered
+  callback path; reuses the already-bound canonical CandleEngine per symbol.
 - On an accepted signal, prepares execution state and hands off to the order
-  path (OrderManager) for placement.
-- Maintains per-symbol runner/indicator history counts used by the readiness SSOT.
+  path (OrderManager) for placement; there is no separate runner executor.
+- Maintains active history counts and uses shared direction-context resolution;
+  authoritative spot/futures snapshots cannot be overridden by old option bias.
+- Exposes inspect_recent_canonical_history for a bounded, read-only OHLCV
+  check of latest completed MDM, runner and indicator candles after reseeding;
+  count-based readiness is not misreported as full content parity.
+- Reads MDM-finalized candles for LIVE indicator history (no coalesced-tick OHLCV);
+  untrusted cumulative observations remain excluded.
+- Binds worker-liveness and stall-disarming methods from runner_liveness.
+- Delegates position sizing and ATR-based trailing to execution owners.
+- ENGINE_SUMMARY reports actual interval option-evaluation regime vetoes
+  from StrategyManager, not an unwritten local counter.
+- Persists bounded, read-only candidate cash/risk and replacement-contract
+  rejection evidence in the existing trade-decision journal without adding a
+  second risk authority.
+- Checks independent original/replacement expiry, strike, side, premium,
+  and basket eligibility before affordability and again before final order routing.
+- Evaluates one separately quoted, completed-bar ITM candidate when the selected
+  option is below the execution premium floor; the candidate's own strategy
+  vote remains pinned to that contract, without transplanting an ATM thesis.
+- Rejects changed-contract premium plans whose materialized stop widens beyond
+  the selected candidate or lacks finite, same-contract entry/exit geometry.
+- Pins each live candidate decision to one active basket generation and reports
+  the last terminal execution rejection without relaxing quote or risk checks.
+- Rechecks the canonical regime gate immediately before live entry submission.
+- Gap repair imports complete, valid observed cached bars only; never invents
+  OHLCV fields. Canonical catch-up expands the bounded tail after interruptions.
 
 Position in the pipeline:
     data/data_hub.py / data/market_data_manager.py -> THIS FILE (runner.py)
@@ -84,6 +111,7 @@ from nifty_scalper_bot.config.env_utils import parse_float_env, parse_int_env
 from nifty_scalper_bot.config.env_utils import resolve_build_sha as _resolve_build_sha
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
 from nifty_scalper_bot.config.settings import get_settings
+from nifty_scalper_bot.config.strategy_taxonomy import normalize_strategy_name
 from nifty_scalper_bot.core.active_basket import (
     ActiveContractSelection,
     active_contract_selection_from_basket,
@@ -95,24 +123,26 @@ from nifty_scalper_bot.core.history_roles import (
     resolve_symbol_history_role,
 )
 from nifty_scalper_bot.core.message_bus import Message, MessageBus
-from nifty_scalper_bot.core.strategy_manager import StrategyManager
-from nifty_scalper_bot.core.trade_manager import TradeManager
+from nifty_scalper_bot.core.strategy_manager import StrategyManager, _context_snapshot_fresh
 from nifty_scalper_bot.core.universe_controller import UniverseController
 
 # Assumes you created the data/constants.py file as advised
-from nifty_scalper_bot.data.market_data_manager import MarketDataManager
+from nifty_scalper_bot.data.market_data_manager import (
+    MarketDataManager,
+    _should_skip_live_nifty_candle,
+)
 from nifty_scalper_bot.data.normalizers import normalize_history_row
 from nifty_scalper_bot.strategies.order_flow_evidence import TemporalOfiAccumulator
 from nifty_scalper_bot.data.pipeline import (
     MarketDataPipeline,
     get_pipeline,
 )
-from nifty_scalper_bot.data.source import (
-    DataIntegrityError,
-    ensure_ltp,
-)
 
 # Signals route directly through OrderManager submit/place APIs; no execution hub layer.
+from nifty_scalper_bot.core.strategy_vote_policy import (
+    verified_range_vwap_final_order_risk,
+    verified_range_vwap_reversal,
+)
 from nifty_scalper_bot.execution.affordability import (
     evaluate_minimum_lot_affordability,
 )
@@ -139,25 +169,28 @@ from nifty_scalper_bot.execution.readiness import (
     resolve_quote_bid_ask_spread,
 )
 from nifty_scalper_bot.options.strike_selector import (
-    SelectedContract,
     StrikeSelector,
     _parse_strike_from_symbol,
 )
 from nifty_scalper_bot.risk import RiskManager
 from nifty_scalper_bot.risk.expiry_gate import expiry_theta_block, midday_pause_block
-from nifty_scalper_bot.risk.position_sizing import (
-    RiskManager as DeterministicRiskManager,
-)
-from nifty_scalper_bot.risk.position_sizing import (
-    RiskSnapshot,
-)
 from nifty_scalper_bot.strategies.bar_builder import OneMinuteBar, OneMinuteBarBuilder
 from nifty_scalper_bot.strategies.indicators import IndicatorEngine
 from nifty_scalper_bot.strategies.premium_risk_geometry import (
     anchor_option_geometry_to_execution,
     apply_cost_aware_risk_floor,
     apply_premium_risk_contract,
+    replacement_plan_rejection_reason,
     validate_option_premium_geometry,
+)
+from nifty_scalper_bot.strategies.runtime_context_contract import (
+    resolve_entry_direction,
+    resolve_entry_context_freshness,
+)
+from nifty_scalper_bot.strategies.runner_liveness import (
+    _disarm_stalled_entry_worker_if_needed,
+    _entry_eval_liveness_snapshot,
+    get_entry_eval_lifecycle_snapshot,
 )
 from nifty_scalper_bot.strategies.quote_update_identity import (
     resolve_quote_update_identity,
@@ -174,8 +207,10 @@ from nifty_scalper_bot.utils.log_throttle import (
 from nifty_scalper_bot.utils.log_throttle import (
     log_throttled as log_throttled_live,
 )
-from nifty_scalper_bot.utils.logging import LogThrottle, get_logger, log_throttled
+from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 from nifty_scalper_bot.utils.market_hours import (
+    SAFE_END,
+    SAFE_START,
     MarketState,
     allow_offhours_testing_safe,
     get_market_state,
@@ -203,6 +238,25 @@ if TYPE_CHECKING:
     from nifty_scalper_bot.execution.order_manager import ExitIntent
 
 LOGGER = get_logger(__name__)
+
+
+def _update_runner_live_candle(
+    builder: OneMinuteBarBuilder,
+    symbol: str,
+    price: float,
+    volume: int,
+    timestamp: datetime,
+) -> OneMinuteBar | None:
+    """Keep LIVE off-session quotes out of the runner's independent bar builder.
+
+    MDM continues publishing quotes for risk/protection, but may quarantine
+    its own CandleEngine input. Use the identical source-time session policy
+    to prevent runner/indicator drift from the same after-hours quote.
+    """
+    if _should_skip_live_nifty_candle(symbol, timestamp):
+        return None
+    return builder.update(price, volume, timestamp)
+
 RELAX_REGIME_FILTER = (
     os.getenv("RELAX_REGIME_FILTER", "true").lower() != "false"
 )  # default True: regime starts with no snapshot
@@ -212,6 +266,27 @@ _CONTEXT_HISTORY_PROBE_INTERVAL_SECONDS = 5.0
 _CONTEXT_TARGET_REQUEST_INTERVAL_SECONDS = 30.0
 _CANDIDATE_RANK_MISSING_TICK_AGE_MS = 999000.0
 _IST = ZoneInfo("Asia/Kolkata")
+
+
+def _signal_frequency_window_elapsed(
+    now_ts: float, *, observation_started_at: float | None = None
+) -> bool:
+    """Require a full live-entry-hour sample since both session and startup."""
+    now_ist = datetime.fromtimestamp(now_ts, _IST)
+    session_start = now_ist.replace(
+        hour=SAFE_START.hour, minute=SAFE_START.minute, second=0, microsecond=0
+    )
+    observation_start = max(
+        session_start.timestamp(),
+        observation_started_at
+        if observation_started_at is not None
+        else session_start.timestamp(),
+    )
+    return (
+        SAFE_START <= now_ist.time() <= SAFE_END
+        and now_ts - observation_start >= 3600.0
+    )
+
 
 _TRUE_VALUES = {"1", "true", "yes", "y", "on", "enable", "enabled"}
 _FALSE_VALUES = {"0", "false", "no", "n", "off", "disable", "disabled"}
@@ -253,6 +328,22 @@ def _derive_strike_distance_from_atm(
     if strike is None or strike <= 0:
         return None
     return abs(strike - atm)
+
+
+def _strict_replacement_expiry_block_reason(
+    original_expiry: str | None,
+    selected_expiry: str | None,
+    *,
+    strict: bool,
+) -> str | None:
+    """Reject an unverified or conflicting expiry before any strict replacement."""
+    if not strict:
+        return None
+    if not original_expiry or not selected_expiry:
+        return "expiry_unverified"
+    if original_expiry != selected_expiry:
+        return "expiry_mismatch"
+    return None
 
 
 class EntryEvaluationRoute(str, Enum):
@@ -416,6 +507,7 @@ class TradeDecisionSnapshot:
     live_orders_armed: bool
     candidate_count: int | None = None
     candidate_rejects: Mapping[str, Any] | None = None
+    candidate_capacity_decisions: Mapping[str, Any] | None = None
     selected_candidate: str | None = None
     strategy_allowed: bool | None = None
     risk_allowed: bool | None = None
@@ -423,48 +515,6 @@ class TradeDecisionSnapshot:
 
 
 LAST_TRADE_DECISION_SNAPSHOT: TradeDecisionSnapshot | None = None
-
-
-@dataclass(slots=True)
-class DeterministicExecutionPipeline:
-    """Data->signal->validation->risk->execution pipeline."""
-
-    trade_manager: TradeManager
-    risk_manager: DeterministicRiskManager
-    order_executor: Any
-    log_throttle: LogThrottle
-
-    def on_new_candle(
-        self, symbol: str, signal: Signal | None, ltp: float, risk: RiskSnapshot
-    ) -> str:
-        """Process one closed-candle decision. Args: symbol/signal/ltp/risk. Returns: status. Raises: Exception."""
-        if signal is None:
-            return "NO_SIGNAL"
-        try:
-            _ = ensure_ltp(ltp)
-            signal = signal.with_metadata(signal_price=ltp, pipeline="deterministic")
-            order_id = self.order_executor.execute(signal)
-            if not order_id:
-                LOGGER.info(
-                    '{"event":"SIGNAL_REJECTED","symbol":"%s","reason":"execution_rejected"}',
-                    symbol,
-                )
-                return "REJECTED_EXECUTION"
-            return "ORDER_PLACED"
-        except DataIntegrityError:
-            LOGGER.info(
-                '{"event":"SIGNAL_REJECTED","symbol":"%s","reason":"data_integrity"}',
-                symbol,
-            )
-            raise
-        except Exception as e:
-            LOGGER.exception(
-                '{"event":"ORDER_FAILED","symbol":"%s","error":"%s"}',
-                symbol,
-                e,
-                exc_info=True,
-            )
-            raise
 
 
 class OrderRouter(Protocol):
@@ -813,9 +863,6 @@ class StrategyRunner:
         self._position_manager = position_manager
         self._message_bus = message_bus
         self._config = config or StrategyRunnerConfig()
-        self._execution_engine = (
-            None  # Removed — signals route directly via order_manager
-        )
         self._logger = get_logger(__name__)
         self._logger.debug(
             "StrategyRunner using MessageBus id=%s", id(self._message_bus)
@@ -860,8 +907,6 @@ class StrategyRunner:
         self._legacy_tick_subscription_mode = os.getenv(
             "STRATEGY_RUNNER_LEGACY_SUBSCRIBE", "false"
         ).strip().lower() in {"1", "true", "yes", "on"}
-        # Time block logging throttle
-        self._time_block_logged: Dict[str, float] = {}
         self._allow_eval_without_new_bar = os.getenv(
             "RUNNER_ALLOW_EVAL_WITHOUT_NEW_BAR", "true"
         ).strip().lower() in {"1", "true", "yes", "on"}
@@ -966,7 +1011,6 @@ class StrategyRunner:
         self._max_order_attempts_per_minute = max(
             1, int(os.getenv("RUNNER_MAX_ORDER_ATTEMPTS_PER_MINUTE", "5") or 5)
         )
-        self._last_execution_halted_log_ts: float = 0.0
         self._runtime_data_hard_ready = False
         self._runtime_evaluation_ready = False
         self._runtime_live_orders_armed = False
@@ -1051,7 +1095,6 @@ class StrategyRunner:
         self._trade_counter_by_symbol_candle: Dict[str, dict] = {}
         self._settings = get_settings()
         self._lock = threading.RLock()
-        self._eval_lock = threading.Lock()
         self._trade_counter_lock = threading.Lock()
         self._running = False
         self._trading_paused = False
@@ -1072,8 +1115,6 @@ class StrategyRunner:
         self._callbacks: MutableMapping[str, Callable[[dict], None]] = {}
         self._bar_builders: Dict[str, OneMinuteBarBuilder] = {}
         self._last_bar_ts: dict[str, datetime] = {}
-        self._gating_log_bar_cache: dict[tuple[str, str], datetime] = {}
-        self._hydration_log_bar_cache: dict[str, datetime] = {}
         self._orchestrator = getattr(strategy_manager, "orchestrator", None)
         self._persistent_state: PersistentStateManager | None = None
         self._orders_in_flight: dict[str, float] = {}
@@ -1133,7 +1174,6 @@ class StrategyRunner:
         self._entry_eval_completed_count: int = 0
         self._last_entry_eval_completed_at: float = 0.0
         self._selected_candidate_eval_completed_count: int = 0
-        self._last_dispatch_stall_logged: bool = False
         self._last_tick_time_by_symbol: dict[str, float] = defaultdict(float)
         self._runtime_indicators: dict[str, dict[str, Any]] = {}
         self._last_direction_context: dict[str, Any] | None = None
@@ -1144,7 +1184,6 @@ class StrategyRunner:
         )
         self._last_ws_stale_log_ts_by_symbol: dict[str, float] = defaultdict(float)
         self._last_ws_reconnect_attempt_ts: float = 0.0
-        self._last_stall_warn_ts: float = 0.0  # throttle stall warnings to 30s
         # Health-watchdog cadence: the scan was previously executed for every
         # accepted tick on the tick thread.
         self._health_watchdog_lock = threading.Lock()
@@ -1167,8 +1206,6 @@ class StrategyRunner:
         self._candle_engines: dict[str, Any] = {}
         # STEP 1/4: Single deterministic pipeline — ticks flow here → closed candles only
         self._pipeline: MarketDataPipeline = get_pipeline(store_maxlen=1500)
-        # STEP 5: counter for "invalid data" drops — never silently discarded
-        self._invalid_data_skip_counter: int = 0
         self._symbol_history: dict[str, list[OneMinuteBar]] = {}
         self._recent_history_cache: dict[str, list[OneMinuteBar]] = {}
         self._restored_from_cache_symbols: set[str] = set()
@@ -1185,7 +1222,6 @@ class StrategyRunner:
         )
         self._history_cache_dir = Path(".cache/candles")
         self._history_cache_dir.mkdir(parents=True, exist_ok=True)
-        self._hydrate_failures: dict[str, int] = {}
         self._ingest_lock = asyncio.Lock()
         self._hydration_complete = False
         self._quarantined_symbols: set[str] = set()
@@ -1195,6 +1231,8 @@ class StrategyRunner:
         self._orphan_retry_count: dict[str, int] = {}
         self._orphan_retry_last_attempt: dict[str, float] = {}
         self._signals_last_hour: Deque[float] = deque(maxlen=1000)
+        # The deque resets on restart, so the observed-hour clock must too.
+        self._signal_frequency_monitor_started_at: float = time.time()
         self._last_signal_frequency_check_ts: float = 0.0
         self._last_eval_queue_log_ts: float = 0.0
         self._eval_queue_depth = 0
@@ -1235,15 +1273,20 @@ class StrategyRunner:
             max_workers=1,
             thread_name_prefix="nifty-entry-eval",
         )
+        # Legacy activity combines accepted runner ticks and phase-9 entries.
+        # Keep it for compatibility, but expose the two real quantities separately.
         self._eval_counter = 0
+        self._runner_tick_counter = 0
+        self._phase9_eval_counter = 0
         self._candidate_counter = 0
         self._structural_approved_counter = 0
+        # Keep interval metrics for ENGINE_SUMMARY, but preserve cumulative
+        # counters for health/no-trade reporting across minute boundaries.
+        self._candidate_total_count = 0
+        self._structural_approved_total_count = 0
         self._regime_block_counter = 0
+        self._last_regime_hard_block_count = 0
         self._capital_block_counter = 0
-        self._last_candle_eval: dict[str, float] = {}
-        self._regime_skip_log_ts: dict[str, float] = {}
-        self._qty_zero_log_ts: dict[str, float] = {}
-        self._last_spot_warn_ts = 0.0
         self._spot_stale_flag = False
         self._last_summary_log = time.monotonic()
         self._last_system_heartbeat_log = time.monotonic()
@@ -1262,8 +1305,6 @@ class StrategyRunner:
         )
         self._symbol_has_completed_strategy_eval: set[str] = set()
         self._gap_repair_inflight: set[str] = set()
-        self._history_refresh_interval_seconds: float = 60.0
-        self._last_history_refresh_by_symbol: dict[str, float] = {}
         # BUG W1 FIX: track symbols that have received at least one LIVE (non-backfill)
         # completed bar.  Used by the PHASE-9 stale-bar gate instead of
         # _symbol_history, which is populated by hydration bars (hours old).
@@ -1277,8 +1318,6 @@ class StrategyRunner:
         # BUG W2 FIX: emit a one-shot INFO log when indicator warmup first clears
         # for each symbol so Railway logs confirm the moment strategies become active.
         self._warmup_complete_logged: set[str] = set()
-        self._max_trades_per_symbol_per_candle = 1
-        self._min_trade_interval_seconds = 60.0
         self._session_allow_out_of_hours = allow_offhours_testing_safe()
         self._max_nifty_positions = int(os.getenv("MAX_NIFTY_POSITIONS", "1"))
         self._last_regime_by_symbol: dict[str, MarketRegime] = {}
@@ -1628,7 +1667,8 @@ class StrategyRunner:
             else:
                 self._market_data.unsubscribe(symbol, callback)
 
-        self._market_data.stop()
+        # Application shutdown owns and awaits the shared MDM's async_stop().
+        # Stopping it here strands its consumer task on the running event loop.
         self._shutdown_entry_eval_worker()
         self._logger.info("Strategy runner stopped")
 
@@ -1796,20 +1836,34 @@ class StrategyRunner:
 
         cached = self._recent_history_cache.get(normalized) or []
         if cached and not self._symbol_history.get(normalized):
-            self._symbol_history[normalized] = list(cached)
-            self._restored_from_cache_symbols.add(normalized)
-            self._logger.info(
-                "RUNNER_HISTORY_CACHE_RESTORED symbol=%s bars=%d",
-                normalized,
-                len(cached),
-            )
+            valid_cached = []
+            for bar in cached:
+                ts = (
+                    bar.get("timestamp")
+                    if isinstance(bar, Mapping)
+                    else getattr(bar, "timestamp", None)
+                )
+                if isinstance(ts, str):
+                    try:
+                        ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    except ValueError:
+                        ts = None
+                if isinstance(ts, datetime) and _should_skip_live_nifty_candle(
+                    normalized, ts
+                ):
+                    continue
+                valid_cached.append(bar)
+            if valid_cached:
+                self._symbol_history[normalized] = list(valid_cached)
+                self._restored_from_cache_symbols.add(normalized)
+                self._logger.info(
+                    "RUNNER_HISTORY_CACHE_RESTORED symbol=%s bars=%d",
+                    normalized,
+                    len(valid_cached),
+                )
         self._hydrate_from_mdm_cache(normalized)
 
         self._logger.info("Tracking symbol %s", normalized)
-
-    def _prehydrate_symbol_history(self, symbol: str) -> None:
-        """Hydrate startup candles from cache only. Args: symbol. Returns: None. Raises: None."""
-        self._hydrate_from_mdm_cache(symbol)
 
     def _get_mdm_bars(self, symbol: str, limit: int) -> list[dict[str, Any]]:
         """Read canonical cached bars; broaden only underlying context windows."""
@@ -2039,12 +2093,23 @@ class StrategyRunner:
                         scheduled_coro.close()
                         raise
                 else:
-                    thread = threading.Thread(
-                        target=lambda: asyncio.run(_run()),
-                        name=f"runtime-history-ensure-{normalized}",
-                        daemon=True,
+                    # MDM hydration owns an asyncio lock bound to the runtime
+                    # loop. An independent asyncio.run() thread can bind it
+                    # to a different loop and corrupt subsequent requests.
+                    # The next context tick/startup check retries when attached.
+                    restore_after_schedule_failure()
+                    self._logger.info(
+                        "CANONICAL_HISTORY_ENSURE_DEFERRED symbol=%s role=%s reason=no_runtime_loop",
+                        normalized,
+                        role,
+                        extra={
+                            "event": "CANONICAL_HISTORY_ENSURE_DEFERRED",
+                            "symbol": normalized,
+                            "role": role,
+                            "reason": "no_runtime_loop",
+                        },
                     )
-                    thread.start()
+                    return False
             else:
                 scheduled_coro = _run()
                 try:
@@ -2316,9 +2381,78 @@ class StrategyRunner:
             failure_reason = f"mdm_history_read_failed:{type(exc).__name__}"
         source_count = len(rows)
         required_count = target
-        runner_before = len(
-            getattr(self, "_symbol_history", {}).get(normalized, []) or []
-        )
+        runner_rows = getattr(self, "_symbol_history", {}).get(normalized, []) or []
+        runner_before = len(runner_rows)
+        # The canonical MDM/Indicator histories have one row per minute.
+        # A historical refresh may race a live runner candle and append the
+        # same completed minute twice. Detect recent contamination even when
+        # readiness counts and latest timestamps otherwise look sufficient.
+        recent_minutes = [
+            stamp
+            for row in runner_rows[-12:]
+            if (stamp := self._history_row_timestamp(row)) is not None
+        ]
+        runner_tail_duplicated = len(recent_minutes) != len(set(recent_minutes))
+        # Counts and last-minute timestamps cannot establish content parity:
+        # an independently built runner/indicator bar can retain old volume
+        # after the canonical CandleEngine has finalized or reconciled it.
+        # Compare a bounded completed tail; never read forming candles.
+        def _tail_ohlcv(history_rows: Sequence[Any]) -> dict[datetime, tuple[float, ...]]:
+            tail: dict[datetime, tuple[float, ...]] = {}
+            for row in history_rows[-5:]:
+                stamp = self._history_row_timestamp(row)
+                if stamp is None:
+                    continue
+                values = (
+                    [row.get(field) for field in ("open", "high", "low", "close", "volume")]
+                    if isinstance(row, Mapping)
+                    else [getattr(row, field, None) for field in ("open", "high", "low", "close", "volume")]
+                )
+                try:
+                    numbers = tuple(float(value) for value in values)
+                except (TypeError, ValueError):
+                    continue
+                if all(math.isfinite(value) for value in numbers):
+                    tail[stamp] = numbers
+            return tail
+
+        canonical_tail = _tail_ohlcv(rows)
+        runner_tail = _tail_ohlcv(runner_rows)
+        try:
+            indicator_tail = _tail_ohlcv(
+                list(self._indicator_engine.get_history(normalized, count=5, field="bars") or [])
+            )
+        except Exception:
+            indicator_tail = {}
+
+        def _first_drift(
+            other: Mapping[datetime, tuple[float, ...]]
+        ) -> tuple[datetime, str, float, float] | None:
+            for minute, values in canonical_tail.items():
+                observed = other.get(minute)
+                if observed is None:
+                    continue
+                for field, expected, actual in zip(
+                    ("open", "high", "low", "close", "volume"), values, observed
+                ):
+                    if not math.isclose(expected, actual, rel_tol=0.0, abs_tol=0.000001):
+                        return minute, field, expected, actual
+            return None
+
+        drift = _first_drift(runner_tail)
+        projection = "runner"
+        if drift is None:
+            drift = _first_drift(indicator_tail)
+            projection = "indicator"
+        content_diverged = drift is not None
+        if drift is not None:
+            minute, field, expected, actual = drift
+            self._logger.warning(
+                "RUNNER_CANONICAL_OHLCV_DIVERGENCE symbol=%s role=%s "
+                "action=reseed projection=%s field=%s minute=%s "
+                "canonical=%s observed=%s",
+                normalized, role, projection, field, minute, expected, actual,
+            )
         indicator_count = indicator_before
         source_ready = source_count >= required_count
         indicator_ready = indicator_count >= required_count
@@ -2360,6 +2494,7 @@ class StrategyRunner:
         )
         can_incremental = bool(
             incremental_rows
+            and not content_diverged
             and len(incremental_rows) <= incremental_limit
             and indicator_count + len(incremental_rows) >= source_count
         )
@@ -2371,6 +2506,8 @@ class StrategyRunner:
                 or indicator_depth_short
                 or not indicator_current
                 or not runner_current
+                or runner_tail_duplicated
+                or content_diverged
             )
         )
         if can_incremental:
@@ -2409,6 +2546,17 @@ class StrategyRunner:
                     },
                 )
         if needs_seed:
+            if runner_tail_duplicated:
+                self._logger.warning(
+                    "RUNNER_HISTORY_DUPLICATE_REPAIR symbol=%s source=%s",
+                    normalized,
+                    reason,
+                    extra={
+                        "event": "RUNNER_HISTORY_DUPLICATE_REPAIR",
+                        "symbol": normalized,
+                        "source": reason,
+                    },
+                )
             try:
                 self.reseed_history_from_bars(
                     normalized, rows, source=reason, min_bars=required_count
@@ -2612,27 +2760,71 @@ class StrategyRunner:
                         or indicator_last < mdm_last
                     )
                 )
+                # A REST overlap can amend an already-finalized futures minute
+                # without changing history length or its latest timestamp.
+                # The CandleEngine correction revision exposes that event without
+                # re-comparing all 400 bars on every live tick.
+                revision_seen = getattr(self, "_context_correction_revision_seen", None)
+                if not isinstance(revision_seen, dict):
+                    revision_seen = {}
+                    self._context_correction_revision_seen = revision_seen
+                engine = getattr(self, "_candle_engines", {}).get(normalized)
+                revision_getter = getattr(engine, "get_history_correction_revision", None)
+                correction_revision = (
+                    int(revision_getter()) if callable(revision_getter) else None
+                )
+                correction_changed = bool(
+                    correction_revision is not None
+                    and correction_revision != revision_seen.get(normalized, 0)
+                )
                 runner_depth_target = min(source_count, _runner_history_cap())
                 needs_sync = bool(
-                    indicator_count < minimum
+                    correction_changed
+                    or indicator_count < minimum
                     or runner_count < minimum
                     or source_count > indicator_count
                     or runner_count < runner_depth_target
                     or stale_projection
                 )
                 after = indicator_count
-                if needs_sync:
+                if correction_changed:
+                    result = self.sync_history_from_mdm(
+                        normalized,
+                        required_bars=minimum,
+                        reason=source,
+                        role=role,
+                        request_if_short=source_count < minimum,
+                    )
+                    after = result.indicator_bars
+                    if result.success:
+                        revision_seen[normalized] = correction_revision
+                elif needs_sync:
                     after = self._sync_history_from_mdm_cache(
                         normalized,
                         required_bars=minimum,
                         source=source,
                         request_if_short=source_count < minimum,
                     )
+                    if correction_revision is not None and after >= minimum:
+                        revision_seen[normalized] = correction_revision
+                elif correction_revision is not None:
+                    revision_seen[normalized] = correction_revision
 
                 if source_count < target:
                     now = time.monotonic()
                     last_request = float(request_state.get(normalized, 0.0) or 0.0)
-                    if now - last_request >= _CONTEXT_TARGET_REQUEST_INTERVAL_SECONDS:
+                    # The 400-bar ORB target is optional structural context,
+                    # not a reason to fetch historical REST every 30 seconds
+                    # once the minimum strategy context is already ready.
+                    interval = (
+                        600.0
+                        if source_count >= minimum
+                        else _CONTEXT_TARGET_REQUEST_INTERVAL_SECONDS
+                    )
+                    # The first structural attempt must be immediate, even
+                    # on a freshly booted host where monotonic() < 600 s.
+                    # Backoff applies only after an actual scheduled request.
+                    if normalized not in request_state or now - last_request >= interval:
                         if self._schedule_runtime_history_ensure(
                             normalized,
                             role=role,
@@ -3274,6 +3466,20 @@ class StrategyRunner:
                                 },
                             )
                 snap = self._market_data.get_symbol_snapshot(sym)
+                if snap is None:
+                    # A missing candidate is pending, not a reason to discard
+                    # valid snapshots for other contracts in the same basket.
+                    any_refresh_pending = True
+                    self._logger.warning(
+                        "CANDIDATE_SNAPSHOT_PENDING_REFRESH symbol=%s reason=snapshot_missing",
+                        sym,
+                        extra={
+                            "event": "CANDIDATE_SNAPSHOT_PENDING_REFRESH",
+                            "symbol": sym,
+                            "reason": "snapshot_missing",
+                        },
+                    )
+                    continue
                 if symbol_refresh_pending and (
                     snap.ltp is None or not snap.tradable_quote
                 ):
@@ -3285,11 +3491,9 @@ class StrategyRunner:
                             "symbol": sym,
                         },
                     )
-                spread_pct = None
-                if snap.bid and snap.ask and snap.bid > 0 and snap.ask > 0:
-                    mid = (snap.bid + snap.ask) / 2.0
-                    if mid > 0:
-                        spread_pct = (snap.ask - snap.bid) / mid
+                # Use the single quote authority: spread_pct means percent,
+                # and crossed/invalid books cannot carry synthetic spread proof.
+                _, _, spread_pct, _ = resolve_quote_bid_ask_spread(snap)
                 candidates.append(
                     {
                         "symbol": snap.canonical_symbol,
@@ -4630,6 +4834,116 @@ class StrategyRunner:
         self._execution_reject_cooldown_ts[reject_key] = now_epoch
         return reject_reason
 
+    def _candidate_replacement_contract_guard(
+        self,
+        *,
+        original_symbol: str,
+        selected_symbol: str,
+        original_trade_price: float,
+        candidate_trade_price: float,
+    ) -> tuple[str | None, dict[str, object]]:
+        """Apply the same static contract restrictions before and after ranking.
+
+        The final readiness and order-preflight checks remain mandatory and
+        are never replaced by this static eligibility check.
+        """
+        original_symbol = normalize_symbol(original_symbol)
+        selected_symbol = normalize_symbol(selected_symbol)
+        allow_replace = _env_flag("ALLOW_CANDIDATE_REPLACEMENT", default=True)
+        strict_replace = _env_flag("STRICT_CANDIDATE_REPLACEMENT", default=True)
+        max_strike_dist = float(
+            os.getenv(
+                "MAX_REPLACEMENT_STRIKE_DISTANCE",
+                os.getenv("CANDIDATE_REPLACEMENT_MAX_STRIKE_DISTANCE", "50"),
+            )
+            or "50"
+        )
+        max_premium_pct = float(
+            os.getenv(
+                "MAX_REPLACEMENT_PREMIUM_DEVIATION_PCT",
+                os.getenv("CANDIDATE_REPLACEMENT_MAX_PREMIUM_PCT", "35"),
+            )
+            or "35"
+        )
+        policy: dict[str, object] = {
+            "allow_candidate_replacement": allow_replace,
+            "strict_candidate_replacement": strict_replace,
+            "max_replacement_strike_distance": max_strike_dist,
+            "max_replacement_premium_deviation_pct": max_premium_pct,
+        }
+        if original_symbol == selected_symbol:
+            return None, policy
+        if not allow_replace:
+            return "config_disabled", policy
+
+        orig_side = self._contract_side_from_symbol(original_symbol)
+        new_side = self._contract_side_from_symbol(selected_symbol)
+        if orig_side not in {"CE", "PE"} or new_side not in {"CE", "PE"}:
+            return "side_unverified", policy
+        if orig_side != new_side:
+            return "side_mismatch", policy
+
+        def expiry_key(symbol: str) -> str | None:
+            normalized = normalize_symbol(symbol).split(":", 1)[-1]
+            side = self._contract_side_from_symbol(normalized)
+            strike = self._extract_strike_from_symbol(normalized)
+            if side in {"CE", "PE"} and strike is not None:
+                suffix = f"{int(strike)}{side}"
+                if normalized.endswith(suffix):
+                    return normalized[: -len(suffix)]
+            match = re.search(
+                r"NIFTY(\d{1,2}[A-Z]{3})\d{4,5}(CE|PE)$",
+                normalized,
+            )
+            return match.group(1) if match else None
+
+        expiry_reason = _strict_replacement_expiry_block_reason(
+            expiry_key(original_symbol),
+            expiry_key(selected_symbol),
+            strict=strict_replace,
+        )
+        if expiry_reason is not None:
+            return expiry_reason, policy
+
+        orig_strike = self._extract_strike_from_symbol(original_symbol)
+        new_strike = self._extract_strike_from_symbol(selected_symbol)
+        if orig_strike is None or new_strike is None:
+            return "strike_unverified", policy
+        if abs(float(new_strike) - float(orig_strike)) > max_strike_dist:
+            return "strike_jump", policy
+        # A cheaper adjacent contract is not inherently lower quality.
+        # Its own executable quote, stop geometry, net R:R and cost-inclusive
+        # one-lot risk are independently checked by the candidate selector,
+        # affordability gate and final broker preflight. Keep the premium
+        # deviation guard for more expensive replacements.
+        if (
+            original_trade_price > 0.0
+            and candidate_trade_price > original_trade_price
+            and (candidate_trade_price - original_trade_price)
+            / original_trade_price
+            * 100.0
+            > max_premium_pct
+        ):
+            return "premium_jump", policy
+
+        active_symbols = {
+            normalize_symbol(str(item))
+            for item in (getattr(self, "_active_option_symbols", set()) or set())
+        }
+        active_symbols.update(
+            normalize_symbol(str(item))
+            for item in (getattr(self, "_active_basket_all_symbols", set()) or set())
+        )
+        active_symbols.update(
+            normalize_symbol(str(item))
+            for item in (
+                getattr(self, "_active_basket_token_by_symbol", {}) or {}
+            ).keys()
+        )
+        if active_symbols and selected_symbol not in active_symbols:
+            return "not_in_active_basket", policy
+        return None, policy
+
     def _select_capital_eligible_candidate(
         self,
         *,
@@ -4657,8 +4971,81 @@ class StrategyRunner:
             ordered_candidates.sort(
                 key=lambda ranked: normalize_symbol(str(ranked.symbol)) != preferred
             )
+
+        # Refresh realised P&L once for the entire materialised candidate batch.
+        # Reusing this RiskManager snapshot prevents both stale prefilters and
+        # repeated broker-diagnostic refreshes for ranked fallback contracts.
+        risk_snapshot = None
+        risk_manager = getattr(
+            getattr(self, "_order_manager", None), "_risk_manager", None
+        )
+        snapshot_reader = getattr(risk_manager, "snapshot", None)
+        has_materialized_plan = (
+            preferred_entry_price is not None
+            or preferred_stop_loss is not None
+            or any(
+                getattr(ranked, "entry_price", None) is not None
+                or getattr(ranked, "stop_loss", None) is not None
+                for ranked in ordered_candidates
+            )
+        )
+        if is_live_mode and has_materialized_plan and callable(snapshot_reader):
+            try:
+                risk_snapshot = snapshot_reader()
+                if risk_snapshot is None:
+                    risk_snapshot = object()
+            except Exception:
+                # A missing authoritative risk read blocks planned candidates.
+                # Never silently fall back to switches that may lag broker P&L.
+                risk_snapshot = object()
+                self._logger.warning(
+                    "CANDIDATE_RISK_SNAPSHOT_UNAVAILABLE trace_id=%s",
+                    trace_id,
+                )
+
         for ranked in ordered_candidates:
             ranked_symbol = normalize_symbol(str(ranked.symbol))
+            if is_live_mode and preferred and ranked_symbol != preferred:
+                replacement_blocker, replacement_policy = (
+                    self._candidate_replacement_contract_guard(
+                        original_symbol=preferred,
+                        selected_symbol=ranked_symbol,
+                        original_trade_price=float(preferred_entry_price or 0.0),
+                        candidate_trade_price=float(
+                            getattr(ranked, "entry_price", 0.0) or 0.0
+                        ),
+                    )
+                )
+                if replacement_blocker is not None:
+                    decisions[ranked_symbol] = {
+                        "symbol": ranked_symbol,
+                        "original_symbol": preferred,
+                        "reason": "replacement_not_permitted",
+                        "replacement_blocker": replacement_blocker,
+                        "original_trade_price": float(preferred_entry_price or 0.0),
+                        "candidate_trade_price": float(
+                            getattr(ranked, "entry_price", 0.0) or 0.0
+                        ),
+                        "execution_min_option_premium": getattr(
+                            getattr(self, "_trade_candidate_selector", None),
+                            "min_option_premium",
+                            None,
+                        ),
+                        "trace_id": trace_id,
+                        **replacement_policy,
+                    }
+                    self._logger.info(
+                        "CANDIDATE_REPLACEMENT_PREFILTER_BLOCKED original_symbol=%s selected_symbol=%s reason=%s trace_id=%s",
+                        preferred,
+                        ranked_symbol,
+                        replacement_blocker,
+                        trace_id,
+                        extra={
+                            "event": "CANDIDATE_REPLACEMENT_PREFILTER_BLOCKED",
+                            **decisions[ranked_symbol],
+                        },
+                    )
+                    continue
             ready_before = self._is_symbol_execution_ready(ranked_symbol)
             ready_after = bool(
                 ready_before
@@ -4692,6 +5079,7 @@ class StrategyRunner:
                 order_manager=getattr(self, "_order_manager", None),
                 data_hub=getattr(self, "_data_hub", None),
                 fallback_balance=fallback_balance,
+                risk_snapshot=risk_snapshot,
                 plan_entry_price=(
                     preferred_entry_price
                     if ranked_symbol == preferred
@@ -5090,7 +5478,7 @@ class StrategyRunner:
             "strategy": str(
                 metadata.get("strategy_name") or metadata.get("strategy") or ""
             ),
-            "regime": str(metadata.get("regime") or ""),
+            "regime": str(metadata.get("runtime_regime") or metadata.get("regime") or ""),
             "approval_path": str(metadata.get("approval_path") or ""),
             "decision_stage": str(stage),
         }
@@ -5112,6 +5500,13 @@ class StrategyRunner:
             "confirmation_contract",
             "confirming_trigger_strategies",
             "context_confirmation_strategies",
+            "context_confirmation_evidence",
+            "vwap_reference_source",
+            "vwap_reference_evidence",
+            "vwap_signal_bar_evidence",
+            "setup_invalidation_premium",
+            "setup_target_premium",
+            "vwap_structural_invalidation",
             "underlying_direction_bias",
             "underlying_direction_confidence",
             "context_age_seconds",
@@ -5138,6 +5533,7 @@ class StrategyRunner:
         final_reason: str | None,
         candidate_count: int | None = None,
         candidate_rejects: Mapping[str, Any] | None = None,
+        candidate_capacity_decisions: Mapping[str, Any] | None = None,
         selected_candidate: str | None = None,
         strategy_allowed: bool | None = None,
         risk_allowed: bool | None = None,
@@ -5156,6 +5552,38 @@ class StrategyRunner:
                 live_orders_armed=bool(self._runtime_live_orders_armed),
                 candidate_count=candidate_count,
                 candidate_rejects=dict(candidate_rejects or {}),
+                candidate_capacity_decisions={
+                    str(symbol): {
+                        key: decision.get(key)
+                        for key in (
+                            "reason",
+                            "capacity_blocker",
+                            "cash_affordable",
+                            "plan_risk_affordable",
+                            "required",
+                            "executable_capacity",
+                            "plan_cost_inclusive_risk",
+                            "plan_stop_limit_cost_inclusive_risk",
+                            "cash_shortfall",
+                            "plan_risk_shortfall",
+                            "effective_one_lot_risk_budget",
+                            "remaining_daily_risk_budget",
+                            # Preserve the actual replacement rejection in the
+                            # existing journal, rather than only the generic
+                            # "replacement_not_permitted" summary.
+                            "replacement_blocker",
+                            "original_symbol",
+                            "original_trade_price",
+                            "candidate_trade_price",
+                            "execution_min_option_premium",
+                            "max_replacement_premium_deviation_pct",
+                            "max_replacement_strike_distance",
+                        )
+                        if key in decision
+                    }
+                    for symbol, decision in (candidate_capacity_decisions or {}).items()
+                    if isinstance(decision, Mapping)
+                },
                 selected_candidate=selected_candidate,
                 strategy_allowed=strategy_allowed,
                 risk_allowed=risk_allowed,
@@ -5213,6 +5641,11 @@ class StrategyRunner:
             candidate_rejects=(
                 payload.get("candidate_rejects")
                 if isinstance(payload.get("candidate_rejects"), Mapping)
+                else None
+            ),
+            candidate_capacity_decisions=(
+                payload.get("candidate_capacity_decisions")
+                if isinstance(payload.get("candidate_capacity_decisions"), Mapping)
                 else None
             ),
             selected_candidate=str(payload.get("selected_candidate") or "") or None,
@@ -5281,6 +5714,14 @@ class StrategyRunner:
             else bool(details.get("broker_attempted", result.accepted))
         )
         details["broker_attempted"] = attempted
+        if not result.accepted:
+            self._latest_execution_rejection = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "symbol": str(symbol),
+                "reason": str(result.reason),
+                "trace_id": str(trace_id) if trace_id else None,
+                "broker_attempted": attempted,
+            }
         self._logger.info(
             "SIGNAL_EXECUTION_RESULT symbol=%s accepted=%s reason=%s order_id=%s "
             "trace_id=%s broker_attempted=%s",
@@ -5617,6 +6058,16 @@ class StrategyRunner:
 
     def get_status(self) -> dict[str, Any]:
         """Return current runner status including symbol level state."""
+        manager_observability: dict[str, Any] = {}
+        manager = getattr(self, "_strategy_manager", None)
+        getter = getattr(manager, "get_signal_observability_snapshot", None)
+        if callable(getter):
+            with suppress(Exception):
+                manager_observability = dict(getter(reset_window=False) or {})
+        lifecycle = SETUP_LIFECYCLE.snapshot()
+        last_trigger_age = (
+            lifecycle.get("last_transition_age_sec", {}) or {}
+        ).get(SetupStage.TRIGGER_QUALIFIED.value)
         with self._lock:
             symbols = {
                 symbol: state.snapshot() for symbol, state in self._symbol_state.items()
@@ -5627,12 +6078,37 @@ class StrategyRunner:
                 "runner_state": str(self._runner_state),
                 "active_symbols": sorted(self._active_symbols),
                 "symbols": symbols,
-                "candidate_generated_count": getattr(self, "_candidate_counter", 0),
+                "candidate_generated_count": getattr(
+                    self, "_candidate_total_count", getattr(self, "_candidate_counter", 0)
+                ),
                 "approved_candidate_count": getattr(
+                    self, "_structural_approved_total_count",
+                    getattr(self, "_structural_approved_counter", 0)
+                ),
+                "candidate_generated_window_count": getattr(self, "_candidate_counter", 0),
+                "approved_candidate_window_count": getattr(
                     self, "_structural_approved_counter", 0
                 ),
-                "setup_lifecycle": SETUP_LIFECYCLE.snapshot(),
-                "tick_count": getattr(self, "_eval_counter", 0),
+                "setup_lifecycle": lifecycle,
+                "last_trigger_qualified_age_sec": last_trigger_age,
+                "latest_execution_rejection": getattr(
+                    self, "_latest_execution_rejection", None
+                ),
+                "completed_strategy_evaluations_window": manager_observability.get(
+                    "completed_strategy_evaluations_window", {}
+                ),
+                "completed_strategy_evaluations_total": manager_observability.get(
+                    "completed_strategy_evaluations_total", {}
+                ),
+                "no_vote_reason_counts_by_strategy_window": manager_observability.get(
+                    "no_vote_reason_counts_by_strategy_window", {}
+                ),
+                "no_vote_reason_counts_by_strategy_total": manager_observability.get(
+                    "no_vote_reason_counts_by_strategy_total", {}
+                ),
+                "tick_count": getattr(self, "_runner_tick_counter", 0),
+                "phase9_evaluation_count": getattr(self, "_phase9_eval_counter", 0),
+                "legacy_activity_count": getattr(self, "_eval_counter", 0),
                 "last_tick_age_sec": (
                     round(time.monotonic() - self._last_tick_seen_ts, 1)
                     if getattr(self, "_last_tick_seen_ts", 0) > 0
@@ -5896,6 +6372,9 @@ class StrategyRunner:
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
 
+            symbol = canonical(str(data["symbol"]))
+            if _should_skip_live_nifty_candle(symbol, ts):
+                return
             end_ts = ts + timedelta(minutes=1)
 
             # 2. Construct EXACTLY matching the signature
@@ -5918,8 +6397,18 @@ class StrategyRunner:
             # The live builder owns the current minute.
             if end_ts > datetime.now(timezone.utc):
                 return
-            symbol = canonical(str(data["symbol"]))
-            self._ingest_bar(symbol, bar, is_backfill=True)
+            # This callback receives both REST hydration and MDM's *finalized*
+            # WebSocket/clock-flush candles. Historically all of them were
+            # marked as backfill, so indicators advanced but LIVE candle versions
+            # stayed at zero all session and the entry runner remained HYDRATION.
+            # Only these MDM canonical close markers may advance live provenance;
+            # REST/other historical rows remain non-live, and the completed-
+            # minute/monotonicity checks above and in _ingest_bar still apply.
+            is_canonical_live_close = str(data.get("source") or "").strip().lower() in {
+                "ws_candle",
+                "clock_flush_candle",
+            }
+            self._ingest_bar(symbol, bar, is_backfill=not is_canonical_live_close)
 
             # 4. Force Registration
             with self._lock:
@@ -6007,6 +6496,8 @@ class StrategyRunner:
                 if not isinstance(ts_value, datetime):
                     continue
                 timestamp = ts_value.astimezone(timezone.utc).replace(microsecond=0)
+                if _should_skip_live_nifty_candle(normalized_symbol, timestamp):
+                    continue
                 normalized_rows[timestamp] = {
                     "timestamp": timestamp,
                     "open": float(normalized["open"]),
@@ -6054,7 +6545,9 @@ class StrategyRunner:
             if indicator_count >= target_min_bars:
                 self._set_symbol_hydration_state(normalized_symbol, SymbolState.READY)
                 self._seed_pipeline_store(normalized_symbol)
-                self._seed_candle_engine_from_history(normalized_symbol)
+                # Keep the canonical registry mirror, not a reverse history import.
+                if hasattr(self, "_candle_engines"):
+                    self._mirror_authoritative_candle_engine(normalized_symbol)
             else:
                 self._set_symbol_hydration_state(
                     normalized_symbol, SymbolState.DEGRADED
@@ -6266,6 +6759,10 @@ class StrategyRunner:
                     row["timestamp"] = datetime.fromisoformat(ts.replace("Z", "+00:00"))
                 except Exception:
                     continue
+            if isinstance(row.get("timestamp"), datetime) and (
+                _should_skip_live_nifty_candle(symbol, row["timestamp"])
+            ):
+                continue
             rows.append(row)
         return rows
 
@@ -6298,55 +6795,52 @@ class StrategyRunner:
             0.0,
             (incoming_bar.timestamp - previous_bar.timestamp).total_seconds(),
         )
-        upper_symbol = symbol.upper()
-        # Sparse option contracts can legitimately pause for a few minutes between prints.
-        if ("CE" in upper_symbol or "PE" in upper_symbol) and gap_seconds < 180.0:
-            return repaired
         if gap_seconds <= 180.0:
             return repaired
-        expected = previous_bar.timestamp + timedelta(minutes=1)
-        history_cache = self._load_history_cache(symbol)
+        # Iterate observed cache rows rather than every elapsed wall-clock
+        # minute (overnight/weekend gaps may be thousands of minutes).
         cache_by_minute: dict[datetime, dict[str, Any]] = {}
-        for row in history_cache:
+        for row in self._load_history_cache(symbol):
             row_ts = row.get("timestamp")
-            if not isinstance(row_ts, datetime):
+            if (
+                not isinstance(row_ts, datetime)
+                or row_ts.tzinfo is None
+                or row_ts.second
+                or row_ts.microsecond
+                or row.get("is_complete") is False
+                or row.get("is_provisional")
+                or row.get("provisional")
+                or row.get("synthetic")
+            ):
                 continue
-            ts_utc = row_ts.astimezone(timezone.utc).replace(second=0, microsecond=0)
-            cache_by_minute[ts_utc] = row
+            ts_utc = row_ts.astimezone(timezone.utc)
+            if previous_bar.timestamp < ts_utc < incoming_bar.timestamp:
+                cache_by_minute[ts_utc] = row
 
-        is_option_symbol = upper_symbol.endswith("CE") or upper_symbol.endswith("PE")
-        prev_close = float(previous_bar.close)
-        while expected < incoming_bar.timestamp:
-            row = cache_by_minute.get(expected)
-            if row:
-                close = float(row.get("close") or prev_close)
-                repaired_bar = OneMinuteBar(
-                    open=float(row.get("open") or prev_close),
-                    high=float(row.get("high") or close),
-                    low=float(row.get("low") or close),
+        for expected, row in sorted(cache_by_minute.items()):
+            try:
+                opening, high, low, close, volume = (
+                    float(row[field]) for field in ("open", "high", "low", "close", "volume")
+                )
+                if (
+                    not all(math.isfinite(v) for v in (opening, high, low, close, volume))
+                    or not 0 < low <= min(opening, close) <= max(opening, close) <= high
+                    or volume < 0
+                    or not volume.is_integer()
+                ):
+                    continue
+                repaired.append(OneMinuteBar(
+                    open=opening,
+                    high=high,
+                    low=low,
                     close=close,
-                    volume=max(int(float(row.get("volume") or 0)), 0),
+                    volume=int(volume),
                     start=expected,
                     end=expected + timedelta(seconds=59),
                     synthetic=False,
-                )
-            elif not is_option_symbol:
-                repaired_bar = OneMinuteBar(
-                    open=prev_close,
-                    high=prev_close,
-                    low=prev_close,
-                    close=prev_close,
-                    volume=0,
-                    start=expected,
-                    end=expected + timedelta(seconds=59),
-                    synthetic=True,
-                )
-            else:
-                expected += timedelta(minutes=1)
+                ))
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
-            repaired.append(repaired_bar)
-            prev_close = repaired_bar.close
-            expected += timedelta(minutes=1)
 
         if repaired:
             if self._should_log_throttled(f"candle_gap_repaired:{symbol}", 300.0):
@@ -6385,21 +6879,6 @@ class StrategyRunner:
             self._logger.debug("gap_history_refresh_failed for %s: %s", symbol, exc)
         finally:
             self._gap_repair_inflight.discard(symbol)
-
-    def _refresh_history_if_due(self, symbol: str) -> None:
-        """Trigger periodic historical refresh. Args: symbol. Returns: None. Raises: None."""
-        if not symbol or self._main_loop is None or not self._main_loop.is_running():
-            return
-        now_mono = time.monotonic()
-        last_refresh = self._last_history_refresh_by_symbol.get(symbol, 0.0)
-        if now_mono - last_refresh < self._history_refresh_interval_seconds:
-            return
-        self._last_history_refresh_by_symbol[symbol] = now_mono
-        self._logger.info(
-            "Condition met: historical_refresh_triggered",
-            extra={"event": "historical_refresh_triggered", "symbol": symbol},
-        )
-        self._request_mdm_hydration(symbol, self._required_bars_for_symbol(symbol))
 
     def _emit_composite_reports(self) -> None:
         """Emit periodic system/strategy aggregate logs. Args: none; Returns: none; Raises: none."""
@@ -6472,16 +6951,41 @@ class StrategyRunner:
             positions_active = len(
                 getattr(self._position_manager, "get_all_positions", lambda: [])() or []
             )
+            manager_observability: dict[str, Any] = {}
+            getter = getattr(
+                self._strategy_manager, "get_signal_observability_snapshot", None
+            )
+            if callable(getter):
+                with suppress(Exception):
+                    manager_observability = dict(getter(reset_window=True) or {})
+            lifecycle = SETUP_LIFECYCLE.snapshot()
+            last_trigger_age = (
+                lifecycle.get("last_transition_age_sec", {}) or {}
+            ).get(SetupStage.TRIGGER_QUALIFIED.value)
+            evals_by_strategy = manager_observability.get(
+                "completed_strategy_evaluations_window", {}
+            )
+            no_votes_by_strategy = manager_observability.get(
+                "no_vote_reason_counts_by_strategy_window", {}
+            )
             self._logger.info(
                 "STRATEGY_STATUS_REPORT symbols_evaluated=%d "
-                "signals_generated=%d trailing_updates=%d positions_active=%d",
+                "strategy_evals=%s no_vote_reasons=%s "
+                "last_trigger_qualified_age_sec=%s signals_generated=%d "
+                "trailing_updates=%d positions_active=%d",
                 len(self._strategy_window_symbols),
+                evals_by_strategy,
+                no_votes_by_strategy,
+                last_trigger_age,
                 int(self._strategy_window_signals),
                 int(self._strategy_window_trailing_updates),
                 positions_active,
                 extra={
                     "event": "strategy_status_report",
                     "symbols_evaluated": len(self._strategy_window_symbols),
+                    "completed_strategy_evaluations": evals_by_strategy,
+                    "no_vote_reason_counts_by_strategy": no_votes_by_strategy,
+                    "last_trigger_qualified_age_sec": last_trigger_age,
                     "signals_generated": int(self._strategy_window_signals),
                     "trailing_updates": int(self._strategy_window_trailing_updates),
                     "positions_active": positions_active,
@@ -6528,24 +7032,6 @@ class StrategyRunner:
                 gaps += 1
         self._session_gap_count[symbol] = gaps
         return gaps > 0
-
-    def _refresh_symbol_hydration_state(self, symbol: str) -> SymbolState:
-        """Set DISCOVERED/HYDRATING/READY from bar count and VWAP validity."""
-        try:
-            bars = self._indicator_engine.get_history(symbol)
-        except Exception:
-            bars = []
-        with self._lock:
-            runtime_state = self._symbol_state.get(symbol)
-            vwap_value = runtime_state.vwap if runtime_state is not None else None
-            vwap_state = dict(self._vwap_state.get(symbol, {}))
-        indicators = {
-            symbol: {
-                "vwap": vwap_value,
-                "cum_volume": float(vwap_state.get("cum_vol", 0.0)),
-            }
-        }
-        return self.update_symbol_hydration(symbol, bars, indicators)
 
     def _update_symbol_readiness(self, symbol: str) -> SymbolState:
         """Update lifecycle state from bar history and cumulative VWAP health.
@@ -6686,6 +7172,11 @@ class StrategyRunner:
                         "gaps": gap_count,
                         "age_s": tick_age_s,
                         "grace_s": gap_grace_s,
+                        "gap_classification": (
+                            "option_sparse_interval_unverified"
+                            if is_option else "underlying_gap_unverified"
+                        ),
+                        "backfill_policy": "verified_bars_only",
                     },
                 )
                 gap_summary = getattr(self, "_candle_gap_summary", None)
@@ -6823,6 +7314,97 @@ class StrategyRunner:
             # are the responsibility of _update_symbol_readiness, not the VWAP layer.
         return state
 
+    def _ingest_live_canonical_completed_bars(
+        self, symbol: str
+    ) -> OneMinuteBar | None:
+        """Project MDM's finalized candles, never a coalesced worker tick.
+
+        The entry worker evaluates the latest quote but does NOT receive every
+        tick. Its independent OneMinuteBarBuilder therefore cannot preserve
+        the OHLCV or per-minute volume already owned by MDM's CandleEngine.
+        Only finalized canonical bars can advance LIVE indicator history.
+        Args: symbol. Returns: most recently accepted bar or none.
+        Raises: none for absent or malformed canonical rows.
+        """
+        engine = getattr(self, "_candle_engines", {}).get(symbol)
+        get_tail = getattr(engine, "get_completed_tail", None)
+        if not callable(get_tail):
+            return None
+        last_known = getattr(self, "_last_bar_ts", {}).get(symbol)
+        get_history = getattr(
+            getattr(self, "_indicator_engine", None), "get_history", None
+        )
+        if callable(get_history):
+            history = get_history(symbol, count=1, field="bars") or []
+            if history and isinstance(history[-1], Mapping):
+                last_raw = history[-1].get("timestamp") or history[-1].get("start")
+                try:
+                    last_hist = pd.Timestamp(last_raw)
+                    if last_hist.tzinfo is not None and not pd.isna(last_hist):
+                        history_ts = last_hist.to_pydatetime().astimezone(timezone.utc)
+                        if last_known is None or history_ts > last_known:
+                            last_known = history_ts
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        accepted: OneMinuteBar | None = None
+        rows = get_tail(8)
+        if last_known is not None and rows:
+            try:
+                newest = pd.Timestamp(rows[-1]["timestamp"])
+                if not pd.isna(newest) and newest.tzinfo is not None:
+                    missing = int((newest.to_pydatetime() - last_known).total_seconds() // 60)
+                    if missing > 8:
+                        # Preserve the fast path while recovering the complete
+                        # available session tail after a worker interruption.
+                        rows = get_tail(min(missing, 375))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+        for row in rows:
+            if (
+                not isinstance(row, Mapping)
+                or row.get("is_complete") is False
+                or row.get("is_provisional")
+                or row.get("provisional")
+                or row.get("synthetic")
+            ):
+                continue
+            try:
+                ts = pd.Timestamp(row["timestamp"])
+                if pd.isna(ts) or ts.tzinfo is None:
+                    continue
+                start = ts.to_pydatetime().astimezone(timezone.utc)
+                if last_known is not None and start <= last_known:
+                    continue
+                prices = tuple(
+                    float(row[field]) for field in ("open", "high", "low", "close")
+                )
+                volume = float(row["volume"])
+                if (
+                    not all(math.isfinite(v) and v > 0 for v in prices)
+                    or not prices[2] <= min(prices[0], prices[3]) <= max(prices[0], prices[3]) <= prices[1]
+                    or not math.isfinite(volume)
+                    or volume < 0
+                    or not volume.is_integer()
+                ):
+                    continue
+                bar = OneMinuteBar(
+                    open=prices[0],
+                    high=prices[1],
+                    low=prices[2],
+                    close=prices[3],
+                    volume=int(volume),
+                    start=start,
+                    end=start + timedelta(minutes=1),
+                )
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            self._ingest_bar(symbol, bar)
+            if self._last_bar_ts.get(symbol) == start:
+                accepted = bar
+                last_known = start
+        return accepted
+
     def _ingest_bar(
         self, symbol: str, bar: OneMinuteBar, is_backfill: bool = False
     ) -> None:
@@ -6835,11 +7417,22 @@ class StrategyRunner:
         - Uses canonical .timestamp property (Contract).
         - Maps Bar object to IndicatorEngine.update_price API.
         """
+        # Reject an independent LIVE runner bar built outside the exchange
+        # session even if a caller bypassed the normal tick builder. Do not
+        # suppress order-protection ticks or valid historical imports.
+        if not is_backfill and _should_skip_live_nifty_candle(
+            symbol, bar.timestamp
+        ):
+            return
+
         # 1. Monotonicity Check (Prevent out-of-order processing)
         last_ts = self._last_bar_ts.get(symbol)
 
         # Use the public .timestamp property (wraps .start)
-        if not is_backfill and last_ts and bar.timestamp <= last_ts:
+        # Backfill is subject to the same monotonic minute identity as live
+        # candles. A delayed REST/history callback must never append an
+        # already-ingested minute or rewind the indicator projection.
+        if last_ts and bar.timestamp <= last_ts:
             duplicate = bar.timestamp == last_ts
             if self._should_log_throttled(f"bar_ooo:{symbol}", 60.0):
                 self._logger.log(
@@ -7136,45 +7729,6 @@ class StrategyRunner:
             tp_mult=tp_mult,
         )
 
-    def _select_best_option(
-        self,
-        base_symbol: str,
-        candidates: Sequence[SelectedContract],
-    ) -> SelectedContract | None:
-        """Return the highest ranked option candidate for execution."""
-        self._logger.debug(
-            "Entered StrategyRunner._select_best_option",
-            extra={"candidate_count": len(candidates)},
-        )
-
-        if not candidates:
-            return None
-
-        best = candidates[0]
-        label = base_symbol.strip().upper() or best.symbol.strip().upper()
-        metadata = dict(best.metadata or {})
-        try:
-            delta_value = best.delta or 0.0
-            _NIFTY_OPTION_DELTA_GAUGE.labels(underlying=label).set(float(delta_value))
-            iv = metadata.get("iv")
-            if isinstance(iv, (int, float)):
-                _NIFTY_OPTION_IV_GAUGE.labels(underlying=label).set(float(iv))
-        except Exception:
-            LOGGER.exception("[CRITICAL] unhandled exception", exc_info=True)
-            raise
-
-        self._logger.info(
-            "Condition met: best_option_selected",
-            extra={
-                "symbol": best.symbol,
-                "underlying": label,
-                "spread_pct": metadata.get("spread_pct"),
-                "iv": metadata.get("iv"),
-                "iv_rank": metadata.get("iv_rank"),
-            },
-        )
-
-        return best
 
     def _get_spot_tick(self) -> dict[str, Any] | None:
         """Resilient spot tick fetcher with aliases and snapshot fallback."""
@@ -7556,77 +8110,6 @@ class StrategyRunner:
                     exc,
                 )
 
-    # Cooldown logic moved to ExecutionEngine
-
-    async def _handle_tick_message(self, message: Message) -> None:
-        """Process incoming TICK messages from the MessageBus."""
-        # [MODIFIED] Using defined helper correctly
-        log_throttled(
-            self._logger,
-            "msg_bus_tick",
-            f"🔔 MESSAGE BUS TICK: type={message.type}",
-            interval_sec=60.0,
-            level=logging.DEBUG,
-        )
-        if not self._running or self._trading_paused:
-            return
-
-        # FIX #1: Capture the running loop for thread callbacks
-        if self._main_loop is None:
-            self._main_loop = asyncio.get_running_loop()
-
-        tick: dict = message.data
-        now_ts = time.time()
-        tick_timestamp = _extract_timestamp(message.data, datetime.now(timezone.utc))
-        tick_age_ms = max(
-            0.0,
-            (now_ts - tick_timestamp.astimezone(timezone.utc).timestamp()) * 1000.0,
-        )
-
-        # CRITICAL FIX 1: Relax stale data guard to 15 seconds.
-        # Options do not tick as fast as the spot index. 3 seconds is too tight
-        # and will cause perfectly valid entry signals to be dropped.
-        if tick_age_ms > 15000.0:
-            log_throttled(
-                self._logger,
-                "stale_reconnect_tick_drop",
-                (
-                    "Condition met: stale_reconnect_tick_drop "
-                    f"age_ms={tick_age_ms:.1f}"
-                ),
-                interval_sec=15.0,
-                level=logging.DEBUG,
-            )
-            return
-
-        symbol_value = tick.get("symbol")
-        symbol = (
-            enforce_canonical(normalize_symbol(str(symbol_value)))
-            if symbol_value
-            else "UNKNOWN"
-        )
-        self._logger.debug("RUNNER_RECEIVED_TICK %s", symbol)
-
-        # CRITICAL FIX 2: Throttling to prevent ThreadPool Exhaustion and 90s deadlocks
-        if not hasattr(self, "_last_eval_time"):
-            self._last_eval_time = {}
-
-        last_eval = self._last_eval_time.get(symbol, 0.0)
-
-        # Limit processing to 1 tick per symbol per second to unblock the event loop
-        # The DataHub still records the tick price, but we skip the heavy strategy math
-        if now_ts - last_eval < 1.0:
-            return
-
-        self._last_eval_time[symbol] = now_ts
-
-        try:
-            # Offload heavy synchronous processing (and blocking broker calls) to a thread
-            # We are now safely spawning a maximum of 1 thread per symbol, per second.
-            await asyncio.to_thread(self._on_tick_safe, tick)
-        except Exception as exc:
-            # Fixed variable reference: Ensure we use self._logger instead of undefined LOGGER
-            self._logger.error(f"Error in async tick processing: {exc}", exc_info=True)
 
     def _strategy_worker(self) -> None:
         """Consume events and run tick evaluation. Args: none. Returns: none. Raises: none."""
@@ -7818,17 +8301,78 @@ class StrategyRunner:
         *,
         observed_at: float,
     ) -> dict[str, Any]:
-        """Attach derived OFI evidence without mutating canonical market data."""
+        """Attach OFI from this tick's canonical WS book without changing tick truth."""
         payload = dict(tick)
         try:
+            book_tick = payload
+            depth = payload.get("depth")
+            if (
+                str(payload.get("source") or "").lower() in {"ws", "ws_full", "full", "websocket", "stream"}
+                and payload.get("quote_update_version") not in (None, "", 0)
+                and (
+                    not isinstance(depth, Mapping)
+                    or not depth.get("buy")
+                    or not depth.get("sell")
+                    or not (payload.get("bid") or payload.get("best_bid"))
+                    or not (payload.get("ask") or payload.get("best_ask"))
+                )
+            ):
+                # The callback may be LTP-only while DataHub already holds the
+                # same tick's FULL book. Never combine distinct ticks or poll data.
+                read_quote = getattr(getattr(self, "_data_hub", None), "get_quote", None)
+                quote = read_quote(symbol, allow_pull=False) if callable(read_quote) else None
+                if isinstance(quote, Mapping):
+                    tick_ms = _extract_float(payload, "timestamp_ms")
+                    quote_ms = _extract_float(quote, "timestamp_ms")
+                    tick_token = payload.get("instrument_token") or payload.get("token")
+                    quote_token = quote.get("instrument_token") or quote.get("token")
+                    if (
+                        str(quote.get("source") or "").lower() in {"ws", "ws_full", "full", "websocket", "stream"}
+                        and quote.get("symbol") == symbol
+                        and quote.get("quote_update_version") == payload["quote_update_version"]
+                        and tick_token is not None
+                        and str(tick_token) == str(quote_token)
+                        and tick_ms is not None
+                        and quote_ms is not None
+                        and 0.0 <= tick_ms - quote_ms <= 100.0
+                    ):
+                        book_tick = {
+                            **payload,
+                            "bid": quote.get("bid") or quote.get("best_bid"),
+                            "ask": quote.get("ask") or quote.get("best_ask"),
+                            "depth": quote.get("depth"),
+                        }
             payload.update(
                 self._temporal_ofi.update(
                     symbol,
-                    payload,
+                    book_tick,
                     update_version=payload.get("quote_update_version"),
                     observed_at=observed_at,
                 )
             )
+            if payload.get("ofi_update_count_1s") == 0 and symbol.endswith(("CE", "PE")):
+                book_depth = book_tick.get("depth")
+                two_sided_book = bool(
+                    isinstance(book_depth, Mapping)
+                    and book_depth.get("buy")
+                    and book_depth.get("sell")
+                )
+                log_throttled(
+                    self._logger,
+                    f"temporal_ofi_book_input:{symbol}",
+                    "TEMPORAL_OFI_INPUT symbol=%s source=%s two_sided_book=%s "
+                    "bid_ask=%s quote_version=%s updates_1s=0",
+                    symbol,
+                    book_tick.get("source"),
+                    two_sided_book,
+                    bool(
+                        (book_tick.get("bid") or book_tick.get("best_bid"))
+                        and (book_tick.get("ask") or book_tick.get("best_ask"))
+                    ),
+                    payload.get("quote_update_version"),
+                    interval_sec=60.0,
+                    level=logging.INFO,
+                )
         except Exception as exc:
             self._logger.debug(
                 "TEMPORAL_OFI_UPDATE_FAILED symbol=%s error=%s",
@@ -7915,11 +8459,23 @@ class StrategyRunner:
                 pass
             now_mono = time.monotonic()
             self._last_tick_time_by_symbol[normalized_symbol] = time.time()
+            ofi_started = time.perf_counter()
             self._last_tick[normalized_symbol] = self._with_temporal_ofi(
                 normalized_symbol,
                 tick,
                 observed_at=now_mono,
             )
+            ofi_duration_ms = (time.perf_counter() - ofi_started) * 1000.0
+            if ofi_duration_ms >= 30.0:
+                log_throttled(
+                    self._logger,
+                    f"runner_tick_ofi_slow:{normalized_symbol}",
+                    "RUNNER_TICK_STAGE_SLOW stage=temporal_ofi symbol=%s duration_ms=%.1f",
+                    normalized_symbol,
+                    ofi_duration_ms,
+                    interval_sec=30.0,
+                    level=logging.WARNING,
+                )
             if not hasattr(self, "_first_tick_ingested_symbols"):
                 self._first_tick_ingested_symbols = set()
             if normalized_symbol not in self._first_tick_ingested_symbols:
@@ -7937,7 +8493,11 @@ class StrategyRunner:
                         "history_count": history_count,
                     },
                 )
-            self._mirror_authoritative_candle_engine(normalized_symbol)
+            # MDM remains the CandleEngine owner; after initial binding the
+            # runner already holds the same engine object. Avoid redundant
+            # symbol normalization and registry lookup on every live tick.
+            if normalized_symbol not in self._candle_engines:
+                self._mirror_authoritative_candle_engine(normalized_symbol)
             self._last_tick_seen_ts = now_mono
             self._runner_tick_received_count = (
                 int(getattr(self, "_runner_tick_received_count", 0) or 0) + 1
@@ -7956,12 +8516,26 @@ class StrategyRunner:
                 normalized_symbol,
                 tick.get("ltp") or tick.get("last_price", "?"),
             )
+            watchdog_started = time.perf_counter()
             self._run_health_watchdog_on_cadence()
+            watchdog_duration_ms = (time.perf_counter() - watchdog_started) * 1000.0
+            if watchdog_duration_ms >= 30.0:
+                log_throttled(
+                    self._logger,
+                    f"runner_tick_watchdog_dispatch_slow:{normalized_symbol}",
+                    "RUNNER_TICK_STAGE_SLOW stage=watchdog_dispatch "
+                    "symbol=%s duration_ms=%.1f",
+                    normalized_symbol,
+                    watchdog_duration_ms,
+                    interval_sec=30.0,
+                    level=logging.WARNING,
+                )
             self._logger.debug(
                 "PIPELINE_OK",
                 extra={"symbol": normalized_symbol, "state": str(self._runner_state)},
             )
             self._eval_counter += 1
+            self._runner_tick_counter = getattr(self, "_runner_tick_counter", 0) + 1
             skip_inline_duplicate = False
             with self._eval_gate_lock:
                 last_eval = self._last_eval_ts[normalized_symbol]
@@ -8094,12 +8668,48 @@ class StrategyRunner:
                 )
         finally:
             now = time.monotonic()
+            report_started = time.perf_counter()
             self._emit_composite_reports()
+            report_duration_ms = (time.perf_counter() - report_started) * 1000.0
+            if report_duration_ms >= 30.0:
+                log_throttled(
+                    self._logger,
+                    f"runner_tick_reports_slow:{symbol}",
+                    "RUNNER_TICK_STAGE_SLOW stage=composite_reports "
+                    "symbol=%s duration_ms=%.1f",
+                    symbol,
+                    report_duration_ms,
+                    interval_sec=30.0,
+                    level=logging.WARNING,
+                )
             if now - self._last_summary_log >= 60.0:
+                # StrategyManager owns canonical regime vetoes. Read only its
+                # cumulative count and report the interval delta; strategy
+                # subtype ineligibility is a distinct no-vote metric.
+                counter_getter = getattr(
+                    self._strategy_manager, "get_regime_hard_block_count", None
+                )
+                if callable(counter_getter):
+                    try:
+                        current = max(0, int(counter_getter()))
+                        previous = self._last_regime_hard_block_count
+                        self._regime_block_counter = (
+                            current - previous if current >= previous else current
+                        )
+                        self._last_regime_hard_block_count = current
+                    except Exception:  # noqa: BLE001 - telemetry cannot interrupt exits
+                        self._logger.warning(
+                            "ENGINE_REGIME_COUNTER_UNAVAILABLE",
+                            extra={"event": "ENGINE_REGIME_COUNTER_UNAVAILABLE"},
+                        )
                 self._logger.info(
-                    "ENGINE_SUMMARY evals=%d candidate_generated=%d approved_candidates=%d "
-                    "regime_blocks=%d capital_blocks=%d runner_state=%s",
+                    "ENGINE_SUMMARY evals=%d evals_semantics=legacy_activity "
+                    "runner_ticks=%d phase9_evals=%d candidate_generated=%d "
+                    "approved_candidates=%d regime_blocks=%d capital_blocks=%d "
+                    "runner_state=%s",
                     self._eval_counter,
+                    getattr(self, "_runner_tick_counter", 0),
+                    getattr(self, "_phase9_eval_counter", 0),
                     self._candidate_counter,
                     self._structural_approved_counter,
                     self._regime_block_counter,
@@ -8107,14 +8717,20 @@ class StrategyRunner:
                     str(self._runner_state),
                     extra={
                         "evals": self._eval_counter,
+                        "evals_semantics": "legacy_activity",
+                        "runner_ticks": getattr(self, "_runner_tick_counter", 0),
+                        "phase9_evals": getattr(self, "_phase9_eval_counter", 0),
                         "candidate_generated": self._candidate_counter,
                         "approved_candidates": self._structural_approved_counter,
                         "regime_blocks": self._regime_block_counter,
+                        "regime_blocks_semantics": "strategy_manager_option_eval_vetoes_per_interval",
                         "capital_blocks": self._capital_block_counter,
                         "runner_state": str(self._runner_state),
                     },
                 )
                 self._eval_counter = 0
+                self._runner_tick_counter = 0
+                self._phase9_eval_counter = 0
                 self._candidate_counter = 0
                 self._structural_approved_counter = 0
                 self._regime_block_counter = 0
@@ -8349,210 +8965,9 @@ class StrategyRunner:
                 },
             )
 
-    def _entry_eval_liveness_snapshot(self, now: float | None = None) -> dict[str, Any]:
-        """Return bounded liveness state for the single entry-eval worker."""
-        now = time.monotonic() if now is None else now
-        lock = getattr(self, "_eval_gate_lock", None) or threading.Lock()
-        with lock:
-            started_at = getattr(self, "_entry_eval_active_started_at", None)
-            drain_active = bool(getattr(self, "_entry_eval_active", False))
-            drain_scheduled = bool(getattr(self, "_entry_eval_drain_scheduled", False))
-            pending = sorted(getattr(self, "_pending_entry_eval_symbols", set()))
-            active_age = (
-                max(0.0, now - float(started_at))
-                if drain_active and started_at is not None
-                else 0.0
-            )
-            last_progress = float(
-                getattr(
-                    self,
-                    "_entry_eval_last_progress_ts",
-                    getattr(self, "_last_global_eval_ts", now),
-                )
-                or now
-            )
-            progress_age = max(0.0, now - last_progress)
-            work_outstanding = bool(pending or drain_active or drain_scheduled)
-            drain_stranded = bool(pending and not drain_active and not drain_scheduled)
-            # A stall that happens before work is queued is invisible to the
-            # test below: nothing is pending, no drain is scheduled or active,
-            # so continuous ticks with a silent evaluator look identical to a
-            # legitimately idle one. Fresh ticks with no evaluation progress is
-            # a stall in its own right. Derived, never latched, so it clears as
-            # soon as evaluation resumes.
-            tick_seen = float(getattr(self, "_last_tick_seen_ts", 0.0) or 0.0)
-            selected_tick_seen = float(
-                getattr(self, "_last_selected_option_tick_ts", 0.0) or 0.0
-            )
-            selected_eval_at = float(
-                getattr(self, "_last_selected_candidate_eval_completed_ts", 0.0) or 0.0
-            )
-            selected_eval_age: float | None = (
-                max(0.0, now - selected_eval_at) if selected_eval_at > 0.0 else None
-            )
-            has_selected = bool(
-                getattr(self, "_active_selected_ce", None)
-                or getattr(self, "_active_selected_pe", None)
-            )
-            # Context-only drain progress must not mask a dead selected-CE/PE
-            # entry path. When selected contracts exist, stall detection keys
-            # off selected-option ticks and selected candidate completions.
-            if has_selected and selected_tick_seen > 0.0:
-                tick_seen = selected_tick_seen
-                if selected_eval_at > 0.0:
-                    last_progress = selected_eval_at
-                else:
-                    last_progress = float(
-                        getattr(self, "_runner_started_mono", 0.0) or 0.0
-                    )
-                progress_age = (
-                    max(0.0, now - last_progress)
-                    if last_progress > 0.0
-                    else progress_age
-                )
-            tick_age = max(0.0, now - tick_seen) if tick_seen > 0.0 else float("inf")
-            dispatch_stall_s = float(
-                getattr(self, "_entry_eval_dispatch_stall_s", 120.0) or 120.0
-            )
-            dispatch_stalled = bool(
-                not work_outstanding
-                and tick_age <= 5.0
-                and progress_age >= dispatch_stall_s
-            )
-            worker_stalled = (
-                bool(
-                    work_outstanding
-                    and (active_age >= 90.0 if drain_active else progress_age >= 90.0)
-                )
-                or dispatch_stalled
-            )
-            return {
-                "tick_age_s": round(tick_age, 1) if tick_age != float("inf") else None,
-                "dispatch_stalled": dispatch_stalled,
-                "pending_entry_eval": pending,
-                "drain_scheduled": drain_scheduled,
-                "drain_active": drain_active,
-                "drain_active_age_s": round(active_age, 1),
-                "last_progress_age_s": round(progress_age, 1),
-                "selected_eval_age_s": (
-                    round(selected_eval_age, 1)
-                    if selected_eval_age is not None
-                    else None
-                ),
-                "evaluation_alive": (
-                    bool(
-                        selected_eval_at > 0.0
-                        and selected_eval_age is not None
-                        and selected_eval_age
-                        < float(
-                            getattr(self, "_entry_eval_dispatch_stall_s", 120.0)
-                            or 120.0
-                        )
-                    )
-                    if has_selected
-                    else bool(progress_age < 120.0)
-                ),
-                "work_outstanding": work_outstanding,
-                "drain_stranded": drain_stranded,
-                "worker_stalled": worker_stalled,
-                "active_symbol": getattr(self, "_entry_eval_active_symbol", None),
-                "active_phase": getattr(self, "_entry_eval_active_phase", None),
-                "drain_count": int(getattr(self, "_entry_eval_drain_count", 0)),
-                "runtime_loop_attached": bool(
-                    getattr(self, "_runtime_loop_attached", False)
-                ),
-                "shutdown": bool(getattr(self, "_entry_eval_shutdown", False)),
-            }
+    _entry_eval_liveness_snapshot = _entry_eval_liveness_snapshot
 
-    def _disarm_stalled_entry_worker_if_needed(self, state: Mapping[str, Any]) -> bool:
-        """Freeze new entries when the sole worker exceeds its safe age."""
-        dispatch_stalled = bool(state.get("dispatch_stalled"))
-        drain_overdue = (
-            bool(state.get("drain_active"))
-            and float(state.get("drain_active_age_s") or 0.0) >= 90.0
-        )
-        if (not drain_overdue and not dispatch_stalled) or bool(
-            getattr(self, "_entry_eval_stall_disarmed", False)
-        ):
-            return False
-        with self._eval_gate_lock:
-            self._entry_eval_stall_disarmed = True
-        self._runtime_live_orders_armed = False
-        # An evaluator that never receives work is a different fault from a
-        # worker stuck mid-drain; name it so operators can tell them apart.
-        self._runtime_readiness_reason = (
-            "strategy_evaluation_stalled"
-            if dispatch_stalled and not drain_overdue
-            else "entry_eval_worker_stalled"
-        )
-        stall_event = (
-            "ENTRY_EVAL_DISPATCH_STALLED"
-            if dispatch_stalled and not drain_overdue
-            else "ENTRY_EVAL_WORKER_STALLED_ENTRIES_DISARMED"
-        )
-        self._logger.critical(
-            "%s symbol=%s phase=%s age_s=%s reason=%s selected_ce=%s selected_pe=%s "
-            "tick_age_s=%s last_progress_age_s=%s pending=%s drain_scheduled=%s "
-            "drain_active=%s loop_attached=%s",
-            stall_event,
-            state.get("active_symbol"),
-            state.get("active_phase"),
-            state.get("drain_active_age_s"),
-            self._runtime_readiness_reason,
-            getattr(self, "_active_selected_ce", None),
-            getattr(self, "_active_selected_pe", None),
-            state.get("tick_age_s"),
-            state.get("last_progress_age_s"),
-            state.get("pending_entry_eval"),
-            state.get("drain_scheduled"),
-            state.get("drain_active"),
-            state.get("runtime_loop_attached"),
-            extra={
-                "event": stall_event,
-                "reason": self._runtime_readiness_reason,
-                "selected_ce": getattr(self, "_active_selected_ce", None),
-                "selected_pe": getattr(self, "_active_selected_pe", None),
-                "last_selected_tick_age_s": (
-                    round(
-                        max(
-                            0.0,
-                            time.monotonic()
-                            - float(
-                                getattr(self, "_last_selected_option_tick_ts", 0.0)
-                                or 0.0
-                            ),
-                        ),
-                        1,
-                    )
-                    if float(getattr(self, "_last_selected_option_tick_ts", 0.0) or 0.0)
-                    > 0.0
-                    else None
-                ),
-                "last_datahub_runner_delivery_at": getattr(
-                    getattr(self, "_data_hub", None),
-                    "_last_datahub_runner_delivery_at",
-                    None,
-                ),
-                "runner_tick_received_count": getattr(
-                    self, "_runner_tick_received_count", 0
-                ),
-                "entry_eval_enqueue_count": getattr(
-                    self, "_entry_eval_enqueue_count", 0
-                ),
-                "entry_eval_started_count": getattr(
-                    self, "_entry_eval_started_count", 0
-                ),
-                "entry_eval_completed_count": getattr(
-                    self, "_entry_eval_completed_count", 0
-                ),
-                "selected_candidate_eval_completed_count": getattr(
-                    self, "_selected_candidate_eval_completed_count", 0
-                ),
-                "build_sha": (getattr(self, "_build_info", {}) or {}).get("git_sha"),
-                **dict(state),
-            },
-        )
-        return True
+    _disarm_stalled_entry_worker_if_needed = _disarm_stalled_entry_worker_if_needed
 
     async def _drain_pending_entry_evaluations(self) -> None:
         """Single-flight bounded drain of pending new-entry candidates.
@@ -9132,10 +9547,23 @@ class StrategyRunner:
                         self._market_data, "_check_zombie_ticks", None
                     )
                     if callable(check_zombie_ticks):
-                        self._logger.warning(
-                            "🔎 Watchdog delegating stale-symbol recovery assessment (%d symbols stale)",
-                            stale_count,
+                        # Preserve the first warning on state transition and
+                        # throttle identical follow-ups per Runner instance.
+                        # MDM still performs every scheduled recovery assessment.
+                        delegation_logs = getattr(
+                            self, "_watchdog_delegate_log_mono", None
                         )
+                        if not isinstance(delegation_logs, dict):
+                            delegation_logs = {}
+                            self._watchdog_delegate_log_mono = delegation_logs
+                        warning_at = delegation_logs.get(stale_count)
+                        now_mono = time.monotonic()
+                        if warning_at is None or now_mono - float(warning_at) >= 300.0:
+                            delegation_logs[stale_count] = now_mono
+                            self._logger.warning(
+                                "🔎 Watchdog delegating stale-symbol recovery assessment (%d symbols stale)",
+                                stale_count,
+                            )
                         check_zombie_ticks()
                     else:
                         self._logger.warning(
@@ -9199,84 +9627,7 @@ class StrategyRunner:
             extra={"event": "ENTRY_EVAL_REARMED"},
         )
 
-    def get_entry_eval_lifecycle_snapshot(self) -> dict[str, Any]:
-        """Cheap counters/timestamps for /health/trading and diagnostics."""
-        now = time.monotonic()
-        liveness = self._entry_eval_liveness_snapshot(now)
-        hub = getattr(self, "_data_hub", None)
-        mdm = getattr(self, "_market_data", None)
-        selected_tick_at = float(
-            getattr(self, "_last_selected_option_tick_ts", 0.0) or 0.0
-        )
-        selected_eval_at = float(
-            getattr(self, "_last_selected_candidate_eval_completed_ts", 0.0) or 0.0
-        )
-        last_eval_at = float(getattr(self, "_last_entry_eval_completed_at", 0.0) or 0.0)
-        stall_s = float(getattr(self, "_entry_eval_dispatch_stall_s", 120.0) or 120.0)
-        evaluation_alive = bool(liveness.get("evaluation_alive"))
-        return {
-            "evaluation_ready": bool(getattr(self, "_runtime_evaluation_ready", False)),
-            "evaluation_alive": evaluation_alive,
-            "evaluation_age_s": (
-                round(max(0.0, now - last_eval_at), 1) if last_eval_at > 0.0 else None
-            ),
-            "selected_eval_age_s": liveness.get("selected_eval_age_s"),
-            "strategy_evaluation_stalled": bool(liveness.get("dispatch_stalled")),
-            "entry_eval_worker_stalled": bool(liveness.get("worker_stalled")),
-            "mdm_selected_tick_count": int(
-                getattr(mdm, "_mdm_selected_tick_count", 0) or 0
-            ),
-            "last_mdm_selected_tick_at": getattr(
-                mdm, "_last_mdm_selected_tick_at", None
-            ),
-            "datahub_runner_delivery_count": int(
-                getattr(hub, "_datahub_runner_delivery_count", 0) or 0
-            ),
-            "last_datahub_runner_delivery_at": getattr(
-                hub, "_last_datahub_runner_delivery_at", None
-            ),
-            "runner_tick_received_count": int(
-                getattr(self, "_runner_tick_received_count", 0) or 0
-            ),
-            "last_runner_tick_received_at": getattr(
-                self, "_last_runner_tick_received_at", None
-            ),
-            "entry_eligible_tick_count": int(
-                getattr(self, "_entry_eligible_tick_count", 0) or 0
-            ),
-            "last_entry_eligible_tick_at": getattr(
-                self, "_last_entry_eligible_tick_at", None
-            ),
-            "entry_eval_enqueue_count": int(
-                getattr(self, "_entry_eval_enqueue_count", 0) or 0
-            ),
-            "last_entry_eval_enqueued_at": getattr(
-                self, "_last_entry_eval_enqueued_at", None
-            ),
-            "entry_eval_started_count": int(
-                getattr(self, "_entry_eval_started_count", 0) or 0
-            ),
-            "last_entry_eval_started_at": getattr(
-                self, "_last_entry_eval_started_at", None
-            ),
-            "entry_eval_completed_count": int(
-                getattr(self, "_entry_eval_completed_count", 0) or 0
-            ),
-            "last_entry_eval_completed_at": getattr(
-                self, "_last_entry_eval_completed_at", None
-            ),
-            "selected_candidate_eval_completed_count": int(
-                getattr(self, "_selected_candidate_eval_completed_count", 0) or 0
-            ),
-            "last_selected_candidate_eval_completed_at": selected_eval_at or None,
-            "last_selected_option_tick_age_s": (
-                round(max(0.0, now - selected_tick_at), 1)
-                if selected_tick_at > 0.0
-                else None
-            ),
-            "dispatch_stall_s": stall_s,
-            **liveness,
-        }
+    get_entry_eval_lifecycle_snapshot = get_entry_eval_lifecycle_snapshot
 
     def _recover_strategy_eval_stall_once(self, now: float | None = None) -> None:
         """Recompute readiness and reschedule one stranded entry-eval drain."""
@@ -9442,35 +9793,6 @@ class StrategyRunner:
             return []
         self._set_symbol_hydration_state(symbol, SymbolState.READY)
         return normalized
-
-    def _log_once_per_symbol_per_bar(
-        self, symbol: str, event: str, reason: str
-    ) -> None:
-        """Emit edge-triggered per-symbol per-bar logs for noisy gates."""
-        bar_ts = self._last_bar_ts.get(symbol)
-        if bar_ts is None:
-            return
-        cache_key = (symbol, event)
-        if self._gating_log_bar_cache.get(cache_key) == bar_ts:
-            return
-        self._gating_log_bar_cache[cache_key] = bar_ts
-        self._logger.info(
-            event,
-            extra={
-                "event": event,
-                "symbol": symbol,
-                "reason": reason,
-                "bar_ts": bar_ts.isoformat(),
-            },
-        )
-
-    def _regime_manager_ready(self) -> bool:
-        """Return True when regime manager has produced an actionable snapshot."""
-        regime_manager = getattr(self._strategy_manager, "_regime_manager", None)
-        if regime_manager is None:
-            return True
-        snapshot = getattr(regime_manager, "get_latest_snapshot", lambda: None)()
-        return snapshot is not None
 
     def _compute_regime_snapshot(self, symbol: str) -> MarketRegime:
         """Resolve the accepted regime from the central regime manager SSOT."""
@@ -9796,12 +10118,27 @@ class StrategyRunner:
             verbose_all = str(
                 os.getenv("RUNNER_EVAL_LOG_INFO", "false") or "false"
             ).strip().lower() in {"1", "true", "yes", "on"}
+            # Surface one selected-option pre-gate reason per minute in
+            # routine archives, without enabling noisy all-symbol DEBUG logs.
+            selected_gate_info = bool(
+                not allowed
+                and stage == "phase9"
+                and symbol
+                in {
+                    getattr(self, "_active_selected_ce", None),
+                    getattr(self, "_active_selected_pe", None),
+                }
+                and self._should_log_throttled(
+                    f"selected_phase9_gate_info:{symbol}:{reason_str}", 60.0
+                )
+            )
             log_level = (
                 logging.INFO
                 if (
                     verbose_all
                     or reason_str in _info_reasons
                     or stage == "signal_forward"
+                    or selected_gate_info
                 )
                 else logging.DEBUG
             )
@@ -10631,14 +10968,61 @@ class StrategyRunner:
     ) -> dict[str, Any] | None:
         if not candidate_symbol or not is_nifty_option_symbol(str(candidate_symbol)):
             return None
-        if approved_replacement_symbol and self._symbol_match_keys(
-            candidate_symbol
-        ) & self._symbol_match_keys(approved_replacement_symbol):
-            return None
+        # An approved replacement is still subject to the current canonical
+        # basket. Approval cannot waive contract membership or token identity.
+        selection = self._current_active_contract_selection()
+        candidate_norm = normalize_symbol(str(candidate_symbol))
+        active_options = {
+            normalize_symbol(str(symbol))
+            for symbol in (
+                *(getattr(selection, "option_symbols", ()) or ()),
+                getattr(selection, "selected_ce", None),
+                getattr(selection, "selected_pe", None),
+            )
+            if symbol
+        }
         snap = snapshot or self._option_side_readiness_snapshot()
         selected = {"CE": snap["CE"], "PE": snap["PE"]}
         candidate_norms = self._symbol_match_keys(candidate_symbol)
         candidate_token = self._candidate_token_for_symbol(candidate_symbol)
+        token_map = {
+            normalize_symbol(str(symbol)): raw
+            for symbol, raw in (getattr(selection, "token_by_symbol", None) or {}).items()
+        }
+        raw_expected_token = token_map.get(candidate_norm)
+        if raw_expected_token is None and candidate_norm == normalize_symbol(
+            str(getattr(selection, "selected_ce", None) or "")
+        ):
+            raw_expected_token = getattr(selection, "selected_ce_token", None)
+        if raw_expected_token is None and candidate_norm == normalize_symbol(
+            str(getattr(selection, "selected_pe", None) or "")
+        ):
+            raw_expected_token = getattr(selection, "selected_pe_token", None)
+        try:
+            expected_token = int(raw_expected_token)
+        except (TypeError, ValueError):
+            expected_token = 0
+        # Option universe entries require a positive canonical token; a missing
+        # or conflicting MDM token is not permission to execute a replacement.
+        if active_options:
+            if (
+                candidate_norm not in active_options
+                or expected_token <= 0
+                or (
+                    candidate_token is not None
+                    and candidate_token != expected_token
+                )
+            ):
+                return {
+                    "candidate_symbol": candidate_symbol,
+                    "reason": "active_basket_contract_identity_mismatch",
+                    "basket_version": getattr(selection, "basket_version", None),
+                    "candidate_token": candidate_token,
+                    "basket_token": expected_token or None,
+                    "selected_ce": getattr(selection, "selected_ce", None),
+                    "selected_pe": getattr(selection, "selected_pe", None),
+                }
+            return None
         for readiness in selected.values():
             if readiness.symbol and candidate_norms & self._symbol_match_keys(
                 readiness.symbol
@@ -10916,23 +11300,59 @@ class StrategyRunner:
                 )
             except (TypeError, ValueError):
                 ts = 0.0
-            age = max(0.0, now - ts) if ts > 0 else max_age + 1.0
+            raw_market_ms = _extract_float(payload, "last_tick_ts_ms")
+            if raw_market_ms is not None and raw_market_ms > 10_000_000_000:
+                ts = raw_market_ms / 1000.0
+            age = now - ts if ts > 0 else max_age + 1.0
             bias = str(
                 payload.get("underlying_direction_bias")
                 or payload.get("direction_bias")
                 or ""
             ).upper()
-            return payload, bool(ts > 0 and age <= max_age), bias, age
+            return payload, _context_snapshot_fresh(payload, max_age_seconds=max_age, now_ts=now), bias, age
 
         spot_ctx, spot_fresh, spot_bias, spot_age = _ctx_state("spot_context")
         fut_ctx, fut_fresh, fut_bias, fut_age = _ctx_state("futures_context")
+        active_future = getattr(self, "_active_futures_symbol", None)
+        if active_future and fut_ctx and normalize_symbol(str(fut_ctx.get("symbol") or "")) != normalize_symbol(str(active_future)):
+            fut_fresh = False
         output: dict[str, Any] = {}
-        if spot_ctx:
-            output["spot_context"] = spot_ctx
-            output["spot_fresh"] = spot_fresh
-        if fut_ctx:
-            output["futures_context"] = fut_ctx
-            output["futures_fresh"] = fut_fresh
+        if spot_ctx or fut_ctx or os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "LIVE":
+            # Overwrite both roles together; a missing or stale role must not
+            # leave previous indicator-context values available as live inputs.
+            output.update(
+                spot_context=spot_ctx if spot_fresh else {},
+                futures_context=fut_ctx if fut_fresh else {},
+                spot_fresh=spot_fresh,
+                futures_fresh=fut_fresh,
+                spot_ltp=spot_ctx.get("ltp") if spot_fresh else None,
+                spot_vwap=spot_ctx.get("vwap") if spot_fresh else None,
+                futures_ltp=fut_ctx.get("ltp") if fut_fresh else None,
+                futures_vwap=fut_ctx.get("vwap") if fut_fresh and fut_ctx.get("vwap_source") == "active_future_quote_vwap" else None,
+                futures_vwap_slope=fut_ctx.get("vwap_slope") if fut_fresh else None,
+                futures_volume_ratio=fut_ctx.get("futures_volume_ratio") if fut_fresh else None,
+            )
+            # Clear any earlier option/runtime directional conclusion when the
+            # current authoritative snapshots cannot resolve a direction.
+            output.update(
+                direction_bias=None,
+                underlying_direction_bias=None,
+                underlying_direction_confidence=None,
+                direction_confidence=None,
+                context_age_seconds=None,
+                context_fresh=spot_fresh or fut_fresh,
+            )
+        if (
+            spot_fresh
+            and fut_fresh
+            and spot_bias in {"CE", "PE"}
+            and fut_bias in {"CE", "PE"}
+            and spot_bias != fut_bias
+        ):
+            # Both live underlying authorities disagree. The downstream
+            # arbitrator must see the conflict, never a spot-first bias.
+            output["direction_context_conflict"] = True
+            return output
         if spot_fresh and spot_bias in {"CE", "PE"}:
             selected_ctx, selected_bias, selected_age = spot_ctx, spot_bias, spot_age
         elif fut_fresh and fut_bias in {"CE", "PE"}:
@@ -10944,6 +11364,7 @@ class StrategyRunner:
         output["underlying_direction_confidence"] = selected_ctx.get(
             "underlying_direction_confidence"
         )
+        output["direction_confidence"] = output["underlying_direction_confidence"]
         output["context_age_seconds"] = selected_age
         output["context_fresh"] = True
         output["direction_context_source"] = selected_ctx.get(
@@ -11286,6 +11707,134 @@ class StrategyRunner:
         except Exception:
             return 0
 
+    def inspect_recent_canonical_history(
+        self, symbol: str, *, last_n: int = 5
+    ) -> dict[str, Any]:
+        """Read-only completed-candle OHLCV parity across canonical/runner/indicator.
+
+        A sufficient bar count is not evidence that the prices and volumes agree.
+        Reuse the canonical MDM cache and existing timestamp normalization; never
+        fetch broker history, mutate an OHLC value, or infer a missing candle.
+        """
+        count = max(1, min(10, int(last_n)))
+        normalized = self._normalize_symbol(symbol)
+        window = max(12, 2 * count)
+        try:
+            canonical_rows = self._get_mdm_bars(normalized, window) or []
+            runner_rows = list((self._symbol_history.get(normalized) or [])[-window:])
+            indicator_rows = list(
+                self._indicator_engine.get_history(
+                    normalized, count=window, field="bars"
+                ) or []
+            )
+        except Exception as exc:
+            return {
+                "status": "unavailable",
+                "reason": type(exc).__name__,
+                "checked_bars": 0,
+                "first_mismatch": None,
+            }
+
+        def fingerprint(rows: Sequence[Any]) -> dict[datetime, tuple[float, ...]]:
+            observed: dict[datetime, tuple[float, ...]] = {}
+            for row in rows:
+                minute = self._history_row_timestamp(row)
+                if minute is None:
+                    continue
+                values = [
+                    row.get(field) if isinstance(row, Mapping)
+                    else getattr(row, field, None)
+                    for field in ("open", "high", "low", "close", "volume")
+                ]
+                try:
+                    numeric = tuple(float(value) for value in values)
+                except (TypeError, ValueError):
+                    continue
+                if all(math.isfinite(value) for value in numeric):
+                    observed[minute] = numeric
+            return observed
+
+        canonical = fingerprint(canonical_rows)
+        runner = fingerprint(runner_rows)
+        indicator = fingerprint(indicator_rows)
+        minutes = sorted(canonical)[-count:]
+        if len(minutes) < count:
+            return {
+                "status": "unavailable",
+                "reason": "insufficient_canonical_completed_bars",
+                "checked_bars": len(minutes),
+                "first_mismatch": None,
+            }
+
+        first_mismatch: dict[str, Any] | None = None
+        mismatch_count = 0
+        for projection_name, projection in (("runner", runner), ("indicator", indicator)):
+            for minute in minutes:
+                expected = canonical[minute]
+                actual = projection.get(minute)
+                if actual is None:
+                    issue = {
+                        "projection": projection_name,
+                        "minute": minute.isoformat(),
+                        "field": "missing_completed_candle",
+                    }
+                else:
+                    issue = None
+                    for field, canonical_value, observed_value in zip(
+                        ("open", "high", "low", "close", "volume"), expected, actual
+                    ):
+                        if not math.isclose(
+                            canonical_value, observed_value,
+                            rel_tol=0.0, abs_tol=0.000001
+                        ):
+                            issue = {
+                                "projection": projection_name,
+                                "minute": minute.isoformat(),
+                                "field": field,
+                                "canonical": canonical_value,
+                                "observed": observed_value,
+                            }
+                            break
+                if issue is not None:
+                    mismatch_count += 1
+                    if first_mismatch is None:
+                        first_mismatch = issue
+        return {
+            "status": "match" if mismatch_count == 0 else "mismatch",
+            "checked_bars": len(minutes),
+            "mismatch_count": mismatch_count,
+            "first_mismatch": first_mismatch,
+            "canonical_last_minute": minutes[-1].isoformat(),
+        }
+
+    def history_tail_timestamps(
+        self, symbol: str, *, limit: int = 12
+    ) -> dict[str, list[Any]]:
+        """Sample existing runner/indicator bar identities; never alter history."""
+        count = max(1, min(16, int(limit)))
+        normalized = self._normalize_symbol(symbol)
+        try:
+            with self._lock:
+                rows = list((self._symbol_history.get(normalized) or [])[-count:])
+            runner_times = [
+                bar.get("timestamp") if isinstance(bar, Mapping)
+                else getattr(bar, "timestamp", None)
+                for bar in rows
+            ]
+        except Exception:
+            runner_times = []
+        try:
+            engine = self._indicator_engine
+            rows = engine.get_history(normalized, count=count, field="bars") or []
+            indicator_times = [
+                row.get("timestamp") if isinstance(row, Mapping)
+                else getattr(row, "timestamp", None)
+                for row in rows[-count:]
+            ]
+        except Exception:
+            indicator_times = []
+        return {"runner": runner_times, "indicator": indicator_times}
+
     def indicator_history_count(self, symbol: str) -> int:
         """Args: symbol. Returns: IndicatorEngine history bar count. Read-only;
         returns 0 on missing state. Raises: none.
@@ -11327,7 +11876,13 @@ class StrategyRunner:
                 "intrabar_eval_env_disabled"
             )
             return None
-        if self._data_phase.get(symbol) != "LIVE":
+        # A selected option can have a current-generation WS quote and warm
+        # history before its first *locally completed* live candle. Keep the
+        # candle provenance unchanged, but do not starve same-bar evaluation.
+        if self._data_phase.get(symbol) != "LIVE" and not (
+            self._is_selected_option_symbol(symbol)
+            and self._is_option_symbol_tick_fresh(symbol)
+        ):
             self._last_same_bar_eval_block_reason_by_symbol[symbol] = (
                 "intrabar_eval_non_live_phase"
             )
@@ -11800,6 +12355,8 @@ class StrategyRunner:
             "underlying_direction_conflict",
             "underlying_direction_unresolved",
             "direction_context_missing_live",
+            "direction_context_conflict_live",
+            "direction_context_unresolved_live",
             "direction_context_not_ready",
         }:
             return details
@@ -11978,7 +12535,8 @@ class StrategyRunner:
             "reason": reason,
             **dict(details),
         }
-        self._logger.info(
+        logger = self._logger.debug if reason == "same_bar_periodic_eval_throttled" else self._logger.info
+        logger(
             "RUNNER_EVAL_PREGATE_SKIPPED symbol=%s reason=%s bar_key=%s same_bar_elapsed_s=%s same_bar_interval_s=%s quote_update_version=%s",
             payload["symbol"],
             reason,
@@ -13069,60 +13627,80 @@ class StrategyRunner:
             except (TypeError, ValueError):
                 return default
 
-        spot_snapshot = indicators_ctx.get("spot_snapshot")
-        futures_snapshot = indicators_ctx.get("futures_snapshot")
-        spot_bars = _safe_int(
-            indicators_ctx.get("spot_bars")
-            or indicators_ctx.get("context_bar_count")
-            or indicators_ctx.get("underlying_context_bar_count")
+        spot_context = indicators_ctx.get("spot_context")
+        futures_context = indicators_ctx.get("futures_context")
+        spot_context = spot_context if isinstance(spot_context, Mapping) else {}
+        futures_context = (
+            futures_context if isinstance(futures_context, Mapping) else {}
         )
-        futures_bars = _safe_int(
-            indicators_ctx.get("futures_bars")
-            or indicators_ctx.get("futures_context_bar_count")
+        spot_snapshot = indicators_ctx.get("spot_snapshot") or spot_context
+        futures_snapshot = indicators_ctx.get("futures_snapshot") or futures_context
+        spot_bars_raw = indicators_ctx.get("spot_bars")
+        if spot_bars_raw is None:
+            spot_bars_raw = spot_context.get("history_bars")
+        if spot_bars_raw is None:
+            spot_bars_raw = indicators_ctx.get("context_bar_count")
+        if spot_bars_raw is None:
+            spot_bars_raw = indicators_ctx.get("underlying_context_bar_count")
+        futures_bars_raw = indicators_ctx.get("futures_bars")
+        if futures_bars_raw is None:
+            futures_bars_raw = futures_context.get("history_bars")
+        if futures_bars_raw is None:
+            futures_bars_raw = indicators_ctx.get("futures_context_bar_count")
+        # Absent diagnostic counts are unknown, not evidence of zero bars.
+        spot_bars = _safe_int(spot_bars_raw) if spot_bars_raw is not None else None
+        futures_bars = (
+            _safe_int(futures_bars_raw) if futures_bars_raw is not None else None
         )
-        spot_fresh = not bool(
-            indicators_ctx.get("spot_stale")
-            or indicators_ctx.get("stale_context")
-            or indicators_ctx.get("context_stale")
+        spot_price = (
+            indicators_ctx.get("spot_ltp")
+            or indicators_ctx.get("spot_price")
+            or indicators_ctx.get("range_spot_ltp")
+            or spot_context.get("ltp")
         )
-        fut_fresh = not bool(
-            indicators_ctx.get("futures_stale") or indicators_ctx.get("fut_stale")
+        futures_price = (
+            indicators_ctx.get("futures_ltp")
+            or indicators_ctx.get("futures_price")
+            or futures_context.get("ltp")
         )
-        spot_vwap = indicators_ctx.get(
-            "spot_vwap",
-            indicators_ctx.get("vwap", indicators_ctx.get("underlying_vwap")),
-        )
+        spot_fresh = indicators_ctx.get("spot_fresh")
+        if not isinstance(spot_fresh, bool):
+            spot_fresh = bool(spot_snapshot or spot_price) and not bool(
+                indicators_ctx.get("spot_stale")
+                or indicators_ctx.get("stale_context")
+                or indicators_ctx.get("context_stale")
+            )
+        fut_fresh = indicators_ctx.get("futures_fresh")
+        if not isinstance(fut_fresh, bool):
+            fut_fresh = bool(futures_snapshot or futures_price) and not bool(
+                indicators_ctx.get("futures_stale") or indicators_ctx.get("fut_stale")
+            )
+        # An option's own vwap/slope/volume is not NIFTY spot/futures
+        # evidence. Report only named underlying fields or their snapshots.
+        spot_vwap = indicators_ctx.get("spot_vwap")
+        if spot_vwap is None:
+            spot_vwap = spot_context.get("vwap")
         futures_vwap = indicators_ctx.get("futures_vwap")
-        futures_vwap_slope = indicators_ctx.get(
-            "futures_vwap_slope",
-            indicators_ctx.get(
-                "vwap_slope", indicators_ctx.get("underlying_vwap_slope")
-            ),
-        )
-        futures_volume_ratio = indicators_ctx.get(
-            "futures_volume_ratio",
-            indicators_ctx.get(
-                "volume_ratio", indicators_ctx.get("underlying_volume_ratio")
-            ),
-        )
+        if futures_vwap is None:
+            futures_vwap = futures_context.get("vwap")
+        futures_vwap_slope = indicators_ctx.get("futures_vwap_slope")
+        if futures_vwap_slope is None:
+            futures_vwap_slope = futures_context.get("vwap_slope")
+        futures_volume_ratio = indicators_ctx.get("futures_volume_ratio")
+        if futures_volume_ratio is None:
+            futures_volume_ratio = futures_context.get("futures_volume_ratio")
         regime_available = bool(
             indicators_ctx.get("regime_snapshot")
             or indicators_ctx.get("regime")
             or indicators_ctx.get("market_regime")
+            or spot_context.get("regime")
+            or futures_context.get("regime")
         )
         required_bars = _safe_int(getattr(self, "_context_required_bars", 0))
 
-        if not bool(
-            spot_snapshot
-            or indicators_ctx.get("spot_ltp")
-            or indicators_ctx.get("spot_price")
-        ):
+        if not bool(spot_snapshot or spot_price):
             reason = "missing_spot_snapshot"
-        elif not bool(
-            futures_snapshot
-            or indicators_ctx.get("futures_ltp")
-            or indicators_ctx.get("futures_price")
-        ):
+        elif not bool(futures_snapshot or futures_price):
             reason = "missing_futures_snapshot"
         elif (
             not spot_fresh
@@ -13134,9 +13712,15 @@ class StrategyRunner:
         ):
             reason = "stale_context"
         elif bool(indicators_ctx.get("insufficient_context_bars")) or (
-            required_bars > 0 and spot_bars < required_bars
+            required_bars > 0 and spot_bars is not None and spot_bars < required_bars
         ):
             reason = "insufficient_context_bars"
+        elif indicators_ctx.get("direction_resolution_reason") not in (
+            None,
+            "",
+            "unavailable",
+        ):
+            reason = str(indicators_ctx["direction_resolution_reason"])
         elif spot_vwap is None and futures_vwap is None:
             reason = "missing_vwap"
         elif futures_vwap_slope is None:
@@ -13146,9 +13730,11 @@ class StrategyRunner:
         elif not regime_available:
             reason = "missing_regime_snapshot"
         else:
-            reason = "unknown"
+            reason = "underlying_direction_unresolved"
         return reason, {
             "reason_detail": reason,
+            "spot_direction_reasons": spot_context.get("direction_context_reasons"),
+            "futures_direction_reasons": futures_context.get("direction_context_reasons"),
             "spot_fresh": spot_fresh,
             "fut_fresh": fut_fresh,
             "spot_bars": spot_bars,
@@ -13261,6 +13847,100 @@ class StrategyRunner:
             return "tradable_option"
         return "unknown"
 
+    def _independent_premium_fallback_eligible(self, symbol: str) -> bool:
+        """Allow own-contract evaluation only for a fresh nearest-ITM alternative."""
+        policy = resolve_entry_policy()
+        if (
+            not policy.is_live
+            or _env_flag("LIVE_ENTRY_SELECTED_ONLY", False)
+            or not _env_flag("INDEPENDENT_ITM_PREMIUM_FALLBACK_ENABLED", True)
+        ):
+            return False
+        candidate = normalize_symbol(str(symbol or ""))
+        side = self._contract_side_from_symbol(candidate)
+        selected = normalize_symbol(
+            str(
+                getattr(
+                    self,
+                    "_active_selected_ce" if side == "CE" else "_active_selected_pe",
+                    "",
+                )
+                or ""
+            )
+        )
+        if side not in {"CE", "PE"} or not selected or candidate == selected:
+            return False
+        active = getattr(self, "_active_option_symbols", set()) or set()
+        tokens = getattr(self, "_active_basket_token_by_symbol", {}) or {}
+        whitelist = getattr(self, "_eval_option_whitelist", None)
+        if (
+            candidate not in active
+            or not tokens.get(candidate)
+            or not tokens.get(selected)
+            or (whitelist and candidate not in whitelist)
+        ):
+            return False
+        original_strike = self._extract_strike_from_symbol(selected)
+        candidate_strike = self._extract_strike_from_symbol(candidate)
+        if original_strike is None or candidate_strike is None:
+            return False
+        if candidate_strike != original_strike + (50 if side == "PE" else -50):
+            return False
+        # Reuse the existing same-side, expiry, strike and basket restrictions.
+        # The premium-jump test is only for transplanting a different contract's
+        # signal; this alternative must instead earn its own strategy vote.
+        blocker, _ = self._candidate_replacement_contract_guard(
+            original_symbol=selected,
+            selected_symbol=candidate,
+            original_trade_price=0.0,
+            candidate_trade_price=0.0,
+        )
+        if blocker is not None:
+            return False
+        if self._history_count_for_symbol(candidate) < self._required_bars_for_symbol(
+            candidate
+        ):
+            return False
+        last_bar = (getattr(self, "_last_bar_ts", {}) or {}).get(candidate)
+        if not isinstance(last_bar, datetime) or last_bar.tzinfo is None:
+            return False
+        bar_age_s = (datetime.now(timezone.utc) - last_bar).total_seconds()
+        if not 0.0 <= bar_age_s <= 120.0:
+            return False
+        floor = policy.execution_min_premium
+        ceiling = policy.max_premium
+        max_age_ms = float(app_settings.ORDER_MAX_QUOTE_AGE_MS)
+        max_spread_pct = float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5")
+        for quote_symbol in (selected, candidate):
+            quote = self._get_cached_quote_for_live_entry(quote_symbol)
+            if not isinstance(quote, Mapping):
+                return False
+            # Reuse the execution quote authority: Zerodha FULL depth may have
+            # top-of-book prices without top-level bid/ask fields. Invalid time,
+            # crossed quotes, non-tradability and excessive spread fail closed.
+            quote_proof = evaluate_execution_quote(
+                quote_symbol,
+                quote,
+                live_mode=True,
+                max_tick_age_ms=max_age_ms,
+                max_spread_pct=max_spread_pct,
+                require_depth=False,
+                min_real_ticks_last_60s=0,
+            )
+            if not quote_proof.allowed:
+                return False
+            try:
+                ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(ltp) or ltp <= 0:
+                return False
+            if quote_symbol == selected and ltp >= floor:
+                return False
+            if quote_symbol == candidate and not (floor <= ltp <= ceiling):
+                return False
+        return True
+
     def _roles_for_symbol(self, symbol: str) -> set[str]:
         normalized = normalize_symbol(str(symbol or ""))
         role = self._symbol_role_for_runner(normalized)
@@ -13271,6 +13951,10 @@ class StrategyRunner:
             roles.add("option_context")
         if self._is_selected_option_symbol(normalized):
             roles.add("selected_option")
+            roles.add("trigger_candidate")
+        elif role == "tradable_option" and self._independent_premium_fallback_eligible(
+            normalized
+        ):
             roles.add("trigger_candidate")
         try:
             pm = getattr(self, "_position_manager", None)
@@ -13398,28 +14082,6 @@ class StrategyRunner:
             else self._option_required_bars
         )
 
-    def _sync_indicator_history_if_needed(self, symbol: str) -> None:
-        """Ensure indicator engine has runner bars for symbol. Args: symbol. Returns: none. Raises: none."""
-        runner_hist = self._symbol_history.get(symbol) or []
-        indicator_count = len(self._indicator_engine.get_history(symbol) or [])
-        if runner_hist and indicator_count == 0:
-            limit = max(self._context_required_bars, self._option_required_bars)
-            for bar in runner_hist[-limit:]:
-                if hasattr(self._indicator_engine, "update_bar"):
-                    self._indicator_engine.update_bar(symbol, bar)
-                else:
-                    self._indicator_engine.update_price(
-                        symbol,
-                        bar.as_mapping(),
-                        volume=bar.volume,
-                        timestamp=bar.timestamp,
-                        is_complete=True,
-                    )
-            self._logger.warning(
-                "INDICATOR_HISTORY_AUTO_SYNC symbol=%s synced=%d",
-                symbol,
-                len(runner_hist[-limit:]),
-            )
 
     def _strategy_evaluation_allowed(
         self, symbol: str, trace_id: str | None = None
@@ -13975,72 +14637,7 @@ class StrategyRunner:
             self._mark_symbol_unready(symbol, "universe_validation_error")
             return False
 
-    def _classify_symbol(self, symbol: str) -> str:
-        """Classify symbol into index, option or other buckets."""
-        upper = symbol.upper()
-        if upper.startswith("NSE:") and all(
-            tok not in upper for tok in ("CE", "PE", "FUT")
-        ):
-            return "index"
-        if upper.endswith("CE") or upper.endswith("PE"):
-            return "option"
-        return "other"
 
-    def _validate_symbol_universe(self) -> bool:
-        """Validate index/option composition with non-blocking dynamic diagnostics."""
-        with self._lock:
-            symbols = sorted(self._active_symbols)
-        if self._max_symbol_count > 0 and len(symbols) > self._max_symbol_count:
-            self._logger.error(
-                "Condition met: symbol_universe_mismatch",
-                extra={
-                    "event": "symbol_universe_mismatch",
-                    "reason": "max_symbol_count_exceeded",
-                    "actual_count": len(symbols),
-                    "max_count": self._max_symbol_count,
-                },
-            )
-            return False
-        if self._universe_dynamic_mode:
-            # Keep diagnostics informative, but avoid frozen snapshot gating.
-            self._logger.debug(
-                "Condition met: symbol_universe_dynamic_validation",
-                extra={
-                    "event": "symbol_universe_dynamic_validation",
-                    "all_symbols": symbols,
-                },
-            )
-        index_symbols = [
-            sym for sym in symbols if self._classify_symbol(sym) == "index"
-        ]
-        option_symbols = [
-            sym for sym in symbols if self._classify_symbol(sym) == "option"
-        ]
-        if not option_symbols:
-            self._logger.info(
-                "Condition met: symbol_universe_mismatch",
-                extra={
-                    "event": "symbol_universe_mismatch",
-                    "reason": "missing_option_symbols",
-                    "all_symbols": symbols,
-                    "index_symbols": index_symbols,
-                    "option_symbols": option_symbols,
-                },
-            )
-            return False
-        if len(index_symbols) != 1:
-            self._logger.info(
-                "Condition met: symbol_universe_mismatch",
-                extra={
-                    "event": "symbol_universe_mismatch",
-                    "reason": "index_count_mismatch",
-                    "all_symbols": symbols,
-                    "index_symbols": index_symbols,
-                    "option_symbols": option_symbols,
-                },
-            )
-            return False
-        return True
 
     def validate_market_depth(self) -> bool:
         """
@@ -14355,29 +14952,10 @@ class StrategyRunner:
                         interval_sec=60.0,
                         level=logging.INFO,
                     )
-            if self._is_tradable_symbol(symbol):
-                max_runner_delta = int(
-                    os.getenv("OPTION_MAX_REASONABLE_TICK_VOLUME_DELTA", "1000000")
-                    or "1000000"
-                )
-                if volume > max_runner_delta:
-                    log_throttled(
-                        self._logger,
-                        f"runner_option_volume_clamped:{symbol}",
-                        "RUNNER_OPTION_VOLUME_CLAMPED symbol=%s volume=%s max=%s",
-                        symbol,
-                        volume,
-                        max_runner_delta,
-                        interval_sec=60.0,
-                        level=logging.WARNING,
-                        extra={
-                            "event": "RUNNER_OPTION_VOLUME_CLAMPED",
-                            "symbol": symbol,
-                            "volume": volume,
-                            "max": max_runner_delta,
-                        },
-                    )
-                    volume = 0
+            # MDM has already checked cumulative ordering, resets and trust.
+            # Do not impose a second arbitrary option-delta cap: dropping a
+            # trusted burst makes the runner's completed minute disagree with
+            # the canonical MDM minute. Untrusted deltas remain zero above.
 
             price_source = "ltp"
             price_from_cache = False
@@ -14619,11 +15197,21 @@ class StrategyRunner:
             # PHASE 4: BAR BUILDING (Always process, even during warmup)
             # =================================================================
 
-            builder = self._bar_builders.setdefault(symbol, OneMinuteBarBuilder())
             try:
-                completed_bar = builder.update(float(price), volume, timestamp)
+                if is_live_mode:
+                    # Entry evaluation coalesces ticks. Never manufacture
+                    # production volume from only the sampled latest quote.
+                    completed_bar = self._ingest_live_canonical_completed_bars(symbol)
+                else:
+                    builder = self._bar_builders.setdefault(
+                        symbol, OneMinuteBarBuilder()
+                    )
+                    completed_bar = _update_runner_live_candle(
+                        builder, symbol, float(price), volume, timestamp
+                    )
+                    if completed_bar is not None:
+                        self._ingest_bar(symbol, completed_bar)
                 if completed_bar is not None:
-                    self._ingest_bar(symbol, completed_bar)
                     runner_history_count = len(
                         self._indicator_engine.get_history(symbol) or []
                     )
@@ -14968,6 +15556,7 @@ class StrategyRunner:
                     return
 
             self._eval_counter = getattr(self, "_eval_counter", 0) + 1
+            self._phase9_eval_counter = getattr(self, "_phase9_eval_counter", 0) + 1
             phase = "phase9_strategy_manager"
             # Visible INFO trace so Railway logs confirm PHASE 9 is reached
             log_throttled(
@@ -15159,7 +15748,12 @@ class StrategyRunner:
             if signal is None and self._required_candles:
                 should_evaluate = False
                 phase = self._data_phase.get(symbol, "HYDRATION")
-                if phase != "LIVE":
+                if phase != "LIVE" and not (
+                    # Activation was already proven fresh, hydrated and
+                    # subscribed above; it is a live quote, not polling fallback.
+                    route == EntryEvaluationRoute.OPTION_CANDIDATE
+                    and self._is_selected_option_symbol(symbol)
+                ):
                     fallback_enabled = bool(
                         getattr(self, "_fallback_enabled", False)
                         or getattr(self, "_allow_polling_fallback", True)
@@ -15322,23 +15916,14 @@ class StrategyRunner:
                     if not self._strategy_evaluation_allowed(symbol, trace_id):
                         return
                     if self._is_tradable_symbol(symbol):
-                        selected_only_bias = str(
-                            (getattr(self, "_runtime_indicators", {}) or {})
-                            .get(symbol, {})
-                            .get("underlying_direction_bias")
-                            or (getattr(self, "_runtime_indicators", {}) or {})
-                            .get(symbol, {})
-                            .get("direction_bias")
-                            or ""
-                        ).upper()
+                        # This early gate concerns contract membership only.
+                        # Direction is resolved below from current underlying
+                        # snapshots, never from a previous option evaluation.
                         (
                             selected_only_ok,
                             selected_only_reason,
                             selected_only_details,
-                        ) = self._live_entry_candidate_eligibility(
-                            symbol,
-                            direction_bias=selected_only_bias,
-                        )
+                        ) = self._live_entry_candidate_eligibility(symbol)
                         if (
                             _env_flag("LIVE_ENTRY_SELECTED_ONLY", False)
                             and not selected_only_ok
@@ -15365,7 +15950,6 @@ class StrategyRunner:
                                 },
                             )
                             return
-                        self._refresh_underlying_context_snapshots(trace_id=trace_id)
                     log_throttled(
                         self._logger,
                         f"strategy_evaluation_triggered:{symbol}",
@@ -15723,6 +16307,11 @@ class StrategyRunner:
                                             },
                                         )
                                     return
+                    # Only an admitted option evaluation needs both underlying
+                    # snapshots refreshed. Same-bar/quote vetoes already returned;
+                    # the completed-context generation retry remains unchanged.
+                    if _is_option_pregate:
+                        self._refresh_underlying_context_snapshots(trace_id=trace_id)
                     self._mark_symbol_eval_allowed(
                         symbol,
                         bar_key=(
@@ -15788,13 +16377,34 @@ class StrategyRunner:
                         context_ctx = self._underlying_context_from_strategy_manager()
                         if context_ctx:
                             runtime_ctx.update(context_ctx)
+                        live_direction_mode = (
+                            str(os.getenv("EXECUTION_MODE", "SHADOW")).strip().upper()
+                            == "LIVE"
+                        )
+                        if live_direction_mode and not context_ctx:
+                            # No authoritative snapshots: evict any prior
+                            # indicator direction before live arbitration.
+                            runtime_ctx.update(
+                                direction_bias=None,
+                                underlying_direction_bias=None,
+                                underlying_direction_confidence=None,
+                                context_fresh=False,
+                            )
                         existing_bias = (
                             runtime_ctx.get("direction_bias")
                             or runtime_ctx.get("underlying_direction_bias")
-                            or indicators_ctx.get("direction_bias")
-                            or indicators_ctx.get("underlying_direction_bias")
-                            or getattr(self, "_latest_direction_bias", None)
                         )
+                        # In LIVE mode only the current, timestamp-checked
+                        # spot/futures snapshots may authorize direction.
+                        # An older option indicator or prior runner bias can
+                        # otherwise resurrect a CE/PE vote after the current
+                        # authorities turn neutral or disagree.
+                        if not existing_bias and not live_direction_mode:
+                            existing_bias = (
+                                indicators_ctx.get("direction_bias")
+                                or indicators_ctx.get("underlying_direction_bias")
+                                or getattr(self, "_latest_direction_bias", None)
+                            )
                         if str(existing_bias or "").upper() in {"CE", "PE"}:
                             runtime_ctx["direction_bias"] = str(existing_bias).upper()
                             runtime_ctx["underlying_direction_bias"] = str(
@@ -15966,6 +16576,7 @@ class StrategyRunner:
                             "ofi_3s",
                             "ofi_1s_normalized",
                             "ofi_3s_normalized",
+                            "ofi_3s_span_seconds",
                             "ofi_update_count_1s",
                             "ofi_update_count_3s",
                             "ofi_1s_complete",
@@ -16059,18 +16670,7 @@ class StrategyRunner:
                                 trace_id=trace_id,
                             )
                             return
-                        direction_bias = str(
-                            (indicators_ctx.get("direction_bias") or "")
-                        ).upper()
-                        underlying_bias = str(
-                            (indicators_ctx.get("underlying_direction_bias") or "")
-                        ).upper()
-                        resolved_bias = underlying_bias or direction_bias
-                        resolved_confidence = float(
-                            indicators_ctx.get("direction_confidence")
-                            or indicators_ctx.get("underlying_direction_confidence")
-                            or 0.0
-                        )
+                        resolved_bias, resolved_confidence = resolve_entry_direction(indicators_ctx)
                         runtime_indicators = getattr(self, "_runtime_indicators", None)
                         if runtime_indicators is None:
                             self._runtime_indicators = {}
@@ -16089,21 +16689,17 @@ class StrategyRunner:
                             ),
                         }
                         self._last_direction_context = runtime_indicators[symbol]
-                        spot_fresh = bool(indicators_ctx.get("spot_fresh"))
-                        fut_fresh = bool(
-                            indicators_ctx.get("futures_fresh")
-                            or indicators_ctx.get("fut_fresh")
+                        spot_fresh, fut_fresh, context_fresh = resolve_entry_context_freshness(indicators_ctx)
+                        live_mode = live_direction_mode
+                        reversal_capability = getattr(
+                            self._strategy_manager,
+                            "can_evaluate_verified_reversal",
+                            None,
                         )
-                        context_fresh = bool(
-                            indicators_ctx.get("context_fresh")
-                            or spot_fresh
-                            or fut_fresh
-                        )
-                        live_mode = (
-                            str(os.getenv("EXECUTION_MODE", "SHADOW") or "SHADOW")
-                            .strip()
-                            .upper()
-                            == "LIVE"
+                        reversal_probe_enabled = bool(
+                            live_mode
+                            and callable(reversal_capability)
+                            and reversal_capability()
                         )
                         if live_mode and (
                             resolved_bias not in {"CE", "PE"} or not context_fresh
@@ -16114,33 +16710,8 @@ class StrategyRunner:
                             if refreshed_context:
                                 runtime_ctx.update(refreshed_context)
                                 indicators_ctx.update(refreshed_context)
-                                direction_bias = str(
-                                    (indicators_ctx.get("direction_bias") or "")
-                                ).upper()
-                                underlying_bias = str(
-                                    (
-                                        indicators_ctx.get("underlying_direction_bias")
-                                        or ""
-                                    )
-                                ).upper()
-                                resolved_bias = underlying_bias or direction_bias
-                                resolved_confidence = float(
-                                    indicators_ctx.get("direction_confidence")
-                                    or indicators_ctx.get(
-                                        "underlying_direction_confidence"
-                                    )
-                                    or 0.0
-                                )
-                                spot_fresh = bool(indicators_ctx.get("spot_fresh"))
-                                fut_fresh = bool(
-                                    indicators_ctx.get("futures_fresh")
-                                    or indicators_ctx.get("fut_fresh")
-                                )
-                                context_fresh = bool(
-                                    indicators_ctx.get("context_fresh")
-                                    or spot_fresh
-                                    or fut_fresh
-                                )
+                                resolved_bias, resolved_confidence = resolve_entry_direction(indicators_ctx)
+                                spot_fresh, fut_fresh, context_fresh = resolve_entry_context_freshness(indicators_ctx)
                             if resolved_bias in {"CE", "PE"} and context_fresh:
                                 runtime_indicators[symbol] = {
                                     **(runtime_indicators.get(symbol, {}) or {}),
@@ -16160,32 +16731,115 @@ class StrategyRunner:
                                 self._last_direction_context = runtime_indicators[
                                     symbol
                                 ]
-                            else:
+                            elif not (
+                                reversal_probe_enabled
+                                and spot_fresh
+                                and fut_fresh
+                                and context_fresh
+                            ):
+                                # Fresh price updates do not imply a conclusive
+                                # structural direction. Report the actual cause
+                                # without weakening the required direction gate.
+                                direction_reason = (
+                                    "direction_context_conflict_live"
+                                    if refreshed_context.get("direction_context_conflict")
+                                    else (
+                                        "direction_context_unresolved_live"
+                                        if spot_fresh or fut_fresh
+                                        else "direction_context_missing_live"
+                                    )
+                                )
+                                # An unresolved direction can coexist with
+                                # fresh spot/futures ticks. Preserve both
+                                # underlying classifications in the decision
+                                # log without inventing a fallback CE/PE bias.
+                                spot_snapshot = refreshed_context.get("spot_context")
+                                futures_snapshot = refreshed_context.get(
+                                    "futures_context"
+                                )
+                                spot_snapshot = (
+                                    spot_snapshot
+                                    if isinstance(spot_snapshot, Mapping)
+                                    else {}
+                                )
+                                futures_snapshot = (
+                                    futures_snapshot
+                                    if isinstance(futures_snapshot, Mapping)
+                                    else {}
+                                )
+                                spot_bias = (
+                                    spot_snapshot.get("underlying_direction_bias")
+                                    or spot_snapshot.get("direction_bias")
+                                    or None
+                                )
+                                futures_bias = (
+                                    futures_snapshot.get("underlying_direction_bias")
+                                    or futures_snapshot.get("direction_bias")
+                                    or None
+                                )
+                                spot_direction_reasons = spot_snapshot.get(
+                                    "direction_context_reasons"
+                                )
+                                futures_direction_reasons = futures_snapshot.get(
+                                    "direction_context_reasons"
+                                )
                                 log_throttled(
                                     self._logger,
-                                    f"direction_context_missing_live:{symbol}",
-                                    "TRIGGER_EVAL_SKIPPED symbol=%s reason=direction_context_missing_live spot_fresh=%s fut_fresh=%s",
+                                    f"direction_context_blocked:{symbol}:{direction_reason}",
+                                    "TRIGGER_EVAL_SKIPPED symbol=%s reason=%s "
+                                    "spot_fresh=%s fut_fresh=%s spot_bias=%s "
+                                    "fut_bias=%s spot_direction_reasons=%s "
+                                    "fut_direction_reasons=%s",
                                     symbol,
+                                    direction_reason,
                                     spot_fresh,
                                     fut_fresh,
+                                    spot_bias,
+                                    futures_bias,
+                                    spot_direction_reasons,
+                                    futures_direction_reasons,
                                     interval_sec=30.0,
                                     level=logging.WARNING,
                                     extra={
                                         "event": "trigger_eval_skipped",
-                                        "reason": "direction_context_missing_live",
+                                        "reason": direction_reason,
                                         "symbol": symbol,
                                         "spot_fresh": spot_fresh,
                                         "fut_fresh": fut_fresh,
+                                        "spot_bias": spot_bias,
+                                        "fut_bias": futures_bias,
+                                        "spot_direction_reasons": (
+                                            spot_direction_reasons
+                                        ),
+                                        "fut_direction_reasons": (
+                                            futures_direction_reasons
+                                        ),
                                     },
                                 )
                                 self._emit_runner_eval_decision(
                                     symbol=symbol,
                                     stage="phase9",
-                                    reason="direction_context_missing_live",
+                                    reason=direction_reason,
                                     allowed=False,
                                     trace_id=trace_id,
                                 )
                                 return
+                        if (
+                            reversal_probe_enabled
+                            and spot_fresh
+                            and fut_fresh
+                            and context_fresh
+                            and resolved_bias not in {"CE", "PE"}
+                        ):
+                            log_throttled(
+                                self._logger,
+                                f"reversal_eval_probe:{symbol}",
+                                "REVERSAL_EVAL_PROBE symbol=%s reason=direction_unresolved "
+                                "scope=verified_range_vwap_only orders_not_preapproved=True",
+                                symbol,
+                                interval_sec=30.0,
+                                level=logging.INFO,
+                            )
                         if getattr(self, "_orchestrator", None) is not None and hasattr(
                             self._orchestrator, "reconcile_direction_bias"
                         ):
@@ -16208,7 +16862,12 @@ class StrategyRunner:
                             opposite = (
                                 resolved_bias == "PE" and upper_sym.endswith("CE")
                             ) or (resolved_bias == "CE" and upper_sym.endswith("PE"))
-                            if opposite:
+                            if opposite and not (
+                                reversal_probe_enabled
+                                and spot_fresh
+                                and fut_fresh
+                                and context_fresh
+                            ):
                                 self._logger.debug(
                                     "TRIGGER_EVAL_SKIPPED symbol=%s reason=opposite_side_trigger_suppressed underlying_bias=%s confidence=%.2f",
                                     symbol,
@@ -16235,6 +16894,116 @@ class StrategyRunner:
                             price,
                             trace_id=trace_id,
                         )
+                        if (
+                            signal is not None
+                            and route == EntryEvaluationRoute.OPTION_CANDIDATE
+                            and not self._is_selected_option_symbol(symbol)
+                        ):
+                            # A nearby option cannot inherit the selected
+                            # option's setup or remain authorized after a
+                            # quote/pair rotation during its evaluation.
+                            if (
+                                normalize_symbol(str(signal.symbol)) != normalize_symbol(symbol)
+                                or not self._independent_premium_fallback_eligible(symbol)
+                            ):
+                                self._emit_runner_eval_decision(
+                                    symbol=symbol,
+                                    stage="phase9",
+                                    reason="independent_premium_fallback_changed",
+                                    allowed=False,
+                                    trace_id=trace_id,
+                                )
+                                signal = None
+                            else:
+                                side = self._contract_side_from_symbol(symbol)
+                                selected_origin = (
+                                    self._active_selected_ce
+                                    if side == "CE"
+                                    else self._active_selected_pe
+                                )
+                                signal = dataclasses.replace(
+                                    signal,
+                                    metadata={
+                                        **dict(signal.metadata or {}),
+                                        "_independent_premium_fallback": True,
+                                        "_independent_premium_selected_origin": selected_origin,
+                                    },
+                                )
+                        # A probe is only permission to evaluate. Never pass an
+                        # opposite/unknown-direction order unless the combiner
+                        # attested the dedicated futures/option-flow reversal.
+                        option_side = (
+                            "CE" if symbol.upper().endswith("CE") else
+                            "PE" if symbol.upper().endswith("PE") else None
+                        )
+                        if (
+                            signal is not None
+                            and reversal_probe_enabled
+                            and option_side is not None
+                            and (
+                                resolved_bias not in {"CE", "PE"}
+                                or resolved_bias != option_side
+                            )
+                        ):
+                            direction_contract = (
+                                (getattr(signal, "metadata", {}) or {}).get(
+                                    "direction_contract"
+                                ) or {}
+                            )
+                            if direction_contract.get("reversal_exemption") is not True:
+                                self._emit_runner_eval_decision(
+                                    symbol=symbol,
+                                    stage="phase9",
+                                    reason="reversal_contract_missing_after_probe",
+                                    allowed=False,
+                                    trace_id=trace_id,
+                                )
+                                signal = None
+                        if signal is None and symbol_role == "tradable_option":
+                            decision_getter = getattr(
+                                self._strategy_manager,
+                                "get_last_no_signal_decision",
+                                None,
+                            )
+                            decision = (
+                                decision_getter(symbol)
+                                if callable(decision_getter) else None
+                            )
+                            if decision is not None:
+                                log_throttled(
+                                    self._logger,
+                                    f"strategy_blocker_trace:{symbol}",
+                                    "STRATEGY_BLOCKER_TRACE symbol=%s stage=%s "
+                                    "reason=%s final_block=%s strategy_reasons=%s "
+                                    "no_vote_reasons=%s reversal_probe=%s",
+                                    symbol,
+                                    getattr(decision, "blocked_at", None),
+                                    getattr(decision, "reason", None),
+                                    getattr(decision, "final_block_reason", None),
+                                    getattr(decision, "strategy_reasons", None),
+                                    getattr(decision, "no_vote_reason_counts", None),
+                                    reversal_probe_enabled,
+                                    interval_sec=30.0,
+                                    level=logging.INFO,
+                                )
+                        # Count successful StrategyManager calls separately from
+                        # entry-worker completions (which can return at a pre-gate).
+                        if (
+                            route == EntryEvaluationRoute.OPTION_CANDIDATE
+                            and self._is_selected_option_symbol(symbol)
+                        ):
+                            self._selected_strategy_manager_eval_count = (
+                                int(
+                                    getattr(
+                                        self, "_selected_strategy_manager_eval_count", 0
+                                    )
+                                    or 0
+                                )
+                                + 1
+                            )
+                            self._last_selected_strategy_manager_eval_ts = (
+                                time.monotonic()
+                            )
                         if (
                             signal is not None
                             and route == EntryEvaluationRoute.UNDERLYING
@@ -16338,6 +17107,9 @@ class StrategyRunner:
                     self._strategy_window_symbols.add(symbol)
                     if signal is not None:
                         self._candidate_counter += 1
+                        self._candidate_total_count = (
+                            getattr(self, "_candidate_total_count", 0) + 1
+                        )
                         self._strategy_window_signals += 1
 
                         # --- Objective 8: Prometheus metrics ---
@@ -16375,9 +17147,17 @@ class StrategyRunner:
                             for signal_ts in self._signals_last_hour
                             if now_ts - signal_ts <= 3600
                         )
-                        if signals_last_60m < 2:
+                        if (
+                            signals_last_60m < 2
+                            and _signal_frequency_window_elapsed(
+                                now_ts,
+                                observation_started_at=getattr(
+                                    self, "_signal_frequency_monitor_started_at", now_ts
+                                ),
+                            )
+                        ):
                             self._logger.warning(
-                                "Low signal frequency detected (%s in last hour)",
+                                "Low signal frequency detected (%s in observed hour)",
                                 signals_last_60m,
                                 extra={"event": "low_signal_frequency"},
                             )
@@ -17131,7 +17911,14 @@ class StrategyRunner:
         )
         final_md["bracket_anchor_mode"] = (
             "absolute_level"
-            if final_md["option_trade_plan_source"] == "explicit_premium_stop"
+            if (
+                metadata.get("bracket_anchor_mode") == "absolute_level"
+                and (
+                    metadata.get("range_option_flow_verified") is True
+                    or metadata.get("vwap_structural_invalidation") is True
+                )
+            )
+            or final_md["option_trade_plan_source"] == "explicit_premium_stop"
             else "distance"
         )
         self._logger.info(
@@ -17459,111 +18246,6 @@ class StrategyRunner:
                 f"📊 Orphan Adoption Complete: {adopted_count} positions protected"
             )
 
-    def _resolve_contract_safely(
-        self, base_symbol: str, action: str, price: float, option_type: str | None
-    ) -> SelectedContract | None:
-        """
-        CRITICAL FIX: Safely resolves option contracts with Null Guards.
-        Prevents crash if DataHub failed to initialize or Option Chain is empty.
-        """
-        # 1. GUARD: Check if Strike Selector component exists
-        if self._strike_selector is None:
-            self._logger.info(
-                "RUNNER_SIGNAL_DECISION",
-                extra={
-                    "event": "RUNNER_SIGNAL_DECISION",
-                    "symbol": base_symbol,
-                    "underlying_symbol": base_symbol,
-                    "action": action,
-                    "proceed_to_order": False,
-                    "reason": "strike_selector_none",
-                },
-            )
-            log_throttled(
-                self._logger,
-                "strike_selector_none",
-                f"🛑 CRITICAL: Strike Selector is None! DataHub likely failed. Cannot trade {base_symbol}.",
-                interval_sec=60.0,
-                level=logging.CRITICAL,
-            )
-            return None
-
-        # 2. GUARD: Check if we have actual chain data (Prevents selecting from empty chain)
-        # We rely on DataHub to tell us if the chain is alive.
-        if self._data_hub:
-            if hasattr(
-                self._data_hub, "has_chain_data"
-            ) and not self._data_hub.has_chain_data(base_symbol):
-                self._logger.info(
-                    "RUNNER_SIGNAL_DECISION",
-                    extra={
-                        "event": "RUNNER_SIGNAL_DECISION",
-                        "symbol": base_symbol,
-                        "action": action,
-                        "proceed_to_order": False,
-                        "reason": "missing_chain_data",
-                    },
-                )
-                log_throttled(
-                    self._logger,
-                    f"missing_chain_{base_symbol}",
-                    f"🛑 MISSING CHAIN DATA: Cannot select strike for {base_symbol}. DataHub returned no chain.",
-                    interval_sec=60.0,
-                    level=logging.ERROR,
-                )
-                return None
-
-        try:
-            # 3. EXECUTE: Safe selection
-            # Map action to selector side
-            selector_side = "BUY" if action == "BUY" else "SELL"
-            safe_opt_type = (
-                cast(Literal["CE", "PE"], option_type)
-                if option_type in ("CE", "PE")
-                else None
-            )
-
-            selection = self._strike_selector.select_contract(
-                underlying=base_symbol,
-                side=selector_side,
-                underlying_price=price,
-                option_type=safe_opt_type,
-            )
-
-            if not selection:
-                self._logger.info(
-                    "RUNNER_SIGNAL_DECISION",
-                    extra={
-                        "event": "RUNNER_SIGNAL_DECISION",
-                        "symbol": base_symbol,
-                        "action": action,
-                        "proceed_to_order": False,
-                        "reason": "strike_selection_none",
-                    },
-                )
-                self._logger.warning(
-                    f"⚠️ Strike Selector returned None for {base_symbol} {action} @ {price}"
-                )
-                return None
-
-            return selection
-
-        except Exception as e:
-            self._logger.info(
-                "RUNNER_SIGNAL_DECISION",
-                extra={
-                    "event": "RUNNER_SIGNAL_DECISION",
-                    "symbol": base_symbol,
-                    "action": action,
-                    "proceed_to_order": False,
-                    "reason": "strike_selection_exception",
-                },
-            )
-            self._logger.error(
-                f"💥 EXCEPTION in strike selection for {base_symbol}: {e}",
-                exc_info=True,
-            )
-            return None
 
     def _handle_entry_signal(
         self,
@@ -18259,6 +18941,14 @@ class StrategyRunner:
                 return SignalExecutionResult(False, "unknown_option_side")
             candidate_snapshots_obj = metadata.get("candidate_snapshots")
             is_directional_option = option_side in {"CE", "PE"}
+            # Candidate ranking and final order validation must observe one
+            # immutable active-contract generation, including symbol/token
+            # bindings, not a mix of pre/post-rotation legacy fields.
+            candidate_contract_generation = (
+                self._current_active_contract_selection()
+                if is_live_mode and is_directional_option
+                else None
+            )
             if signal.action == "BUY" and is_directional_option:
                 expiry_blocked, expiry_reason = expiry_theta_block()
                 if expiry_blocked:
@@ -18277,10 +18967,7 @@ class StrategyRunner:
                 trade_symbol or base_symbol or signal.symbol
             )
             selected_snapshot: dict[str, Any] = {}
-            dedup_reserved = False
-            dedup_key_context: dict[str, str] | None = None
-
-            def reject_after_dedup(
+            def _reject_after_dedup(
                 *,
                 reason: str,
                 details: Mapping[str, Any] | None = None,
@@ -18293,6 +18980,8 @@ class StrategyRunner:
                     )
                 self._reset_execution_state(base_symbol)
                 rejection_details = dict(details or {})
+                rejection_details.setdefault("selected_candidate", selected_candidate_trace)
+                rejection_details.setdefault("direction", option_side)
                 if decision_research_context:
                     rejection_details.setdefault(
                         "research_context",
@@ -18309,7 +18998,6 @@ class StrategyRunner:
                     details=rejection_details,
                 )
 
-            _reject_after_dedup = reject_after_dedup
             existing_snapshots = (
                 candidate_snapshots_obj
                 if isinstance(candidate_snapshots_obj, list)
@@ -18318,7 +19006,8 @@ class StrategyRunner:
             basket_pending = False
             _basket_source = "existing"
             atm_seed = (
-                metadata.get("atm_strike")
+                (candidate_contract_generation.atm_strike if candidate_contract_generation else None)
+                or metadata.get("atm_strike")
                 or self._extract_strike_from_symbol(signal.symbol)
                 or self._active_atm_strike
             )
@@ -18531,7 +19220,7 @@ class StrategyRunner:
                         reason="missing_candidate_snapshots",
                     )
             if isinstance(candidate_snapshots_obj, list):
-                atm_strike = int(metadata.get("atm_strike") or 0)
+                atm_strike = int(atm_seed or 0)
                 if atm_strike <= 0:
                     for snap in candidate_snapshots_obj:
                         if isinstance(snap, dict) and snap.get("atm_strike"):
@@ -18548,6 +19237,22 @@ class StrategyRunner:
                 valid_snapshots = [
                     snap for snap in candidate_snapshots_obj if isinstance(snap, dict)
                 ]
+                if candidate_contract_generation is not None:
+                    generation_symbols = {
+                        normalize_symbol(str(symbol))
+                        for symbol in (
+                            *candidate_contract_generation.option_symbols,
+                            candidate_contract_generation.selected_ce,
+                            candidate_contract_generation.selected_pe,
+                        )
+                        if symbol
+                    }
+                    valid_snapshots = [
+                        snap
+                        for snap in valid_snapshots
+                        if normalize_symbol(str(snap.get("symbol") or ""))
+                        in generation_symbols
+                    ]
                 if (
                     is_live_mode
                     and is_directional_option
@@ -18748,6 +19453,46 @@ class StrategyRunner:
                             gross_rr=float(metadata.get("premium_target_rr") or 2.0),
                         )
                     )
+                    if candidate_contract_generation is not None:
+                        selected_live = normalize_symbol(
+                            candidate_contract_generation.selected_ce
+                            if option_side == "CE"
+                            else candidate_contract_generation.selected_pe
+                        )
+                        if metadata.get("_independent_premium_fallback") is True:
+                            # This signal was independently evaluated on the
+                            # candidate's own completed candles and quotes.
+                            # Never remap that thesis to the selected ATM leg.
+                            valid_own_signal = (
+                                normalize_symbol(
+                                    str(metadata.get("_independent_premium_selected_origin") or "")
+                                )
+                                == selected_live
+                                and self._independent_premium_fallback_eligible(signal.symbol)
+                            )
+                            ranked_candidates = [
+                                item
+                                for item in ranked_candidates
+                                if valid_own_signal
+                                and normalize_symbol(item.symbol)
+                                == normalize_symbol(signal.symbol)
+                            ]
+                        elif normalize_symbol(signal.symbol) != selected_live:
+                            # A rotated setup must requalify on the current selection.
+                            ranked_candidates = [
+                                item for item in ranked_candidates
+                                if normalize_symbol(item.symbol) == selected_live
+                            ]
+                    if metadata.get("vwap_structural_invalidation") is True:
+                        # Absolute option-price levels belong to their own
+                        # qualified contract. Other strikes require their own
+                        # independent strategy evaluation.
+                        ranked_candidates = [
+                            item
+                            for item in ranked_candidates
+                            if normalize_symbol(item.symbol)
+                            == normalize_symbol(signal.symbol)
+                        ]
                     candidate, candidate_capacity_decisions = (
                         self._select_capital_eligible_candidate(
                             ranked_candidates=ranked_candidates,
@@ -18885,112 +19630,16 @@ class StrategyRunner:
                 original_trade_price = float(trade_price or 0.0)
                 replacement_blocked_reason: str | None = None
                 if selected_symbol != original_symbol:
-                    allow_replace = _env_flag(
-                        "ALLOW_CANDIDATE_REPLACEMENT", default=True
-                    )
-                    strict_replace = _env_flag(
-                        "STRICT_CANDIDATE_REPLACEMENT", default=True
-                    )
-                    max_strike_dist = float(
-                        os.getenv(
-                            "MAX_REPLACEMENT_STRIKE_DISTANCE",
-                            os.getenv(
-                                "CANDIDATE_REPLACEMENT_MAX_STRIKE_DISTANCE", "50"
+                    replacement_blocked_reason, replacement_policy = (
+                        self._candidate_replacement_contract_guard(
+                            original_symbol=original_symbol,
+                            selected_symbol=selected_symbol,
+                            original_trade_price=original_trade_price,
+                            candidate_trade_price=float(
+                                getattr(candidate, "entry_price", 0.0) or 0.0
                             ),
                         )
-                        or "50"
                     )
-                    max_premium_pct = float(
-                        os.getenv(
-                            "MAX_REPLACEMENT_PREMIUM_DEVIATION_PCT",
-                            os.getenv("CANDIDATE_REPLACEMENT_MAX_PREMIUM_PCT", "35"),
-                        )
-                        or "35"
-                    )
-                    replacement_blocked_reason = (
-                        "config_disabled" if not allow_replace else None
-                    )
-
-                    orig_side = self._contract_side_from_symbol(original_symbol)
-                    new_side = self._contract_side_from_symbol(selected_symbol)
-                    if (
-                        replacement_blocked_reason is None
-                        and orig_side in {"CE", "PE"}
-                        and new_side in {"CE", "PE"}
-                        and orig_side != new_side
-                    ):
-                        replacement_blocked_reason = "side_mismatch"
-
-                    def _expiry_key(sym: str) -> str | None:
-                        normalized = normalize_symbol(sym).split(":", 1)[-1]
-                        side = self._contract_side_from_symbol(normalized)
-                        strike = self._extract_strike_from_symbol(normalized)
-                        if side in {"CE", "PE"} and strike is not None:
-                            strike_text = str(int(strike))
-                            suffix = f"{strike_text}{side}"
-                            if normalized.endswith(suffix):
-                                return normalized[: -len(suffix)]
-                        match = re.search(
-                            r"NIFTY(\d{1,2}[A-Z]{3})\d{4,5}(CE|PE)$",
-                            normalized,
-                        )
-                        return match.group(1) if match else None
-
-                    orig_expiry = _expiry_key(original_symbol)
-                    new_expiry = _expiry_key(selected_symbol)
-                    if (
-                        replacement_blocked_reason is None
-                        and strict_replace
-                        and orig_expiry
-                        and new_expiry
-                        and orig_expiry != new_expiry
-                    ):
-                        replacement_blocked_reason = "expiry_mismatch"
-                    orig_strike = self._extract_strike_from_symbol(original_symbol)
-                    new_strike = self._extract_strike_from_symbol(selected_symbol)
-                    if (
-                        replacement_blocked_reason is None
-                        and orig_strike is not None
-                        and new_strike is not None
-                        and abs(float(new_strike) - float(orig_strike))
-                        > max_strike_dist
-                    ):
-                        replacement_blocked_reason = "strike_jump"
-                    new_premium = float(getattr(candidate, "entry_price", 0.0) or 0.0)
-                    if (
-                        replacement_blocked_reason is None
-                        and original_trade_price > 0.0
-                        and new_premium > 0.0
-                        and abs(new_premium - original_trade_price)
-                        / original_trade_price
-                        * 100.0
-                        > max_premium_pct
-                    ):
-                        replacement_blocked_reason = "premium_jump"
-                    active_symbols = {
-                        normalize_symbol(str(item))
-                        for item in (
-                            getattr(self, "_active_option_symbols", set()) or set()
-                        )
-                    }
-                    active_symbols.update(
-                        normalize_symbol(str(item))
-                        for item in (
-                            getattr(self, "_active_basket_all_symbols", set()) or set()
-                        )
-                    )
-                    active_symbols.update(
-                        normalize_symbol(str(item))
-                        for item in (
-                            getattr(self, "_active_basket_token_by_symbol", {}) or {}
-                        ).keys()
-                    )
-                    if (
-                        replacement_blocked_reason is None
-                        and active_symbols
-                        and selected_symbol not in active_symbols
-                    ):
-                        replacement_blocked_reason = "not_in_active_basket"
                     if replacement_blocked_reason is None:
                         replacement_readiness = (
                             self._ensure_symbol_execution_ready_result(
@@ -19013,10 +19662,7 @@ class StrategyRunner:
                                 "original_symbol": original_symbol,
                                 "selected_symbol": selected_symbol,
                                 "reason": replacement_blocked_reason,
-                                "allow_candidate_replacement": allow_replace,
-                                "strict_candidate_replacement": strict_replace,
-                                "max_replacement_strike_distance": max_strike_dist,
-                                "max_replacement_premium_deviation_pct": max_premium_pct,
+                                **replacement_policy,
                             },
                         )
                         selected_symbol = original_symbol
@@ -19024,6 +19670,37 @@ class StrategyRunner:
                         metadata["_runner_approved_replacement_symbol"] = (
                             selected_symbol
                         )
+                elif metadata.get("_independent_premium_fallback") is True:
+                    # An independently qualified ITM signal is not a transfer
+                    # of the selected ATM contract's thesis. OrderManager still
+                    # needs the existing explicit basket-alternative permit to
+                    # accept its token; grant it only after rechecking origin,
+                    # current selection, and the live own-contract entry gate.
+                    current_selected = ""
+                    if candidate_contract_generation is not None:
+                        current_selected = normalize_symbol(
+                            str(
+                                candidate_contract_generation.selected_ce
+                                if option_side == "CE"
+                                else candidate_contract_generation.selected_pe
+                            )
+                        )
+                    if (
+                        not current_selected
+                        or current_selected == selected_symbol
+                        or normalize_symbol(
+                            str(metadata.get("_independent_premium_selected_origin") or "")
+                        )
+                        != current_selected
+                        or not self._independent_premium_fallback_eligible(
+                            selected_symbol
+                        )
+                    ):
+                        return _reject_after_dedup(
+                            reason="independent_premium_fallback_changed",
+                            details={"candidate_symbol": selected_symbol},
+                        )
+                    metadata["_runner_approved_replacement_symbol"] = selected_symbol
 
                 # The final order symbol, candidate, quote snapshot and premium plan
                 # are one atomic decision. A rejected replacement must never leak
@@ -19230,25 +19907,6 @@ class StrategyRunner:
                     "reason": reason_key,
                 }
 
-                def _reject_after_dedup(
-                    *,
-                    reason: str,
-                    details: Mapping[str, Any] | None = None,
-                ) -> SignalExecutionResult:
-                    if dedup_reserved:
-                        self._mark_directional_dedup_failed(
-                            underlying=underlying,
-                            option_side=option_side,
-                            reason=reason_key,
-                        )
-                    self._reset_execution_state(base_symbol)
-                    return self._reject_signal_execution(
-                        symbol=base_symbol,
-                        trace_id=trace_id,
-                        reason=reason,
-                        details=details,
-                    )
-
                 if is_live_mode:
                     readiness = self._ensure_symbol_execution_ready_result(
                         trade_symbol or base_symbol, trace_id=trace_id
@@ -19324,6 +19982,36 @@ class StrategyRunner:
                 )
                 metadata["stop_loss"] = signal.stop_loss
                 metadata["take_profit"] = signal.take_profit
+                if candidate is not None and selected_symbol != original_symbol:
+                    replacement_rejection = replacement_plan_rejection_reason(
+                        signal,
+                        selected_symbol=selected_symbol,
+                        candidate_entry_price=candidate.entry_price,
+                        candidate_stop_loss=candidate.stop_loss,
+                        candidate_target=candidate.target,
+                        execution_price=trade_price,
+                    )
+                    if replacement_rejection is not None:
+                        self._logger.warning(
+                            "REPLACEMENT_FINAL_PLAN_REJECTED symbol=%s "
+                            "reason=%s entry=%s stop=%s target=%s trace_id=%s",
+                            selected_symbol,
+                            replacement_rejection,
+                            trade_price,
+                            signal.stop_loss,
+                            signal.take_profit,
+                            trace_id,
+                        )
+                        return _reject_after_dedup(
+                            reason=replacement_rejection,
+                            details={
+                                "selected_symbol": selected_symbol,
+                                "candidate_stop": candidate.stop_loss,
+                                "final_stop": signal.stop_loss,
+                                "candidate_entry": candidate.entry_price,
+                                "execution_entry": trade_price,
+                            },
+                        )
             except Exception as materialize_exc:
                 candidate_symbol = None if candidate is None else candidate.symbol
                 self._logger.exception(
@@ -19427,7 +20115,18 @@ class StrategyRunner:
             if contract_side not in {"CE", "PE"} or contract_direction not in {"CE", "PE"}:
                 contract_failures.append("direction_contract_incomplete")
             elif contract_side != contract_direction or current_side != contract_direction:
-                contract_failures.append("countertrend_direction_mismatch")
+                # No blanket countertrend admission. A manager-stamped exception
+                # must independently pass the same structural reversal contract.
+                if not (
+                    direction_contract.get("reversal_exemption") is True
+                    and current_side == contract_side
+                    and verified_range_vwap_reversal(
+                        metadata,
+                        strategy=signal_strategy,
+                        side=current_side,
+                    )
+                ):
+                    contract_failures.append("countertrend_direction_mismatch")
             if str(direction_contract.get("underlying_state") or "").upper() == "TRANSITION":
                 contract_failures.append("underlying_direction_transition")
 
@@ -19498,6 +20197,9 @@ class StrategyRunner:
             )
             self._structural_approved_counter = (
                 getattr(self, "_structural_approved_counter", 0) + 1
+            )
+            self._structural_approved_total_count = (
+                getattr(self, "_structural_approved_total_count", 0) + 1
             )
             self._logger.info(
                 "SIGNAL_APPROVED symbol=%s strategy=%s side=%s "
@@ -19706,6 +20408,22 @@ class StrategyRunner:
                 or signal.metadata.get("strategy")
                 or "runner"
             )
+            if normalize_strategy_name(strategy_name) == "range_vwap_reclaim":
+                if not verified_range_vwap_final_order_risk(
+                    dict(signal.metadata or {}),
+                    strategy=strategy_name,
+                    symbol=normalize_symbol(signal.symbol),
+                    final_symbol=normalize_symbol(trade_symbol or base_symbol),
+                    broker_quantity=int(qty),
+                    broker_lot_size=int(lot_size),
+                    entry_price=float(price or 0.0),
+                    ask_price=float(selected_snapshot.get("ask") or 0.0),
+                    stop_price=float(stop_loss or 0.0),
+                    target_price=float(take_profit or 0.0),
+                ):
+                    return _reject_after_dedup(
+                        reason="range_vwap_final_order_cash_risk_or_contract_mismatch",
+                    )
             failure_cd_prefix = f"{base_symbol}|{signal.action}|{strategy_name}|"
             failure_cd_until = max(
                 (
@@ -19807,6 +20525,20 @@ class StrategyRunner:
                 os.getenv("ALLOW_MARKET_ENTRY", "false")
             ).strip().lower() in {"1", "true", "yes", "on"}
             order_symbol = trade_symbol or signal.symbol or base_symbol
+            if candidate_contract_generation is not None:
+                current_generation = self._current_active_contract_selection()
+                if current_generation != candidate_contract_generation:
+                    return _reject_after_dedup(
+                        reason="candidate_basket_generation_changed",
+                        details={
+                            "candidate_basket_version": candidate_contract_generation.basket_version,
+                            "current_basket_version": current_generation.basket_version,
+                            "candidate_selected_ce": candidate_contract_generation.selected_ce,
+                            "candidate_selected_pe": candidate_contract_generation.selected_pe,
+                            "current_selected_ce": current_generation.selected_ce,
+                            "current_selected_pe": current_generation.selected_pe,
+                        },
+                    )
             readiness_snapshot = self._option_side_readiness_snapshot()
             contract_mismatch = self._candidate_contract_mismatch_details(
                 order_symbol,
@@ -19887,9 +20619,10 @@ class StrategyRunner:
             except Exception:
                 _resolved_lot_size = 0
             _basket = getattr(self, "_active_contract_basket", None) or {}
-            _selection = None
-            with suppress(Exception):
-                _selection = active_contract_selection_from_basket(_basket)
+            _selection = candidate_contract_generation
+            if _selection is None:
+                with suppress(Exception):
+                    _selection = active_contract_selection_from_basket(_basket)
             if _selection is not None:
                 _basket_version = getattr(_selection, "basket_version", None)
                 _contract_expiry = getattr(_selection, "expiry", None)
@@ -20030,6 +20763,11 @@ class StrategyRunner:
                         or strategy_name
                     ),
                     "regime": str(metadata.get("runtime_regime") or "UNKNOWN"),
+                    "range_option_hold_minutes": metadata.get("range_option_hold_minutes"),
+                    "range_futures_contract": metadata.get("range_futures_contract"),
+                    "range_futures_side": metadata.get("range_futures_side"),
+                    "range_futures_target": metadata.get("range_futures_target"),
+                    "range_futures_invalidation": metadata.get("range_futures_invalidation"),
                     "signal_id": signal.deterministic_id,
                     "trace_id": trace_id,
                     "strategy_profile_version": getattr(self, "_build_info", {}).get(
@@ -20038,6 +20776,18 @@ class StrategyRunner:
                     "approval_path": metadata.get("approval_path"),
                     "direction_contract": metadata.get("direction_contract"),
                     "setup_contract": metadata.get("setup_contract"),
+                    "smc_sweep_timestamp": (
+                        str(metadata["sweep_timestamp"])
+                        if metadata.get("sweep_timestamp") is not None
+                        else None
+                    ),
+                    "smc_regime": metadata.get("smc_regime"),
+                    "smc_local_support_sources": list(
+                        metadata.get("smc_local_support_sources") or []
+                    ),
+                    "smc_quality_corroborated": metadata.get(
+                        "smc_quality_corroborated"
+                    ),
                     "confirmation_contract": metadata.get("confirmation_contract"),
                     "confirming_trigger_strategies": list(
                         metadata.get("confirming_trigger_strategies") or []
@@ -20047,6 +20797,12 @@ class StrategyRunner:
                     ),
                     "context_confirmation_evidence": metadata.get(
                         "context_confirmation_evidence"
+                    ),
+                    "vwap_reference_evidence": metadata.get(
+                        "vwap_reference_evidence"
+                    ),
+                    "vwap_signal_bar_evidence": metadata.get(
+                        "vwap_signal_bar_evidence"
                     ),
                     "entry_arrival_price": price,
                     "entry_quote_bid": selected_snapshot.get("bid"),
@@ -20078,6 +20834,53 @@ class StrategyRunner:
                 mode_snapshot.paper_enabled,
                 mode_snapshot.shadow_mode_enabled,
             )
+            # The basket may rotate while the plan is being materialized.
+            # Recheck immediately before handing the request to OrderManager;
+            # broker-time contract validation still remains authoritative.
+            if candidate_contract_generation is not None:
+                before_submit_generation = self._current_active_contract_selection()
+                if before_submit_generation != candidate_contract_generation:
+                    return _reject_after_dedup(
+                        reason="candidate_basket_generation_changed",
+                        details={
+                            "stage": "before_submit",
+                            "candidate_basket_version": candidate_contract_generation.basket_version,
+                            "current_basket_version": before_submit_generation.basket_version,
+                            "order_symbol": order_symbol,
+                        },
+                    )
+            # A queued candidate may outlive its original market regime.
+            # Reuse the same manager gate, not a second classifier or risk owner.
+            regime_manager = getattr(
+                getattr(self, "_strategy_manager", None), "_regime_manager", None
+            )
+            if is_live_mode and (
+                str(execution_mode).upper() == "LIVE" or regime_manager is not None
+            ):
+                gate_reasons = ()
+                try:
+                    regime_allowed = regime_manager is not None and regime_manager.can_trade(
+                        context={"component": "runner_before_submit", "symbol": order_symbol},
+                        record_decision=False,
+                        expected_regime=metadata.get("regime_effective") or "UNKNOWN",
+                        expected_completed_bar_timestamp=metadata.get(
+                            "regime_completed_bar_timestamp"
+                        ),
+                    )
+                    if regime_manager is not None:
+                        gate_reasons = tuple(regime_manager.get_filter_reasons())
+                except Exception as exc:
+                    self._logger.error("Final regime revalidation failed: %s", exc)
+                    regime_allowed = False
+                if not regime_allowed:
+                    return _reject_after_dedup(
+                        reason="regime_changed_or_unavailable_before_submit",
+                        details={
+                            "stage": "before_submit",
+                            "broker_attempted": False,
+                            "gate_reasons": gate_reasons,
+                        },
+                    )
             submit_result_fn = getattr(
                 self._order_manager, "submit_trade_plan_result", None
             )
@@ -20289,6 +21092,23 @@ class StrategyRunner:
                         else None
                     ),
                 )
+                # Terminal setup observability is downstream of the accepted
+                # broker order. It never influences the entry or risk decision.
+                try:
+                    transition_setup(
+                        SetupStage.BROKER_ACCEPTED,
+                        metadata,
+                        strategy=metadata.get("strategy") or signal_strategy,
+                        symbol=signal.symbol,
+                        side=option_side,
+                        reason=str(order_id),
+                    )
+                except Exception as lifecycle_exc:  # noqa: BLE001 - telemetry only
+                    self._logger.warning(
+                        "SETUP_LIFECYCLE_BROKER_ACCEPTED_TELEMETRY_FAILED "
+                        "error_type=%s",
+                        type(lifecycle_exc).__name__,
+                    )
                 return SignalExecutionResult(
                     True,
                     "order_submitted",
@@ -20312,33 +21132,15 @@ class StrategyRunner:
                     "order_manager_depth_insufficient",
                     "order_manager_kill_switch_active",
                 }
-                uncertain_markers = {
-                    "timeout",
-                    "network_timeout",
-                    "reconciliation_pending",
-                    "order_status_unknown",
-                    "broker_response_unknown",
-                    "placement_uncertain",
-                }
-                submit_reason_lc = str(submit_reason or "").lower()
                 if not broker_attempted or submit_reason in deterministic_rejections:
                     self._mark_directional_dedup_failed(
                         underlying=underlying,
                         option_side=option_side,
                         reason=reason_key,
                     )
-                elif any(marker in submit_reason_lc for marker in uncertain_markers):
-                    self._mark_directional_dedup_uncertain(
-                        underlying=underlying,
-                        option_side=option_side,
-                        reason=reason_key,
-                        trace_id=trace_id,
-                        details={
-                            "submit_reason": submit_reason,
-                            **dict(submit_details or {}),
-                        },
-                    )
                 else:
+                    # Both the former reason-matching and default paths marked
+                    # broker-attempted ambiguous failures identically.
                     self._mark_directional_dedup_uncertain(
                         underlying=underlying,
                         option_side=option_side,
@@ -20488,147 +21290,6 @@ class StrategyRunner:
             has_position,
         )
 
-    def _get_atr_with_fallback(
-        self, symbol: str, metadata: dict, current_price: float
-    ) -> float:
-        """
-        Get ATR with multiple fallback sources.
-
-        Priority:
-        1. Signal metadata (from strategy)
-        2. Symbol state (from tick processing)
-        3. Indicator engine (live calculation)
-        4. Price-based estimate (1% of price)
-
-        Args:
-            symbol: Trading symbol
-            metadata: Signal metadata dict
-            current_price: Current LTP
-
-        Returns:
-            ATR value (never None, always positive)
-        """
-        if not is_strategy_instrument(symbol):
-            raise RuntimeError("ATR requested for non-strategy instrument")
-
-        _bars_source = self._data_hub or self._market_data
-        bars = _bars_source.get_ohlc_bars(symbol) if _bars_source else []
-        if len(bars) < self._required_candles:
-            fallback_atr = max(float(current_price) * 0.015, 1.0)
-            self._logger.warning(
-                "ATR_FALLBACK_USED symbol=%s atr=%.4f reason=insufficient_bars bars=%d required=%d",
-                symbol,
-                fallback_atr,
-                len(bars),
-                int(self._required_candles),
-                extra={
-                    "event": "ATR_FALLBACK_USED",
-                    "symbol": symbol,
-                    "atr": fallback_atr,
-                    "bars": len(bars),
-                    "required": int(self._required_candles),
-                    "reason": "insufficient_bars",
-                },
-            )
-            return fallback_atr
-
-        atr_val = 0.0
-        source = "unknown"
-
-        # 1. Try signal metadata
-        if metadata:
-            raw = metadata.get("atr")
-            if raw is not None:
-                try:
-                    atr_val = float(raw)
-                    if atr_val > 0:
-                        source = "metadata"
-                except (TypeError, ValueError):
-                    pass
-
-        # 2. Try symbol state
-        if atr_val <= 0:
-            with self._lock:
-                state = self._symbol_state.get(symbol)
-                if state and hasattr(state, "atr") and state.atr:
-                    try:
-                        atr_val = float(state.atr)
-                        if atr_val > 0:
-                            source = "symbol_state"
-                    except (TypeError, ValueError):
-                        pass
-
-        # 3. Try indicator engine
-        if atr_val <= 0 and self._indicator_engine:
-            try:
-                indicators = self._indicator_engine.get_indicators(symbol, ["atr"])
-                raw = indicators.get("atr")
-                if raw is not None:
-                    atr_val = float(raw)
-                    if atr_val > 0:
-                        source = "indicator_engine"
-            except Exception:
-                LOGGER.exception("[CRITICAL] unhandled exception", exc_info=True)
-                raise
-
-        # 4. Try base underlying (e.g., NIFTY instead of NIFTY2620325200CE)
-        if atr_val <= 0:
-            base = self._extract_underlying(symbol)
-            if base and base != symbol:
-                with self._lock:
-                    state = self._symbol_state.get(base)
-                    if state and hasattr(state, "atr") and state.atr:
-                        try:
-                            atr_val = float(state.atr)
-                            if atr_val > 0:
-                                source = "underlying_state"
-                        except (TypeError, ValueError):
-                            pass
-
-        if atr_val <= 0:
-            fallback_atr = max(float(current_price) * 0.015, 1.0)
-            self._logger.warning(
-                "ATR_FALLBACK_USED symbol=%s atr=%.4f reason=atr_unavailable",
-                symbol,
-                fallback_atr,
-                extra={
-                    "event": "ATR_FALLBACK_USED",
-                    "symbol": symbol,
-                    "atr": fallback_atr,
-                    "reason": "atr_unavailable",
-                },
-            )
-            return fallback_atr
-
-        spread = 0.0
-        try:
-            quote = self.get_quote(symbol)
-            if quote:
-                ask_price = float(quote.get("ask") or quote.get("ask_price") or 0.0)
-                bid_price = float(quote.get("bid") or quote.get("bid_price") or 0.0)
-                spread = max(0.0, ask_price - bid_price)
-        except Exception as exc:
-            self._logger.error(
-                "Failure in StrategyRunner._get_atr_with_fallback spread read: %s",
-                exc,
-                extra={"event": "atr_spread_read_failed", "symbol": symbol},
-                exc_info=exc,
-            )
-
-        min_atr = max(current_price * 0.01, spread * 1.5, 1.0)
-        atr_val = max(atr_val, min_atr)
-
-        self._logger.debug(
-            f"ATR resolved: {symbol} = {atr_val:.2f} (source: {source})",
-            extra={
-                "event": "atr_resolved",
-                "symbol": symbol,
-                "atr": atr_val,
-                "source": source,
-            },
-        )
-
-        return atr_val
 
     def _extract_underlying(self, symbol: str) -> str:
         """Extract underlying symbol. Args: symbol. Returns: underlying. Raises: none."""
@@ -20910,34 +21571,6 @@ class StrategyRunner:
             msg = "symbol must not be empty"
             raise ValueError(msg)
         return normalized
-
-    def _update_last_signal_selection(
-        self, symbol: str, selection: SelectedContract
-    ) -> None:
-        """Update strategy data with last selected contract info."""
-        with self._lock:
-            state = self._symbol_state.get(symbol)
-            if state is None:
-                return
-
-            info = state.strategy_data.get("last_signal")
-            if isinstance(info, dict):
-                info["selected_symbol"] = selection.symbol
-                info["selected_strike"] = selection.strike
-                info["selected_expiry"] = selection.expiry.isoformat()
-
-    @staticmethod
-    def _format_reason(reason: str | None, trade_symbol: str, base_symbol: str) -> str:
-        """Format reason string with symbol context if needed."""
-        if not reason:
-            reason = ""
-
-        reason_text = str(reason)
-
-        if trade_symbol != base_symbol and trade_symbol not in reason_text:
-            return f"{reason_text} [{trade_symbol}]".strip()
-
-        return reason_text
 
 
 __all__ = [

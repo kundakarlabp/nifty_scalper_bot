@@ -1,11 +1,22 @@
 # fmt: off
 # ruff: noqa: E501,I001,F401,F841,E402
 # mypy: ignore-errors
-"""Canonical bracket lifecycle with durable confirmed-fill accounting.
+"""Purpose: Keep the protective bracket lifecycle tied to durable fill evidence.
 
-Protective execution never depends on the ledger being healthy.  A persistence
-failure therefore cannot stop SL/TP handling, but it does block the runner from
-re-arming until fill history and broker-flat state are reconciled.
+Responsibilities:
+- LedgerBracketManager coordinates canonical bracket state and fill-ledger storage.
+- Reconcile confirmed fills, exit state and product-qualified LIVE broker-flat
+  evidence before rearming.
+- Apply cumulative entry VWAP revisions to the existing ledger entry identity,
+  then update the active bracket without a second entry activation.
+- Keep trading ledger persistence distinct from the live protective mechanism.
+- Attribute broker-realized net P&L separately from observed full-lot option
+  bid peaks; quote-to-fill gaps are research proxies, never missed fills.
+- Preserve the optional-trailing owner, evaluation count and bounded skip
+  reasons at confirmed closure without granting them trading authority.
+
+Boundaries: BoundBracket/core remain authoritative for protective broker actions.
+Safety: Ledger failure cannot suppress SL/TP exits; uncertain fills block new entries.
 """
 
 from __future__ import annotations
@@ -20,6 +31,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping
 
+from nifty_scalper_bot.core.orderflow_shadow_bus import read_orderflow_research
 from nifty_scalper_bot.execution import bracket_core as _core
 from nifty_scalper_bot.execution.canonical_bracket_manager import (
     CanonicalBracketManager,
@@ -31,6 +43,10 @@ from nifty_scalper_bot.execution.fill_ledger import (
     FillValidationError,
 )
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
+from nifty_scalper_bot.execution.trade_quality_shadow import (
+    compare_profit_retention,
+    evaluate_adverse_flow_shadow,
+)
 
 
 class _LedgerReleaseStore:
@@ -277,6 +293,8 @@ class LedgerBracketManager(CanonicalBracketManager):
         order_id: str,
         bracket: Any,
         filled_qty: int | None,
+        *,
+        fill_price: float | None = None,
     ) -> bool:
         """Reconcile cumulative broker fills before entry-ledger persistence."""
         reported = self._positive_filled_quantity(filled_qty)
@@ -313,6 +331,7 @@ class LedgerBracketManager(CanonicalBracketManager):
                         self._entry_fill_id(str(order_id)),
                         reported,
                         maximum_quantity=requested,
+                        fill_price=fill_price,
                     )
                 except Exception as exc:  # noqa: BLE001
                     self._block_ledger_release(
@@ -324,6 +343,30 @@ class LedgerBracketManager(CanonicalBracketManager):
                             "error": str(exc),
                         },
                     )
+                    # The authoritative broker fill already increased held
+                    # quantity. A broken fill ledger must block NEW entries,
+                    # not interrupt resize of the EXISTING protective stop.
+                    # Keep the original ledger exception visible after an
+                    # independent best-effort broker-protection attempt.
+                    try:
+                        covered = self._ensure_exchange_protective_stop(bracket)
+                    except Exception as stop_exc:  # noqa: BLE001
+                        covered = False
+                        _core.LOGGER.critical(
+                            "ENTRY_FILL_LEDGER_FAILURE_STOP_SYNC_EXCEPTION "
+                            "order_id=%s symbol=%s error=%s",
+                            order_id,
+                            bracket.symbol,
+                            stop_exc,
+                        )
+                    if not covered:
+                        _core.LOGGER.critical(
+                            "ENTRY_FILL_LEDGER_FAILURE_STOP_UNVERIFIED "
+                            "order_id=%s symbol=%s filled_qty=%s",
+                            order_id,
+                            bracket.symbol,
+                            reported,
+                        )
                     raise
             _core.LOGGER.warning(
                 "FILL_LEDGER_ENTRY_QTY_RECONCILED order_id=%s symbol=%s "
@@ -352,6 +395,7 @@ class LedgerBracketManager(CanonicalBracketManager):
             order_id,
             bracket,
             filled_qty,
+            fill_price=fill_price,
         )
         try:
             price = float(fill_price)
@@ -385,7 +429,49 @@ class LedgerBracketManager(CanonicalBracketManager):
                     "filled_qty": self._positive_filled_quantity(filled_qty),
                 },
             )
+            if quantity_reconciled and bracket is not None:
+                # A later cumulative fill changes actual exposure without
+                # reactivating the bracket. Reconcile its existing broker SL.
+                self._ensure_exchange_protective_stop(bracket)
             return True  # type: ignore[return-value]
+
+        # A later cumulative broker fill can revise the confirmed entry
+        # VWAP without creating a new order/fill ID. The existing entry leg
+        # must be revised atomically, not inserted again (which raises a
+        # false FillConflictError and latches the ledger gate). Preserve the
+        # active bracket lifecycle while its stop is resynchronized.
+        if (
+            bracket is not None
+            and bracket.entry_confirmed
+            and prior is not None
+            and price is not None
+            and math.isfinite(price)
+            and price > 0
+            and abs(price - prior) >= 1e-9
+        ):
+            vwap_persisted = True
+            try:
+                if self._fill_ledger is None:
+                    raise FillLedgerError("fill ledger unavailable for cumulative VWAP")
+                self._fill_ledger.reconcile_entry_quantity(
+                    self._entry_fill_id(str(order_id)),
+                    int(bracket.quantity),
+                    maximum_quantity=int(
+                        bracket.requested_entry_quantity or bracket.quantity
+                    ),
+                    fill_price=price,
+                )
+            except Exception as exc:  # noqa: BLE001
+                vwap_persisted = False
+                self._block_ledger_release(
+                    bracket,
+                    reason="cumulative_entry_vwap_reconcile_failed",
+                    payload={"order_id": order_id, "error": str(exc)},
+                )
+            super().confirm_entry_fill(order_id, fill_price, filled_qty)
+            if vwap_persisted:
+                self._clear_ledger_release(bracket)
+            return
 
         ledger_ok = True
         if bracket is not None:
@@ -745,8 +831,121 @@ class LedgerBracketManager(CanonicalBracketManager):
             trail_activation_r = round(float(self._trail_activation_r(bracket)), 4)
         trail_revision = int(getattr(bracket, "trail_revision", 0) or 0)
         final_stop_price = _finite(getattr(bracket, "sl_trigger_price", None))
+        broker_stop_trigger = _finite(
+            getattr(bracket, "exchange_stop_trigger_price", None)
+        )
+        stop_fill_deviation = None
+        if (
+            str(getattr(bracket, "exit_order_type", "") or "").upper() == "SL"
+            and broker_stop_trigger is not None
+            and resolved_exit is not None
+        ):
+            # Signed loss of fill quality against the resting exchange trigger,
+            # *not* quote-arrival slippage. Positive means a worse fill.
+            stop_fill_deviation = (
+                broker_stop_trigger - float(resolved_exit)
+                if side == "BUY"
+                else float(resolved_exit) - broker_stop_trigger
+            )
+
+        # Retain causal executable observations, without mistaking a quote at
+        # close for a broker fill/arrival quote. No quote is manufactured when
+        # the cache was stale or the on-tick handler only had LTP.
+        research_config = getattr(bracket, "trailing_config", {}) or {}
+        raw_quality_path = research_config.get("_research_executable_path", [])
+        quality_path = raw_quality_path if isinstance(raw_quality_path, list) else []
+        skip_reasons = research_config.get("_adaptive_skip_reasons")
+        if not isinstance(skip_reasons, dict):
+            skip_reasons = {}
+        bid_path = [
+            obs for obs in quality_path
+            if isinstance(obs, Mapping) and obs.get("source") == "bid"
+        ]
+        final_quote = bid_path[-1] if bid_path else None
+        quote_at = _finite(final_quote.get("ts")) if final_quote else None
+        quote_near_exit = bool(
+            quote_at is not None and 0 <= closed_at - quote_at <= 3.0
+        )
+        observed_exit_quote = (
+            {
+                "source": "last_verified_cached_quote_before_close",
+                "bid": final_quote.get("bid"),
+                "ask": final_quote.get("ask"),
+                "quote_at_epoch": quote_at,
+                "age_at_close_ms": round((closed_at - quote_at) * 1000.0, 2),
+                "sampled_quote_age_ms": final_quote.get("quote_age_ms"),
+                "not_a_broker_execution_arrival_quote": True,
+            }
+            if final_quote and quote_near_exit
+            else None
+        )
+        shadow = {"ready": False, "reason": "missing_verified_executable_path"}
+        if (
+            side == "BUY"
+            and initial_risk > 0
+            and entry > 0
+            and quantity > 0
+            and effective_costs is not None
+        ):
+            with suppress(Exception):
+                shadow = compare_profit_retention(
+                    quality_path,
+                    entry=entry,
+                    initial_stop=initial_sl,
+                    quantity=quantity,
+                    round_trip_cost=float(effective_costs.get("total") or 0.0),
+                    samples_truncated=bool(
+                        research_config.get("_research_executable_path_truncated")
+                    ),
+                    entry_at=opened_at,
+                    exit_at=closed_at,
+                    realized_net_pnl=net_pnl,
+                    cost_source=cost_source,
+                )
+        # The original temporal OFI series comes from the already-running
+        # strategy evaluation, not a broker poll or a fabricated quote.
+        flow_observations = read_orderflow_research(
+            str(bracket.symbol), since=opened_at, until=closed_at
+        )
+        for observation in flow_observations:
+            timestamp = float(observation["ts"])
+            causal_bid = next(
+                (
+                    candidate.get("bid")
+                    for candidate in reversed(bid_path)
+                    if (
+                        float(candidate.get("ts") or 0) <= timestamp
+                        and timestamp - float(candidate.get("ts") or 0) <= 2.0
+                    )
+                ),
+                None,
+            )
+            observation["exit_bid"] = causal_bid
+        contract_side = str(provenance.get("contract_side") or "").upper()
+        if contract_side not in {"CE", "PE"}:
+            option_symbol = str(bracket.symbol or "").upper()
+            contract_side = (
+                "CE" if option_symbol.endswith("CE")
+                else "PE" if option_symbol.endswith("PE")
+                else ""
+            )
+        flow_shadow = evaluate_adverse_flow_shadow(
+            flow_observations,
+            contract_side=contract_side,
+            max_window_seconds=15.0,
+        )
 
         execution_quality = {
+            "exit_observed_cached_quote": observed_exit_quote,
+            "exit_quote_evidence_source": (
+                "cached_bid_observation" if observed_exit_quote else "unavailable"
+            ),
+            "exchange_stop_trigger_price": broker_stop_trigger,
+            "stop_trigger_fill_deviation_points": (
+                round(stop_fill_deviation, 4)
+                if stop_fill_deviation is not None
+                else None
+            ),
             "entry_arrival_price": entry_arrival,
             "entry_quote_bid": entry_bid,
             "entry_quote_ask": entry_ask,
@@ -779,6 +978,7 @@ class LedgerBracketManager(CanonicalBracketManager):
             "exit_arrival_price": exit_arrival,
             "exit_quote_bid": exit_bid,
             "exit_quote_ask": exit_ask,
+            "exit_quote_age_ms": _finite(getattr(bracket, "exit_quote_age_ms", None)),
             "exit_spread_points": (
                 round(exit_ask - exit_bid, 4)
                 if exit_bid is not None and exit_ask is not None
@@ -856,8 +1056,97 @@ class LedgerBracketManager(CanonicalBracketManager):
             "mae_pnl": round(mae_points * quantity, 2),
             "holding_seconds": round(max(0.0, closed_at - opened_at), 3),
             "trail_revision": trail_revision,
+            "trailing_history": list(
+                (getattr(bracket, "trailing_config", None) or {}).get(
+                    "trail_history", []
+                )
+            )[-64:],
+            "exchange_stop_evidence": {
+                "order_id": getattr(bracket, "exchange_stop_order_id", None),
+                "trigger_price": getattr(bracket, "exchange_stop_trigger_price", None),
+                "quantity": getattr(bracket, "exchange_stop_quantity", 0),
+                "modifications": getattr(bracket, "exchange_stop_modify_count", 0),
+                "degraded_reason": getattr(
+                    bracket, "exchange_stop_degraded_reason", None
+                ),
+            },
             "trail_activation_r": trail_activation_r,
             "final_stop_price": final_stop_price,
+            "trade_quality_shadow": shadow,
+            # This is an audit of optional policy *decisions*, not evidence
+            # of broker stop acceptance or of a full-lot missed fill.
+            "optional_trailing_evidence": {
+                "owner": research_config.get("_optional_trail_owner"),
+                "evaluations": research_config.get("_optional_trail_eval_count"),
+                "skip_reason_counts": dict(skip_reasons),
+                "last_skip_reason": research_config.get("_adaptive_last_skip_reason"),
+                "last_skip_bid": _finite(
+                    research_config.get("_adaptive_last_skip_bid")
+                ),
+                "last_skip_at_epoch": _finite(
+                    research_config.get("_adaptive_last_skip_at")
+                ),
+                "adaptive_has_ratcheted": (
+                    research_config.get("_adaptive_profit_has_ratcheted") is True
+                ),
+                "highest_adaptive_qualified_bid": _finite(
+                    research_config.get("_adaptive_profit_executable_high")
+                ),
+                "missing_skip_reason_does_not_prove_success": True,
+                "skip_traces_require_recent_cached_bid_above_0p6r": True,
+            },
+            "adverse_orderflow_shadow": {
+                **flow_shadow,
+                "sample_count": len(flow_observations),
+                "source": "existing_orderflow_3s_causal_research",
+                "not_live_exit_authority": True,
+            },
+            "research_orderflow_path": [
+                {
+                    "ts": item["ts"],
+                    "ofi_3s_norm": item["ofi_3s_norm"],
+                    "fresh": item["fresh"],
+                    "exit_bid": item.get("exit_bid"),
+                }
+                for item in flow_observations
+            ],
+            "research_quote_path": {
+                "source": "sampled_cached_option_bid_no_broker_poll",
+                "complete": not bool(
+                    research_config.get("_research_executable_path_truncated")
+                ),
+                "quote_samples": len(quality_path),
+                "verified_bid_samples": len(bid_path),
+                "full_lot_bid_samples": sum(
+                    1 for item in bid_path
+                    if item.get("full_lot_bid_proven") is True
+                ),
+                "top_bid_without_full_lot_proof": sum(
+                    1 for item in bid_path
+                    if item.get("full_lot_bid_proven") is not True
+                ),
+                "best_bid_not_a_full_lot_fill": True,
+                "first_sample_epoch": (
+                    quality_path[0].get("ts") if quality_path else None
+                ),
+                "last_sample_epoch": (
+                    quality_path[-1].get("ts") if quality_path else None
+                ),
+                # Preserve the compact source path for later chronology checks.
+                # This is a sampled bid path, not tick-complete orderbook data.
+                "samples": [
+                    [
+                        item.get("ts"), item.get("bid"), item.get("ask"),
+                        item.get("source"), item.get("virtual_stop"),
+                        item.get("exchange_stop"),
+                    ]
+                    for item in quality_path
+                    if isinstance(item, Mapping)
+                ],
+            },
+            "entry_market_quality_evidence": provenance.get(
+                "smc_entry_extension_audit"
+            ),
             "execution_quality": execution_quality,
             "exit_reason": str(
                 getattr(bracket, "exit_reason", None) or bracket.close_source or ""
@@ -1019,7 +1308,8 @@ class LedgerBracketManager(CanonicalBracketManager):
         _core.LOGGER.info(
             "BRACKET_CLOSED bracket_id=%s symbol=%s close_source=%s side=%s "
             "qty=%s entry=%s exit=%s pnl=%s net_pnl=%s r=%s mfe_r=%s mae_r=%s "
-            "trail_rev=%s final_sl=%s exit_reason=%s ledger_complete=%s",
+            "trail_rev=%s final_sl=%s exit_reason=%s ledger_complete=%s "
+            "cost_source=%s charged_total=%s cost_model_delta=%s",
             bracket.bracket_id,
             bracket.symbol,
             close_source,
@@ -1036,6 +1326,9 @@ class LedgerBracketManager(CanonicalBracketManager):
             outcome.get("final_stop_price"),
             outcome.get("exit_reason"),
             ledger_complete,
+            outcome.get("cost_source"),
+            (outcome.get("effective_costs") or {}).get("total"),
+            (outcome.get("cost_reconciliation") or {}).get("difference"),
         )
         self._log_bracket_event(
             "BRACKET_CLOSED",
@@ -1121,7 +1414,10 @@ class LedgerBracketManager(CanonicalBracketManager):
                 return False
 
             if bracket.exit_state == _core.BracketExitLifecycle.CLOSED.value:
-                if not self._safe_position_flat(bracket.symbol):
+                if not self._safe_position_flat(
+                    bracket.symbol,
+                    product=bracket.product if self._is_live_execution() else None,
+                ):
                     return False
                 if self._fill_ledger is None:
                     return False

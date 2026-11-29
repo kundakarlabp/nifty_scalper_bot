@@ -35,6 +35,15 @@ docs/architecture/agent_manifest.json
 
 This repository map is navigational only. Do not copy ownership/routing tables back into this file; update the manifest and its tests instead.
 
+## File overview convention
+
+Read a module's opening docstring first: it summarizes responsibility,
+important interfaces, ownership boundaries and safety considerations. The
+required coverage set comes from `docs/architecture/agent_manifest.json`;
+see [module documentation policy](MODULE_DOCUMENTATION.md) and the
+[chronological lifecycle](TRADING_LIFECYCLE.md). If you change callable
+interfaces, the module header must be reviewed and updated in the same PR.
+
 ## Support modules
 
 ### Contracts and symbols
@@ -51,6 +60,7 @@ This repository map is navigational only. Do not copy ownership/routing tables b
 
 ### Strategy and market context
 
+- `strategies/runner_liveness.py` — runner-bound worker-liveness snapshots and stall disarming; the runner owns worker and readiness state.
 - `core/strategy_manager.py` — strategy scoring and allocation.
 - `strategies/signal_generator.py` — scored signal production.
 - `strategies/indicators.py` — indicator calculations.
@@ -69,7 +79,7 @@ This repository map is navigational only. Do not copy ownership/routing tables b
 
 - `config/settings.py` — runtime settings facade.
 - `infra/metrics.py` — metrics.
-- `dashboard/operations_console.py` — operator dashboard.
+- `dashboard/superlite_console.py` — production read-only Streamlit operations dashboard; `superlite_admin.py` hosts isolated admin controls.
 - `deploy/lightsail_release.sh` — staged Lightsail release path.
 
 ### Backtesting

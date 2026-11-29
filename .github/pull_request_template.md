@@ -1,3 +1,10 @@
+## Task identity and PR reuse
+
+Task-Key: <!-- stable issue number or short lowercase slug, e.g. `nifty-ws-reconnect`; keep unchanged on follow-up commits -->
+
+- [ ] I searched existing open/draft PRs for this task and **updated the original PR** if one exists.
+- [ ] This PR remains draft during iterative fixes; ready-for-review will run the full final CI suite.
+
 ## Objective
 
 <!-- One sentence: what observable problem/change does this PR address? -->
@@ -21,6 +28,16 @@
 ## Regression / proof
 
 <!-- Test, replay, architecture guard, or other evidence that would fail before the fix where practical. -->
+
+## Documentation synchronization
+
+<!-- For every changed Python module: was its opening summary reviewed and
+updated when entrypoints or responsibilities changed? Identify changed header(s).
+If no header edit was necessary, briefly explain why. -->
+- Module header impact:
+- README / lifecycle / architecture manifest impact:
+- Deployment / operations runbook impact:
+- Documentation guard result:
 
 ## Validation
 

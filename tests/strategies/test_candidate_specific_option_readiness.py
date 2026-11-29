@@ -267,9 +267,8 @@ def _execution_runner(monkeypatch, *, ce_ok=True, pe_ok=False):
             False, reason, details=dict(details or {})
         )
     )
-    runner._current_active_contract_selection = lambda: SimpleNamespace(
-        selected_ce="NFO:CE", selected_pe="NFO:PE"
-    )
+    # Exercise the real canonical basket contract rather than a partial
+    # selected-only mock that omits generation/token identity.
     snap = _snap(ce_ok, pe_ok)
     runner._option_side_readiness_snapshot = lambda **kwargs: snap
     calls = {"gate": 0}
@@ -342,7 +341,7 @@ def test_entry_path_allows_ready_ce_candidate_and_submits_order(
         datetime.now(timezone.utc),
         trace_id="t",
     )
-    assert calls["gate"] == 1
+    assert calls["gate"] == 1, (result.reason, result.details)
     assert result.accepted is True
     assert len(runner._order_manager.plans) == 1
     assert runner._order_manager.plans[0].symbol == "NFO:CE"
@@ -424,6 +423,107 @@ def test_entry_path_rejects_stale_pe_candidate_before_order_manager(monkeypatch)
     assert result.details["candidate_blockers"] == ["quote_missing"]
     assert runner._order_manager.plans == []
     assert runner._accepted_strategy_notifications == []
+
+
+def test_unreserved_structural_rejection_preserves_research_context(monkeypatch):
+    runner, _ = _execution_runner(monkeypatch, ce_ok=True, pe_ok=False)
+    events = []
+    runner._mark_directional_dedup_failed = lambda **kwargs: events.append(
+        ("rollback", kwargs)
+    )
+    runner._reset_execution_state = lambda symbol: events.append(("reset", symbol))
+    runner._decision_research_context = lambda **kwargs: {"marker": "research"}
+    signal = _signal("NFO:CE")
+    signal = dataclasses.replace(
+        signal,
+        metadata={
+            **signal.metadata,
+            "direction_contract": {
+                **signal.metadata["direction_contract"],
+                "passed": False,
+            },
+        },
+    )
+
+    result = runner._handle_entry_signal_inner(
+        signal,
+        "NSE:NIFTY",
+        "NFO:CE",
+        100.0,
+        datetime.now(timezone.utc),
+        trace_id="characterize",
+    )
+
+    assert result.reason == "direction_contract_not_passed"
+    assert result.details["research_context"]["marker"] == "research"
+    assert events == [("reset", "NSE:NIFTY")]
+    assert runner._order_manager.plans == []
+
+
+def test_reserved_structural_rejection_rolls_back_before_reset(monkeypatch):
+    runner, _ = _execution_runner(monkeypatch, ce_ok=True, pe_ok=False)
+    events = []
+    runner._mark_directional_dedup_failed = lambda **kwargs: events.append(
+        ("rollback", kwargs)
+    )
+    runner._reset_execution_state = lambda symbol: events.append(("reset", symbol))
+    runner._decision_research_context = lambda **kwargs: {"marker": "research"}
+    candidate = SimpleNamespace(
+        symbol="NFO:CE",
+        entry_price=100.0,
+        stop_loss=90.0,
+        target=120.0,
+        rr=2.0,
+        net_rr=1.8,
+        spread_pct=1.0,
+    )
+    runner._trade_candidate_selector = SimpleNamespace(
+        _last_rejects={},
+        min_option_premium=25.0,
+        max_option_premium=650.0,
+        select_ranked_candidates=lambda **kwargs: [candidate],
+    )
+    runner._select_capital_eligible_candidate = lambda **kwargs: (candidate, {})
+    signal = _signal("NFO:CE")
+    signal = dataclasses.replace(
+        signal,
+        metadata={
+            **signal.metadata,
+            "atm_strike": 25000,
+            "candidate_snapshots": [
+                {
+                    "symbol": "NFO:CE",
+                    "side": "CE",
+                    "strike": 25000,
+                    "bid": 99.0,
+                    "ask": 100.0,
+                    "ltp": 99.5,
+                    "tick_age_ms": 10.0,
+                }
+            ],
+            "direction_contract": {
+                **signal.metadata["direction_contract"],
+                "passed": False,
+            },
+        },
+    )
+    result = runner._handle_entry_signal_inner(
+        signal,
+        "NSE:NIFTY",
+        "NFO:CE",
+        100.0,
+        datetime.now(timezone.utc),
+        trace_id="characterize",
+    )
+    assert result.reason == "direction_contract_not_passed", result
+    assert result.details["research_context"]["marker"] == "research"
+    assert result.details["research_context"]["rejection_stage"] == "execution"
+    assert result.details["selected_candidate"] == "NFO:CE"
+    assert events == [
+        ("rollback", {"underlying": "NIFTY", "option_side": "CE", "reason": "test"}),
+        ("reset", "NSE:NIFTY"),
+    ]
+    assert runner._order_manager.plans == []
 
 
 def test_entry_path_rejects_unmapped_nifty_option_before_order_manager(monkeypatch):
@@ -684,11 +784,20 @@ def test_capacity_exhaustion_arms_existing_prebroker_risk_cooldown(monkeypatch) 
     assert retry.details["broker_attempted"] is False
 
 
-def test_final_contract_gate_accepts_only_runner_approved_replacement() -> None:
+def test_final_contract_gate_checks_canonical_basket_membership_and_token() -> None:
     runner = object.__new__(StrategyRunner)
     selected_ce = "NFO:NIFTY2681124650CE"
     selected_pe = "NFO:NIFTY2681124650PE"
     replacement = "NFO:NIFTY2681124700CE"
+    runner._logger = _Logger()
+    runner._compute_eval_option_whitelist = lambda *args: set()
+    runner._active_contract_basket = {
+        "selected_ce": selected_ce,
+        "selected_pe": selected_pe,
+        "option_symbols": [selected_ce, selected_pe, replacement],
+        "token_by_symbol": {selected_ce: 1, selected_pe: 2, replacement: 3},
+        "basket_version": "generation-7",
+    }
     runner._market_data = SimpleNamespace(
         _token_by_symbol={selected_ce: 1, selected_pe: 2, replacement: 3}
     )
@@ -701,25 +810,48 @@ def test_final_contract_gate_accepts_only_runner_approved_replacement() -> None:
         ),
     }
 
+    # Near-ATM candidates drawn from the same authoritative generation are
+    # eligible without a replacement-bypass flag.
     assert (
         runner._candidate_contract_mismatch_details(replacement, snapshot=snapshot)
-        is not None
-    )
-    assert (
-        runner._candidate_contract_mismatch_details(
-            replacement,
-            snapshot=snapshot,
-            approved_replacement_symbol=replacement,
-        )
         is None
     )
+    # Even an approved replacement outside the basket must fail closed.
+    outside = "NFO:NIFTY2681124750CE"
     assert (
         runner._candidate_contract_mismatch_details(
-            "NFO:NIFTY2681124750CE",
-            snapshot=snapshot,
-            approved_replacement_symbol=replacement,
+            outside, snapshot=snapshot, approved_replacement_symbol=outside
         )
         is not None
+    )
+    # Token drift after selection is an identity failure, not a quote fallback.
+    runner._market_data._token_by_symbol[replacement] = 99
+    mismatch = runner._candidate_contract_mismatch_details(
+        replacement, snapshot=snapshot, approved_replacement_symbol=replacement
+    )
+    assert mismatch is not None
+    assert mismatch["reason"] == "active_basket_contract_identity_mismatch"
+    assert mismatch["basket_version"] == "generation-7"
+    runner._market_data._token_by_symbol[replacement] = 3
+    runner._active_contract_basket["token_by_symbol"].pop(replacement)
+    assert (
+        runner._candidate_contract_mismatch_details(
+            replacement, snapshot=snapshot, approved_replacement_symbol=replacement
+        )
+        is not None
+    )
+
+
+def test_contract_generation_guard_precedes_order_plan_dispatch() -> None:
+    from pathlib import Path
+
+    source = Path("src/nifty_scalper_bot/strategies/runner.py").read_text()
+    handler = source[source.index("    def _handle_entry_signal_inner(") :]
+    assert "candidate_contract_generation = (" in handler
+    assert "current_generation != candidate_contract_generation" in handler
+    assert 'reason="candidate_basket_generation_changed"' in handler
+    assert handler.index("current_generation != candidate_contract_generation") < (
+        handler.index("plan = TradePlan(")
     )
 
 
@@ -885,3 +1017,32 @@ def test_entry_plan_preserves_context_confirmation_provenance(monkeypatch) -> No
             "depth_imbalance": 0.28,
         }
     ]
+
+
+def test_latest_terminal_execution_rejection_survives_later_acceptance() -> None:
+    runner = object.__new__(StrategyRunner)
+    runner._logger = _Logger()
+
+    rejected = runner._emit_signal_execution_result(
+        symbol="NFO:NIFTY2681124700CE",
+        trace_id="trace-rejected",
+        result=SignalExecutionResult(
+            False, "candidate_basket_generation_changed", details={"secret": "omit"}
+        ),
+        broker_attempted=False,
+    )
+    assert rejected is True
+    latest = runner._latest_execution_rejection
+    assert latest["reason"] == "candidate_basket_generation_changed"
+    assert latest["broker_attempted"] is False
+    assert latest["trace_id"] == "trace-rejected"
+    assert "secret" not in latest
+
+    accepted = runner._emit_signal_execution_result(
+        symbol="NFO:NIFTY2681124700CE",
+        trace_id="trace-accepted",
+        result=SignalExecutionResult(True, "submitted", order_id="oid"),
+        broker_attempted=True,
+    )
+    assert accepted is True
+    assert runner._latest_execution_rejection == latest

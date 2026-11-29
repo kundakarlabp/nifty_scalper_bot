@@ -1,3 +1,6 @@
+# File purpose: Canonical offline ORB and directional hypothesis research workflow.
+# Key responsibilities: Verify public historical data and isolate conditional research comparisons.
+# Operational constraints: No LIVE execution or deployment; read-only job permissions and owner-only issue routes.
 name: ORB historical research
 
 on:
@@ -380,3 +383,305 @@ jobs:
             ${{ env.STUDY_DIR }}/data_manifest.json
             ${{ env.STUDY_DIR }}/iterative_protocol.json
             ${{ env.STUDY_DIR }}/iterative_*.json
+
+
+  fixed-intraday-hypotheses-study:
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.issue.user.login == github.repository_owner &&
+      startsWith(github.event.issue.title, '[Backtest] Hypotheses')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      EXECUTION_MODE: SHADOW
+      LIVE_TRADING_ENABLED: "false"
+      PAPER_TRADING: "true"
+      BROKER_API_KEY: offline_research_unused
+      BROKER_API_SECRET: offline_research_unused
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set isolated fixed-hypothesis paths
+        run: |
+          printf 'SOURCE_DIR=%s/orb-public-source\nSTUDY_DIR=%s/fixed-hypotheses-study\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install research dependencies
+        run: python -m pip install -e '.[research]'
+      - name: Cache checksum-verified public archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SOURCE_DIR }}
+          key: zenodo-10899828-717d15361af52d1d654b4909d998967e
+      - name: Prepare non-hindsight historical option baskets
+        run: >-
+          python scripts/research_orb_multiyear.py prepare
+          --source "$SOURCE_DIR" --output "$STUDY_DIR"
+      - name: Execute fixed hypotheses with cost-matched ORB baseline
+        run: >-
+          python scripts/research_orb_multiyear.py hypotheses
+          --source "$SOURCE_DIR" --output "$STUDY_DIR" --workers 4
+      - name: Summarize fixed results without automatic promotion
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = json.loads(
+              (Path(os.environ["STUDY_DIR"]) / "fixed_hypothesis_results.json").read_text()
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+              stream.write("## Intraday hypothesis research (not live-validated)\n\n")
+              stream.write("Retrospective monthly-option bar simulations; no live change.\n\n")
+              stream.write("| Period | Strategy | Slippage/side | Trades | Net P&L | "
+                           "Net expectancy | Unresolved |\n")
+              stream.write("|---|---|---:|---:|---:|---:|---:|\n")
+              for row in report["results"]:
+                  m = row["metrics"]
+                  edge = m["expectancy"]
+                  edge_text = "—" if edge is None else f"{edge:.2f}"
+                  stream.write(
+                      f"| {row['phase']} | {row['candidate']} | "
+                      f"{row['slippage_bps_per_side']} bps | "
+                      f"{m['trade_count']} | {m['net_pnl']:.2f} | "
+                      f"{edge_text} | "
+                      f"{row['data_quality']['unresolved_exit_count']} |\\n"
+                  )
+              if not report["research_quality"]["matched_orb_baseline_has_trades"]:
+                  stream.write(
+                      "\n**Not a valid matched profitability benchmark:** "
+                      "ORB baseline recorded zero entries.\n"
+                  )
+              stream.write(
+                  "\n### Fixed 10-bps accepted trade cohort: cost-only stress\n\n"
+              )
+              stream.write(
+                  "| Period | Strategy | Slippage/side | Same trades | Net P&L | "
+                  "Unresolved omitted |\n"
+              )
+              stream.write("|---|---|---:|---:|---:|---:|\n")
+              for row in report["fixed_10bps_cohort_slippage_stress"]:
+                  stream.write(
+                      f"| {row['phase']} | {row['candidate']} | "
+                      f"{row['slippage_bps_per_side']} bps | "
+                      f"{row['resolved_trade_count']} | "
+                      f"{row['metrics']['net_pnl']:.2f} | "
+                      f"{row['unresolved_exit_count']} |\n"
+                  )
+              stream.write(
+                  "\nCost-only repricing holds signal and exit timestamps fixed; "
+                  "not an alternate executable order-path simulation.\n"
+              )
+          PY
+      - name: Save auditable fixed-hypothesis results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intraday-fixed-hypotheses-${{ github.sha }}
+          if-no-files-found: warn
+          retention-days: 30
+          path: |
+            ${{ env.STUDY_DIR }}/data_manifest.json
+            ${{ env.STUDY_DIR }}/fixed_hypothesis_results.json
+
+  causal-orb-gate-study:
+    # Research only: six predeclared counterfactuals on identical historical
+    # option contracts. Never runs on live hosts or modifies settings.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      EXECUTION_MODE: SHADOW
+      LIVE_TRADING_ENABLED: "false"
+      PAPER_TRADING: "true"
+      BROKER_API_KEY: offline_research_unused
+      BROKER_API_SECRET: offline_research_unused
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set isolated causal-research paths
+        run: |
+          printf 'SOURCE_DIR=%s/orb-public-source\nSTUDY_DIR=%s/orb-causal-gates\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install research dependencies
+        run: python -m pip install -e '.[research]'
+      - name: Cache checksum-verified public archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SOURCE_DIR }}
+          key: zenodo-10899828-717d15361af52d1d654b4909d998967e
+      - name: Verify and prepare identical point-in-time daily contracts
+        run: >-
+          python scripts/research_orb_multiyear.py prepare
+          --source "$SOURCE_DIR" --output "$STUDY_DIR"
+      - name: Paired causal gate study across historical periods
+        run: >-
+          python scripts/research_orb_multiyear.py causal-gates
+          --source "$SOURCE_DIR" --output "$STUDY_DIR" --workers 4
+      - name: Report actual admission bottleneck without promoting candidates
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          results = json.loads(
+              (Path(os.environ["STUDY_DIR"]) / "orb_causal_gate_results.json").read_text()
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+              stream.write("## ORB causal-gate diagnostics (not live-validated)\n\n")
+              stream.write("| Period | Gate profile | Signals | Fills | Trades | Net P&L | Unresolved |\n")
+              stream.write("|---|---|---:|---:|---:|---:|---:|\n")
+              for period, profiles in results["phases"].items():
+                  for profile, row in profiles.items():
+                      funnel = row["entry_funnel"]
+                      metrics = row["metrics"]
+                      stream.write(
+                          f"| {period} | {profile} | {funnel.get('signals_emitted', 0)} | "
+                          f"{funnel.get('accepted_fills', 0)} | "
+                          f"{metrics['trade_count']} | {metrics['net_pnl']:.2f} | "
+                          f"{row['unresolved_exit_count']} |\n"
+                      )
+              gate = results["bounded_repair_evidence_gate"]
+              stream.write("\n### Bounded target-repair evidence gate\n\n")
+              stream.write(
+                  f"**{gate['verdict']}** — never live promotion. "
+                  f"Resolved {gate['resolved_trades']} trades; "
+                  f"{gate['unresolved_exits']} unresolved. "
+                  f"Gross P&L {gate['resolved_gross_pnl']:.2f}; "
+                  f"fees {gate['resolved_fees']:.2f}; "
+                  f"net {gate['resolved_net_pnl']:.2f}.\n\n"
+              )
+              stream.write(
+                  "Masked gates are hypothetical. Historical monthly OHLC "
+                  "cannot prove executable weekly-option fills, and "
+                  "unresolved positions invalidate complete P&L comparisons.\n"
+              )
+          PY
+      - name: Save paired causal evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orb-causal-gate-evidence-${{ github.sha }}
+          if-no-files-found: warn
+          retention-days: 30
+          path: |
+            ${{ env.STUDY_DIR }}/data_manifest.json
+            ${{ env.STUDY_DIR }}/orb_causal_gate_results.json
+
+  bounded-directional-pilot:
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.issue.user.login == github.repository_owner &&
+      startsWith(github.event.issue.title, '[Directional Audit]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      EXECUTION_MODE: SHADOW
+      LIVE_TRADING_ENABLED: "false"
+      PAPER_TRADING: "true"
+      STRATEGY_MODE: directional_scalp
+      BROKER_API_KEY: offline_research_unused
+      BROKER_API_SECRET: offline_research_unused
+    steps:
+      - uses: actions/checkout@v4
+      - name: Isolated archive directories
+        run: |
+          printf 'SOURCE_DIR=%s/public-basket-source\nSTUDY_DIR=%s/bounded-directional-study\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install research-only dependencies
+        run: python -m pip install -e '.[research]'
+      - name: Cache publisher-checksummed public data
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SOURCE_DIR }}
+          key: zenodo-10899828-717d15361af52d1d654b4909d998967e
+      - name: Verify sources and prepare non-hindsight historical session baskets
+        run: >-
+          python scripts/research_orb_multiyear.py prepare
+          --source "$SOURCE_DIR" --output "$STUDY_DIR"
+      - name: Compare VWAP, ORB, SMC and independent reversal on fixed calendar cohort
+        run: >-
+          python -m scripts.run_bounded_directional_comparison
+          --study-dir "$STUDY_DIR"
+          --output "$STUDY_DIR/bounded_directional_pilot.json"
+          --per-quarter 2
+      - name: Fail-closed point-in-time and underlying-direction audit
+        run: >-
+          python -m scripts.audit_directional_point_in_time
+          --pilot "$STUDY_DIR/bounded_directional_pilot.json"
+          --output "$STUDY_DIR/point_in_time_directional_gate.json"
+      - name: Display strict source evidence coverage
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = json.loads(
+              (Path(os.environ["STUDY_DIR"]) / "point_in_time_directional_gate.json")
+              .read_text()
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+              stream.write("## Point-in-time execution gate (SHADOW only)\\n\\n")
+              stream.write(
+                  f"Same reversal option-events: {report['matched_event_count']}; "
+                  "all missing historical source proof are UNRESOLVED.\\n\\n"
+              )
+              stream.write(f"Contract: {report['contract_status']}\\n\\n")
+              stream.write(f"Direction: {report['underlying_status']}\\n\\n")
+              stream.write(f"Entry: {report['entry_status']}\\n\\n")
+              stream.write("Bar OHLC, inferred expiry, fixed lot and continuous ")
+              stream.write("future labels never substitute for contemporaneous ")
+              stream.write("master, as-of underlying context or FULL bid/ask.\\n")
+          PY
+      - name: Display bounded descriptive results
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ["STUDY_DIR"]) / "bounded_directional_pilot.json"
+          report = json.loads(path.read_text())
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+              stream.write("## Bounded directional historical pilot\n\n")
+              stream.write(
+                  f"Selected {len(report['preselected_sessions'])} sessions, "
+                  f"completed {len(report['successful_sessions'])}; "
+                  f"{len(report['failures'])} failures.\n\n"
+              )
+              stream.write("Research-only model on old monthly contracts; never LIVE-equivalent.\n\n")
+              stream.write(
+                  "| Period | Study | Candidate | bps/side | Resolved | "
+                  "Unresolved | Net P&L | Mean/fill |\n"
+              )
+              stream.write("|---|---|---|---:|---:|---:|---:|---:|\n")
+              for row in report["results"]:
+                  if row["slippage_bps_per_side"] != 25.0:
+                      continue
+                  mean = row["mean_net_per_resolved_fill"]
+                  mean_text = f"{mean:.2f}" if mean is not None else "—"
+                  stream.write(
+                      f"| {row['phase']} | {row['study']} | {row['candidate']} | "
+                      f"25 | {row['resolved']} | {row['unresolved']} | "
+                      f"{row['net_pnl']:.2f} | "
+                      f"{mean_text} |\n"
+                  )
+              stream.write(
+                  "\n**No live promotion:** sample and execution evidence are "
+                  "insufficient. See artifact for 10/25/50 bps.\n"
+              )
+          PY
+      - name: Preserve immutable research results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bounded-directional-pilot-${{ github.sha }}
+          path: |
+            ${{ env.STUDY_DIR }}/bounded_directional_pilot.json
+            ${{ env.STUDY_DIR }}/point_in_time_directional_gate.json
+          if-no-files-found: warn
+          retention-days: 30

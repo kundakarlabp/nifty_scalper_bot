@@ -1,0 +1,155 @@
+"""Pre-queue WS receipt fidelity and non-invasive MDM capture wiring."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import nifty_scalper_bot.config.paths as config_paths
+from nifty_scalper_bot.data.market_data_manager import MarketDataManager
+from nifty_scalper_bot.storage.replay_archive import verify_raw_ingress_session
+
+
+def _capture_owner():
+    mdm = MarketDataManager.__new__(MarketDataManager)
+    mdm._raw_ingress_lock = threading.Lock()
+    mdm._raw_ingress_enabled = True
+    mdm._raw_ingress_archive = None
+    mdm._raw_ingress_count_by_day = {}
+    mdm._raw_ingress_capture_errors = 0
+    mdm._raw_ingress_day = None
+    mdm._symbol_by_token = {}
+    mdm._token_to_symbol = {}
+    mdm._raw_ws_receipts_total = 0
+    mdm._logger = logging.getLogger("test_raw_wire")
+    mdm._generation_for_raw_ingress = lambda *_a: 5
+    return mdm
+
+
+def test_raw_capture_precedes_lossy_enqueue_callback(monkeypatch) -> None:
+    mdm = _capture_owner()
+    mdm._main_loop = SimpleNamespace(is_running=lambda: True)
+    observed = []
+    mdm._record_raw_ws_receive = lambda *_a: observed.append("receipt")
+    mdm._capture_raw_ws_ingress = lambda *_a: observed.append("capture")
+    mdm._enqueue_latest_tick_for_drain = lambda *_a: observed.append("queue")
+    mdm._enqueue_tick_threadsafe({"instrument_token": 123})
+    assert observed == ["receipt", "capture", "queue"]
+
+
+def test_native_ingress_preserves_preloop_buffer_and_excludes_rest() -> None:
+    mdm = _capture_owner()
+    mdm._main_loop = None
+    observed = []
+    mdm._record_raw_ws_receive = lambda *_a: observed.append("receipt")
+    mdm._capture_raw_ws_ingress = lambda *_a: observed.append("capture")
+    mdm._enqueue_latest_tick_for_drain = lambda *_a: observed.append("queue")
+    mdm._emit_priority_summaries_if_due = lambda: None
+
+    mdm._enqueue_tick_threadsafe({"instrument_token": 123})
+    assert observed == ["receipt", "capture", "queue"]
+    observed.clear()
+    mdm._enqueue_tick_threadsafe({"instrument_token": 123, "source": "rest_poll"})
+    assert observed == ["queue"]
+
+    observed.clear()
+    mdm._main_loop = SimpleNamespace(is_running=lambda: True)
+    asyncio.run(mdm.push_tick({"instrument_token": 123, "source": "poll"}))
+    assert observed == ["queue"]
+
+
+def test_raw_wire_capture_preserves_original_nested_depth_and_epoch(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    mdm = _capture_owner()
+    monkeypatch.setitem(
+        MarketDataManager._capture_raw_ws_ingress.__globals__,
+        "get_market_session_state",
+        lambda _now: "open",
+    )
+    monkeypatch.setenv("REPLAY_RAW_MAX_SESSION_MB", "128")
+    monkeypatch.setattr(config_paths, "get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(free=100 * 1024**3),
+    )
+    mdm._start_raw_ingress_capture()
+    wire = {
+        "symbol": "NFO:NIFTYOPT",
+        "instrument_token": 7,
+        "last_price": 120.25,
+        "depth": {"buy": [{"price": 120.2, "quantity": 65}]},
+    }
+    mdm._raw_ws_receipts_total = 1
+    mdm._capture_raw_ws_ingress(wire)
+    wire["depth"]["buy"][0]["price"] = 9999
+    mdm._raw_ws_receipts_total = 2
+    mdm._capture_raw_ws_ingress(wire)
+    archive = mdm._raw_ingress_archive
+    assert archive is not None
+    archive.close()
+
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    day = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    proof = verify_raw_ingress_session(tmp_path / "replay_raw_ingress" / f"{day}.jsonl")
+    assert proof["verified"] is True
+    assert proof["wire_events"] == 2
+    assert mdm.get_raw_ingress_capture_stats()["received_by_symbol_epoch"] == {
+        "NFO:NIFTYOPT|7|5": 2
+    }
+    from nifty_scalper_bot.storage.replay_archive import load_session
+
+    captured = load_session(tmp_path / "replay_raw_ingress" / f"{day}.jsonl")
+    assert captured[1]["payload"]["wire"]["depth"]["buy"][0]["price"] == 120.2
+    assert captured[2]["payload"]["wire"]["depth"]["buy"][0]["price"] == 9999
+
+
+def test_raw_capture_uninitialized_or_contended_never_opens_storage(monkeypatch):
+    mdm = _capture_owner()
+    monkeypatch.setitem(
+        MarketDataManager._capture_raw_ws_ingress.__globals__,
+        "get_market_session_state",
+        lambda _now: "open",
+    )
+
+    def forbidden():
+        raise AssertionError("disk initialization on tick path")
+
+    monkeypatch.setattr(config_paths, "get_data_dir", forbidden)
+    mdm._capture_raw_ws_ingress({"instrument_token": 7})
+    assert mdm._raw_ingress_capture_errors == 1
+    with mdm._raw_ingress_lock:
+        mdm._capture_raw_ws_ingress({"instrument_token": 7})
+    assert mdm._raw_ingress_capture_errors == 2
+    mdm._raw_ingress_enabled = False
+    mdm._capture_raw_ws_ingress({"instrument_token": 7})
+    assert mdm._raw_ingress_capture_errors == 2
+
+
+def test_preloop_ingress_schedules_only_after_real_loop_attachment() -> None:
+    mdm = MarketDataManager(broker=None, websocket=None)
+    mdm.register_symbol("NSE:NIFTY", 123)
+    loop = asyncio.new_event_loop()
+    try:
+        tick = {"instrument_token": 123, "last_price": 25000.0}
+        mdm._enqueue_tick_threadsafe(tick)
+        assert mdm._pending_count_locked() == 1
+        assert mdm._tick_drain_callbacks_scheduled == 0
+        mdm.set_event_loop(loop)
+        assert mdm._tick_drain_callbacks_scheduled == 1
+        mdm._enqueue_tick_threadsafe(tick)
+        assert mdm._pending_count_locked() == 2
+        assert mdm._tick_drain_callbacks_scheduled == 1
+        loop.run_until_complete(mdm.drain_pending_ticks())
+        assert mdm._pending_count_locked() == 0
+    finally:
+        loop.run_until_complete(mdm.async_stop())
+        loop.close()

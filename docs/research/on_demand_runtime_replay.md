@@ -41,3 +41,142 @@ are reported rather than replaced with invented quotes. Full historical fidelity
 starts with data captured after this release; older component tests retain their
 separate scope. Changing strategy parameters and demonstrating profitability requires
 chronological holdout evaluation after valid session data is available.
+
+
+## Exact completed-session captured-config baseline
+
+The repository-owner request file may pin one completed IST session (only
+`mode=runtime`, `days=1`) with:
+
+```json
+{"id":"research-20261104-captured-baseline-1d-01","days":1,"mode":"runtime","session_date":"2026-11-04","profile":"captured_baseline"}
+```
+
+The target must be no more than 89 days old and cannot be today before
+**16:00 IST**. The actual tape must still pass original run/sequence and
+sidecar validation; a finalized journal alone is insufficient. The guarded
+production updater polls the existing request manifest and launches the
+existing **isolated systemd research worker**, without broker credentials or
+restarting the engine solely to run a backtest. Production captured-baseline
+launches defer during 05:00–17:00 IST or when the remaining off-market budget
+is insufficient. A deferred request is not consumed; a later poll may launch
+it. An unpinned request retains its original resolved date window on later
+polls of the same ID. A blocked deployment/worker must remain explicitly
+blocked rather than reported as completed.
+
+The `captured_baseline` profile **does not toggle the adaptive trailing
+controller or any captured strategy settings**. Each isolated execution uses
+the original snapshot's configuration, production-composition decision/risk/
+bracket owners and next observed executable quote, once at each per-side
+adverse-slippage stress of 10, 25 and 50 basis points. The existing paper fill
+model applies bid/ask, available depth and modeled taxes/fees. Exact raw
+`report.json` files retain orders, fill statuses, costs, positions, equity and
+drawdown. The bounded job status summarizes after-cost modeled equity P&L,
+fees, order count and unresolved open-position exposure. A source checksum
+change or missing scenario fails closed. No recorded/live fill is inferred.
+
+**Do not interpret** 10/25/50 bps scenarios as observed slippage, model
+unverified gap-through-stop fills as guarantees, or infer statistically valid
+net expectancy from one session. The existing independent rejected-setup
+research is labelled separately; minute samples are not distinct trading
+opportunities. Only exact-contract decisions with validated ask-to-bid paths
+may enter structural outcome comparisons. Multi-day out-of-sample promotion
+remains disabled.
+
+## Automatic read-only quote-fidelity preflight
+
+Every invocation of `scripts/run_runtime_replay.py` now writes
+`capture-fidelity.json` beside the existing modeled replay report **before**
+running the unchanged production-composition replay. This is on-demand only;
+the live trading loop, broker access, strategy settings and order flow remain
+untouched. The preflight reads the already captured session and validates
+writer integrity, process epochs, four-stream selected option/futures/spot
+coverage, websocket provenance, two-sided bid/ask and five-level depth.
+
+A missing, partial or corrupt archive produces a structured
+`replay_capture_fidelity_preflight_unavailable` diagnostic, **not**
+fabricated quote or fill data. The runtime replay still applies its original
+strict checks and its own success/failure outcome. Even a high-quality
+preflight is not broker-executable P&L and does not imply all exchange
+messages arrived.
+
+The production status relay only confirms writer counters; it does not expose
+the archived JSONL bytes. Therefore the current day's raw depth fidelity
+cannot be declared validated based on HTTP status alone. The automatic
+preflight gives the existing on-demand replay path a consistent place to
+record that evidence whenever a completed session is processed.
+
+
+## Paired adaptive trailing-stop replay — research only
+
+The same existing offline worker can now compare the current canonical
+trailing policy against the optional adaptive profit-lock controller, using
+the exact same checksum-verified recorded session and paper fill engine.
+No new production service, broker connection, password or paid data
+subscription is required.
+
+On the machine holding the real session and its integrity sidecars, run:
+
+```sh
+python scripts/run_runtime_replay.py \
+  --session /private/replay_archive/2026-10-21.jsonl \
+  --output /private/research/paired-2026-10-21 \
+  --compare-adaptive \
+  --stress-bps 10 25 50
+```
+
+This command is strictly **on demand**. Each scenario runs two isolated,
+credential-sanitized no-network subprocesses of the production-composition
+replay: `ADAPTIVE_PROFIT_LOCK_ENABLED=false` (the disabled *legacy research control*)
+versus `true` (the adaptive policy). Actual broker LIVE defaults to adaptive-on
+when no explicit operator override is present; the disabled control must **not**
+be described as the deployed baseline without effective runtime evidence.
+Environment and entry/exit choices remain
+under the same captured strategy, risk and session policy. Replaying the
+session does **not** activate adaptive trailing in the production engine.
+
+Reports:
+
+- `capture-fidelity.json`: the existing strict archive integrity and
+  selected CE/PE/spot/futures quote-fidelity preflight;
+- `baseline-10bps/report.json` and `adaptive-10bps/report.json` (and
+  corresponding stress settings): modeled full-engine orders, costs and
+  equity; and
+- `paired-comparison.json`: matched-entry, matched-archive comparison
+  with explicit blocker codes.
+
+A numeric adaptive-vs-baseline delta is presented only if both runs use
+identical archive SHA, event count, captured revision, **identical completed
+BUY entries** (symbol, quantity, price and submission timestamp), have
+complete observed selected quote context, and finish broker-simulation
+flat. Different entries or open/partially filled positions are **UNRESOLVED**,
+not silently dropped. A missing/incomplete replay tape blocks the comparison;
+OHLC, MFE or a live-server status screenshot never substitutes for depth.
+
+The actual paper broker model supplies order fees and adverse slippage. The
+summary reports matched-entry net P&L, fees, modeled drawdown and sensitivity
+to per-side slippage. This is still **not** validated exchange SL-LIMIT
+execution, modification latency, queue-position feasibility, or proof of
+broker-fill parity. It cannot be promoted automatically, even if all its
+scenarios show a positive modeled delta. Require chronological non-overlapping
+holdout days, validated costs, stop-limit gaps/partial-fill stress, and
+independent live-market observation before considering live activation.
+
+
+## Automated paired comparison of independently recorded process epochs
+
+The existing `partition_replay_runs` owner first validates the complete
+archive and its original writer-integrity sidecars. A single file may then
+contain several **contiguous genuine recording process runs** after restarts.
+Each epoch is replayed separately, never with inferred position or risk
+continuity. Noncontiguous reentry of an earlier run_id is rejected.
+Epochs with open positions at startup still fail their own validation.
+
+The existing five-day `mode=runtime` research request now runs the merged
+`--compare-adaptive --stress-bps 10 25 50` tool against every eligible
+epoch, in isolated subprocesses with no network or live broker credentials.
+The report stores the modeled comparison per `date` and `run_id`; a
+missing quote tape, corrupt capture, differing entries, partial fills, or
+unresolved broker simulation remains a failure, not a positive P&L delta.
+The research budget and trading-session deployment guards are unchanged.
+Reports are not a live-policy activation or proof of broker-executable alpha.

@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from nifty_scalper_bot.infra.daily_log_archive import DailyLogArchiver
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -83,3 +85,200 @@ def test_archive_skips_before_market_open() -> None:
     result = archiver.archive_once(datetime(2026, 9, 24, 9, 0, tzinfo=IST))
 
     assert result == {"archived": False, "reason": "outside_session"}
+
+
+def test_archive_includes_bounded_startup_audit_without_protection_claim() -> None:
+    calls = []
+    journal = (
+        "[2026-10-23 09:49:33 IST] STARTUP_PHASE phase=create_context\n"
+        "[2026-10-23 09:49:35 IST] STARTUP_WS_START_DONE phase=spot_first\n"
+        "[2026-10-23 09:49:36 IST] BROKER_ORDER_RECONCILE_OK seen=2\n"
+        "[2026-10-23 09:50:04 IST] RECONCILE_COMPLETE\n"
+        "[2026-10-23 09:50:04 IST] STARTUP_MODE_TRANSITION "
+        "from=DATA_WARMUP to=LIVE_READY\n"
+        "access_token=DO_NOT_REPLICATE_IN_SUMMARY"
+    )
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
+        log_reader=lambda _start, _end: journal,
+    )
+    assert (
+        archiver.archive_once(datetime(2026, 10, 23, 16, 0, tzinfo=IST))["archived"]
+        is True
+    )
+    audit = calls[0]["startup_audit"]
+    assert audit["observed_startup_count"] == 1
+    assert audit["startups_after_0930_count"] == 1
+    assert audit["max_startup_to_ready_seconds"] == 31
+    assert audit["protective_stop_verification"] == "not_established_from_log_markers"
+    assert "DO_NOT_REPLICATE" not in str(audit)
+
+
+def test_research_waits_for_settle_and_replicates_summary() -> None:
+    calls = []
+    research_calls = []
+
+    def research(day, journal):
+        research_calls.append((day, journal))
+        return {
+            "date_ist": day.isoformat(),
+            "status": "analysed",
+            "blocker": None,
+            "replay_sha256": "a" * 64,
+            "tradable_ws_quote_ticks": 4,
+            "independent_setup_count": 0,
+            "range_excursion_opportunities": [],
+            "range_excursion_duplicate_observations": 0,
+            "range_excursion_horizons": [],
+            "sampled_observations": [],
+            "sampled_strata": [],
+            "structural_strata": [],
+            "volume_parity": {
+                "observations": 2,
+                "positive_volume_matches": 2,
+            },
+        }
+
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda _start, _end: "normal journal entry",
+        transport=lambda _url, payload, _timeout: calls.append(dict(payload))
+        or {"ok": True},
+        research_runner=research,
+    )
+    before = archiver.archive_once(datetime(2026, 11, 3, 15, 31, tzinfo=IST))
+    after = archiver.archive_once(datetime(2026, 11, 3, 15, 35, tzinfo=IST))
+    assert before["finalized"] is False
+    assert after["finalized"] is True
+    assert len(research_calls) == 1
+    assert "RESEARCH_SESSION_EVIDENCE " not in calls[0]["log_text"]
+    assert "RESEARCH_SESSION_EVIDENCE " in calls[1]["log_text"]
+    assert '"status":"analysed"' in calls[1]["log_text"]
+    assert "postmarket_runner_failed" not in calls[1]["log_text"]
+    assert calls[1]["build_sha"] is not None
+    assert calls[1]["line_count"] == 2
+    assert archiver.archive_once(datetime(2026, 11, 3, 15, 40, tzinfo=IST)) == {
+        "archived": False,
+        "reason": "already_finalized",
+    }
+
+
+def test_transient_replay_failure_retries_once_then_finalizes() -> None:
+    calls = []
+    research_calls = []
+
+    def research(day, _journal):
+        research_calls.append(day)
+        return {
+            "date_ist": day.isoformat(),
+            "status": "unavailable",
+            "blocker": "replay_archive_changed_between_passes",
+            "replay_sha256": None,
+            "independent_setup_count": 0,
+            "range_excursion_opportunities": [],
+            "range_excursion_duplicate_observations": 0,
+            "range_excursion_horizons": [],
+            "sampled_observations": [],
+            "sampled_strata": [],
+            "structural_strata": [],
+            "volume_parity": {},
+        }
+
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda _start, _end: "journal",
+        transport=lambda _url, payload, _timeout: calls.append(dict(payload))
+        or {"ok": True},
+        research_runner=research,
+    )
+    first = archiver.archive_once(datetime(2026, 11, 3, 15, 35, tzinfo=IST))
+    second = archiver.archive_once(datetime(2026, 11, 3, 15, 40, tzinfo=IST))
+    third = archiver.archive_once(datetime(2026, 11, 3, 15, 45, tzinfo=IST))
+    assert first["finalized"] is False
+    assert second["finalized"] is True
+    assert third == {"archived": False, "reason": "already_finalized"}
+    assert len(research_calls) == 2
+    assert len(calls) == 2
+    assert all(
+        '"blocker":"replay_archive_changed_between_passes"' in call["log_text"]
+        for call in calls
+    )
+
+
+def test_exchange_holiday_keeps_logs_without_replay_research(monkeypatch) -> None:
+    from nifty_scalper_bot.infra import daily_log_archive
+
+    calls = []
+    monkeypatch.setattr(daily_log_archive, "is_exchange_holiday", lambda _day: True)
+
+    def fail_research(*_args):
+        pytest.fail("holiday must not require a trading-session tape")
+
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda _start, _end: "holiday journal",
+        transport=lambda _url, payload, _timeout: calls.append(dict(payload))
+        or {"ok": True},
+        research_runner=fail_research,
+    )
+    result = archiver.archive_once(datetime(2026, 11, 24, 16, 0, tzinfo=IST))
+    assert result["finalized"] is True
+    assert calls[0]["log_text"] == "holiday journal"
+
+
+def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> None:
+    import json
+
+    from nifty_scalper_bot.infra import market_research_report
+    from nifty_scalper_bot.ops import research_jobs
+
+    status = {
+        "id": "paired-test",
+        "mode": "runtime",
+        "state": "completed",
+        "runtime_replay_completed": True,
+        "operator_token": "SECRET",
+        "runtime_replay": {
+            "completed_sessions": 1,
+            "sessions": [
+                {
+                    "date": "2026-11-26",
+                    "state": "completed",
+                    "raw_quotes": ["SECRET"],
+                    "stress": [
+                        {
+                            "state": "MODELED_PAIRED_COMPARISON",
+                            "slippage_bps_per_side": 25,
+                            "entry_parity": True,
+                            "baseline_net": -100.0,
+                            "adaptive_net": 50.0,
+                            "net_delta": 150.0,
+                            "private_path": "/private/SECRET",
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    monkeypatch.setattr(research_jobs, "read_status", lambda _root: status)
+    monkeypatch.setattr(
+        market_research_report, "capture_storage_status", lambda _day: {}
+    )
+    calls = []
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda _start, _end: "journal",
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
+    )
+    archiver._capture_storage_probe_enabled = True
+    archiver.archive_once(datetime(2026, 11, 30, 10, 0, tzinfo=IST))
+    text = calls[0]["log_text"]
+    assert "SECRET" not in text
+    header = json.loads(text.split("RESEARCH_RUNTIME_STATUS ", 1)[1].splitlines()[0])
+    assert header["completed_sessions"] == 1
+    assert header["promotion_eligible"] is False
+    row = json.loads(text.split("RESEARCH_RUNTIME_SESSION ", 1)[1].splitlines()[0])
+    assert row["stress"][0]["net_delta"] == 150.0
+    assert row["stress"][0]["entry_parity"] is True
+    assert row["promotion_eligible"] is False
