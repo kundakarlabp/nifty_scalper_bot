@@ -863,6 +863,7 @@ def test_recorded_replay_budget_exhaustion_is_partial_not_completed(
     )
 
     def replay(command, **kwargs):
+        assert kwargs["timeout"] == 1498.0
         output = Path(command[command.index("--output") + 1])
         (output / "paired-comparison.json").write_text(
             json.dumps({"state": "MODELED_COMPARISON_ONLY", "stress": []}),
