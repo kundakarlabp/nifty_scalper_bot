@@ -4,7 +4,8 @@ Responsibilities: classify trend, range, high-volatility, event and low-activity
 conditions from corroborated market inputs; publish timestamped snapshots
 with completed-bar evidence identity and broad context when supplied by the
 canonical manager. Canonical ADX is 0–100; legacy trend_score ratios are explicit.
-Independent volatility hazard cannot be hidden by a higher directional score.
+Independent price-volatility hazard cannot be hidden by a directional score.
+Volume corroborates activity but cannot establish a price-volatility hazard.
 Intermediate ADX structural candidates are exposed separately for research;
 completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
@@ -1080,9 +1081,19 @@ class MarketRegimeDetector:
             strength = max(0.0, float(event_signal) - params.event_signal_threshold)
             if strength > 0.0:
                 event_components.append((0.8 + strength, "event_signal"))
-        if momentum is not None and volume is not None and realized_pct is not None:
+        if (
+            momentum is not None
+            and volume is not None
+            and realized_pct is not None
+            and (
+                momentum >= params.price_momentum_event
+                or realized_pct >= params.realized_vol_event_threshold
+            )
+        ):
             momentum_ratio = momentum / max(params.price_momentum_event, 1e-6)
-            volume_ratio_norm = volume / max(params.volume_event_multiple, 1e-6)
+            volume_ratio_norm = min(
+                1.0, volume / max(params.volume_event_multiple, 1e-6)
+            )
             realized_ratio = realized_pct / max(
                 params.realized_vol_event_threshold, 1e-6
             )
@@ -1115,13 +1126,8 @@ class MarketRegimeDetector:
                     "momentum_spike",
                 )
             )
-        if volume is not None and volume > 1.0:
-            volatile_components.append(
-                (
-                    (volume - 1.0) / max(params.volume_trend_multiple, 1.0),
-                    "volume_spike",
-                )
-            )
+        # Participation is not price volatility. Only price-based features
+        # contribute to the independent volatility score.
         volatile_score, volatile_reason = self._aggregate_components(
             volatile_components, default_reason="insufficient_volatility_features"
         )
@@ -1297,6 +1303,10 @@ class MarketRegimeDetector:
             (volume is not None and volume >= params.volume_event_multiple)
             and momentum is not None
             and realized_pct is not None
+            and (
+                momentum >= params.price_momentum_event
+                or realized_pct >= params.realized_vol_event_threshold
+            )
         ):
             confidence = min(
                 1.0,
