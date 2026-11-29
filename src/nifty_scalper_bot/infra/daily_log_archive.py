@@ -140,9 +140,7 @@ class DailyLogArchiver:
                     replay_lines = runtime_research_log_lines(status)
                     if replay_lines:
                         prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
-                        text += "\n" + "\n".join(
-                            prefix + line for line in replay_lines
-                        )
+                        text += "\n" + "\n".join(prefix + line for line in replay_lines)
             except Exception as exc:  # noqa: BLE001 - archive must survive
                 LOGGER.warning(
                     "RESEARCH_RUNTIME_STATUS_UNAVAILABLE error_type=%s",
