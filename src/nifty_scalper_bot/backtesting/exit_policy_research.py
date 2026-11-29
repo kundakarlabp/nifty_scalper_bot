@@ -2,6 +2,7 @@
 
 Responsibilities: Compare target, ratchet and 10/15/20-minute time-stop
 hypotheses on verified observed-bid paths, never after the actual exit.
+Protective-stop breaches take precedence over later targets or time stops.
 The current live entry and protective-exit code are never imported or modified.
 These single-position overlays are NOT broker-fill parity: marketable sizes,
 latency, queue priority and differing transaction taxes remain unverified.
@@ -71,7 +72,8 @@ def compare_trade(
 ) -> dict[str, Any]:
     """Evaluate stop/target rules in observation order, bounded by actual exit.
 
-    Target variants inherit the verified actual exit if they did not hit a TP.
+    Target variants retain the initial stop and inherit the verified actual
+    exit only if neither the target nor initial stop was reached.
     Trailing variants without an observed fill are UNRESOLVED, not assigned
     the observed exit. This avoids price-invention beyond the recorded position.
     """
@@ -174,7 +176,7 @@ def compare_trade(
                     "reason": "time_stop_quote_arrived_too_late",
                 }
                 continue
-            if any(price <= initial_sl for ts, price in bids if ts < deadline):
+            if any(price <= initial_sl for ts, price in bids if ts <= at):
                 result["outcomes"][policy] = {
                     "status": "UNRESOLVED",
                     "reason": "protective_stop_may_precede_time_stop",
@@ -197,7 +199,7 @@ def compare_trade(
         for at, bid in bids:
             # The working stop was set on an earlier observation. Check it
             # BEFORE advancing the current tick's favorable watermark.
-            if not is_target and bid <= stop:
+            if bid <= stop:
                 # Exchange SL-LIMIT can remain unfilled through a large gap;
                 # conservatively mark this alternative as unresolved.
                 if bid < stop * 0.95:
@@ -265,10 +267,11 @@ def run_exit_comparison(
     events = list(iter_session(session))
     results = []
     excluded_dates = 0
+    session_date = session.name.removesuffix(".gz").removesuffix(".jsonl")
     for row in raw:
         if not isinstance(row, Mapping):
             raise ValueError("exit_replay_trade_row_invalid")
-        if str(row.get("trading_date") or "") not in {"", session.stem}:
+        if str(row.get("trading_date") or "") not in {"", session_date}:
             excluded_dates += 1
             continue
         try:
