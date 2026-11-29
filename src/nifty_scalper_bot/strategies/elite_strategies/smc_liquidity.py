@@ -1,10 +1,24 @@
+"""Underlying-led SMC liquidity-sweep, reclaim and displacement strategy.
+
+Runtime role: discover causal futures-based structural setups for tradable
+options and emit candidates only when directional, temporal and local
+confirmation conditions hold. Safety boundary: manager enrichment must
+timestamp every live local indicator used to corroborate the sweep;
+StrategyManager and the live-safety guard independently own final admission.
+A trend sweep needs distinct volume, timed structure, or retest/reclaim proof;
+price displacement alone is not sufficient.
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import math
 import os
+import time
 from typing import Any, Mapping
 
+from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
 from nifty_scalper_bot.execution.readiness import HistoryReadinessPolicy
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import (
     EliteSignal,
@@ -14,6 +28,7 @@ from nifty_scalper_bot.strategies.elite_strategies.config_models import (
     SMCStrategyConfig,
 )
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
+from nifty_scalper_bot.strategies.smc_entry_quality import assess_smc_entry_extension
 from nifty_scalper_bot.strategies.runtime_context_contract import (
     resolve_context_age_seconds,
 )
@@ -72,7 +87,8 @@ def _safe_float(value: Any) -> float | None:
     try:
         if value is None:
             return None
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 
@@ -109,6 +125,8 @@ class SMCStrategy(EliteStrategy):
             "atr",
             "direction_bias",
             "underlying_direction_bias",
+            "regime",
+            "market_regime",
             "bos_confirmed",
             "choch_confirmed",
             "retest_confirmed",
@@ -143,7 +161,10 @@ class SMCStrategy(EliteStrategy):
             high = _safe_float(raw.get("high"))
             low = _safe_float(raw.get("low"))
             close = _safe_float(raw.get("close"))
-            volume = _safe_float(raw.get("volume")) or 0.0
+            volume_value = _safe_float(raw.get("volume"))
+            if raw.get("volume") is not None and volume_value is None:
+                continue
+            volume = volume_value if volume_value is not None else 0.0
             if ts is None or None in {open_price, high, low, close}:
                 continue
             assert (
@@ -152,7 +173,11 @@ class SMCStrategy(EliteStrategy):
                 and low is not None
                 and close is not None
             )
-            if min(open_price, high, low, close) <= 0:
+            if (
+                min(open_price, high, low, close) <= 0
+                or volume < 0
+                or not (low <= open_price <= high and low <= close <= high)
+            ):
                 continue
             completed.append(
                 {
@@ -165,7 +190,18 @@ class SMCStrategy(EliteStrategy):
                 }
             )
         completed.sort(key=lambda row: row["timestamp"])
-        return completed
+        distinct: list[dict[str, Any]] = []
+        for row in completed:
+            if distinct and row["timestamp"] == distinct[-1]["timestamp"]:
+                # Replayed/retransmitted candles cannot increase structural
+                # warm-up, pivot density, ATR or relative-volume sample size.
+                # Contradictory finalized OHLCV is untrusted, not an alternate
+                # market-structure observation.
+                if row != distinct[-1]:
+                    return []
+                continue
+            distinct.append(row)
+        return distinct
 
     @staticmethod
     def _atr(rows: list[dict[str, Any]], period: int = 14) -> float:
@@ -427,11 +463,16 @@ class SMCStrategy(EliteStrategy):
             (str(indicators.get("futures_symbol") or "").strip(), "futures"),
             (str(indicators.get("spot_symbol") or "").strip(), "spot_fallback"),
         )
-        option_anchor = _coerce_datetime(
+        raw_option_anchor = (
             indicators.get("latest_bar_ts")
             or indicators.get("bar_timestamp")
             or indicators.get("setup_candle_timestamp")
         )
+        option_anchor = _coerce_datetime(raw_option_anchor)
+        # An explicitly malformed option clock cannot be treated as missing:
+        # doing so would allow the latest futures bar to authorize past votes.
+        if raw_option_anchor not in (None, "") and option_anchor is None:
+            return None
         max_lag_seconds = max(
             60.0,
             safe_float_env("SMC_UNDERLYING_MAX_LAG_SECONDS", 120.0),
@@ -441,15 +482,20 @@ class SMCStrategy(EliteStrategy):
             if not underlying_symbol:
                 continue
             rows = self._read_completed_bars(underlying_symbol)
+            if option_anchor is not None:
+                # Both the latest candle AND pivot/ATR/volume history must be
+                # causal relative to the selected option's completed bar.
+                # A futures feed ahead of that bar must not hide earlier valid
+                # completed futures context or supply future confirmations.
+                rows = [row for row in rows if row["timestamp"] <= option_anchor]
             if len(rows) < required:
                 continue
             current = rows[-1]
             current_ts = current["timestamp"]
-            if (
-                option_anchor is not None
-                and abs((option_anchor - current_ts).total_seconds()) > max_lag_seconds
-            ):
-                continue
+            if option_anchor is not None:
+                lag_seconds = (option_anchor - current_ts).total_seconds()
+                if lag_seconds < 0 or lag_seconds > max_lag_seconds:
+                    continue
             pivot_low, pivot_high = self._latest_confirmed_pivots(
                 rows, strength=strength, lookback=lookback
             )
@@ -979,14 +1025,66 @@ class SMCStrategy(EliteStrategy):
                     1.0,
                     safe_float_env("SMC_CONFIRMATION_MAX_MINUTES", 5.0),
                 )
+                # A completed candle can lag a live option quote by minutes.
+                # Use the canonical quote timestamp if present; never let an
+                # older quote make a sweep appear younger than its latest bar.
+                quote_ts = _coerce_datetime(
+                    indicators.get("last_tick_ts_ms")
+                    or indicators.get("timestamp_ms")
+                    or indicators.get("last_tick_timestamp")
+                )
+                observation_ts = max(current_ts, quote_ts) if quote_ts else current_ts
                 age_minutes = max(
                     0.0,
-                    (current_ts - event["sweep_ts"]).total_seconds() / 60.0,
+                    (observation_ts - event["sweep_ts"]).total_seconds() / 60.0,
                 )
+
                 if age_minutes > max_age_minutes:
                     self._events.pop(event_key, None)
                     self._no_vote("smc_sweep_expired")
                     return None
+
+                # The first confirmed vote is an execution opportunity, not
+                # permission to keep buying the same sweep minutes later.
+                # Preserve retries while independent OrderFlow evidence matures.
+                first_confirmation_ts = event.get("first_vote_confirmation_ts")
+                first_vote_mono = event.get("first_vote_monotonic")
+                retry_window_seconds = max(
+                    30.0, safe_float_env("SMC_CONFIRMED_VOTE_MAX_SECONDS", 120.0)
+                )
+                confirmation_age = (
+                    max(0.0, (current_ts - first_confirmation_ts).total_seconds())
+                    if isinstance(first_confirmation_ts, datetime)
+                    else 0.0
+                )
+                runtime_age = (
+                    max(0.0, time.monotonic() - float(first_vote_mono))
+                    if is_live and isinstance(first_vote_mono, (int, float))
+                    else 0.0
+                )
+                if max(confirmation_age, runtime_age) > retry_window_seconds:
+                    self._events.pop(event_key, None)
+                    self._last_emitted_bar[event_key] = current_ts
+                    self._no_vote("smc_confirmed_vote_expired")
+                    return None
+
+                # A broker rejection must not turn an already-invalidated
+                # premium thesis into a cheap late entry. This uses the
+                # original 1.5-ATR/3%-premium risk band, not a score gate.
+                # A sweep can be evaluated on multiple eligible CE/PE
+                # contracts. Preserve each contract's original premium risk
+                # anchor; another contract must never rebase it.
+                premiums = event.get("first_vote_premiums_by_symbol")
+                first_vote = None
+                if isinstance(premiums, dict):
+                    first_vote = premiums.get(symbol)
+                if is_live and first_vote is not None:
+                    first_premium, first_risk = first_vote
+                    if first_risk > 0 and current_price <= first_premium - first_risk:
+                        self._events.pop(event_key, None)
+                        self._last_emitted_bar[event_key] = current_ts
+                        self._no_vote("smc_pre_entry_premium_invalidated")
+                        return None
 
                 side = str(event["side"])
                 if side == "CE" and float(current["close"]) <= float(
@@ -1047,22 +1145,77 @@ class SMCStrategy(EliteStrategy):
                 # Enrichment supplies a side for each structure event. A break
                 # against the option being bought cannot confirm that entry.
                 # Older providers without side metadata retain their vote.
+                # Manager-derived option features are usable for THIS sweep
+                # only if their completed-bar event happened afterwards and
+                # no later than the underlying confirmation bar. An older BOS,
+                # retest or reclaim is not independent current corroboration.
+                manager_enriched = (
+                    indicators.get("smc_enrichment_source")
+                    == "strategy_manager_pre_strategy"
+                )
+
+                sweep_epoch = event["sweep_ts"].timestamp()
+                confirmation_epoch = current_ts.timestamp()
+
+                def _feature_after_sweep(feature: str, timestamp_key: str) -> bool:
+                    if not bool(indicators.get(feature)):
+                        return False
+                    if not manager_enriched:
+                        # An unversioned prepared indicator may be historical.
+                        # Only non-live research/replay keeps this compatibility.
+                        # Real LIVE entries require sweep-relative event time
+                        # provenance from the canonical enrichment pass.
+                        return not is_live
+                    evidence_ts = _safe_float(indicators.get(timestamp_key))
+                    return bool(
+                        evidence_ts is not None
+                        and sweep_epoch < evidence_ts <= confirmation_epoch
+                    )
+
                 bos_confirmed = (
-                    bool(indicators.get("bos_confirmed"))
+                    _feature_after_sweep("bos_confirmed", "bos_ts_epoch")
                     and str(indicators.get("bos_side") or contract_side).upper()
                     == contract_side
                 )
                 choch_confirmed = (
-                    bool(indicators.get("choch_confirmed"))
+                    _feature_after_sweep("choch_confirmed", "choch_ts_epoch")
                     and str(indicators.get("choch_side") or contract_side).upper()
                     == contract_side
                 )
                 structure_confirmed = bool(bos_confirmed or choch_confirmed)
+                structure_domains = {
+                    str(
+                        indicators.get(
+                            "smc_bos_source_domain"
+                            if name == "bos"
+                            else "smc_choch_source_domain"
+                        )
+                        or "prepared_indicator_unverified"
+                    )
+                    for name, confirmed in (
+                        ("bos", bos_confirmed),
+                        ("choch", choch_confirmed),
+                    )
+                    if confirmed
+                }
+                if not structure_confirmed:
+                    structure_domain: str | None = None
+                elif manager_enriched and structure_domains == {"option_premium"}:
+                    structure_domain = "option_premium"
+                elif manager_enriched and "option_premium" in structure_domains:
+                    structure_domain = "mixed_or_unverified"
+                else:
+                    structure_domain = "prepared_indicator_unverified"
                 retest_confirmed = bool(
-                    indicators.get("retest_confirmed")
-                    or indicators.get("mitigation_confirmed")
+                    _feature_after_sweep("retest_confirmed", "retest_ts_epoch")
+                    or (
+                        not manager_enriched
+                        and bool(indicators.get("mitigation_confirmed"))
+                    )
                 )
-                premium_reclaim = bool(indicators.get("premium_reclaim"))
+                premium_reclaim = _feature_after_sweep(
+                    "premium_reclaim", "premium_reclaim_ts_epoch"
+                )
                 direction_aligned = (
                     effective_direction in {"CE", "PE"}
                     and effective_direction == contract_side
@@ -1087,6 +1240,14 @@ class SMCStrategy(EliteStrategy):
                 balanced_sweep_depth = 0.12 <= depth_atr <= 0.50
                 if balanced_sweep_depth:
                     reasons.append("balanced_sweep_depth")
+                # Weak sweeps need an independently meaningful structural
+                # or volume corroboration; a simple retest/premium feature
+                # alone is insufficient to validate a shallow liquidity grab.
+                if depth_atr < 0.12 and not (
+                    structure_confirmed or bool(event["volume_confirmation"])
+                ):
+                    self._no_vote("smc_shallow_sweep_unconfirmed")
+                    return None
 
                 local_support_sources = [
                     name
@@ -1099,6 +1260,42 @@ class SMCStrategy(EliteStrategy):
                     if present
                 ]
                 local_support_present = bool(local_support_sources)
+                raw_regime = indicators.get("regime") or indicators.get("market_regime")
+                regime = normalize_regime(raw_regime)
+                if raw_regime is not None and regime in {
+                    MarketRegime.UNKNOWN,
+                    MarketRegime.LOW_ACTIVITY,
+                }:
+                    self._no_vote("smc_regime_unverified_or_inactive")
+                    return None
+                # A single BOS/CHOCH generated from the option premium is
+                # correlated with the same option's flow/price observation.
+                # In RANGE it cannot independently validate the futures sweep.
+                # Accept a distinct futures-volume expansion OR a causally
+                # timestamped option retest plus reclaim. TREND retains its
+                # existing structural-confirmation contract.
+                range_quality_support = bool(
+                    event["volume_confirmation"]
+                    or (retest_confirmed and premium_reclaim)
+                )
+                quality_corroborated = bool(
+                    range_quality_support
+                    or (regime != MarketRegime.RANGE and structure_confirmed)
+                )
+                if regime == MarketRegime.RANGE and not range_quality_support:
+                    self._no_vote(
+                        "smc_range_correlated_structure_only"
+                        if structure_confirmed
+                        else "smc_range_corroboration_missing"
+                    )
+                    return None
+                # In TREND, price displacement by itself is not independent
+                # proof of a lasting reversal. Require the existing distinct
+                # traded-volume, causally dated BOS/CHOCH, or retest-and-reclaim
+                # evidence. No additional OrderFlow vote is manufactured here.
+                if regime != MarketRegime.RANGE and not quality_corroborated:
+                    self._no_vote("smc_trend_corroboration_missing")
+                    return None
                 # SMC owns the structural setup. StrategyManager already owns
                 # independent confirmation (fresh OrderFlow or another trigger);
                 # do not duplicate that gate with correlated option features here.
@@ -1153,6 +1350,23 @@ class SMCStrategy(EliteStrategy):
                     1 for name in feature_names if indicators.get(name) is not None
                 ) / float(len(feature_names))
                 context_age_seconds = resolve_context_age_seconds(indicators)
+                # Observational only: a confirmed sweep can still be very late
+                # or premium-extended. Do not transplant the VWAP entry veto.
+                vwap_source, option_vwap = next(
+                    (
+                        (key, indicators[key])
+                        for key in ("exchange_vwap", "session_vwap", "vwap")
+                        if indicators.get(key) is not None
+                    ),
+                    ("unavailable", None),
+                )
+                smc_extension_audit = assess_smc_entry_extension(
+                    premium=current_price,
+                    premium_vwap=option_vwap,
+                    option_atr=option_atr,
+                    sweep_age_minutes=age_minutes,
+                    vwap_source=vwap_source,
+                )
                 capacity_rejection_retry = isinstance(
                     event.get("retry_after_confirmation_ts"),
                     datetime,
@@ -1202,6 +1416,10 @@ class SMCStrategy(EliteStrategy):
                     "reclaim_distance_atr": float(event["reclaim_atr"]),
                     "displacement_atr": round(displacement_atr, 3),
                     "structure_confirmed": structure_confirmed,
+                    # The sweep/displacement is underlying-led, but the
+                    # manager's BOS/CHOCH can be computed from option OHLC.
+                    # This origin label is diagnostic, not an extra vote.
+                    "structure_confirmation_domain": structure_domain,
                     "momentum_confirmed": True,
                     "structure_or_momentum_confirmed": True,
                     "smc_sweep_type": (
@@ -1233,6 +1451,10 @@ class SMCStrategy(EliteStrategy):
                     "feature_completeness": feature_completeness,
                     "smc_local_support_present": local_support_present,
                     "smc_local_support_sources": local_support_sources,
+                    "smc_regime": regime.value,
+                    "smc_quality_corroborated": quality_corroborated,
+                    "sweep_age_minutes": round(age_minutes, 4),
+                    "smc_entry_extension_audit": smc_extension_audit,
                     "smc_block_reason": "",
                     "latest_bar_ts": current_ts,
                     "setup_candle_timestamp": current_ts,
@@ -1249,6 +1471,26 @@ class SMCStrategy(EliteStrategy):
                 # same sweep to earn a fresh completed-bar confirmation.
                 event.pop("retry_after_confirmation_ts", None)
                 event["confirmation_ts"] = current_ts
+                if "first_vote_confirmation_ts" not in event:
+                    event["first_vote_confirmation_ts"] = current_ts
+                    event["first_vote_monotonic"] = time.monotonic()
+                premium_anchors = event.setdefault("first_vote_premiums_by_symbol", {})
+                premium_anchors.setdefault(
+                    symbol,
+                    (
+                        current_price,
+                        max(1.0, option_atr * 1.5, current_price * 0.03),
+                    ),
+                )
+                log_throttled(
+                    LOGGER,
+                    f"smc_extension_audit:{symbol}:{metadata['setup_id']}",
+                    "SMC_ENTRY_EXTENSION_AUDIT symbol=%s setup_id=%s result=%s",
+                    symbol,
+                    metadata["setup_id"],
+                    smc_extension_audit,
+                    interval_sec=30.0,
+                )
                 LOGGER.info(
                     "STRATEGY_EVIDENCE strategy=SMC side=%s source=%s "
                     "sweep_depth_atr=%.3f displacement_atr=%.3f",

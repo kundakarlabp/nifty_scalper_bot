@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 from nifty_scalper_bot.data.market_data_manager import MarketDataManager
 
 
@@ -15,7 +17,7 @@ def _mdm() -> MarketDataManager:
     return mdm
 
 
-def _raw(cumulative: int, *, token: int = 1, ts: int = 1) -> dict:
+def _raw(cumulative: int | float | str, *, token: int = 1, ts: int = 1) -> dict:
     return {
         "symbol": "NFO:NIFTY26JUN24000CE",
         "instrument_token": token,
@@ -43,6 +45,40 @@ def test_option_volume_baseline_normal_delta_generation_reset_and_duplicate() ->
     assert duplicate["volume_delta"] == 0
     assert reset["volume_transition"]["state"] == "baseline_initialized"
     assert reset["volume_delta"] == 0
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf"), "nan"])
+def test_nonfinite_cumulative_volume_does_not_poison_baseline(
+    invalid: float | str,
+) -> None:
+    mdm = _mdm()
+    symbol = "NFO:NIFTY26JUN24000CE"
+    mdm._normalise_tick_volume_delta(symbol, _raw(1_000, ts=1))
+    malformed = mdm._normalise_tick_volume_delta(symbol, _raw(invalid, ts=2))
+    after = mdm._normalise_tick_volume_delta(symbol, _raw(1_025, ts=3))
+
+    assert malformed["volume_transition"]["state"] == "invalid"
+    assert malformed["volume_delta_untrusted"] is True
+    assert malformed["volume_delta"] == 0
+    assert after["volume_transition"]["state"] == "accepted"
+    assert after["volume_delta"] == 25
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), "nan"])
+def test_nonfinite_first_volume_does_not_initialize_baseline(
+    invalid: float | str,
+) -> None:
+    mdm = _mdm()
+    symbol = "NFO:NIFTY26JUN24000CE"
+    malformed = mdm._normalise_tick_volume_delta(symbol, _raw(invalid, ts=1))
+    first = mdm._normalise_tick_volume_delta(symbol, _raw(1_000, ts=2))
+    after = mdm._normalise_tick_volume_delta(symbol, _raw(1_025, ts=3))
+
+    assert malformed["volume_transition"]["state"] == "invalid"
+    assert malformed["volume_delta_untrusted"] is True
+    assert first["volume_transition"]["state"] == "baseline_initialized"
+    assert first["volume_delta"] == 0
+    assert after["volume_delta"] == 25
 
 
 def test_option_volume_rollback_and_large_monotonic_delta_preserve_integrity() -> None:
@@ -356,3 +392,207 @@ def test_out_of_order_rest_does_not_move_baseline() -> None:
     # Baseline intact: a later legitimate value still measures from 28_574_325.
     resumed = _rest(mdm, 28_574_400)
     assert resumed["volume_delta"] == 75.0
+
+
+def test_direct_rest_quote_plain_volume_uses_daily_cumulative_baseline() -> None:
+    """An unprepared REST quote cannot masquerade as 28m interval trades."""
+    mdm = _mdm()
+    first = mdm._normalize_tick(
+        _SYM, {"last_price": 45.0, "volume": 28_574_260, "source": "rest"}
+    )
+    second = mdm._normalize_tick(
+        _SYM, {"last_price": 45.2, "volume": 28_574_325, "source": "rest"}
+    )
+
+    assert first is not None and second is not None
+    assert first["volume_delta"] == 0
+    assert first["volume_cumulative"] == 28_574_260
+    assert second["volume_delta"] == 65
+    assert second["volume_cumulative"] == 28_574_325
+
+
+def test_price_only_tick_never_replays_previous_interval_volume() -> None:
+    mdm = _mdm()
+    prior = {"volume": 950, "volume_delta": 950}
+    price_only = mdm._normalize_tick(
+        _SYM, {"last_price": 45.2, "source": "ws"}, previous=prior
+    )
+
+    assert price_only is not None
+    assert price_only.get("volume", 0) == 0
+    assert price_only.get("volume_delta", 0) == 0
+
+
+# Broker VWAP is quote metadata, not option/futures candle volume and not LTP.
+@pytest.mark.parametrize(
+    ("field", "price"),
+    [
+        ("average_price", 24021.25),
+        ("average_traded_price", 24022.5),
+        ("vwap", 24023.75),
+    ],
+)
+def test_broker_vwap_survives_both_quote_normalizers(field: str, price: float) -> None:
+    mdm = _mdm()
+    sym = "NFO:NIFTY26JUN24000CE"
+    raw = {
+        "symbol": sym,
+        "last_price": 24050.0,
+        field: price,
+        "instrument_token": 1,
+        "timestamp": datetime(2026, 1, 1, 9, 15, 1, tzinfo=timezone.utc),
+        "source": "rest",
+    }
+    intermediate = mdm._normalize_tick(sym, raw)
+    assert intermediate is not None
+    assert intermediate["vwap"] == price
+    assert intermediate["average_price"] == price
+    assert intermediate["vwap_source_field"] == field
+
+    published = mdm.normalize_live_tick(intermediate, source="rest")
+    assert published is not None
+    assert published["vwap"] == price
+    assert published["average_price"] == price
+    assert published["vwap_source_field"] == field
+    assert published["ltp"] == 24050.0
+    assert published["timestamp"] == raw["timestamp"]
+
+
+def test_broker_websocket_average_traded_price_is_preserved() -> None:
+    mdm = _mdm()
+    sym = "NFO:NIFTY26JUN24000CE"
+    tick = {
+        "symbol": sym,
+        "instrument_token": 1,
+        "last_price": 120.0,
+        "average_traded_price": 118.6,
+        "timestamp": datetime(2026, 1, 1, 9, 15, 1, tzinfo=timezone.utc),
+    }
+    published = mdm.normalize_live_tick(tick, source="ws")
+    assert published is not None
+    assert published["vwap"] == 118.6
+    assert published["vwap_source_field"] == "average_traded_price"
+
+
+@pytest.mark.parametrize(
+    "invalid", [0.0, -1.0, float("nan"), float("inf"), "not-a-price"]
+)
+def test_invalid_broker_average_does_not_derive_vwap_from_ltp(invalid) -> None:
+    mdm = _mdm()
+    raw = {
+        "symbol": "NFO:NIFTY26JUN24000CE",
+        "last_price": 120.0,
+        "close": 119.0,
+        "average_price": invalid,
+        "timestamp": datetime(2026, 1, 1, 9, 15, 1, tzinfo=timezone.utc),
+    }
+    first = mdm._normalize_tick(raw["symbol"], raw)
+    second = mdm.normalize_live_tick(raw, source="ws")
+    assert first is not None and second is not None
+    assert "vwap" not in first
+    assert "vwap" not in second
+    assert "average_price" not in first
+    assert "average_price" not in second
+
+
+def test_price_only_next_tick_does_not_replay_previous_broker_vwap() -> None:
+    mdm = _mdm()
+    raw = {
+        "symbol": "NFO:NIFTY26JUN24000CE",
+        "instrument_token": 1,
+        "last_price": 120.0,
+        "average_price": 118.0,
+        "timestamp": datetime(2026, 1, 1, 9, 15, 1, tzinfo=timezone.utc),
+    }
+    assert mdm.normalize_live_tick(raw, source="ws")["vwap"] == 118.0
+    raw.pop("average_price")
+    raw["last_price"] = 121.0
+    later = mdm.normalize_live_tick(raw, source="ws")
+    assert later is not None
+    assert "vwap" not in later
+
+
+def test_untraded_nifty_spot_quote_does_not_get_vwap() -> None:
+    mdm = _mdm()
+    raw = {
+        "symbol": "NSE:NIFTY",
+        "last_price": 24000.0,
+        "average_price": 24010.0,
+        "timestamp": datetime(2026, 1, 1, 9, 15, 1, tzinfo=timezone.utc),
+    }
+    a = mdm._normalize_tick("NSE:NIFTY", raw)
+    b = mdm.normalize_live_tick(raw)
+    assert a is not None and b is not None
+    assert "vwap" not in a and "vwap" not in b
+
+
+def test_rest_quote_ingress_persists_real_broker_average_price() -> None:
+    mdm = _mdm()
+    mdm._is_duplicate = lambda *_args, **_kwargs: False  # type: ignore[method-assign]
+    mdm._enqueue_tick_threadsafe = mdm._process_queued_tick  # type: ignore[method-assign]
+    mdm.ingest_rest_quote(
+        _SYM,
+        {
+            "last_price": 120.0,
+            "average_price": 117.25,
+            "volume": 12000,
+            "instrument_token": 1,
+            "timestamp": datetime(2026, 1, 1, 9, 15, 1, tzinfo=timezone.utc),
+        },
+    )
+    quote = mdm.get_latest_tick(_SYM)
+    assert quote is not None
+    assert quote["vwap"] == 117.25
+    assert quote["average_price"] == 117.25
+    assert quote["vwap_source_field"] == "average_price"
+    assert quote["volume_cumulative"] == 12000.0
+    assert quote["volume_delta"] == 0
+
+
+def test_fast_websocket_cache_normalizes_raw_kiteticker_average_price() -> None:
+    """The cache is consumed before the queued tick normalization completes."""
+    mdm = _mdm()
+    mdm._record_ws_arrival_fast(
+        symbol=_SYM,
+        token=1,
+        ltp=105.0,
+        raw_tick={
+            "instrument_token": 1,
+            "last_price": 105.0,
+            "average_traded_price": 102.25,
+            "volume_traded": 10_000,
+            "source": "ws",
+            "mode": "full",
+        },
+    )
+    quote = mdm.get_latest_tick(_SYM)
+    assert quote is not None
+    assert quote["vwap"] == 102.25
+    assert quote["average_price"] == 102.25
+    assert quote["vwap_source_field"] == "average_traded_price"
+    assert quote["volume_traded"] == 10_000
+
+
+def test_fast_websocket_cache_never_fabricates_zero_or_index_vwap() -> None:
+    mdm = _mdm()
+    mdm._record_ws_arrival_fast(
+        symbol=_SYM,
+        token=1,
+        ltp=105.0,
+        raw_tick={"last_price": 105.0, "average_traded_price": 0.0},
+    )
+    quote = mdm.get_latest_tick(_SYM)
+    assert quote is not None
+    assert "vwap" not in quote
+    assert "average_price" not in quote
+
+    mdm._record_ws_arrival_fast(
+        symbol="NSE:NIFTY",
+        token=256265,
+        ltp=24120.0,
+        raw_tick={"last_price": 24120.0, "average_traded_price": 24115.0},
+    )
+    spot = mdm.get_latest_tick("NSE:NIFTY")
+    assert spot is not None
+    assert "vwap" not in spot
+    assert "average_price" not in spot

@@ -12,6 +12,12 @@ from nifty_scalper_bot.strategies.elite_strategies.vwap_pro import VWAPProStrate
 from nifty_scalper_bot.strategies.signal_identity import deterministic_signal_id
 
 
+@pytest.fixture(autouse=True)
+def _prior_thesis_identity_profile(monkeypatch):
+    """These fixtures isolate thesis recovery from new entry-quality evidence."""
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "false")
+
+
 class _HistoryEngine:
     def __init__(self, rows):
         self.rows = list(rows)
@@ -160,6 +166,51 @@ def test_overextended_quote_still_recovers_same_session_thesis_state(monkeypatch
     assert signal is None
     assert strategy.last_no_vote_reason == "distance_outside_band"
     assert strategy._thesis_anchor_by_scope[(symbol, "2026-09-08")]
+
+
+@pytest.mark.parametrize(
+    ("option_premium", "fraction_failed"), [(140.0, True), (116.0, False)]
+)
+def test_distance_veto_reports_quantitative_reason_without_admitting_entry(
+    monkeypatch, option_premium, fraction_failed
+):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    observed = []
+
+    def capture(_logger, _key, _msg, *_args, **kwargs):
+        observed.append(kwargs)
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.elite_strategies.vwap_pro.log_throttled",
+        capture,
+    )
+    symbol = "NFO:NIFTY2690823650CE"
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine([]))
+    indicators = _indicators(
+        session_date="2026-09-08",
+        latest_bar_ts="2026-09-08T10:40:00+05:30",
+    )
+    indicators.update(
+        {
+            "open": option_premium - 1.0,
+            "high": option_premium + 1.0,
+            "low": option_premium - 2.0,
+            "close": option_premium,
+        }
+    )
+    assert strategy._evaluate_signal(symbol, indicators, option_premium) is None
+    assert strategy.last_no_vote_reason == "distance_outside_band"
+    assert len(observed) == 1
+    diagnostic = observed[0]["extra"]
+    assert diagnostic["event"] == "VWAP_DISTANCE_REJECTED"
+    assert diagnostic["symbol"] == symbol
+    assert diagnostic["fraction_failed"] is fraction_failed
+    assert diagnostic["atr_failed"] is True
+    assert diagnostic["distance_fraction"] == pytest.approx(
+        (option_premium - 100.0) / 100.0
+    )
+    assert diagnostic["allowed_fraction"] >= 0.18
+    assert observed[0]["interval_sec"] == 60.0
 
 
 def test_overextended_below_vwap_records_current_reset_anchor(monkeypatch):
@@ -335,3 +386,214 @@ def test_restart_preserves_identity_for_equivalent_anchor_formats(
     )
     assert uninterrupted.metadata["setup_id"] == recovered.metadata["setup_id"]
     assert deterministic_signal_id(uninterrupted) == deterministic_signal_id(recovered)
+
+
+def test_vwap_recovery_cannot_use_later_same_session_bar(monkeypatch):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    history = [
+        _bar("2026-09-08T10:00:00", open_=102.0, high=102.0, low=102.0, close=102.0),
+        _bar("2026-09-08T10:02:00", open_=100.0, high=101.0, low=90.0, close=92.0),
+    ]
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(history))
+    assert (
+        strategy._recover_thesis_anchor_from_history(
+            "NFO:NIFTY2690823650CE",
+            session_scope="2026-09-08",
+            vwap=100.0,
+            observation_anchor="2026-09-08T10:01:00+05:30",
+        )
+        is None
+    )
+    assert (
+        strategy._recover_thesis_anchor_from_history(
+            "NFO:NIFTY2690823650CE",
+            session_scope="2026-09-08",
+            vwap=100.0,
+            observation_anchor="2026-09-08T10:03:00+05:30",
+        )
+        is not None
+    )
+
+
+def test_recovery_uses_chronological_vwap_for_out_of_order_history(monkeypatch):
+    """Unsorted candles must not manufacture a historical VWAP crossing."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    history = [
+        _bar("2026-09-08T10:02:00", open_=100, high=100, low=100, close=100),
+        _bar("2026-09-08T10:01:00", open_=110, high=110, low=110, close=110),
+        _bar("2026-09-08T10:00:00", open_=90, high=90, low=90, close=90),
+    ]
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(history))
+    signal = strategy._evaluate_signal(
+        "NFO:NIFTY2690823650CE",
+        _indicators(
+            session_date="2026-09-08",
+            latest_bar_ts="2026-09-08T10:03:00+05:30",
+        ),
+        103.0,
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "vwap_thesis_not_armed"
+
+
+@pytest.mark.parametrize(
+    "bad_field,bad_value",
+    [
+        ("high", float("nan")),
+        ("volume", float("inf")),
+    ],
+)
+def test_recovery_ignores_nonfinite_history_before_valid_reclaim(
+    monkeypatch, bad_field, bad_value
+):
+    """One corrupted candle must not poison all subsequent session VWAP values."""
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    corrupt = _bar("2026-09-08T10:00:00", open_=101, high=101, low=101, close=101)
+    corrupt[bad_field] = bad_value
+    history = [
+        corrupt,
+        _bar(
+            "2026-09-08T10:01:00",
+            open_=101.0,
+            high=101.2,
+            low=99.0,
+            close=99.8,
+        ),
+    ]
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(history))
+    signal = strategy._evaluate_signal(
+        "NFO:NIFTY2690823650CE",
+        _indicators(
+            session_date="2026-09-08",
+            latest_bar_ts="2026-09-08T10:02:00+05:30",
+        ),
+        103.0,
+    )
+    assert signal is not None
+    assert signal.metadata["thesis_recovered_from_history"] is True
+    assert "2026-09-08 04:31:00+00:00" in signal.metadata["setup_id"]
+
+
+@pytest.mark.parametrize("duplicate_representation", ["native", "equivalent_utc"])
+def test_recovery_does_not_double_count_repeated_minute_candles(
+    duplicate_representation,
+):
+    """A duplicate high-price minute must not invent a later below-VWAP touch."""
+    bars = [
+        _bar("2026-09-08T10:00:00", open_=100, high=100, low=100, close=100),
+        _bar("2026-09-08T10:01:00", open_=110, high=110, low=110, close=110),
+        _bar("2026-09-08T10:02:00", open_=105, high=105, low=105, close=105),
+    ]
+    duplicate = dict(bars[1])
+    if duplicate_representation == "equivalent_utc":
+        duplicate["timestamp"] = "2026-09-08T04:31:00+00:00"
+    bars.insert(2, duplicate)
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(bars))
+
+    assert (
+        strategy._recover_thesis_anchor_from_history(
+            "NFO:NIFTY2690823650CE",
+            session_scope="2026-09-08",
+            vwap=105.0,
+            observation_anchor="2026-09-08T10:03:00+05:30",
+        )
+        is None
+    )
+
+
+def test_recovery_fails_closed_on_conflicting_completed_same_minute_bars():
+    """Inconsistent duplicate OHLC cannot produce a trustworthy session VWAP."""
+    bars = [
+        _bar("2026-09-08T10:00:00", open_=100, high=100, low=100, close=100),
+        _bar("2026-09-08T10:01:00", open_=110, high=110, low=110, close=110),
+        _bar("2026-09-08T10:01:00", open_=120, high=120, low=120, close=120),
+        _bar("2026-09-08T10:02:00", open_=90, high=90, low=90, close=90),
+    ]
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(bars))
+
+    assert (
+        strategy._recover_thesis_anchor_from_history(
+            "NFO:NIFTY2690823650CE",
+            session_scope="2026-09-08",
+            vwap=100.0,
+            observation_anchor="2026-09-08T10:03:00+05:30",
+        )
+        is None
+    )
+
+
+def test_recovery_ignores_impossible_ohlc_candle():
+    bars = [
+        _bar("2026-09-08T10:00:00", open_=100, high=100, low=100, close=100),
+        _bar("2026-09-08T10:01:00", open_=120, high=105, low=99, close=105),
+    ]
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(bars))
+
+    assert (
+        strategy._recover_thesis_anchor_from_history(
+            "NFO:NIFTY2690823650CE",
+            session_scope="2026-09-08",
+            vwap=100.0,
+            observation_anchor="2026-09-08T10:02:00+05:30",
+        )
+        is None
+    )
+
+
+def test_zero_volume_history_cannot_arm_a_fresh_vwap_touch():
+    bars = [
+        _bar("2026-09-08T10:00:00", open_=110, high=110, low=110, close=110),
+        _bar(
+            "2026-09-08T10:01:00",
+            open_=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=0.0,
+        ),
+    ]
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(bars))
+
+    assert (
+        strategy._recover_thesis_anchor_from_history(
+            "NFO:NIFTY2690823650CE",
+            session_scope="2026-09-08",
+            vwap=110.0,
+            observation_anchor="2026-09-08T10:02:00+05:30",
+        )
+        is None
+    )
+
+
+def test_recovery_preserves_real_touch_with_identical_duplicate():
+    """Deduplication must retain an actual valid completed VWAP reclaim anchor."""
+    bars = [
+        _bar("2026-09-08T10:00:00", open_=110, high=110, low=110, close=110),
+        _bar("2026-09-08T10:01:00", open_=90, high=90, low=90, close=90),
+    ]
+    bars.append(dict(bars[-1]))
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine(bars))
+    anchor = strategy._recover_thesis_anchor_from_history(
+        "NFO:NIFTY2690823650CE",
+        session_scope="2026-09-08",
+        vwap=100.0,
+        observation_anchor="2026-09-08T10:02:00+05:30",
+    )
+    assert anchor == "2026-09-08 04:31:00+00:00"
+
+
+def test_recovery_ignores_provisional_version_of_valid_completed_bar():
+    """An unfinished market-data update must not invalidate the final bar."""
+    first = _bar("2026-09-08T10:00:00", open_=110, high=110, low=110, close=110)
+    final = _bar("2026-09-08T10:01:00", open_=90, high=90, low=90, close=90)
+    provisional = dict(final, close=91, is_complete=False, is_provisional=True)
+    strategy = VWAPProStrategy(
+        VWAPProStrategyConfig(), _HistoryEngine([first, provisional, final])
+    )
+    anchor = strategy._recover_thesis_anchor_from_history(
+        "NFO:NIFTY2690823650CE",
+        session_scope="2026-09-08",
+        vwap=100.0,
+        observation_anchor="2026-09-08T10:02:00+05:30",
+    )
+    assert anchor == "2026-09-08 04:31:00+00:00"

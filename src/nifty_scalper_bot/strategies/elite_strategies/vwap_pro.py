@@ -1,12 +1,22 @@
 # fmt: off
 # ruff: noqa: E501,I001,F841
 # mypy: ignore-errors
+"""Purpose: Evaluate causally confirmed VWAPPro continuation/pullback signals.
+
+Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
+to the originating option contract, and report effective context gate settings.
+Safety: Never bypass fresh bars, bid/ask quality, trend proof, risk geometry or
+live trade safeguards merely to increase candidate frequency. The default-on
+continuation-quality profile checks completed-bar breakout/retest provenance.
+"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import math
 import os
 from typing import Any, Mapping
 
+from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteSignal, EliteStrategy
 from nifty_scalper_bot.strategies.elite_strategies.config_models import VWAPProStrategyConfig
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
@@ -15,7 +25,7 @@ from nifty_scalper_bot.strategies.entry_evidence import (
     resolve_signal_domain,
 )
 from nifty_scalper_bot.strategies.runtime_context_contract import resolve_context_age_seconds
-from nifty_scalper_bot.utils.logging import get_logger
+from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 
 LOGGER = get_logger(__name__)
 
@@ -139,6 +149,66 @@ class VWAPProStrategy(EliteStrategy):
         self._futures_volume_min_ratio = max(
             0.0, float(os.getenv("VWAP_FUTURES_VOLUME_MIN_RATIO", "1.0") or 1.0)
         )
+        # Research-only admission profile. Do not silently change live VWAPPro.
+        self._trend_momentum_enabled = str(
+            os.getenv("VWAP_TREND_MOMENTUM_ENABLED", "false")
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        # LIVE near-neutral-slope candidate (independent opt-out switch).
+        # Default-on is limited to the strict trend/premium/volume evidence
+        # path, not a global relaxation of the ordinary VWAP setup.
+        self._live_neutral_slope_enabled = bool(
+            os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "LIVE"
+            and str(os.getenv("VWAP_LIVE_NEUTRAL_SLOPE_ENABLED", "true"))
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"}
+        )
+        # Existing SHADOW research arm and comparisons remain isolated.
+        self._neutral_slope_research_enabled = bool(
+            os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "SHADOW"
+            and str(os.getenv("VWAP_RESEARCH_NEUTRAL_FUTURES_SLOPE", "false"))
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"}
+        )
+        self._trend_momentum_option_rvol_min = max(
+            0.0,
+            float(os.getenv("VWAP_TREND_MOMENTUM_OPTION_RVOL_MIN", "1.5")),
+        )
+        self._trend_require_retest = str(
+            os.getenv("VWAP_TREND_REQUIRE_RETEST", "false")
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        # Alternative to chasing stretched premiums: only a completed,
+        # bullish pullback-and-rebreak event may challenge the ATR band.
+        # Existing thesis, direction, quote and risk authorities stay intact.
+        # Default OFF pending matched bid/ask replay and economic validation.
+        self._trend_retest_extension_enabled = str(
+            os.getenv("VWAP_TREND_RETEST_EXTENSION_ENABLED", "false")
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self._trend_retest_extension_max_atr = max(
+            self._trend_quality_max_distance_atr,
+            min(4.0, float(os.getenv("VWAP_TREND_RETEST_EXTENSION_MAX_ATR", "3.5"))),
+        )
+        # Research-only: demand proof that the signal OHLC is the latest
+        # finalized option candle. Existing LIVE candidacy is unchanged.
+        self._require_finalized_signal_bar = str(
+            os.getenv("VWAP_REQUIRE_FINALIZED_SIGNAL_BAR", "false")
+        ).strip().lower() in {"1", "true", "yes", "on"}
+
+        # Active by default for LIVE and SHADOW, with one explicit rollback.
+        # Only continuation candidates are affected; other VWAP subtypes retain
+        # their existing proof and completed-bar policies.
+        self._strict_continuation_enabled = str(
+            os.getenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        # Causal ablation on the existing continuation proof, never a second
+        # entry path. Explicitly restricted to SHADOW; LIVE/PAPER are unchanged
+        # even if a deployed environment accidentally sets the research flag.
+        self._research_retest_rebreak_only = bool(
+            os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "SHADOW"
+            and str(os.getenv("VWAP_RESEARCH_RETEST_REBREAK_ONLY", "false"))
+            .strip().lower() in {"1", "true", "yes", "on"}
+        )
 
         # get_session_vwap_slope() returns percentage change over finalized
         # bars. Convert percentage points to basis points for a scale-readable
@@ -159,10 +229,21 @@ class VWAPProStrategy(EliteStrategy):
         # another contract's structural state.
         self._thesis_anchor_by_scope: dict[tuple[str, str], str] = {}
         self._early_trend_min_context_conf = float(
-            os.getenv("VWAP_EARLY_TREND_MIN_CONTEXT_CONF", "0.90") or 0.90
+            os.getenv("VWAP_EARLY_TREND_MIN_CONTEXT_CONF", "0.80") or 0.80
         )
         self._early_trend_max_context_age = float(
             os.getenv("VWAP_EARLY_TREND_MAX_CONTEXT_AGE", "2.0") or 2.0
+        )
+
+        # Read-only operating evidence: report effective settings, including
+        # deployment-local overrides, without changing candidate admission.
+        LOGGER.info(
+            "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG min_conf=%.2f max_age_s=%.2f trend_momentum_enabled=%s live_neutral_slope_enabled=%s",
+            self._early_trend_min_context_conf,
+            self._early_trend_max_context_age,
+            self._trend_momentum_enabled,
+            self._live_neutral_slope_enabled,
+            extra={"event": "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG"},
         )
 
     def get_required_indicators(self) -> set[str]:
@@ -204,6 +285,7 @@ class VWAPProStrategy(EliteStrategy):
         *,
         session_scope: str,
         vwap: float,
+        observation_anchor: Any,
     ) -> str | None:
         """Reconstruct same-contract VWAP state after restart/ATM rotation.
 
@@ -212,7 +294,13 @@ class VWAPProStrategy(EliteStrategy):
         already observable before process restart; it does not create a new
         trigger, relax a structural prerequisite, or borrow state from another strike.
         """
-        if session_scope == "unknown" or vwap <= 0:
+        if session_scope == "unknown" or vwap <= 0 or observation_anchor in (None, ""):
+            return None
+        try:
+            observation_ts = datetime.fromisoformat(
+                _normalize_thesis_anchor(observation_anchor)
+            )
+        except (TypeError, ValueError, OverflowError):
             return None
         engine = self._indicator_engine
         getter = getattr(engine, "get_history", None)
@@ -229,6 +317,18 @@ class VWAPProStrategy(EliteStrategy):
             return None
         if not rows:
             return None
+
+        def _bar_timestamp(raw: Any) -> datetime:
+            """Order replay chronologically; never let a later bar change earlier VWAP."""
+            if isinstance(raw, Mapping):
+                value = raw.get("timestamp") or raw.get("date") or raw.get("time")
+                if value not in (None, ""):
+                    try:
+                        return datetime.fromisoformat(_normalize_thesis_anchor(value))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+            return datetime.max.replace(tzinfo=timezone.utc)
+
         raw_lookback = os.getenv("VWAP_THESIS_RECOVERY_LOOKBACK_BARS")
         lookback: int | None = None
         if raw_lookback not in (None, ""):
@@ -239,9 +339,12 @@ class VWAPProStrategy(EliteStrategy):
             if lookback is not None:
                 lookback = max(5, min(120, lookback))
         session_rows: list[tuple[Any, float, float, float, float]] = []
+        # A repeated candle must not receive extra VWAP weight. Conflicting
+        # completed versions make cumulative recovery ambiguous: fail closed.
+        seen_bars: dict[datetime, tuple[float, float, float, float, float]] = {}
         cumulative_turnover = 0.0
         cumulative_volume = 0.0
-        for raw in rows:
+        for raw in sorted(rows, key=_bar_timestamp):
             if not isinstance(raw, Mapping):
                 continue
             if raw.get("is_provisional") is True or raw.get("is_complete") is False:
@@ -252,6 +355,12 @@ class VWAPProStrategy(EliteStrategy):
             if _resolve_session_token({}, timestamp) != session_scope:
                 continue
             try:
+                row_ts = datetime.fromisoformat(_normalize_thesis_anchor(timestamp))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if row_ts > observation_ts:
+                continue
+            try:
                 row_open = float(raw.get("open") or 0.0)
                 row_high = float(raw.get("high") or raw.get("close") or 0.0)
                 row_low = float(raw.get("low") or 0.0)
@@ -259,14 +368,37 @@ class VWAPProStrategy(EliteStrategy):
                 row_volume = float(raw.get("volume") or 0.0)
             except (TypeError, ValueError):
                 continue
-            if min(row_open, row_high, row_low, row_close) <= 0:
+            if (
+                not all(
+                    math.isfinite(value)
+                    for value in (row_open, row_high, row_low, row_close, row_volume)
+                )
+                or min(row_open, row_high, row_low, row_close) <= 0
+                or row_volume < 0
+                or not (
+                    row_low <= row_open <= row_high
+                    and row_low <= row_close <= row_high
+                )
+            ):
                 continue
-            if row_volume > 0:
-                typical_price = (row_high + row_low + row_close) / 3.0
-                cumulative_turnover += typical_price * row_volume
-                cumulative_volume += row_volume
-            if cumulative_volume <= 0:
+            values = (row_open, row_high, row_low, row_close, row_volume)
+            previous = seen_bars.get(row_ts)
+            if previous is not None:
+                if previous != values:
+                    LOGGER.debug(
+                        "VWAP_THESIS_RECOVERY_CONFLICT symbol=%s bar=%s",
+                        symbol,
+                        row_ts,
+                    )
+                    return None
                 continue
+            seen_bars[row_ts] = values
+            # A candle without traded volume cannot establish a VWAP touch.
+            if row_volume == 0:
+                continue
+            typical_price = (row_high + row_low + row_close) / 3.0
+            cumulative_turnover += typical_price * row_volume
+            cumulative_volume += row_volume
             session_rows.append(
                 (
                     timestamp,
@@ -299,12 +431,23 @@ class VWAPProStrategy(EliteStrategy):
         del position
         try:
             self._no_vote("stale_or_invalid_data")
-            vwap = float(
-                indicators.get("exchange_vwap")
-                or indicators.get("session_vwap")
-                or indicators.get("vwap")
-                or 0.0
-            )
+            # Use the same finite, positive reference priority as SMC.
+            # Nonzero NaN/Inf/negative values must not hide a valid fallback.
+            vwap = 0.0
+            vwap_source = None
+            for key, value in (
+                ("exchange_vwap", indicators.get("exchange_vwap")),
+                ("session_vwap", indicators.get("session_vwap")),
+                ("vwap", indicators.get("vwap")),
+            ):
+                try:
+                    candidate = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(candidate) and candidate > 0:
+                    vwap = candidate
+                    vwap_source = key
+                    break
             atr = float(indicators.get("atr") or 0.0)
             close = float(indicators.get("close") or current_price)
             open_price = float(indicators.get("open") or current_price)
@@ -313,6 +456,41 @@ class VWAPProStrategy(EliteStrategy):
             vol = float(indicators.get("volume") or 0.0)
             avg_vol = float(indicators.get("avg_volume") or 0.0)
             spread_pct = float(indicators.get("spread_pct") or 0.0)
+            # Non-finite market observations are not low-spread, high-volume
+            # or momentum confirmation. Missing optional fields retain their
+            # previous defaults; explicitly malformed values cannot vote.
+            if not all(
+                math.isfinite(value)
+                for value in (
+                    current_price,
+                    atr,
+                    close,
+                    open_price,
+                    high,
+                    low,
+                    vol,
+                    avg_vol,
+                    spread_pct,
+                )
+            ):
+                self._no_vote("invalid_option_market_data")
+                return None
+            # Completed premium OHLC must describe a possible candle before
+            # its high/low can arm a VWAP reclaim or its body a continuation.
+            # Flat-price traded bars remain valid (low == high).
+            if (
+                min(open_price, high, low, close) <= 0
+                or not (low <= open_price <= high and low <= close <= high)
+            ):
+                self._no_vote("invalid_option_candle_geometry")
+                return None
+            # Futures volume can corroborate a traded option setup, but cannot
+            # create a premium reclaim/continuation from an untraded candle.
+            # Check before arming a thesis to avoid carrying stale price state
+            # into a later legitimate option bar.
+            if vol <= 0:
+                self._no_vote("option_candle_no_trades")
+                return None
             spot_ctx = (
                 indicators.get("spot_context")
                 if isinstance(indicators.get("spot_context"), dict)
@@ -339,6 +517,13 @@ class VWAPProStrategy(EliteStrategy):
                 or fut_ctx.get("direction_bias")
                 or ""
             ).upper()
+            # Never let generic option bias impersonate explicit underlying evidence.
+            explicit_underlying_direction = str(
+                indicators.get("underlying_direction_bias")
+                or spot_ctx.get("underlying_direction_bias")
+                or fut_ctx.get("underlying_direction_bias")
+                or ""
+            ).upper()
             context_age_seconds = resolve_context_age_seconds(indicators)
             try:
                 underlying_direction_confidence = float(
@@ -352,12 +537,20 @@ class VWAPProStrategy(EliteStrategy):
 
             def _optional_float(value: Any) -> float | None:
                 try:
-                    return None if value is None else float(value)
+                    if value is None:
+                        return None
+                    number = float(value)
+                    return number if math.isfinite(number) else None
                 except (TypeError, ValueError):
                     return None
 
             futures_vwap_slope = _optional_float(indicators.get("futures_vwap_slope"))
-            futures_volume_ratio = _optional_float(indicators.get("futures_volume_ratio"))
+            # Keep quote-counter deltas for diagnostics, never silently treat
+            # them as a verified completed-minute volume confirmation.
+            quote_counter_volume_ratio = _optional_float(indicators.get("futures_volume_ratio"))
+            futures_volume_ratio = quote_counter_volume_ratio
+            futures_volume_source = "legacy_quote_counter" if futures_volume_ratio is not None else "unavailable"
+            futures_completed_bar_age_s: float | None = None
             vwap_stddev = _optional_float(indicators.get("vwap_stddev"))
             if vwap_stddev is None:
                 vwap_stddev = _optional_float(indicators.get("vwap_std"))
@@ -365,6 +558,13 @@ class VWAPProStrategy(EliteStrategy):
                 None if futures_vwap_slope is None else futures_vwap_slope * 100.0
             )
             option_volume_ratio = vol / avg_vol if avg_vol > 0 else None
+            if self._trend_momentum_enabled and (
+                vwap_source not in {"exchange_vwap", "session_vwap"}
+                or not math.isfinite(vwap)
+                or vwap <= 0
+            ):
+                self._no_vote("trend_momentum_session_vwap_unavailable")
+                return None
             if current_price <= 0 or vwap <= 0:
                 self._no_vote("missing_vwap")
                 LOGGER.debug("STRATEGY_NO_VOTE strategy=VWAPPro reason=missing_vwap")
@@ -380,6 +580,18 @@ class VWAPProStrategy(EliteStrategy):
             stale_data = bool(indicators.get("stale_data_used")) or float(
                 indicators.get("data_age_seconds") or 0.0
             ) > max_data_age
+            # A stale premium candle must not prime a VWAP thesis. The runner
+            # has a separate safety veto, but this strategy is responsible for
+            # qualifying its own evidence before creating a candidate.
+            if stale_data:
+                self._no_vote("stale_or_invalid_data")
+                return None
+            # The authoritative context resolver can explicitly mark otherwise
+            # recent snapshots unusable (e.g., stale source tick/provenance).
+            # Never override that negative verdict with a small numeric age.
+            if indicators.get("context_fresh") is False:
+                self._no_vote("underlying_context_stale")
+                return None
             atr_safe = max(atr, current_price * 0.01, 1.0)
             distance_points = abs(current_price - vwap)
             distance_pct = distance_points / max(vwap, 1e-9)
@@ -429,6 +641,52 @@ class VWAPProStrategy(EliteStrategy):
                 None,
             )
             symbol_scope = str(symbol or "").strip().upper()
+            if "futures_completed_bar_volume_ready" in indicators:
+                # This production contract supersedes the per-callback quote
+                # delta only when the futures identity, source, completed bar
+                # and its causal relationship to the option bar are verified.
+                futures_volume_ratio = None
+                futures_volume_source = "completed_bar_unavailable"
+                provenance = indicators.get("futures_completed_bar_volume_provenance")
+                volume_future = str(
+                    indicators.get("futures_completed_bar_volume_symbol") or ""
+                ).strip().upper()
+                active_future = str(
+                    indicators.get("active_futures_symbol") or ""
+                ).strip().upper()
+                if (
+                    indicators.get("futures_completed_bar_volume_ready") is True
+                    and isinstance(provenance, Mapping)
+                    and provenance.get("ready") is True
+                    and provenance.get("reason") == "verified"
+                    and provenance.get("source") == "completed_futures_1m_bars"
+                    and (provenance.get("baseline_count") or 0) >= 5
+                    and volume_future
+                    and (not active_future or volume_future == active_future)
+                    and bar_anchor is not None
+                ):
+                    try:
+                        future_bar_ts = datetime.fromisoformat(
+                            _normalize_thesis_anchor(provenance.get("bar_timestamp"))
+                        )
+                        option_bar_ts = datetime.fromisoformat(
+                            _normalize_thesis_anchor(bar_anchor)
+                        )
+                        futures_completed_bar_age_s = (
+                            option_bar_ts - future_bar_ts
+                        ).total_seconds()
+                        verified_ratio = _optional_float(provenance.get("ratio"))
+                        if (
+                            verified_ratio is not None
+                            and verified_ratio >= 0
+                            and 0 <= futures_completed_bar_age_s <= 120
+                        ):
+                            futures_volume_ratio = verified_ratio
+                            futures_volume_source = "verified_completed_futures_1m"
+                        else:
+                            futures_volume_source = "completed_bar_stale_or_future"
+                    except (TypeError, ValueError, OverflowError, OSError):
+                        futures_volume_source = "completed_bar_timestamp_invalid"
             session_scope = _resolve_session_token(indicators, bar_anchor)
             thesis_scope = (symbol_scope, session_scope)
             thesis_recovered_from_history = False
@@ -438,6 +696,7 @@ class VWAPProStrategy(EliteStrategy):
                     symbol,
                     session_scope=session_scope,
                     vwap=vwap,
+                    observation_anchor=bar_anchor,
                 )
                 if recovered_anchor:
                     thesis_anchor = recovered_anchor
@@ -472,7 +731,57 @@ class VWAPProStrategy(EliteStrategy):
                 distance_pct > allowed_distance
                 or distance_atr > effective_quality_max_distance_atr
             )
-            if overextended:
+            retest_extension_candidate = bool(
+                overextended
+                and self._trend_retest_extension_enabled
+                and vwap_source in {"exchange_vwap", "session_vwap"}
+                and strong_fresh_trend_context
+                and distance_atr <= self._trend_retest_extension_max_atr
+                and distance_pct <= allowed_distance * 1.25
+            )
+            if overextended and not retest_extension_candidate:
+                # Preserve the strict entry veto, but make repeated live
+                # rejections quantitatively auditable without logging every
+                # quote update. A 60-second per-contract sample distinguishes
+                # the percentage band from the independent ATR quality limit.
+                log_throttled(
+                    LOGGER,
+                    f"vwap_distance_outside_band:{symbol_scope}",
+                    "VWAP_DISTANCE_REJECTED symbol=%s premium=%.4f vwap=%.4f distance_fraction=%.4f allowed_fraction=%.4f distance_atr=%.3f allowed_atr=%.3f fraction_failed=%s atr_failed=%s trend_confirmed=%s futures_volume_source=%s completed_ratio=%s quote_counter_ratio=%s",
+                    symbol_scope,
+                    current_price,
+                    vwap,
+                    distance_pct,
+                    allowed_distance,
+                    distance_atr,
+                    effective_quality_max_distance_atr,
+                    distance_pct > allowed_distance,
+                    distance_atr > effective_quality_max_distance_atr,
+                    strong_fresh_trend_context,
+                    futures_volume_source,
+                    _fmt_optional(futures_volume_ratio, 4),
+                    _fmt_optional(quote_counter_volume_ratio, 4),
+                    interval_sec=60.0,
+                    extra={
+                        "event": "VWAP_DISTANCE_REJECTED",
+                        "symbol": symbol_scope,
+                        "option_premium": current_price,
+                        "option_vwap": vwap,
+                        "vwap_source": vwap_source,
+                        "distance_fraction": distance_pct,
+                        "allowed_fraction": allowed_distance,
+                        "distance_atr": distance_atr,
+                        "allowed_atr": effective_quality_max_distance_atr,
+                        "fraction_failed": distance_pct > allowed_distance,
+                        "atr_failed": distance_atr > effective_quality_max_distance_atr,
+                        "underlying_trend_confirmed": strong_fresh_trend_context,
+                        "futures_volume_source": futures_volume_source,
+                        "futures_completed_bar_ratio": futures_volume_ratio,
+                        "futures_completed_bar_age_s": futures_completed_bar_age_s,
+                        "futures_quote_counter_ratio": quote_counter_volume_ratio,
+                        "retest_extension_enabled": self._trend_retest_extension_enabled,
+                    },
+                )
                 self._no_vote("distance_outside_band")
                 LOGGER.debug("STRATEGY_NO_VOTE strategy=VWAPPro reason=overextended")
                 return None
@@ -539,8 +848,11 @@ class VWAPProStrategy(EliteStrategy):
                 premium_above_vwap
                 and penetration_atr >= self._min_penetration_atr
             )
+            # A static hold above VWAP does not prove bullish continuation
+            # when the traded premium candle closes flat or bearish.
             continuation_hold_confirmed = bool(
-                open_price >= vwap
+                close > open_price
+                and open_price >= vwap
                 and low >= vwap
                 and close >= vwap
                 and penetration_confirmed
@@ -556,6 +868,26 @@ class VWAPProStrategy(EliteStrategy):
             fut_vol_support = bool(
                 futures_volume_ratio is not None
                 and futures_volume_ratio >= self._futures_volume_min_ratio
+            )
+            log_throttled(
+                LOGGER,
+                f"vwap_futures_volume_evidence:{symbol_scope}",
+                "VWAP_FUTURES_VOLUME_EVIDENCE symbol=%s source=%s completed_ratio=%s quote_counter_ratio=%s completed_bar_age_s=%s option_volume_support=%s futures_volume_support=%s",
+                symbol_scope,
+                futures_volume_source,
+                _fmt_optional(futures_volume_ratio, 4),
+                _fmt_optional(quote_counter_volume_ratio, 4),
+                _fmt_optional(futures_completed_bar_age_s, 1),
+                vol_support,
+                fut_vol_support,
+                interval_sec=60.0,
+                extra={
+                    "event": "VWAP_FUTURES_VOLUME_EVIDENCE",
+                    "symbol": symbol_scope,
+                    "volume_source": futures_volume_source,
+                    "volume_confirmation_stage": "completed_bar_corroboration",
+                    "volume_confirmation_eligible": fut_vol_support,
+                },
             )
             if vol_support and fut_vol_support:
                 volume_confirmation_source = "option_and_futures"
@@ -602,8 +934,10 @@ class VWAPProStrategy(EliteStrategy):
             require_alignment_shadow = str(
                 os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_SHADOW", "false")
             ).lower() in {"1", "true", "yes", "on"}
-            context_fresh = context_age_seconds <= float(
-                os.getenv("VWAP_CONTEXT_MAX_AGE_SECONDS", "120") or "120"
+            context_fresh = (
+                indicators.get("context_fresh") is not False
+                and context_age_seconds
+                <= float(os.getenv("VWAP_CONTEXT_MAX_AGE_SECONDS", "120") or "120")
             )
             hard_conflict = bool(
                 (
@@ -617,8 +951,257 @@ class VWAPProStrategy(EliteStrategy):
                 self._no_vote("underlying_direction_conflict")
                 return None
 
+            trend_momentum_regime = normalize_regime(
+                indicators.get("regime") or indicators.get("market_regime")
+            )
+            live_neutral_slope_candidate = bool(
+                is_live
+                and self._live_neutral_slope_enabled
+                and not slope_support
+                and futures_slope_bps is not None
+                and abs(futures_slope_bps) < self._futures_slope_min_bps
+                and (
+                    (contract_side == "CE" and futures_slope_bps >= 0)
+                    or (contract_side == "PE" and futures_slope_bps <= 0)
+                )
+            )
+            premium_momentum_required = bool(
+                self._trend_momentum_enabled
+                or live_neutral_slope_candidate
+                or retest_extension_candidate
+            )
+            if (
+                live_neutral_slope_candidate or retest_extension_candidate
+            ) and vwap_source not in {
+                "exchange_vwap",
+                "session_vwap",
+            }:
+                self._no_vote("trend_momentum_session_vwap_unavailable")
+                return None
+            trend_momentum_close_location: float | None = None
+            completed_option_rvol: float | None = None
+            trend_momentum_volume_baseline_bars: int | None = None
+            trend_momentum_retest_confirmed: bool | None = None
+            trend_momentum_prior_session_vwap: float | None = None
+            if premium_momentum_required:
+                if trend_momentum_regime != MarketRegime.TREND:
+                    self._no_vote("trend_momentum_regime_not_trend")
+                    return None
+                if explicit_underlying_direction != contract_side:
+                    self._no_vote("trend_momentum_underlying_not_confirmed")
+                    return None
+                if not strong_fresh_trend_context:
+                    self._no_vote("trend_momentum_underlying_quality_unconfirmed")
+                    return None
+
+            confirmed_bar = None
+            last_bars = []
+            strict_continuation_bar_required = bool(
+                self._strict_continuation_enabled
+                and continuation_confirmed
+                and not pullback_flag
+            )
+            if premium_momentum_required or self._require_finalized_signal_bar or strict_continuation_bar_required:
+                # Confirm exactly the completed premium candle used by this vote.
+                # One proof owner serves both entry profiles without a second
+                # signal path or any alternate order execution authority.
+                bar_getter = getattr(self._indicator_engine, "get_history", None)
+                try:
+                    last_bars = (
+                        bar_getter(symbol, count=21, field="bars")
+                        if callable(bar_getter) else []
+                    )
+                    confirmed_bar = last_bars[-1] if last_bars else None
+                    bar_confirmed = bool(
+                        isinstance(confirmed_bar, Mapping)
+                        and confirmed_bar.get("is_complete") is True
+                        and confirmed_bar.get("is_provisional") is not True
+                        and bar_anchor is not None
+                        and _normalize_thesis_anchor(confirmed_bar.get("timestamp"))
+                        == _normalize_thesis_anchor(bar_anchor)
+                        and float(confirmed_bar.get("open")) == open_price
+                        and float(confirmed_bar.get("close")) == close
+                    )
+                except (TypeError, ValueError, AttributeError, IndexError):
+                    bar_confirmed = False
+                if not bar_confirmed:
+                    self._no_vote(
+                        "trend_momentum_bar_unconfirmed"
+                        if premium_momentum_required
+                        else "vwap_signal_bar_unconfirmed"
+                    )
+                    return None
+                try:
+                    confirmed_high = float(confirmed_bar["high"])
+                    confirmed_low = float(confirmed_bar["low"])
+                    confirmed_volume = float(confirmed_bar["volume"])
+                except (TypeError, ValueError, KeyError):
+                    self._no_vote(
+                        "trend_momentum_bar_unconfirmed"
+                        if premium_momentum_required
+                        else "vwap_signal_bar_unconfirmed"
+                    )
+                    return None
+                if not (
+                    all(
+                        math.isfinite(value)
+                        for value in (confirmed_high, confirmed_low, confirmed_volume)
+                    )
+                    and confirmed_low < confirmed_high
+                    and confirmed_low <= open_price <= confirmed_high
+                    and confirmed_low <= close <= confirmed_high
+                    and confirmed_volume >= 0
+                ):
+                    self._no_vote(
+                        "trend_momentum_bar_unconfirmed"
+                        if premium_momentum_required
+                        else "vwap_signal_bar_unconfirmed"
+                    )
+                    return None
+
+            trend_retest_extension_confirmed = False
+            if premium_momentum_required:
+                if not momentum_continuation_confirmed:
+                    self._no_vote("trend_momentum_premium_not_confirmed")
+                    return None
+                trend_momentum_close_location = (
+                    (close - confirmed_low) / (confirmed_high - confirmed_low)
+                )
+                if trend_momentum_close_location < 0.70:
+                    self._no_vote("trend_momentum_weak_close")
+                    return None
+                # Current signal volume must never inflate its own reference mean.
+                # Only completed option bars from the same recent session qualify.
+                try:
+                    current_ts = datetime.fromisoformat(
+                        _normalize_thesis_anchor(confirmed_bar["timestamp"])
+                    )
+                    prior_bars = []
+                    for prior in last_bars[:-1]:
+                        if (
+                            not isinstance(prior, Mapping)
+                            or prior.get("is_complete") is not True
+                            or prior.get("is_provisional") is True
+                        ):
+                            continue
+                        ts = datetime.fromisoformat(
+                            _normalize_thesis_anchor(prior.get("timestamp"))
+                        )
+                        age = (current_ts - ts).total_seconds()
+                        volume = float(prior["volume"])
+                        if (
+                            ts.date() == current_ts.date()
+                            and 0 < age <= 1800
+                            and math.isfinite(volume)
+                            and volume > 0
+                        ):
+                            prior_bars.append(volume)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    prior_bars = []
+                trend_momentum_volume_baseline_bars = len(prior_bars)
+                if trend_momentum_volume_baseline_bars < 5:
+                    self._no_vote("trend_momentum_volume_history_insufficient")
+                    return None
+                prior_avg_volume = sum(prior_bars) / len(prior_bars)
+                completed_option_rvol = confirmed_volume / prior_avg_volume
+                if completed_option_rvol < self._trend_momentum_option_rvol_min:
+                    self._no_vote("trend_momentum_option_volume_not_confirmed")
+                    return None
+                if retest_extension_candidate:
+                    # Only finalized, adjacent option-premium candles count.
+                    # The previous candle must actually retrace, and the current
+                    # completed candle must retest its close then reclaim its high.
+                    try:
+                        previous = last_bars[-2]
+                        previous_ts = datetime.fromisoformat(
+                            _normalize_thesis_anchor(previous["timestamp"])
+                        )
+                        previous_open = float(previous["open"])
+                        previous_high = float(previous["high"])
+                        previous_low = float(previous["low"])
+                        previous_close = float(previous["close"])
+                        previous_volume = float(previous["volume"])
+                        trend_retest_extension_confirmed = bool(
+                            previous.get("is_complete") is True
+                            and previous.get("is_provisional") is not True
+                            and current_ts - previous_ts == timedelta(minutes=1)
+                            and previous_ts.date() == current_ts.date()
+                            and all(
+                                math.isfinite(value)
+                                for value in (
+                                    previous_open, previous_high, previous_low,
+                                    previous_close, previous_volume,
+                                )
+                            )
+                            and previous_volume > 0
+                            and previous_low <= previous_close < previous_open <= previous_high
+                            and confirmed_low >= vwap
+                            and confirmed_low <= previous_close
+                            and close > previous_high
+                            and close <= previous_high + 1.25 * atr_safe
+                        )
+                    except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+                        trend_retest_extension_confirmed = False
+                    if not trend_retest_extension_confirmed:
+                        self._no_vote("trend_retest_structure_unconfirmed")
+                        return None
+                if self._trend_require_retest:
+                    trend_momentum_retest_confirmed = False
+                    if len(last_bars) >= 2:
+                        prior = last_bars[-2]
+                        try:
+                            prior_ts = datetime.fromisoformat(
+                                _normalize_thesis_anchor(prior["timestamp"])
+                            )
+                            contiguous = bool(
+                                prior.get("is_complete") is True
+                                and prior.get("is_provisional") is not True
+                                and current_ts - prior_ts == timedelta(minutes=1)
+                            )
+                            if contiguous:
+                                # A candle without traded premium cannot prove
+                                # a genuine reclaim, even with finalized OHLC.
+                                prior_volume = float(prior["volume"])
+                                if not math.isfinite(prior_volume) or prior_volume <= 0:
+                                    self._no_vote("trend_momentum_prior_bar_no_trades")
+                                    return None
+                                # This research-only retest must not compare a
+                                # prior candle to today's *current* VWAP.
+                                at_vwap = getattr(
+                                    self._indicator_engine, "get_session_vwap_at", None
+                                )
+                                reference = (
+                                    at_vwap(symbol, prior_ts)
+                                    if callable(at_vwap) else None
+                                )
+                                if reference is None or not (
+                                    math.isfinite(float(reference))
+                                    and float(reference) > 0
+                                ):
+                                    self._no_vote(
+                                        "trend_momentum_prior_vwap_unavailable"
+                                    )
+                                    return None
+                                trend_momentum_prior_session_vwap = float(reference)
+                                trend_momentum_retest_confirmed = bool(
+                                    float(prior["low"])
+                                    < trend_momentum_prior_session_vwap
+                                    and float(prior["close"])
+                                    >= trend_momentum_prior_session_vwap
+                                    and confirmed_low >= vwap
+                                    and open_price >= vwap
+                                )
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            self._no_vote("trend_momentum_prior_vwap_unavailable")
+                            return None
+                    if not trend_momentum_retest_confirmed:
+                        self._no_vote("trend_momentum_retest_unconfirmed")
+                        return None
+
             setup_type: str | None = None
-            if pullback_flag and continuation_confirmed:
+            if trend_retest_extension_confirmed:
+                setup_type = "vwap_trend_pullback_retest"
+            elif pullback_flag and continuation_confirmed:
                 setup_type = "vwap_reclaim_momentum"
             elif pullback_flag:
                 setup_type = "vwap_reclaim"
@@ -656,6 +1239,138 @@ class VWAPProStrategy(EliteStrategy):
                 self._no_vote("vwap_event_unconfirmed")
                 return None
 
+            # Default-on quality profile: a bullish candle above VWAP is insufficient by
+            # itself. Require a recent structural thesis, finalized breakout
+            # bar and either a genuine as-of-VWAP retest or strong momentum.
+            # OFI remains a separate context vote and cannot waive this proof.
+            continuation_proof = None
+            if self._strict_continuation_enabled and setup_type == "vwap_continuation":
+                if trend_momentum_regime != MarketRegime.TREND:
+                    self._no_vote("vwap_quality_regime_not_trend")
+                    return None
+                if not strong_fresh_trend_context:
+                    self._no_vote("vwap_quality_underlying_unconfirmed")
+                    return None
+                try:
+                    current_ts = datetime.fromisoformat(
+                        _normalize_thesis_anchor(confirmed_bar["timestamp"])
+                    )
+                    anchor_ts = datetime.fromisoformat(
+                        _normalize_thesis_anchor(thesis_anchor)
+                    )
+                    prior = last_bars[-2]
+                    prior_ts = datetime.fromisoformat(
+                        _normalize_thesis_anchor(prior["timestamp"])
+                    )
+                    prior_high = float(prior["high"])
+                    prior_low = float(prior["low"])
+                    prior_close = float(prior["close"])
+                    prior_volume = float(prior["volume"])
+                    current_high = float(confirmed_bar["high"])
+                    current_low = float(confirmed_bar["low"])
+                    current_vol = float(confirmed_bar["volume"])
+                    thesis_age = (current_ts - anchor_ts).total_seconds()
+                    contiguous = current_ts - prior_ts == timedelta(minutes=1)
+                    valid_prior = (
+                        prior.get("is_complete") is True
+                        and prior.get("is_provisional") is not True
+                        and all(math.isfinite(v) for v in (
+                            prior_high, prior_low, prior_close, prior_volume
+                        ))
+                        and prior_low <= prior_close <= prior_high
+                        and prior_volume > 0
+                    )
+                    close_location = (close - current_low) / (current_high - current_low)
+                    fresh_breakout = (
+                        current_ts.date() == anchor_ts.date()
+                        and 0.0 <= thesis_age <= 180.0
+                        and contiguous and valid_prior
+                        and current_vol > 0
+                        and close > prior_high
+                        and close_location >= 0.70
+                        and option_volume_ratio is not None
+                        and option_volume_ratio >= 1.0
+                        and distance_atr <= self._quality_max_distance_atr
+                    )
+                    prior_vwap_getter = getattr(
+                        self._indicator_engine, "get_session_vwap_at", None
+                    )
+                    prior_vwap = (
+                        prior_vwap_getter(symbol, prior_ts)
+                        if fresh_breakout and callable(prior_vwap_getter)
+                        else None
+                    )
+                    retest = bool(
+                        prior_vwap is not None
+                        and math.isfinite(float(prior_vwap))
+                        and float(prior_vwap) > 0
+                        and prior_low <= float(prior_vwap) <= prior_close
+                        and current_low >= vwap
+                        and close > open_price
+                    )
+                    strong_momentum = bool(
+                        momentum_continuation_confirmed and close > prior_close
+                    )
+                    if fresh_breakout and (retest or strong_momentum):
+                        continuation_proof = "retest_rebreak" if retest else "momentum_breakout"
+                except (KeyError, TypeError, ValueError, OverflowError, IndexError, ZeroDivisionError):
+                    continuation_proof = None
+                if continuation_proof is None:
+                    self._no_vote("vwap_continuation_quality_unconfirmed")
+                    return None
+
+            # Compare the existing retest/rebreak proof with the unchanged
+            # either-proof baseline. Never relabel momentum as a retest; absent
+            # or disabled strict proof fails closed in this SHADOW-only arm.
+            if (
+                self._research_retest_rebreak_only
+                and setup_type == "vwap_continuation"
+                and continuation_proof != "retest_rebreak"
+            ):
+                self._no_vote("vwap_research_retest_rebreak_required")
+                return None
+
+            # A weak same-direction slope may be replaced only by completed
+            # momentum, causal option RVOL, fresh underlying trend and volume.
+            # SHADOW research remains separate from explicit LIVE admission.
+            neutral_slope_admitted = bool(
+                (
+                    live_neutral_slope_candidate
+                    or (
+                        self._neutral_slope_research_enabled
+                        and self._trend_momentum_enabled
+                    )
+                )
+                and premium_momentum_required
+                and not slope_support
+                and futures_slope_bps is not None
+                and abs(futures_slope_bps) < self._futures_slope_min_bps
+                and (
+                    (contract_side == "CE" and futures_slope_bps >= 0.0)
+                    or (contract_side == "PE" and futures_slope_bps <= 0.0)
+                )
+                and strong_fresh_trend_context
+                and trend_momentum_regime == MarketRegime.TREND
+                and momentum_continuation_confirmed
+                and confirmed_bar is not None
+                and completed_option_rvol is not None
+                and completed_option_rvol >= self._trend_momentum_option_rvol_min
+                and vol_support
+                and fut_vol_support
+            )
+            neutral_slope_reason = (
+                "live_neutral_futures_slope"
+                if live_neutral_slope_candidate
+                else "research_neutral_futures_slope"
+            )
+            if neutral_slope_admitted:
+                reasons = [
+                    reason
+                    for reason in reasons
+                    if reason != "futures_slope_below_floor"
+                ]
+                reasons.append(neutral_slope_reason)
+
             # Structural contract: a VWAP continuation/pullback entry must have
             # a premium event, fresh underlying alignment, futures slope support
             # and observed activity.  No downstream component may compensate for a
@@ -667,7 +1382,7 @@ class VWAPProStrategy(EliteStrategy):
                 structural_failures.append("underlying_direction_conflict")
             if not context_fresh:
                 structural_failures.append("underlying_context_stale")
-            if not slope_support:
+            if not (slope_support or neutral_slope_admitted):
                 structural_failures.append("futures_slope_not_aligned")
             if not (vol_support or fut_vol_support):
                 structural_failures.append("volume_confirmation_missing")
@@ -682,20 +1397,33 @@ class VWAPProStrategy(EliteStrategy):
                     reason=structural_failures[0],
                 )
                 LOGGER.info(
-                    "VWAP_STRUCTURAL_SETUP_REJECTED symbol=%s side=%s failures=%s",
+                    "VWAP_STRUCTURAL_SETUP_REJECTED symbol=%s side=%s failures=%s "
+                    "slope_bps=%s min_slope_bps=%.3f underlying_direction=%s",
                     symbol,
                     contract_side,
                     structural_failures,
+                    futures_slope_bps,
+                    self._futures_slope_min_bps,
+                    underlying_direction,
                     extra={
                         "event": "VWAP_STRUCTURAL_SETUP_REJECTED",
                         "symbol": symbol,
                         "side": contract_side,
                         "failures": structural_failures,
+                        "setup_id": setup_lifecycle_id,
+                        "futures_slope_bps": futures_slope_bps,
+                        "required_futures_slope_bps": self._futures_slope_min_bps,
+                        "underlying_direction": underlying_direction,
+                        "option_volume_ratio": option_volume_ratio,
+                        "futures_volume_ratio": futures_volume_ratio,
+                        "bar_timestamp": str(indicators.get("latest_bar_ts") or ""),
                     },
                 )
                 return None
 
-            if setup_type == "vwap_reclaim_momentum":
+            if setup_type == "vwap_trend_pullback_retest":
+                reasons.extend(["premium_trend_pullback_retest", "premium_continuation"])
+            elif setup_type == "vwap_reclaim_momentum":
                 reasons.extend(["premium_reclaim_vwap", "premium_continuation"])
             elif setup_type == "vwap_reclaim":
                 reasons.append("premium_reclaim_vwap")
@@ -707,10 +1435,33 @@ class VWAPProStrategy(EliteStrategy):
                 [
                     "premium_above_vwap",
                     "underlying_direction_alignment",
-                    "futures_slope_alignment",
+                    "futures_slope_alignment"
+                    if slope_support else neutral_slope_reason,
                     "volume_confirmation",
                 ]
             )
+            structural_stop = None
+            structural_target = None
+            if live_neutral_slope_candidate and neutral_slope_admitted:
+                # Weak underlying slope requires the completed premium breakout
+                # to remain executable, not merely an earlier LTP above VWAP.
+                bid = _optional_float(indicators.get("bid"))
+                ask = _optional_float(indicators.get("ask"))
+                if (
+                    bid is None
+                    or ask is None
+                    or bid < confirmed_high
+                    or ask <= bid
+                ):
+                    self._no_vote("neutral_slope_breakout_bid_unconfirmed")
+                    return None
+                structural_stop = max(0.05, confirmed_low - 0.05)
+                # Preserve the original ATR-derived reward rather than create
+                # an increasingly distant target to justify chasing the ask.
+                structural_target = current_price + 2.0 * atr_safe
+                if not structural_stop < ask < structural_target:
+                    self._no_vote("neutral_slope_structural_geometry_invalid")
+                    return None
             metadata = {
                 "strategy": "VWAPPro",
                 "strategy_name": "VWAPPro",
@@ -736,6 +1487,15 @@ class VWAPProStrategy(EliteStrategy):
                 "context_age_seconds": context_age_seconds,
                 "context_fresh": context_fresh,
                 "futures_slope_alignment": slope_support,
+                "research_neutral_slope_enabled": self._neutral_slope_research_enabled,
+                "research_neutral_slope_admitted": bool(
+                    neutral_slope_admitted and not is_live
+                ),
+                "live_neutral_slope_enabled": self._live_neutral_slope_enabled,
+                "live_neutral_slope_admitted": bool(
+                    neutral_slope_admitted and is_live
+                ),
+                "neutral_slope_admitted": neutral_slope_admitted,
                 "volume_confirmation": bool(vol_support or fut_vol_support),
                 "context_direction_used": bias if bias in {"CE", "PE"} else None,
                 "requires_runner_execution_validation": True,
@@ -746,6 +1506,9 @@ class VWAPProStrategy(EliteStrategy):
                 "context_required": False,
                 "setup_reasons": reasons,
                 "setup_type": setup_type,
+                "vwap_strict_continuation_enabled": self._strict_continuation_enabled,
+                "vwap_research_retest_rebreak_only": self._research_retest_rebreak_only,
+                "vwap_continuation_proof": continuation_proof,
                 "setup_name": setup_type,
                 "vwap_event_subtype": setup_type,
                 "required_data_present": required_data_present,
@@ -753,6 +1516,28 @@ class VWAPProStrategy(EliteStrategy):
                 "candidate_symbol": symbol,
                 "rejection_reasons": [],
                 "vwap": vwap,
+                "vwap_reference_source": (
+                    "rolling_vwap" if vwap_source == "vwap"
+                    else vwap_source or "unavailable"
+                ),
+                "vwap_reference_evidence": {
+                    "selected_source": vwap_source,
+                    "selected_value": vwap,
+                    "exchange_vwap": _optional_float(indicators.get("exchange_vwap")),
+                    "session_vwap": _optional_float(indicators.get("session_vwap")),
+                    "rolling_vwap": _optional_float(indicators.get("vwap")),
+                },
+                "vwap_signal_bar_evidence": (
+                    {
+                        "timestamp": str(confirmed_bar.get("timestamp")),
+                        "high": confirmed_high,
+                        "low": confirmed_low,
+                        "close": close,
+                        "range_atr": (confirmed_high - confirmed_low) / atr_safe,
+                    }
+                    if confirmed_bar is not None
+                    else None
+                ),
                 "distance_pct": round(distance_pct, 4),
                 "vwap_distance_atr": round(distance_atr, 4),
                 "vwap_stddev": vwap_stddev,
@@ -768,6 +1553,9 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_base_quality_max_distance_atr": self._quality_max_distance_atr,
                 "vwap_trend_quality_max_distance_atr": self._trend_quality_max_distance_atr,
                 "vwap_strong_fresh_trend_context": strong_fresh_trend_context,
+                "vwap_trend_retest_extension_enabled": self._trend_retest_extension_enabled,
+                "vwap_trend_retest_extension_admitted": trend_retest_extension_confirmed,
+                "vwap_trend_retest_extension_max_atr": self._trend_retest_extension_max_atr,
                 "vwap_configured_proximity_pct": configured_proximity_pct,
                 "vwap_configured_proximity_pass": near_configured_vwap,
                 "vwap_configured_proximity_role": "telemetry_only",
@@ -789,6 +1577,9 @@ class VWAPProStrategy(EliteStrategy):
                 "underlying_alignment": trend_alignment,
                 "futures_alignment": slope_support,
                 "futures_volume_ratio": futures_volume_ratio,
+                "futures_volume_ratio_source": futures_volume_source,
+                "futures_quote_counter_ratio": quote_counter_volume_ratio,
+                "futures_completed_bar_age_s": futures_completed_bar_age_s,
                 "futures_volume_min_ratio": self._futures_volume_min_ratio,
                 "option_volume_ratio": option_volume_ratio,
                 "option_volume_min_ratio": self._option_volume_min_ratio,
@@ -803,6 +1594,22 @@ class VWAPProStrategy(EliteStrategy):
                 "penetration_only_enabled": self._allow_penetration_only,
                 "vwap_penetration_atr": round(penetration_atr, 4),
                 "vwap_event_confirmed": event_confirmed,
+                "trend_momentum_enabled": self._trend_momentum_enabled,
+                "vwap_neutral_slope_premium_proof_required": premium_momentum_required,
+                "vwap_finalized_bar_required": (
+                    self._require_finalized_signal_bar or premium_momentum_required or strict_continuation_bar_required
+                ),
+                "vwap_finalized_bar_confirmed": confirmed_bar is not None,
+                "trend_momentum_regime": trend_momentum_regime.value,
+                "trend_momentum_option_rvol_min": self._trend_momentum_option_rvol_min,
+                "trend_momentum_premium_confirmed": momentum_continuation_confirmed,
+                "trend_momentum_underlying_quality_confirmed": strong_fresh_trend_context,
+                "trend_momentum_close_location": trend_momentum_close_location,
+                "trend_momentum_completed_option_rvol": completed_option_rvol,
+                "trend_momentum_volume_baseline_bars": trend_momentum_volume_baseline_bars,
+                "trend_momentum_require_retest": self._trend_require_retest,
+                "trend_momentum_retest_confirmed": trend_momentum_retest_confirmed,
+                "trend_momentum_prior_session_vwap": trend_momentum_prior_session_vwap,
                 "days_to_expiry": indicators.get("days_to_expiry"),
                 "strike_distance_from_atm": indicators.get("strike_distance_from_atm"),
                 "minutes_since_open": indicators.get("minutes_since_open"),
@@ -812,9 +1619,22 @@ class VWAPProStrategy(EliteStrategy):
                 "thesis_scope_symbol": symbol_scope,
                 "thesis_scope_session": session_scope,
                 "thesis_recovered_from_history": thesis_recovered_from_history,
-                "setup_invalidation_premium": current_price - atr_safe,
+                "setup_invalidation_premium": (
+                    structural_stop
+                    if structural_stop is not None
+                    else current_price - atr_safe
+                ),
+                "setup_target_premium": structural_target,
+                "vwap_structural_invalidation": structural_stop is not None,
+                "bracket_anchor_mode": (
+                    "absolute_level" if structural_stop is not None else "distance"
+                ),
                 "invalidation_level_domain": "option_premium",
-                "premium_stop_distance": atr_safe,
+                "premium_stop_distance": (
+                    current_price - structural_stop
+                    if structural_stop is not None
+                    else atr_safe
+                ),
                 "premium_target_rr": 2.0,
                 "direction_conflict_mode": "hard" if hard_conflict else "none",
             }
@@ -828,8 +1648,8 @@ class VWAPProStrategy(EliteStrategy):
                 signal="BUY",
                 confidence=1.0,
                 entry_price=current_price,
-                stop_loss=None,
-                target=None,
+                stop_loss=structural_stop,
+                target=structural_target,
                 quantity=self._cfg.quantity or 1,
                 strategy_name="VWAPPro",
                 metadata=metadata,

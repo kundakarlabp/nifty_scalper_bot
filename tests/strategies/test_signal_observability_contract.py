@@ -256,6 +256,20 @@ def test_runner_reports_candidate_and_final_approval_counts() -> None:
     runner._candidate_counter = 3
     runner._structural_approved_counter = 1
     runner._eval_counter = 9
+    runner._runner_tick_counter = 5
+    runner._phase9_eval_counter = 4
+    runner._strategy_manager = SimpleNamespace(
+        get_signal_observability_snapshot=lambda **_kwargs: {
+            "completed_strategy_evaluations_window": {"SMC": 2, "VWAPPro": 2},
+            "completed_strategy_evaluations_total": {"SMC": 8, "VWAPPro": 7},
+            "no_vote_reason_counts_by_strategy_window": {
+                "SMC": {"underlying_no_liquidity_sweep": 1}
+            },
+            "no_vote_reason_counts_by_strategy_total": {
+                "SMC": {"underlying_no_liquidity_sweep": 4}
+            },
+        }
+    )
     runner._last_tick_seen_ts = 0.0
     runner._last_global_eval_ts = 0.0
 
@@ -263,6 +277,16 @@ def test_runner_reports_candidate_and_final_approval_counts() -> None:
 
     assert status["candidate_generated_count"] == 3
     assert status["approved_candidate_count"] == 1
+    assert status["tick_count"] == 5
+    assert status["phase9_evaluation_count"] == 4
+    assert status["legacy_activity_count"] == 9
+    assert status["completed_strategy_evaluations_window"] == {
+        "SMC": 2,
+        "VWAPPro": 2,
+    }
+    assert status["no_vote_reason_counts_by_strategy_window"]["SMC"] == {
+        "underlying_no_liquidity_sweep": 1
+    }
 
 
 def test_manager_qualification_and_runner_approval_events_are_not_conflated() -> None:
@@ -276,3 +300,93 @@ def test_manager_qualification_and_runner_approval_events_are_not_conflated() ->
     assert "STRUCTURAL_CANDIDATE_QUALIFIED" in manager_source
     assert '"event": "SIGNAL_APPROVED"' not in manager_source
     assert '"event": "SIGNAL_APPROVED"' in runner_source
+
+
+def test_strategy_manager_observability_window_reset_preserves_totals() -> None:
+    import threading
+
+    from nifty_scalper_bot.core.strategy_manager import StrategyManager
+
+    manager = object.__new__(StrategyManager)
+    manager._signal_observability_lock = threading.RLock()
+    manager._strategy_eval_counts_window = {}
+    manager._strategy_eval_counts_total = {}
+    manager._strategy_no_vote_counts_window = {}
+    manager._strategy_no_vote_counts_total = {}
+
+    manager._record_strategy_evaluation_observability("SMC")
+    manager._record_strategy_evaluation_observability("SMC")
+    manager._record_strategy_evaluation_observability("VWAPPro")
+    manager._record_strategy_no_vote_observability(
+        "SMC", "underlying_no_liquidity_sweep"
+    )
+
+    before = manager.get_signal_observability_snapshot(reset_window=True)
+    after = manager.get_signal_observability_snapshot(reset_window=False)
+
+    assert before["completed_strategy_evaluations_window"] == {
+        "SMC": 2,
+        "VWAPPro": 1,
+    }
+    assert before["completed_strategy_evaluations_total"] == {
+        "SMC": 2,
+        "VWAPPro": 1,
+    }
+    assert before["no_vote_reason_counts_by_strategy_window"] == {
+        "SMC": {"underlying_no_liquidity_sweep": 1}
+    }
+    assert after["completed_strategy_evaluations_window"] == {}
+    assert after["completed_strategy_evaluations_total"] == {
+        "SMC": 2,
+        "VWAPPro": 1,
+    }
+
+
+def test_zero_volume_rejection_has_bounded_provenance_log_without_admission_change():
+    """Operator telemetry must not synthesize option trades or an entry."""
+    import inspect
+
+    from nifty_scalper_bot.core.strategy_manager import StrategyManager
+    from nifty_scalper_bot.strategies.elite_strategies.vwap_pro import (
+        VWAPProStrategy,
+    )
+
+    manager_source = inspect.getsource(StrategyManager)
+    vwap_source = inspect.getsource(VWAPProStrategy)
+    assert 'reason == "option_candle_no_trades"' in manager_source
+    assert '"VWAP_OPTION_VOLUME_REJECT' in manager_source
+    assert 'f"vwap_zero_volume:{symbol}"' in manager_source
+    assert "interval_sec=60.0" in manager_source
+    assert '"raw_volume": indicators.get("volume")' in manager_source
+    assert '"bar_ts": evidence["history_bar_ts"]' in manager_source
+    assert "describe_option_volume_evidence(" in manager_source
+    assert '"volume_evidence": evidence' in manager_source
+    assert 'count=5, field="bars"' in manager_source
+    assert '"get_ohlc_bars", None' in manager_source
+    assert '"completed_bar_parity"' in manager_source
+    assert '"_option_volume_parity_sampled_at"' in manager_source
+    assert 'self._no_vote("option_candle_no_trades")' in vwap_source
+    assert "if vol <= 0:" in vwap_source
+
+
+def test_engine_regime_block_count_reads_only_canonical_hard_vetoes() -> None:
+    """One denied option evaluation is not 709 unrelated regime warnings."""
+    import inspect
+
+    from nifty_scalper_bot.core.strategy_manager import StrategyManager
+    from nifty_scalper_bot.strategies.runner import StrategyRunner
+
+    manager = StrategyManager([], None, None)
+    assert manager.get_regime_hard_block_count() == 0
+    manager._observability_counters["signals_blocked_by_regime"] = 3
+    manager._observability_counters["regime_gate_denials_observed"] = 9
+
+    assert manager.get_regime_hard_block_count() == 3
+    assert manager._observability_counters["regime_gate_denials_observed"] == 9
+
+    # Protect the runner's existing reporting seam without starting a
+    # trading engine or duplicating the strategy manager's veto authority.
+    summary_source = inspect.getsource(StrategyRunner._on_tick_safe)
+    assert "get_regime_hard_block_count" in summary_source
+    assert "current - previous if current >= previous else current" in summary_source
+    assert '"regime_blocks": self._regime_block_counter' in summary_source

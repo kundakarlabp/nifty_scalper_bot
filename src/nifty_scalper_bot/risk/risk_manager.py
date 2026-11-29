@@ -1,7 +1,17 @@
 # fmt: off
 # ruff: noqa: E501,I001,F401,F841,E402
 # mypy: ignore-errors
-"""Risk management guardrails and telemetry helpers."""
+"""Purpose: Enforce canonical position sizing and risk-based entry admission.
+
+Responsibilities: RiskManager checks proposed orders against account/margin
+capacity, per-trade and daily loss budgets, trading switches and cooldowns.
+Key interfaces: RiskManager.check_order, RiskSnapshot, RiskState, OrderSignal.
+Boundaries: Strategy produces intent; broker order submission and fill truth live
+in execution/position management. This module must not place broker orders.
+Safety: Protective risk-reducing exits are not equivalent to new BUY entries;
+manual loss allowance rebases are at most once per IST trading day, durable,
+and never bypass live exposure, margin, loss streak or protective exits.
+"""
 
 from __future__ import annotations
 
@@ -55,6 +65,7 @@ COOLDOWN_SLOP_MS = max(int(os.getenv("RISK_COOLDOWN_SLOP_MS", "250")), 0)
 
 
 LOGGER = get_logger(__name__)
+_OPERATOR_RISK_RESET_LOCK = threading.RLock()
 
 
 def _balance_refresher_sleep_seconds(base_interval: float) -> float:
@@ -222,6 +233,7 @@ class RiskManager:
     _completed_trade_costs_today: float = field(init=False, repr=False, default=0.0)
     _operator_reset_realized_baseline: float = field(init=False, repr=False, default=0.0)
     _operator_reset_cost_baseline: float = field(init=False, repr=False, default=0.0)
+    _operator_reset_trading_date: str = field(init=False, repr=False, default="")
 
     def __post_init__(self) -> None:
         self._logger = get_logger(__name__)
@@ -243,16 +255,7 @@ class RiskManager:
         self._last_rejection = None
         self._breaker_alerted = False
         self._last_trip_time = None
-        pct_cap = max(self.account_balance, 0.0) * (
-            self._daily_loss_limit_pct() / 100.0
-        )
-        abs_cap = max(
-            float(getattr(self.settings, "max_daily_loss_absolute", 0.0)), 0.0
-        )
-        if pct_cap > 0 and abs_cap > 0:
-            day_loss_cap = min(pct_cap, abs_cap)
-        else:
-            day_loss_cap = max(pct_cap, abs_cap)
+        day_loss_cap = self._configured_daily_loss_cap(self.account_balance)
         # Daily profit lock — symmetric to the day-loss cap. Configurable as a
         # percent of balance and/or an absolute rupee amount. When both are set,
         # use the smaller (lock in sooner); when one is set, use it; default 0=off.
@@ -283,6 +286,10 @@ class RiskManager:
         self._restore_operator_reset_baseline()
         self._seed_day_pnl_from_persisted_state()
         self._restore_risk_circuit_from_persisted_state()
+        # Checkpoint today's initial loss envelope even when the first verified
+        # balance equals the startup balance. Otherwise a restart during the
+        # first live position could rebase the cap to premium-debited free cash.
+        self._persist_risk_circuit_state()
         self._risk_state = self.risk_state
         self._lot_size_lookup = None
         self._lot_size_symbol = None
@@ -331,6 +338,79 @@ class RiskManager:
     def balance_source_label(self) -> str:
         """Return label describing the origin of the cached balance."""
         return self._balance_source
+
+    def _configured_daily_loss_cap(self, balance: float) -> float:
+        """Apply the existing percentage/absolute daily cap to a verified balance."""
+        pct_cap = max(float(balance), 0.0) * (self._daily_loss_limit_pct() / 100.0)
+        abs_cap = max(
+            float(getattr(self.settings, "max_daily_loss_absolute", 0.0)), 0.0
+        )
+        if pct_cap > 0.0 and abs_cap > 0.0:
+            return min(pct_cap, abs_cap)
+        return max(pct_cap, abs_cap)
+
+    def _sync_daily_cap_from_verified_balance(self, balance: float) -> None:
+        """Freeze the cash-based day budget after exposure, but permit tighter ceilings.
+
+        Premium debits must never rebase the day loss allowance. A newly
+        configured positive absolute INR ceiling may still tighten an existing
+        intraday circuit; it must never increase the circuit allowance.
+        """
+        switches = getattr(self, "_switches", None)
+        if switches is None:
+            return
+        updated = self._configured_daily_loss_cap(balance)
+        previous = float(getattr(switches, "max_day_loss", 0.0) or 0.0)
+        if updated <= 0.0:
+            return
+        try:
+            count = getattr(self.position_manager, "trades_today", None)
+            positions = getattr(self.position_manager, "get_open_positions", None)
+            if not callable(positions):
+                positions = getattr(self.position_manager, "get_all_positions", None)
+            exposure_locked = (
+                self._breaker_tripped
+                or self._completed_trade_costs_today > 0
+                or abs(float(self._last_pnl_snapshot)) > 1e-8
+                or not callable(count)
+                or not callable(positions)
+                or int(count()) > 0
+                or bool(positions())
+                or (
+                    updated > previous
+                    and abs(float(switches.day_loss())) > 1e-8
+                )
+            )
+            if exposure_locked:
+                # The balance percentage can fall merely because option
+                # premium is deployed. Only a positive explicit INR ceiling,
+                # never the current cash percentage, may reduce a frozen cap.
+                absolute_ceiling = max(
+                    float(getattr(self.settings, "max_daily_loss_absolute", 0.0)), 0.0
+                )
+                if (
+                    previous <= 0.0
+                    or absolute_ceiling <= 0.0
+                    or absolute_ceiling >= previous - 1e-8
+                ):
+                    return
+                updated = absolute_ceiling
+        except (TypeError, ValueError, OverflowError, AttributeError, RuntimeError):
+            return
+        if abs(updated - previous) < 1e-8:
+            return
+        switches.max_day_loss = updated
+        self._persist_risk_circuit_state()
+        self._logger.info(
+            "risk_daily_cap_reconciled",
+            extra={
+                "event": "risk_daily_cap_reconciled",
+                "previous": round(previous, 2),
+                "updated": round(updated, 2),
+                "verified_balance": round(float(balance), 2),
+                "cause": "absolute_ceiling_tightened" if exposure_locked else "pre_entry_balance",
+            },
+        )
 
     @property
     def available_balance(self) -> float:
@@ -442,12 +522,17 @@ class RiskManager:
             if balance is None:
                 snapshot = hub.get_account_snapshot(force=force)
                 balance = self._extract_balance_from_payload(snapshot)
-            if balance is not None and balance > 0:
+            if (
+                balance is not None
+                and math.isfinite(float(balance))
+                and float(balance) >= 0.0
+            ):
                 self.account_balance = float(balance)
                 self._cached_balance = self.account_balance
                 self._available_balance = float(self._cached_balance)
                 self._last_balance_refresh = now
                 self._balance_source = "live"
+                self._sync_daily_cap_from_verified_balance(self.account_balance)
                 # [FIX] Log only once every 60s
                 if now - self._last_log_time >= 60.0:
                     self._logger.debug(
@@ -611,18 +696,22 @@ class RiskManager:
             ]
             for path in candidates:
                 value = self._resolve_mapping_path(payload, path)
-                if value is not None and value > 0:
+                if value is not None and math.isfinite(value) and value >= 0:
                     return value
-        if isinstance(payload, (int, float)) and payload > 0:
+        if (
+            isinstance(payload, (int, float))
+            and math.isfinite(float(payload))
+            and payload >= 0
+        ):
             return float(payload)
         numeric: float | None = None
         with suppress(Exception):
             numeric = float(payload)
-        if numeric is not None and numeric > 0:
+        if numeric is not None and math.isfinite(numeric) and numeric >= 0:
             return numeric
-        fallback_balance = getattr(self, "_cached_balance", 0.0)
-        if fallback_balance and fallback_balance > 0:
-            return float(fallback_balance)
+        # A malformed or missing broker payload is not evidence of funds.
+        # Cache fallback belongs in refresh_account_balance and must retain
+        # its unverified source label; never reclassify cache as live here.
         return None
 
     def _resolve_mapping_path(
@@ -644,7 +733,7 @@ class RiskManager:
                 numeric = float(current)
             if numeric is None:
                 return None
-        if numeric > 0:
+        if math.isfinite(numeric) and numeric >= 0:
             return numeric
         return None
 
@@ -739,6 +828,7 @@ class RiskManager:
         prospective_risk = stop_risk
         cost_reserve = 0.0
         effective_budget = remaining
+        stop_limit_risk = None
         if broker_live:
             with suppress(Exception):
                 economics = evaluate_final_net_rr(signal)
@@ -749,6 +839,9 @@ class RiskManager:
                     cost_reserve = max(
                         prospective_risk - float(stop_risk or 0.0), 0.0
                     )
+                    stop_limit_risk = economics.stop_limit_net_risk
+                    if stop_limit_risk is not None:
+                        prospective_risk = max(prospective_risk, stop_limit_risk)
             with suppress(TypeError, ValueError, AttributeError):
                 balance = max(float(self.account_balance or 0.0), 0.0)
                 risk_pct = max(float(self.settings.per_trade_risk_pct or 0.0), 0.0)
@@ -774,8 +867,9 @@ class RiskManager:
                 signal,
                 reason,
                 "DAILY_RISK_BUDGET",
-                risk_basis="stop_plus_round_trip_costs",
+                risk_basis="stop_limit_plus_round_trip_costs",
                 prospective_stop_risk=stop_risk,
+                prospective_stop_limit_risk=stop_limit_risk,
                 transaction_cost_reserve=cost_reserve,
                 prospective_loss_risk=prospective_risk,
                 effective_risk_budget=effective_budget,
@@ -1396,17 +1490,10 @@ class RiskManager:
 
     def _check_daily_loss_limit(self) -> bool:  # pragma: no cover
         loss = self._switches.day_loss()
-        pct_cap = max(self.account_balance, 0.0) * (
-            self._daily_loss_limit_pct() / 100.0
-        )
-        abs_cap = max(
-            float(getattr(self.settings, "max_daily_loss_absolute", 0.0)), 0.0
-        )
-        if pct_cap > 0 and abs_cap > 0:
-            cap = min(pct_cap, abs_cap)
-        else:
-            cap = max(pct_cap, abs_cap)
-        cap = max(cap, self._switches.max_day_loss)
+        # The reconciled per-day switch is the canonical loss limit. Recomputing
+        # from current broker funds here would silently relax a frozen cap after
+        # an intraday deposit despite the explicit post-trade rebase guard.
+        cap = max(float(self._switches.max_day_loss), 0.0)
         if cap <= 0:
             return True
         if loss >= cap:
@@ -1425,18 +1512,14 @@ class RiskManager:
             self._last_rejection = None
             self._breaker_alerted = False
             self._last_pnl_snapshot = float(self.position_manager.get_realized_pnl())
-            pct_cap = max(self.account_balance, 0.0) * (
-                self._daily_loss_limit_pct() / 100.0
+            self._switches.max_day_loss = self._configured_daily_loss_cap(
+                self.account_balance
             )
-            abs_cap = max(
-                float(getattr(self.settings, "max_daily_loss_absolute", 0.0)), 0.0
-            )
-            if pct_cap > 0 and abs_cap > 0:
-                self._switches.max_day_loss = min(pct_cap, abs_cap)
-            else:
-                self._switches.max_day_loss = max(pct_cap, abs_cap)
             self._switches.reset_day()
             self._completed_trade_costs_today = 0.0
+            self._operator_reset_trading_date = ""
+            self._operator_reset_realized_baseline = 0.0
+            self._operator_reset_cost_baseline = 0.0
             broker_realized = _resolve_broker_realized_pnl(
                 self.position_manager, force=True
             )
@@ -1557,6 +1640,17 @@ class RiskManager:
             return
         if not isinstance(state, Mapping):
             return
+        today_reader = getattr(self.position_manager, "_trading_date_ist", None)
+        today = (
+            str(today_reader())
+            if callable(today_reader)
+            else datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+        )
+        if str(state.get("trading_date") or "") != today:
+            return
+        self._operator_reset_trading_date = str(
+            state.get("operator_reset_trading_date") or ""
+        )
         self._operator_reset_realized_baseline = float(
             state.get("operator_reset_realized_baseline", 0.0) or 0.0
         )
@@ -1565,54 +1659,102 @@ class RiskManager:
         )
 
     def operator_reset_daily_loss_budget(self) -> dict[str, float]:
-        """Rebase only today's loss allowance; preserve accounting and loss streak."""
-        broker_realized = _resolve_broker_realized_pnl(
-            self.position_manager, force=True
-        )
-        realized = (
-            broker_realized
-            if broker_realized is not None
-            else float(self.position_manager.get_realized_pnl())
-        )
-        costs = float(getattr(self, "_completed_trade_costs_today", 0.0) or 0.0)
-        prior_day_loss = float(self._switches.day_loss())
-        self._operator_reset_realized_baseline = realized
-        self._operator_reset_cost_baseline = max(costs, 0.0)
-        self._last_pnl_snapshot = realized
-        self._switches.rebase_day_pnl()
+        """Explicit one-time IST-day rebase; never erase trading loss history."""
+        with _OPERATOR_RISK_RESET_LOCK:
+            date_reader = getattr(self.position_manager, "_trading_date_ist", None)
+            today = (
+                str(date_reader())
+                if callable(date_reader)
+                else datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+            )
+            if getattr(self, "_operator_reset_trading_date", "") == today:
+                raise ValueError("daily_risk_reset_already_applied")
+            state_reader = getattr(self.position_manager, "get_risk_circuit_state", None)
+            if callable(state_reader):
+                state = state_reader() or {}
+                if (
+                    isinstance(state, Mapping)
+                    and str(state.get("trading_date") or "") == today
+                    and str(state.get("operator_reset_trading_date") or "") == today
+                ):
+                    raise ValueError("daily_risk_reset_already_applied")
 
-        remaining_reason = self._switches.breach_reason()
-        if remaining_reason:
-            self._breaker_tripped = True
-            self._breaker_reason = self._format_switch_reason(remaining_reason)
-        else:
-            self._breaker_tripped = False
-            self._breaker_reason = None
-            self._breaker_alerted = False
-            self._shadow_forced = False
-        self._last_rejection = None
-        self._persist_risk_circuit_state()
-        self._logger.warning(
-            "OPERATOR_DAILY_RISK_RESET prior_day_loss=%.2f realized_baseline=%.2f "
-            "cost_baseline=%.2f streak=%d",
-            prior_day_loss,
-            realized,
-            costs,
-            self._switches.consecutive_losses(),
-            extra={
-                "event": "OPERATOR_DAILY_RISK_RESET",
+            broker_realized = _resolve_broker_realized_pnl(
+                self.position_manager, force=True
+            )
+            realized = (
+                broker_realized
+                if broker_realized is not None
+                else float(self.position_manager.get_realized_pnl())
+            )
+            if not math.isfinite(realized):
+                raise ValueError("daily_risk_realized_pnl_unverified")
+            costs = float(getattr(self, "_completed_trade_costs_today", 0.0) or 0.0)
+            if not math.isfinite(costs):
+                raise ValueError("daily_risk_costs_unverified")
+            prior_day_loss = float(self._switches.day_loss())
+            if not math.isfinite(prior_day_loss):
+                raise ValueError("daily_risk_loss_unverified")
+
+            # Persist the operator's explicit baseline before clearing the
+            # loss circuit. A failed state write must never grant a fresh budget.
+            writer = getattr(self.position_manager, "persist_risk_circuit_state", None)
+            if not callable(writer):
+                raise RuntimeError("daily_risk_persistence_unavailable")
+            writer(
+                operator_reset_realized_baseline=realized,
+                operator_reset_cost_baseline=max(costs, 0.0),
+                operator_reset_trading_date=today,
+                daily_loss_cap=float(self._switches.max_day_loss),
+                completed_trade_costs_today=max(costs, 0.0),
+                consecutive_losses=int(self._switches.consecutive_losses()),
+                loss_cooldown_until_epoch=float(self._switches.cooldown_until_epoch()),
+            )
+            self._operator_reset_realized_baseline = realized
+            self._operator_reset_cost_baseline = max(costs, 0.0)
+            self._operator_reset_trading_date = today
+            self._last_pnl_snapshot = realized
+            self._switches.rebase_day_pnl()
+            # Resetting a daily loss allowance must not clear a breaker
+            # raised by any OTHER safety subsystem.
+            old_reason = str(getattr(self, "_breaker_reason", "") or "").lower()
+            preserve_other_breaker = bool(getattr(self, "_breaker_tripped", False)) and not (
+                "day loss" in old_reason or "daily loss" in old_reason
+            )
+            remaining_reason = self._switches.breach_reason()
+            if remaining_reason:
+                self._breaker_tripped = True
+                self._breaker_reason = self._format_switch_reason(remaining_reason)
+            elif not preserve_other_breaker:
+                self._breaker_tripped = False
+                self._breaker_reason = None
+                self._breaker_alerted = False
+                self._shadow_forced = False
+            if not preserve_other_breaker:
+                self._last_rejection = None
+            self._logger.warning(
+                "OPERATOR_DAILY_RISK_RESET prior_day_loss=%.2f realized_baseline=%.2f "
+                "cost_baseline=%.2f streak=%d trading_date=%s",
+                prior_day_loss,
+                realized,
+                costs,
+                self._switches.consecutive_losses(),
+                today,
+                extra={
+                    "event": "OPERATOR_DAILY_RISK_RESET",
+                    "prior_day_loss": prior_day_loss,
+                    "realized_baseline": realized,
+                    "cost_baseline": costs,
+                    "consecutive_losses": self._switches.consecutive_losses(),
+                    "trading_date": today,
+                },
+            )
+            return {
                 "prior_day_loss": prior_day_loss,
                 "realized_baseline": realized,
                 "cost_baseline": costs,
-                "consecutive_losses": self._switches.consecutive_losses(),
-            },
-        )
-        return {
-            "prior_day_loss": prior_day_loss,
-            "realized_baseline": realized,
-            "cost_baseline": costs,
-            "new_day_loss": float(self._switches.day_loss()),
-        }
+                "new_day_loss": float(self._switches.day_loss()),
+            }
 
     def _seed_day_pnl_from_persisted_state(self) -> None:
         """Seed the day-loss circuit from broker P&L or same-day local state.
@@ -1724,6 +1866,18 @@ class RiskManager:
             return
         if not isinstance(state, dict) or not state:
             return
+        trading_day = str(state.get("trading_date") or "")
+        today_reader = getattr(self.position_manager, "_trading_date_ist", None)
+        today = (
+            str(today_reader())
+            if callable(today_reader)
+            else datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+        )
+        if trading_day and trading_day != today:
+            return
+        persisted_cap = _finite_float(state.get("daily_loss_cap"))
+        if persisted_cap is not None and persisted_cap > 0.0:
+            self._switches.max_day_loss = persisted_cap
         costs = abs(float(state.get("completed_trade_costs_today", 0.0) or 0.0))
         if costs > 0:
             self._completed_trade_costs_today = costs
@@ -1756,6 +1910,7 @@ class RiskManager:
             return
         try:
             writer(
+                daily_loss_cap=float(self._switches.max_day_loss),
                 completed_trade_costs_today=float(
                     getattr(self, "_completed_trade_costs_today", 0.0) or 0.0
                 ),
@@ -1765,6 +1920,7 @@ class RiskManager:
                     getattr(self, "_operator_reset_realized_baseline", 0.0)
                 ),
                 operator_reset_cost_baseline=float(getattr(self, "_operator_reset_cost_baseline", 0.0)),
+                operator_reset_trading_date=str(getattr(self, "_operator_reset_trading_date", "")),
             )
         except Exception:  # noqa: BLE001 - persistence must not break trading
             self._logger.warning("RISK_CIRCUIT_PERSIST_FAILED", exc_info=True)

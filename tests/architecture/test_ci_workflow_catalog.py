@@ -1,3 +1,4 @@
+import ast
 from pathlib import Path
 
 import yaml
@@ -6,8 +7,11 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 EXPECTED_WORKFLOWS = {
     "agent-context.yml",
+    "breeze-auth-smoke.yml",
+    "breeze-history-archive.yml",
+    "breeze-2yr-sharded.yml",
+    "breeze-targeted-backfill.yml",
     "ci.yml",
-    "failure-memory-candidates.yml",
     "orb-historical-research.yml",
     "slow-suite-weekly.yml",
 }
@@ -26,11 +30,17 @@ def test_job_environment_does_not_reference_unavailable_runner_context() -> None
                 assert "runner." not in str(value), path.name
 
 
-def test_ci_is_read_only_and_deduplicates_e2e_markers() -> None:
+def test_ci_limits_write_permission_to_successful_release_proof() -> None:
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    config = yaml.safe_load(text)
 
-    assert "contents: read" in text
-    assert "contents: write" not in text
+    assert config["permissions"] == {"contents": "read"}
+    assert config["jobs"]["publish-main-ci-proof"]["permissions"] == {
+        "contents": "write"
+    }
+    for name, job in config["jobs"].items():
+        if name != "publish-main-ci-proof":
+            assert job.get("permissions", {}).get("contents") != "write"
     assert "branches: [main]" in text
     assert "changed-code-quality:" in text
     assert "normal-test-shard:" in text
@@ -48,6 +58,18 @@ def test_ci_is_read_only_and_deduplicates_e2e_markers() -> None:
     e2e_suite = "simulation_component or live_runtime_e2e or e2e_live_sim"
     assert normal_suite in text
     assert e2e_suite in text
+
+
+def test_ci_uses_isolated_operator_env_not_production_credentials() -> None:
+    config = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    environment = config["env"]
+    assert environment["NIFTYBOT_CONFIG_DIR"] == "/tmp/niftybot-ci"
+    assert environment["BOT_ENV_FILE"] == (
+        environment["NIFTYBOT_CONFIG_DIR"] + "/niftybot.env"
+    )
+    assert not environment["BOT_ENV_FILE"].startswith("/home/ubuntu")
+    assert environment["ALLOW_NETWORK"] == "false"
+    assert environment["ALLOW_REAL_BROKER"] == "false"
 
 
 def test_ci_uses_draft_fast_gate_before_final_full_validation() -> None:
@@ -74,15 +96,9 @@ def test_no_one_off_patch_or_branch_specific_ci_remains() -> None:
     assert "git push origin HEAD:fix/" not in combined
 
 
-def test_failure_memory_workflow_is_read_only() -> None:
-    text = (WORKFLOWS / "failure-memory-candidates.yml").read_text(encoding="utf-8")
-
-    assert "actions: read" in text
-    assert "contents: read" in text
-    assert "contents: write" not in text
-    assert "pull-requests: write" not in text
-    assert "issues: write" not in text
-    assert "agent_failure_learn.py" in text
+def test_failure_classification_does_not_start_separate_ci_workflow() -> None:
+    assert not (WORKFLOWS / "failure-memory-candidates.yml").exists()
+    assert (ROOT / "scripts" / "agent_failure_learn.py").exists()
 
 
 def test_ci_normal_test_shards_feed_final_validation_directly() -> None:
@@ -112,3 +128,38 @@ def test_quality_job_installs_python_only_when_python_changed() -> None:
     assert "has_production_python=true" in text
     assert "if: steps.changed.outputs.has_python == 'true'" in text
     assert "if: steps.changed.outputs.has_production_python == 'true'" in text
+
+
+def test_active_suite_has_no_empty_placeholders_or_module_level_skips() -> None:
+    """Prevent false-green test files from returning to the main CI matrix."""
+    for path in (ROOT / "tests").rglob("test_*.py"):
+        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for statement in module.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assert not statement.name.startswith("test_placeholder"), str(path)
+                # A test whose sole body is 'assert True' is not a regression.
+                body = [
+                    item
+                    for item in statement.body
+                    if not (
+                        isinstance(item, ast.Expr)
+                        and isinstance(item.value, ast.Constant)
+                        and isinstance(item.value.value, str)
+                    )
+                ]
+                if len(body) == 1 and isinstance(body[0], ast.Assert):
+                    literal = body[0].test
+                    assert not (
+                        isinstance(literal, ast.Constant) and literal.value is True
+                    ), str(path)
+
+            if isinstance(statement, ast.Expr) and isinstance(
+                statement.value, ast.Call
+            ):
+                call = statement.value.func
+                assert not (
+                    isinstance(call, ast.Attribute)
+                    and isinstance(call.value, ast.Name)
+                    and call.value.id == "pytest"
+                    and call.attr == "skip"
+                ), str(path)

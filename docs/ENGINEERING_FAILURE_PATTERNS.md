@@ -179,6 +179,34 @@ Focused test → adjacent suite → full suite. Compare the failure signature ac
 
 Run `scripts/agent_task.py merge-check --validated-base <sha> --validated-head <sha>` immediately before merge. It fails closed when the target base or validated head moved.
 
+### SEC-001 — Admin HTML includes unescaped user input
+
+**Failure signature:** Reflected XSS when query parameters such as `msg`
+or `contains` are interpolated into server-rendered HTML, including HTML
+attributes.
+
+**Prevention:** Escape every untrusted value with `html.escape()` at the HTML
+output boundary (including attributes). Prefer templates with contextual
+auto-escaping for new HTML surfaces. Do not assume authenticated operator
+inputs are safe.
+
+**Earliest detector:** A focused admin/dashboard test supplies HTML metacharacters
+in query strings and checks that the rendered response does not execute markup.
+
+### DEP-001 — Test stub shadows an installed runtime dependency
+
+**Failure signature:** A local `src/<third_party_package>/` package resolves
+before the real installed package and silently substitutes placeholder charts,
+empty metrics, or other test behavior in production or editable installs.
+
+**Prevention:** Keep third-party test fakes under test-only paths and inject them
+through explicit fixtures. Declare directly imported runtime libraries in
+`pyproject.toml`, and verify the real package resolves through the production
+import path. Do not place fake third-party packages under `src/`.
+
+**Earliest detector:** `tests/architecture/test_backtesting_namespace.py`
+verifies both import resolution and actual Plotly/Prometheus output.
+
 ## Recurring bot-engineering patterns
 
 These are routing fingerprints, not duplicated architecture specifications. Follow the linked owner/skill for the detailed procedure.
@@ -207,6 +235,20 @@ Use `diagnosing-trading-bugs` plus `tdd-trading-changes`.
 
 Typical fingerprint: acknowledgement/request quantity is interpreted as a fill, partial/rejected/cancelled state becomes success, or bracket state diverges from reconciled position state.
 
+### LIFE-001 — Strategy stop prematurely tears down shared market data
+
+**Failure signature:** `MDM_TICK_TASK_CANCEL_DEFERRED_RUNNING_LOOP` and
+`MDM_TICK_TASK_SHUTDOWN_UNSETTLED` on graceful production redeploy.
+
+**Root mechanism:** The runner previously called synchronous `MDM.stop()`
+before the application lifecycle could await `MDM.async_stop()`.
+
+**Prevention:** The runner unsubscribes and stops its own workers only.
+The application shutdown owns and awaits the shared MDM exactly once.
+Keep `test_runner_stop_leaves_shared_mdm_for_async_lifecycle_owner` green.
+
+**Earliest detector:** Focused strategy lifecycle test and broker-free CI.
+
 ### OBS-001 — Vague diagnostics cause speculative fixes
 
 Use `live-runtime-diagnosis`.
@@ -231,7 +273,7 @@ GitHub final-head CI remains authoritative before merge.
 
 ## Controlled learning from CI
 
-Failed CI runs are summarized by `.github/workflows/failure-memory-candidates.yml`. The workflow feeds failed log lines to `scripts/agent_failure_learn.py`, which only reports known-pattern candidates. It never edits this document automatically.
+On recurring CI failures, classify downloaded failed-job logs with the existing `scripts/agent_failure_learn.py`. Do not run a separate workflow after every successful CI run. The classifier reports candidates but never edits this document automatically.
 
 Use repeated candidates as evidence to add or strengthen an executable guard first. Promote a new prose pattern only after root-cause review.
 

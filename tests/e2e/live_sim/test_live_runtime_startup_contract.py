@@ -636,6 +636,9 @@ def test_live_runtime_bullish_spot_future_selects_ce_and_exits_target(
 
         async def _attach_runtime_loop() -> None:
             running = asyncio.get_running_loop()
+            # Mirror production app startup: DataHub forwards the same loop to MDM.
+            ctx.data_hub.set_event_loop(running)
+            assert ctx.market_data_manager._main_loop is running  # noqa: SLF001
             ctx.strategy_runner.attach_runtime_loop(running)
             # The Runner must hold the authoritative *running* application
             # loop before any background tick thread can deliver ticks.
@@ -653,15 +656,25 @@ def test_live_runtime_bullish_spot_future_selects_ce_and_exits_target(
             "all_tokens": list(basket.all_tokens),
             "token_by_symbol": dict(basket.token_by_symbol),
         }
-        selected_ce, selected_pe = (
-            core_app._commit_active_dynamic_basket(  # noqa: SLF001 - production app commit helper
+
+        # The live application commits a basket on its owning running loop.
+        # Do the same in the simulation: context history hydration can spawn
+        # asynchronous tasks, which must not bind MDM to another loop.
+        async def _commit_basket_on_runtime_loop() -> tuple[str | None, str | None]:
+            assert asyncio.get_running_loop() is loop
+            return core_app._commit_active_dynamic_basket(  # noqa: SLF001
                 ctx,
                 basket=basket_dict,
                 option_symbols=list(basket.option_symbols),
                 symbols=list(basket.all_symbols),
                 atm_strike=basket.atm_strike,
             )
+
+        selected_ce, selected_pe = loop.run_until_complete(
+            _commit_basket_on_runtime_loop()
         )
+        history_owner = ctx.market_data_manager._canonical_history_event_loop
+        assert history_owner is None or history_owner is loop
         assert selected_ce == basket.selected_ce
         assert selected_pe == basket.selected_pe
 
@@ -740,14 +753,17 @@ def test_live_runtime_bullish_spot_future_selects_ce_and_exits_target(
             ctx.order_manager.apply_broker_order_update
         )
 
+        # Keep synthetic tick event time causal relative to the frozen clock.
+        # The previous +15s/+30s future books were correctly rejected by
+        # order-preflight exchange-event freshness, masking the intended E2E.
         base_tick_time = pd.Timestamp(
             datetime.now(tz=_FIXED_RUNTIME_NOW_IST.tzinfo)
-        ).tz_convert("UTC")
+        ).tz_convert("UTC") - pd.Timedelta(seconds=1)
         startup_ticks = (
-            ("NSE:NIFTY", basket.spot_token, 25000.0, 1),
-            (basket.futures_symbol, basket.futures_token, 25020.0, 2),
-            (basket.selected_ce, basket.selected_ce_token, 112.0, 3),
-            (basket.selected_pe, basket.selected_pe_token, 96.0, 4),
+            ("NSE:NIFTY", basket.spot_token, 25000.0, 0.1),
+            (basket.futures_symbol, basket.futures_token, 25020.0, 0.2),
+            (basket.selected_ce, basket.selected_ce_token, 112.0, 0.3),
+            (basket.selected_pe, basket.selected_pe_token, 96.0, 0.4),
         )
         for sym, tok, price, offset_seconds in startup_ticks:
             assert core_app._register_and_subscribe_live_symbol(  # noqa: SLF001 - production app subscribe helper
@@ -771,6 +787,19 @@ def test_live_runtime_bullish_spot_future_selects_ce_and_exits_target(
                 failure_message=f"startup tick did not reach DataHub for {sym}",
             )
         _pump_runtime(loop, ctx, iterations=20)
+        # Hydrated spot/futures history contains the previous two closed
+        # minutes. Exercise the real production regime gate, never bypass it.
+        manager = ctx.market_regime_manager
+        assert manager is not None
+        now = pd.Timestamp(datetime.now(tz=_FIXED_RUNTIME_NOW_IST.tzinfo))
+        with freeze_time(
+            (now - pd.Timedelta(minutes=1)).to_pydatetime(),
+            real_asyncio=True,
+        ):
+            loop.run_until_complete(manager.refresh_from_indicators())
+        assert not manager.can_trade(), manager.build_diagnostics()
+        loop.run_until_complete(manager.refresh_from_indicators())
+        assert manager.can_trade(), manager.build_diagnostics()
         # Runtime ownership is established by explicit registration above; start only after it.
         ctx.strategy_runner.start()
         _pump_runtime(loop, ctx, iterations=2)
@@ -787,7 +816,7 @@ def test_live_runtime_bullish_spot_future_selects_ce_and_exits_target(
             basket.selected_ce,
             basket.selected_ce_token,
             116.0,
-            timestamp=base_tick_time + pd.Timedelta(seconds=15),
+            timestamp=pd.Timestamp(datetime.now(tz=_FIXED_RUNTIME_NOW_IST.tzinfo)),
             buy_qty=1800,
             sell_qty=500,
             tick_direction="UP",
@@ -850,7 +879,7 @@ def test_live_runtime_bullish_spot_future_selects_ce_and_exits_target(
             basket.selected_ce,
             basket.selected_ce_token,
             200.0,
-            timestamp=base_tick_time + pd.Timedelta(seconds=30),
+            timestamp=pd.Timestamp(datetime.now(tz=_FIXED_RUNTIME_NOW_IST.tzinfo)),
         )
         _wait_until(
             loop,

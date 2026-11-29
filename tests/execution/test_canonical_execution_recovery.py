@@ -128,6 +128,41 @@ def test_valid_empty_net_never_falls_through_to_day(tmp_path, monkeypatch) -> No
     assert manager._broker_position_quantity(SYMBOL) == 0
 
 
+def test_bracket_flatness_uses_exact_product_without_cross_product_netting(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    broker = SimpleNamespace(
+        get_positions=lambda: [
+            {"symbol": SYMBOL, "product": "MIS", "quantity": 0},
+            {"symbol": SYMBOL, "product": "NRML", "quantity": 65},
+        ]
+    )
+    manager = BracketManager(order_manager=SimpleNamespace(_broker=broker))
+    stop(manager)
+
+    assert manager._broker_position_quantity(SYMBOL) is None
+    assert manager._broker_position_quantity(SYMBOL, product="MIS") == 0
+    assert manager._position_flat_for_symbol(SYMBOL, product="MIS") is True
+    assert manager._verify_position_closed(SYMBOL, product="MIS") is True
+    assert manager._position_flat_for_symbol(SYMBOL, product="NRML") is False
+    evidence = manager._broker_position_evidence(SYMBOL, product="MIS")
+    assert evidence.state.name == "FLAT_CONFIRMED"
+
+
+def test_missing_broker_product_does_not_prove_live_bracket_flatness(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    broker = SimpleNamespace(get_positions=lambda: [{"symbol": SYMBOL, "quantity": 0}])
+    manager = BracketManager(order_manager=SimpleNamespace(_broker=broker))
+    stop(manager)
+
+    assert manager._broker_position_quantity(SYMBOL, product="MIS") is None
+    assert manager._position_flat_for_symbol(SYMBOL, product="MIS") is False
+    assert manager._verify_position_closed(SYMBOL, product="MIS") is False
+
+
 def test_persist_failure_keeps_protection_and_freezes_new_entries(
     tmp_path, monkeypatch
 ) -> None:
@@ -257,6 +292,91 @@ def test_restart_with_already_protected_position_no_duplicate_bracket(
     assert len(brackets) == 1
     assert brackets[0].remaining_quantity == 65
     assert brackets[0].active and brackets[0].entry_confirmed
+
+
+@pytest.mark.parametrize(
+    "stop_id, broker_status, broker_quantity, expected_reason",
+    [
+        (None, None, None, "restore_missing_exchange_stop"),
+        ("restored-stop", "CANCELLED", 65, "broker_stop_status_unverified:CANCELLED"),
+        ("restored-stop", "TRIGGER PENDING", 30, "broker_stop_quantity_mismatch"),
+        ("restored-stop", "TRIGGER PENDING", 65, None),
+    ],
+)
+def test_live_restart_validates_saved_exchange_stop_without_new_orders(
+    tmp_path, monkeypatch, stop_id, broker_status, broker_quantity, expected_reason
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BRACKET_AUTO_RESTORE", "true")
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    initial = BracketManager(order_manager=SimpleNamespace())
+    stop(initial)
+    initial.register_virtual_bracket(
+        order_id="entry-restart",
+        symbol=SYMBOL,
+        side="BUY",
+        qty=65,
+        price=150.0,
+        sl=140.0,
+        tp=175.0,
+        activate_immediately=False,
+    )
+    initial.confirm_entry_fill("entry-restart", 150.0, 65)
+    bracket = initial.get_bracket("entry-restart")
+    assert bracket is not None
+    bracket.exchange_stop_order_id = stop_id
+    bracket.exchange_stop_quantity = 65 if stop_id else 0
+    trigger, limit_price = initial._exchange_stop_prices(
+        bracket, bracket.sl_trigger_price
+    )
+    bracket.exchange_stop_trigger_price = trigger if stop_id else None
+    bracket.exchange_stop_limit_price = limit_price if stop_id else None
+    initial.save_state()
+
+    status_calls: list[str] = []
+    placed: list[dict] = []
+
+    def read_order_status(order_id: str) -> dict:
+        status_calls.append(order_id)
+        if not broker_status:
+            return {}
+        return {
+            "order_id": order_id,
+            "status": broker_status,
+            "quantity": broker_quantity,
+            "pending_quantity": broker_quantity,
+            "filled_quantity": 0,
+            "tradingsymbol": SYMBOL.removeprefix("NFO:"),
+            "exchange": "NFO",
+            "transaction_type": "SELL",
+            "product": bracket.product,
+            "order_type": "SL",
+            "trigger_price": trigger,
+            "price": limit_price,
+        }
+
+    broker = SimpleNamespace(get_order_status=read_order_status, get_orders=lambda: [])
+    order_manager = SimpleNamespace(
+        _broker=broker, place_order=lambda **kwargs: placed.append(kwargs)
+    )
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    restored = BracketManager(order_manager=order_manager)
+    stop(restored)
+    # BoundBracketManager intentionally disables LIVE inside pytest; exercise
+    # the production restoration predicate explicitly without placing orders.
+    monkeypatch.setattr(restored, "_is_live_execution", lambda: True)
+    monkeypatch.setattr(
+        restored, "_get_storage_path", lambda: tmp_path / "virtual_brackets.json"
+    )
+    assert restored.load_state() is True
+    recovered = restored.get_bracket("entry-restart")
+    assert recovered is not None
+    assert recovered.exchange_stop_order_id == stop_id
+    assert recovered.exchange_stop_degraded_reason == expected_reason
+    assert restored.has_unresolved_exit() is (expected_reason is not None)
+    assert status_calls == (["restored-stop"] if stop_id else [])
+    assert placed == []
 
 
 def test_broker_exposure_states_distinguish_flat_absent_nonzero_and_unknown(tmp_path):

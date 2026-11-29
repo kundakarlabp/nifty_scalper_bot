@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Poll a GitHub research request or run its fixed read-only worker.
+"""Run the fixed, read-only historical research and coverage worker.
 
-History, strategy component bar research and completed-trade evidence are saved
-locally. Modeled component research is never presented as live-pipeline parity.
+Responsibilities:
+- Collect supported broker history and stage verified retained option sessions.
+- Persist per-session ORB opening-futures gaps, strategy component comparisons
+  and completed-trade evidence under the canonical research output location.
+- Report source, missing-data and exit limitations without trading-policy edits.
+- Audit an original SHA-pinned replay tape and journal using the same isolated
+  off-market SHADOW worker; never download or replace production evidence.
+
+Modeled component research never proves live-pipeline parity or profitability.
+No order placement, automatic LIVE promotion or parallel research collector.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import date
@@ -34,6 +43,17 @@ def safe_error_code(exc: Exception) -> str:
         "active_option_basket_unavailable": "active_option_basket_unavailable",
         "active_nifty_future_unavailable": "active_nifty_future_unavailable",
         "operator_env_file_unavailable": "operator_env_file_unavailable",
+        "epoch_audit_original_tape_missing": "epoch_audit_original_tape_missing",
+        "epoch_audit_canonical_trade_db_missing": (
+            "epoch_audit_canonical_trade_db_missing"
+        ),
+        "epoch_audit_canonical_data_dir_missing": (
+            "epoch_audit_canonical_data_dir_missing"
+        ),
+        "epoch_audit_pinned_uncompressed_sha256_mismatch": (
+            "epoch_audit_source_sha256_mismatch"
+        ),
+        "epoch_audit_off_market_only": "epoch_audit_off_market_only",
         "Not in current instrument master:": "current_instrument_unavailable",
         "Not a NIFTY option/context instrument:": "invalid_nifty_instrument",
         "Invalid current instrument token:": "invalid_instrument_token",
@@ -81,7 +101,94 @@ def load_active_basket() -> dict[str, Any]:
 
 
 def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
-    """Use broker read methods and the canonical completed-trade analyzer only."""
+    """Use fixed bounded offline research without entering broker order paths."""
+    if request.get("mode") == "epoch_audit":
+        from datetime import datetime
+
+        from scripts.validate_epoch_structural_markouts import audit_original_session
+
+        from nifty_scalper_bot.ops.research_jobs import (
+            IST,
+            require_epoch_audit_offmarket,
+        )
+
+        if os.getenv("EXECUTION_MODE", "").strip().upper() != "SHADOW":
+            raise ValueError("epoch_audit_requires_shadow")
+        require_epoch_audit_offmarket(datetime.now(IST))
+        day = request["session_date"]
+        # Never allow the general writable-data fallback to substitute a
+        # different session or journal when canonical evidence is unavailable.
+        recorded_dir = os.environ.get("DATA_DIR", "")
+        if not recorded_dir or not Path(recorded_dir).is_absolute():
+            raise ValueError("epoch_audit_canonical_data_dir_missing")
+        data_dir = Path(recorded_dir).resolve()
+        if not data_dir.is_dir():
+            raise ValueError("epoch_audit_canonical_data_dir_missing")
+        folder = data_dir / "replay_archive"
+        compacted = folder / f"{day}.jsonl.gz"
+        plain = folder / f"{day}.jsonl"
+        if compacted.is_file():
+            tape = compacted
+        elif plain.is_file():
+            tape = plain
+        else:
+            raise ValueError("epoch_audit_original_tape_missing")
+        source_db = data_dir / "trades.db"
+        if not source_db.is_file():
+            raise ValueError("epoch_audit_canonical_trade_db_missing")
+        report = audit_original_session(
+            tape,
+            source_db,
+            expected_uncompressed_sha256=request["expected_uncompressed_sha256"],
+        )
+        output = ROOT / "data/research" / request["id"] / "epoch_audit.json"
+        if output.exists():
+            raise ValueError("epoch_audit_existing_result_refused")
+        write_json(output, report)
+        return {
+            **request,
+            "state": "completed",
+            "stage": "finished",
+            "requested_work_completed": True,
+            "backtest_completed": False,
+            "runtime_replay_completed": False,
+            "epoch_audit_completed": True,
+            "epoch_audit_report": "epoch_audit.json",
+            "epoch_audit": {
+                "session_date_ist": report["session_date_ist"],
+                "source_uncompressed_sha256": report["source_uncompressed_sha256"],
+                "original_epoch_count": report["original_epoch_count"],
+                "original_writer_integrity_verified": report[
+                    "original_writer_integrity_verified"
+                ],
+                "journal_same_day_decision_rows": report[
+                    "journal_same_day_decision_rows"
+                ],
+                "journal_assigned_same_epoch_decision_rows": report[
+                    "journal_assigned_same_epoch_decision_rows"
+                ],
+                "independent_same_epoch_setups": report[
+                    "independent_same_epoch_setups"
+                ],
+                "grouped_outcomes": report["grouped_outcomes"],
+                "epochs": [
+                    {
+                        "event_count": epoch["event_count"],
+                        "snapshot_count": epoch["snapshot_count"],
+                        "writer_integrity_verified": epoch["writer_integrity_verified"],
+                        "full_book_token_verified_ticks": epoch[
+                            "full_book_token_verified_ticks"
+                        ],
+                        "full_book_tick_reasons": epoch["full_book_tick_reasons"],
+                    }
+                    for epoch in report["epochs"]
+                ],
+                "actual_broker_fills_verified": False,
+                "promotion_eligible": False,
+            },
+            "live_equivalent": False,
+            "promotion_eligible": False,
+        }
     if request.get("mode") == "runtime":
         runtime = run_recorded_replays(ROOT, request)
         completed = runtime["state"] == "completed"
@@ -101,7 +208,11 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
     from dotenv import load_dotenv
 
     load_dotenv(env_file, override=False)
-    from scripts.archive_kite_history import archive_history, history_universe
+    from scripts.archive_kite_history import (
+        archive_history,
+        historical_cache_inventory,
+        history_universe,
+    )
     from scripts.reporting.analyze_completed_trades import (
         build_analysis,
         load_trade_ledger_rows,
@@ -109,9 +220,11 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
 
     from nifty_scalper_bot.backtesting.strategy_research import (
         run_archived_research,
+        run_entry_confirmation_comparison,
         run_orb_comparison,
         run_vwap_comparison,
     )
+    from nifty_scalper_bot.config.env_utils import parse_int_env
     from nifty_scalper_bot.config.paths import get_data_dir
     from nifty_scalper_bot.data.rest.zerodha_client import ZerodhaKiteClient
     from nifty_scalper_bot.instruments.active_contracts import (
@@ -140,15 +253,59 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
         future = resolve_active_nifty_future_from_instruments(rows).symbol
         if not future:
             raise ValueError("active_nifty_future_unavailable")
+        research_option_cap = parse_int_env(
+            os.getenv("RESEARCH_HISTORY_OPTION_CAP"), 32
+        )
+        archive_symbols = history_universe(
+            rows, selected, future, research_option_cap=research_option_cap
+        )
+        status["historical_contract_selection"] = {
+            "scope": "current_master_only_not_past_point_in_time_universe",
+            "research_option_cap": research_option_cap,
+            "option_symbols_requested": sum(
+                symbol.endswith(("CE", "PE")) for symbol in archive_symbols
+            ),
+            "expired_contracts_recovered": False,
+            "historical_quote_depth_available": False,
+            "live_basket_cap_unchanged": True,
+        }
         coverage = archive_history(
             client,
-            history_universe(rows, selected, future),
+            archive_symbols,
             date.fromisoformat(request["start"]),
             date.fromisoformat(request["end"]),
             directory / "history",
             cache_dir=get_data_dir() / "historical_archive",
         )
         status["coverage"] = coverage
+        retained = historical_cache_inventory(
+            get_data_dir() / "historical_archive",
+            date.fromisoformat(request["start"]),
+            date.fromisoformat(request["end"]),
+            stage_dir=directory / "retained_sessions",
+        )
+        write_json(directory / "historical_cache_inventory.json", retained)
+        status["historical_cache_inventory"] = "historical_cache_inventory.json"
+        status["historical_synchronized_contract_minutes"] = retained[
+            "synchronized_contract_minutes"
+        ]
+        status["retained_cache_coverage"] = {
+            "scope": "verified_retained_pairs_not_full_historical_universe",
+            "staged_session_dates": retained["staged_session_dates"],
+            "orb_opening_range_ready_staged_session_dates": retained.get(
+                "orb_opening_range_ready_staged_session_dates", []
+            ),
+            "orb_opening_range_incomplete_staged_session_dates": retained.get(
+                "orb_opening_range_incomplete_staged_session_dates", []
+            ),
+            "orb_opening_range_missing_futures_minutes": retained.get(
+                "orb_opening_range_missing_futures_minutes", {}
+            ),
+            "staging_rejections": retained["staging_rejections"],
+            "valid_cached_files": retained["valid_cached_files"],
+            "corrupt_or_untrusted_files": retained["corrupt_or_untrusted_files"],
+            "promotion_eligible": False,
+        }
         status["stage"] = "ledger_analysis"
         write_json(directory / "status.json", status)
         write_json(ROOT / "data/research/latest.json", status)
@@ -174,6 +331,67 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
     write_json(ROOT / "data/research/latest.json", status)
     report = run_archived_research(directory / "history")
     write_json(directory / "strategy_bar_research.json", report)
+    # A bounded secondary component replay uses observed cached contract
+    # pairs only. It does not reconstruct the unobserved historical ATM basket
+    # or execute orders; outcomes cannot promote live strategy parameters.
+    status["retained_session_research"] = []
+    # Bound CPU and output size while evaluating all five sessions observed
+    # in the first retained-history coverage run.
+    max_retained_sessions = 5
+    status["retained_session_research_deferred"] = max(
+        0, len(retained["staged_session_dates"]) - max_retained_sessions
+    )
+    for session_day in retained["staged_session_dates"][:max_retained_sessions]:
+        orb_missing_opening = retained.get(
+            "orb_opening_range_missing_futures_minutes", {}
+        ).get(session_day)
+        orb_opening_complete = orb_missing_opening == 0
+        session_report = run_archived_research(
+            directory / "retained_sessions" / session_day
+        )
+        filename = f"retained_component_{session_day}.json"
+        write_json(
+            directory / filename,
+            {
+                "scope": "retained_observed_pair_component_research",
+                "session_date": session_day,
+                "historical_active_universe_proven": False,
+                "orb_opening_range_complete": orb_opening_complete,
+                "orb_opening_range_missing_futures_minutes": orb_missing_opening,
+                "promotion_eligible": False,
+                "component_report": session_report,
+            },
+        )
+        status["retained_session_research"].append(
+            {
+                "session_date": session_day,
+                "report": filename,
+                "orb_opening_range_complete": orb_opening_complete,
+                "orb_opening_range_missing_futures_minutes": orb_missing_opening,
+                "promotion_eligible": False,
+                "scenarios": [
+                    {
+                        "slippage_bps_per_side": scenario["slippage_bps_per_side"],
+                        "strategies": {
+                            name: {
+                                "signals_emitted": result["entry_funnel"][
+                                    "signals_emitted"
+                                ],
+                                "resolved_trades": result["metrics"]["trade_count"],
+                                "unresolved_trades": result["data_quality"][
+                                    "unresolved_exit_count"
+                                ],
+                                "modeled_net_pnl": result["metrics"]["net_pnl"],
+                            }
+                            for name, result in scenario["strategies"].items()
+                        },
+                    }
+                    for scenario in session_report["scenarios"]
+                ],
+            }
+        )
+        write_json(directory / "status.json", status)
+        write_json(ROOT / "data/research/latest.json", status)
     status["stage"] = "orb_comparison"
     write_json(directory / "status.json", status)
     write_json(ROOT / "data/research/latest.json", status)
@@ -210,6 +428,14 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
         }
         for candidate in vwap_comparison["candidates"]
     ]
+    status["stage"] = "entry_confirmation_comparison"
+    write_json(directory / "status.json", status)
+    write_json(ROOT / "data/research/latest.json", status)
+    confirmation = run_entry_confirmation_comparison(directory / "history")
+    write_json(directory / "entry_confirmation_comparison.json", confirmation)
+    # Candidate payloads contain only metric, funnel and rejection aggregates;
+    # no simulated trades, personal data, or execution permissions.
+    status["entry_confirmation_comparison"] = confirmation
     run_runtime = request.get("mode", "all") == "all"
     status.update(
         state="collecting" if run_runtime else "completed",
@@ -273,7 +499,7 @@ def main() -> int:
     directory = ROOT / "data/research" / args.request_id
     request = json.loads((directory / "status.json").read_text())
     try:
-        if request.get("mode") != "runtime" and (
+        if request.get("mode") not in {"runtime", "epoch_audit"} and (
             args.env_file is None or not args.env_file.is_file()
         ):
             raise FileNotFoundError("operator_env_file_unavailable")

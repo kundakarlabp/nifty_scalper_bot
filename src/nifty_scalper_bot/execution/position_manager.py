@@ -1,7 +1,26 @@
 # fmt: off
 # ruff: noqa: E501,I001,F841
 # mypy: ignore-errors
-"""Position and order state tracking for the scalper bot."""
+"""Purpose: Track broker orders, confirmed positions and local exposure lifecycle.
+
+Responsibilities: PositionManager maintains pending/terminal order state,
+reconciles broker snapshots with local positions and persists recovery state.
+Key interfaces: PositionManager and broker order/position reconciliation helpers.
+Its canonical risk-circuit snapshot can verify RangeVWAP setup reservations on disk.
+Boundaries: OrderManager submits orders; BracketManager chooses protective exits;
+position bookkeeping must not create independent entry or stop decisions.
+Safety: Requested/acknowledged quantity is not a fill. Unknown, partial or
+rejected exposure remains explicit until broker state is reconciled.
+Late cumulative fills on cancelled orders must be accounted for exactly once.
+Read-only linked-leg fill evidence uses persisted orders/terminal metadata and
+explicit broker observations; local registration never certifies fill or LIVE entry.
+Linked portfolio parent intentions are write-ahead persisted and read-only:
+no capital or LIVE permission follows from registering a parent.
+A read-only recovery plan uses broker truth, recommends wing-first ordering
+and short-first exits but never submits/cancels orders itself. Each proposed
+broker child is write-ahead held before dispatch; an ambiguous attempt cannot
+be retried or forgotten on restart without broker reconciliation.
+"""
 
 from __future__ import annotations
 
@@ -46,6 +65,19 @@ from nifty_scalper_bot.execution.position_snapshot import (
     BrokerExposureState,
     PositionSnapshotError,
     decode_position_snapshot,
+)
+from nifty_scalper_bot.execution.broker_pnl_authority_patch import (
+    _broker_supports_dedicated_pnl,
+    _finite_float as _broker_pnl_finite_float,
+    _materialize_positions as _materialize_broker_pnl_positions,
+    _max_age_seconds as _broker_pnl_max_age_seconds,
+    _strip_legacy_position_pnl,
+    enrich_pnl_reconciliation_snapshot,
+    refresh_broker_pnl_diagnostic as _refresh_broker_pnl_base,
+)
+from nifty_scalper_bot.execution.pnl_session_rollover_patch import (
+    _broker_proves_no_current_day_trading,
+    _reset_local_session_state,
 )
 from nifty_scalper_bot.options.strike_selector import SelectedContract
 from nifty_scalper_bot.utils.logging import get_logger
@@ -1526,6 +1558,8 @@ class ActiveContract:
 
 
 class PositionManager:
+    _native_broker_pnl_diagnostics = True
+    _native_pnl_session_rollover = True
     _canonical_position_identity_native = True
     _canonical_registry_state_native = True
     _manual_quarantine_native = True
@@ -1595,6 +1629,7 @@ class PositionManager:
         self._single_reconcile_coalesced = 0
         self._cost_basis_unresolved_symbols: set[str] = set()
         self._broker_order_ledger: dict[str, dict[str, Any]] = {}
+        self._linked_portfolio_reservations: dict[str, dict[str, Any]] = {}
         self._quarantined_broker_exposures: dict[str, dict[str, Any]] = {}
         self._registry_state_write_generation: int = 0
         self._reconcile_interval_s: float = 60.0
@@ -1630,6 +1665,15 @@ class PositionManager:
         self._last_persistence_check = 0.0
         self.load_state()
         self._last_reconciled_state = copy.deepcopy(self._positions)
+        self._broker_account_pnl_snapshot: dict[str, Any] = {}
+        self._broker_pnl_last_fetch_mono = 0.0
+        self._broker_pnl_fetch_error: str | None = None
+        self._broker_pnl_last_log_mono = 0.0
+        self._broker_pnl_last_log_fingerprint: object | None = None
+        # Legacy position-row realised is not a strategy P&L authority.
+        with self._lock:
+            self._broker_realized_pnl = None
+            self._refresh_realized_pnl_locked()
 
     def set_on_symbols_flat(self, hook: Any | None) -> None:
         """Attach a callback invoked with symbols pruned during broker sync.
@@ -2696,6 +2740,26 @@ class PositionManager:
             self._risk_circuit_state = state
         self.save_state()
 
+    def persist_range_vwap_setup_guard(self, guard: Mapping[str, object]) -> bool:
+        """Verify a Range VWAP reservation reached the existing durable state.
+
+        PositionManager remains the only position/risk persistence owner. A
+        swallowed disk-write error must never authorize a new broker entry.
+        """
+        expected = dict(guard)
+        self.persist_risk_circuit_state(range_vwap_setup_guard=expected)
+        try:
+            stored = json.loads(self._state_path.read_text(encoding="utf-8"))
+            runtime = stored.get("_risk_runtime", {})
+            risk = runtime.get("risk_circuit", {})
+            return (
+                isinstance(risk, dict)
+                and risk.get("trading_date") == self._trading_date_ist()
+                and risk.get("range_vwap_setup_guard") == expected
+            )
+        except (OSError, TypeError, ValueError, AttributeError):
+            return False
+
     @staticmethod
     def _trading_date_ist(now: datetime | None = None) -> str:
         """Return the exchange trading date in IST for P&L baselines."""
@@ -2768,11 +2832,72 @@ class PositionManager:
         with self._lock:
             return float(self._daily_realized_pnl)
 
+    def refresh_broker_pnl_diagnostic(
+        self, *, force: bool = False
+    ) -> dict[str, Any]:
+        """Native broker diagnostic with conservative IST rollover handling."""
+        today = str(self._trading_date_ist())
+        with self._lock:
+            previous_day = self._pnl_trading_date
+            previous_confirmed = float(self._local_realized_pnl or 0.0)
+            previous_provisional = float(self._local_provisional_realized_pnl or 0.0)
+        snapshot = _refresh_broker_pnl_base(self, force=force)
+        if _broker_pnl_finite_float(snapshot.get("account_realized")) is None:
+            return dict(snapshot)
+        has_carryover = (
+            abs(previous_confirmed) > 1e-6
+            or abs(previous_provisional) > 1e-6
+        )
+        reset_reason = None
+        if has_carryover and previous_day not in (None, today):
+            reset_reason = "trading_date_rollover"
+        elif has_carryover and _broker_proves_no_current_day_trading(snapshot):
+            reset_reason = (
+                "broker_zero_day_unverified_local"
+                if previous_day is None
+                else "broker_zero_day_stale_local"
+            )
+        if reset_reason and _reset_local_session_state(
+            self, today=today, reason=reset_reason
+        ):
+            return dict(_refresh_broker_pnl_base(self, force=True))
+        return dict(snapshot)
+
+    def get_broker_account_pnl_snapshot(
+        self, *, force: bool = False
+    ) -> dict[str, Any]:
+        return self.refresh_broker_pnl_diagnostic(force=force)
+
+    def get_broker_account_realized_pnl(
+        self, *, force: bool = False, max_age_s: float | None = None
+    ) -> float | None:
+        snapshot = self.refresh_broker_pnl_diagnostic(force=force)
+        realized = _broker_pnl_finite_float(
+            snapshot.get("broker_realized_evidence")
+        )
+        fetched = _broker_pnl_finite_float(snapshot.get("fetched_monotonic"))
+        if realized is None or fetched is None:
+            return None
+        age_limit = (
+            _broker_pnl_max_age_seconds()
+            if max_age_s is None
+            else max(0.0, float(max_age_s))
+        )
+        return (
+            float(realized)
+            if time.monotonic() - fetched <= age_limit
+            else None
+        )
+
+    def get_strategy_realized_pnl(self) -> float:
+        with self._lock:
+            return float(self._local_realized_pnl or 0.0)
+
     def pnl_reconciliation_snapshot(self) -> dict[str, object]:
-        """Return current confirmed P&L authority and mismatch details."""
+        """Return local ledger authority plus diagnostic broker/account evidence."""
 
         with self._lock:
-            return {
+            base = {
                 "local_confirmed_realized": float(self._local_realized_pnl),
                 "local_provisional_realized": float(
                     self._local_provisional_realized_pnl
@@ -2804,6 +2929,7 @@ class PositionManager:
                     self._pnl_snapshot_at.isoformat() if self._pnl_snapshot_at else None
                 ),
             }
+        return enrich_pnl_reconciliation_snapshot(self, base)
 
     def current_pnl_reconciliation_blocker(self) -> str | None:
         """Block new entries when confirmed local and broker P&L disagree."""
@@ -3166,8 +3292,14 @@ class PositionManager:
 
         fill_result = FillApplicationResult()
         if (
-            order.status in ("PARTIALLY_FILLED", "FILLED")
-            and order.fill_price is not None
+            order.fill_price is not None
+            and (
+                order.status in ("PARTIALLY_FILLED", "FILLED")
+                or (
+                    order.status in ("CANCELLED", "REJECTED", "EXPIRED")
+                    and order.filled_quantity > order.applied_filled_quantity
+                )
+            )
         ):
             if order.filled_quantity <= 0:
                 order.filled_quantity = order.quantity
@@ -3260,7 +3392,9 @@ class PositionManager:
                 ) or broker_payload.get("filled")
                 if order is not None and filled_qty is not None:
                     with suppress(Exception):
-                        order.filled_quantity = int(float(filled_qty))
+                        order.filled_quantity = max(
+                            order.filled_quantity, int(float(filled_qty))
+                        )
                 fill_price: float | None = None
                 if fill_price_raw is not None:
                     with suppress(Exception):
@@ -3273,6 +3407,15 @@ class PositionManager:
     ) -> None:
         """Classify broker order truth before applying managed lifecycle updates."""
 
+        # The legacy normalizer can infer filled quantity from requested qty;
+        # that inferred value is not broker-confirmed multi-leg fill evidence.
+        raw_broker_fields = (
+            broker_payload if isinstance(broker_payload, Mapping) else {}
+        )
+        raw_fill_reported = any(
+            key in raw_broker_fields and raw_broker_fields[key] is not None
+            for key in ("filled_quantity", "filled", "filled_qty", "filledQuantity")
+        )
         payload = _broker_order_payload(
             dict(broker_payload or {}, order_id=str(order_id).strip())
         )
@@ -3308,7 +3451,14 @@ class PositionManager:
 
         if managed:
             with self._lock:
-                self._broker_order_ledger[oid] = _broker_ledger_row(
+                local = self._orders.get(oid)
+                exact_identity = bool(
+                    local is not None
+                    and _canonical_key(payload.get("symbol")) == local.symbol
+                    and str(payload.get("side") or "") == local.side
+                    and _broker_order_int(payload.get("quantity")) == local.quantity
+                )
+                row = _broker_ledger_row(
                     existing=previous,
                     broker_payload=payload,
                     classification="managed_order",
@@ -3317,6 +3467,10 @@ class PositionManager:
                     reason=None,
                     managed=True,
                 )
+                row["broker_fill_evidence"] = bool(
+                    exact_identity and raw_fill_reported
+                )
+                self._broker_order_ledger[oid] = row
             self._apply_managed_broker_order_update(oid, payload)
             self.save_state()
             return
@@ -3461,6 +3615,728 @@ class PositionManager:
             out[str(ledger_order_id)] = dict(row)
         return out
 
+    def reserve_linked_portfolio(
+        self,
+        parent_id: str,
+        structure: str,
+        legs: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Persist a linked parent intent before any child submission.
+
+        This is an idempotency hold, not a broker funds/margin reservation.
+        A write failure raises; it never silently returns authorization.
+        """
+        key = str(parent_id or "").strip()
+        kind = str(structure or "").strip().upper()
+        roles = (
+            ("long_call", "long_put")
+            if kind == "STRADDLE"
+            else ("long_put", "long_call", "short_put", "short_call")
+            if kind == "IRON_CONDOR"
+            else ()
+        )
+        if not key or len(key) > 100 or not roles or len(legs) != len(roles):
+            raise ValueError("linked_parent_structure_invalid")
+        normalized: dict[str, dict[str, Any]] = {}
+        symbols: set[str] = set()
+        for leg in legs:
+            if not isinstance(leg, Mapping):
+                raise ValueError("linked_parent_leg_invalid")
+            role = str(leg.get("role") or "")
+            symbol = _canonical_key(leg.get("symbol"))
+            side = str(leg.get("side") or "").strip().upper()
+            qty = leg.get("quantity")
+            lot = leg.get("lot_size")
+            token = leg.get("instrument_token")
+            strike = leg.get("strike")
+            expiry = leg.get("expiry")
+            if (
+                role not in roles
+                or role in normalized
+                or not symbol.startswith("NFO:NIFTY")
+                or not symbol.endswith(("CE", "PE"))
+                or symbol in symbols
+                or side != ("BUY" if role.startswith("long_") else "SELL")
+                or type(qty) is not int
+                or type(lot) is not int
+                or type(token) is not int
+                or qty <= 0
+                or lot <= 0
+                or token <= 0
+                or type(strike) is not int
+                or strike <= 0
+                or strike % 50
+                or not isinstance(expiry, str)
+                or not symbol.endswith(
+                    f"{strike}{'CE' if role.endswith('call') else 'PE'}"
+                )
+                or qty % lot
+            ):
+                raise ValueError("linked_parent_leg_invalid")
+            try:
+                parsed_expiry = datetime.fromisoformat(expiry)
+                if parsed_expiry.tzinfo is not None or parsed_expiry.date() <= _now().date():
+                    raise ValueError("linked_parent_expiry_invalid")
+            except (TypeError, ValueError) as exc:
+                raise ValueError("linked_parent_expiry_invalid") from exc
+            normalized[role] = {
+                "symbol": symbol,
+                "side": side,
+                "quantity": qty,
+                "lot_size": lot,
+                "instrument_token": token,
+                "strike": strike,
+                "expiry": expiry,
+                "order_id": None,
+            }
+            symbols.add(symbol)
+        if set(normalized) != set(roles):
+            raise ValueError("linked_parent_roles_missing")
+        if (
+            len({v["lot_size"] for v in normalized.values()}) != 1
+            or len({v["quantity"] for v in normalized.values()}) != 1
+            or len({v["expiry"] for v in normalized.values()}) != 1
+            or len({v["instrument_token"] for v in normalized.values()})
+            != len(roles)
+        ):
+            raise ValueError("linked_parent_lot_mismatch")
+        if (
+            normalized["long_call"]["symbol"].endswith("PE")
+            or normalized["long_put"]["symbol"].endswith("CE")
+            or kind == "IRON_CONDOR"
+            and (
+                normalized["short_call"]["symbol"].endswith("PE")
+                or normalized["short_put"]["symbol"].endswith("CE")
+            )
+        ):
+            raise ValueError("linked_parent_option_type_invalid")
+        if kind == "STRADDLE" and (
+            normalized["long_call"]["strike"] != normalized["long_put"]["strike"]
+        ):
+            raise ValueError("linked_parent_strike_geometry_invalid")
+        if kind == "IRON_CONDOR" and not (
+            normalized["long_put"]["strike"]
+            < normalized["short_put"]["strike"]
+            < normalized["short_call"]["strike"]
+            < normalized["long_call"]["strike"]
+        ):
+            raise ValueError("linked_parent_strike_geometry_invalid")
+        proposal: dict[str, Any] = {
+            "parent_id": key,
+            "structure": kind,
+            "state": "RESERVED_UNVERIFIED",
+            "created_at": _now().isoformat(),
+            "legs": normalized,
+            "live_entry_allowed": False,
+        }
+        with self._lock:
+            existing = self._linked_portfolio_reservations.get(key)
+            if existing is not None:
+                if (
+                    existing.get("structure") != kind
+                    or not isinstance(existing.get("legs"), Mapping)
+                    or any(
+                        {
+                            name: value
+                            for name, value in existing["legs"].get(role, {}).items()
+                            if name != "order_id"
+                        } != {
+                            name: value
+                            for name, value in proposal["legs"][role].items()
+                            if name != "order_id"
+                        }
+                        for role in roles
+                    )
+                ):
+                    raise ValueError("linked_parent_id_conflict")
+                return copy.deepcopy(existing)
+            for other in self._linked_portfolio_reservations.values():
+                other_legs = other.get("legs")
+                if not isinstance(other_legs, Mapping):
+                    raise ValueError("linked_parent_existing_state_unverified")
+                if symbols.intersection(
+                    str(item.get("symbol") or "")
+                    for item in other_legs.values()
+                    if isinstance(item, Mapping)
+                ):
+                    raise ValueError("linked_parent_symbol_reserved")
+            self._linked_portfolio_reservations[key] = proposal
+            self.save_state()
+            try:
+                stored = json.loads(self._state_path.read_text(encoding="utf-8"))
+                if stored.get("linked_portfolio_reservations", {}).get(key) != proposal:
+                    raise OSError("linked_parent_write_not_confirmed")
+            except (OSError, ValueError, TypeError) as exc:
+                raise RuntimeError("linked_parent_persistence_unverified") from exc
+            return copy.deepcopy(proposal)
+
+    def reserve_linked_child_attempt(
+        self, parent_id: str, role: str, correlation_tag: str
+    ) -> dict[str, Any]:
+        """Durably hold one child submission before an external broker call.
+
+        This is an unresolved attempt, NOT authority to place a broker order.
+        There is deliberately no TTL, automatic release or retry on startup.
+        """
+        key = str(parent_id or "").strip()
+        tag = str(correlation_tag or "").strip()
+        if (
+            not key
+            or not tag
+            or len(tag) > 20
+            or not all(c.isascii() and (c.isalnum() or c in "_-") for c in tag)
+        ):
+            raise ValueError("linked_child_correlation_invalid")
+        plan = self.linked_portfolio_recovery_plan(key)
+        if (
+            plan.get("state") != "RESEARCH_NEXT_LEG_ONLY"
+            or plan.get("next_roles") != [role]
+        ):
+            raise ValueError("linked_child_wing_first_gate_blocked")
+        with self._lock:
+            parent = self._linked_portfolio_reservations.get(key)
+            if parent is None or role not in parent.get("legs", {}):
+                raise ValueError("linked_child_parent_missing")
+            if parent["legs"][role].get("order_id"):
+                raise ValueError("linked_child_already_bound")
+            attempts = parent.setdefault("child_attempts", {})
+            if not isinstance(attempts, dict):
+                raise ValueError("linked_child_attempt_state_invalid")
+            if role in attempts:
+                raise ValueError("linked_child_attempt_unresolved")
+            if any(
+                attempt.get("state") == "UNRESOLVED"
+                for attempt in attempts.values()
+                if isinstance(attempt, Mapping)
+            ):
+                raise ValueError("linked_child_other_attempt_unresolved")
+            if any(
+                tag == attempt.get("correlation_tag")
+                for other in self._linked_portfolio_reservations.values()
+                for attempt in (
+                    other.get("child_attempts", {}).values()
+                    if isinstance(other.get("child_attempts", {}), Mapping)
+                    else ()
+                )
+                if isinstance(attempt, Mapping)
+            ):
+                raise ValueError("linked_child_correlation_reused")
+            attempt = {
+                "role": role,
+                "correlation_tag": tag,
+                "state": "UNRESOLVED",
+                "broker_order_id": None,
+                "reserved_at": _now().isoformat(),
+            }
+            attempts[role] = attempt
+            parent["state"] = "CHILD_SUBMISSION_UNVERIFIED"
+            self.save_state()
+            try:
+                persisted = json.loads(self._state_path.read_text(encoding="utf-8"))
+                saved = persisted["linked_portfolio_reservations"][key][
+                    "child_attempts"
+                ][role]
+                if saved != attempt:
+                    raise OSError("linked_child_write_ahead_unconfirmed")
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                raise RuntimeError("linked_child_attempt_persistence_unverified") from exc
+            return copy.deepcopy(attempt)
+
+    def abort_linked_parent(self, parent_id: str, reason: str) -> dict[str, Any]:
+        """Permanently block new legs pending broker-confirmed recovery."""
+        key = str(parent_id or "").strip()
+        code = str(reason or "").strip()
+        if not code or len(code) > 120:
+            raise ValueError("linked_parent_abort_reason_invalid")
+        with self._lock:
+            parent = self._linked_portfolio_reservations.get(key)
+            if parent is None:
+                raise ValueError("linked_parent_missing")
+            parent["state"] = "ABORT_RECOVERY_REQUIRED"
+            parent["abort_reason"] = code
+            self.save_state()
+            try:
+                saved = json.loads(self._state_path.read_text(encoding="utf-8"))
+                if (
+                    saved["linked_portfolio_reservations"][key]["state"]
+                    != "ABORT_RECOVERY_REQUIRED"
+                ):
+                    raise OSError("linked_parent_abort_write_failed")
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                raise RuntimeError("linked_parent_abort_persistence_unverified") from exc
+            return copy.deepcopy(parent)
+
+    def bind_linked_portfolio_order(
+        self, parent_id: str, role: str, broker_order_id: str
+    ) -> dict[str, Any]:
+        """Attach an already tracked child without changing broker state.
+
+        Binding is durable and idempotent; no child order is submitted here.
+        """
+        key = str(parent_id or "").strip()
+        oid = str(broker_order_id or "").strip()
+        with self._lock:
+            parent = self._linked_portfolio_reservations.get(key)
+            if parent is None or not oid or role not in parent.get("legs", {}):
+                raise ValueError("linked_parent_binding_invalid")
+            leg = parent["legs"][role]
+            current = leg.get("order_id")
+            if current not in (None, oid):
+                raise ValueError("linked_parent_child_conflict")
+            if any(
+                other.get("order_id") == oid
+                for label, other in parent["legs"].items()
+                if label != role
+            ):
+                raise ValueError("linked_parent_order_reused")
+            local = self._orders.get(oid)
+            terminal = self._terminal_orders.get(oid)
+            record = local if local is not None else terminal
+            if (
+                record is None
+                or record.trade_lifecycle_id != key
+                or record.symbol != leg["symbol"]
+                or record.side != leg["side"]
+                or local is not None and local.quantity != leg["quantity"]
+            ):
+                raise ValueError("linked_parent_child_identity_invalid")
+            if current == oid:
+                return copy.deepcopy(parent)
+            attempt = parent.get("child_attempts", {}).get(role)
+            if isinstance(attempt, dict) and attempt.get("state") not in {
+                "UNRESOLVED", "BOUND"
+            }:
+                raise ValueError("linked_child_attempt_state_invalid")
+            leg["order_id"] = oid
+            if isinstance(attempt, dict):
+                attempt["state"] = "BOUND"
+                attempt["broker_order_id"] = oid
+            if parent.get("state") != "ABORT_RECOVERY_REQUIRED":
+                parent["state"] = "IN_PROGRESS_UNVERIFIED"
+            self.save_state()
+            try:
+                stored = json.loads(self._state_path.read_text(encoding="utf-8"))
+                entry = stored["linked_portfolio_reservations"][key]["legs"][role]
+                if entry["order_id"] != oid:
+                    raise OSError("linked_parent_child_write_unconfirmed")
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                raise RuntimeError("linked_parent_child_persistence_unverified") from exc
+            return copy.deepcopy(parent)
+
+    def linked_portfolio_broker_state(self, parent_id: str) -> dict[str, Any]:
+        """One fresh broker orderbook + net-position check of a durable parent.
+
+        Broker net quantities are portfolio/account truth, not ownership proof.
+        Even a matching account snapshot cannot certify exit protections.
+        """
+        parent = self.get_linked_portfolio_reservation(parent_id)
+        if parent is None:
+            raise ValueError("linked_parent_missing")
+        legs = parent.get("legs")
+        result: dict[str, Any] = {
+            "parent_id": str(parent_id),
+            "broker_portfolio_confirmed": False,
+            "live_entry_allowed": False,
+            "group_exit_certified": False,
+            "reason": "linked_parent_broker_unverified",
+            "exposure": {},
+        }
+        if not isinstance(legs, Mapping) or len(legs) not in {2, 4}:
+            result["reason"] = "linked_parent_corrupt"
+            return result
+        ids = [leg.get("order_id") for leg in legs.values()]
+        if any(not isinstance(oid, str) or not oid for oid in ids):
+            result["reason"] = "linked_parent_child_unbound"
+            return result
+        fills = self.linked_leg_fill_snapshot(str(parent_id), ids)
+        if not fills["all_legs_broker_filled"]:
+            result["reason"] = fills["reason"]
+            return result
+        position_fetcher = self._resolve_broker_position_fetcher()
+        order_fetcher = self._resolve_broker_order_fetcher()
+        if not callable(position_fetcher) or not callable(order_fetcher):
+            result["reason"] = "linked_parent_broker_fetcher_missing"
+            return result
+        try:
+            broker_positions = position_fetcher()
+            broker_orders = order_fetcher()
+            if inspect.isawaitable(broker_positions) or inspect.isawaitable(
+                broker_orders
+            ):
+                result["reason"] = "linked_parent_async_broker_unsupported"
+                return result
+            net = decode_position_snapshot(broker_positions)
+            if not isinstance(broker_orders, (list, tuple)):
+                result["reason"] = "linked_parent_orderbook_invalid"
+                return result
+            orderbook = {}
+            for raw in broker_orders:
+                if not isinstance(raw, Mapping):
+                    result["reason"] = "linked_parent_orderbook_invalid"
+                    return result
+                record = _broker_order_payload(raw)
+                oid = record.get("order_id")
+                if not oid or oid in orderbook:
+                    result["reason"] = "linked_parent_orderbook_invalid"
+                    return result
+                orderbook[oid] = record
+        except Exception:  # noqa: BLE001 - external broker boundary
+            result["reason"] = "linked_parent_broker_fetch_failed"
+            return result
+        expected = {}
+        for leg in legs.values():
+            symbol = leg["symbol"]
+            direction = 1 if leg["side"] == "BUY" else -1
+            expected[symbol] = direction * leg["quantity"]
+            record = orderbook.get(leg["order_id"])
+            if (
+                record is None
+                or record.get("symbol") != symbol
+                or record.get("side") != leg["side"]
+                or record.get("quantity") != leg["quantity"]
+                or record.get("filled_quantity") != leg["quantity"]
+                or record.get("status") != "FILLED"
+            ):
+                result["reason"] = "linked_parent_orderbook_fill_unverified"
+                return result
+        # Another broker order on a reserved instrument prevents attributing
+        # account-level net quantity to this parent, even when net matches.
+        bound_ids = set(ids)
+        for oid, record in orderbook.items():
+            if oid in bound_ids or record.get("symbol") not in expected:
+                continue
+            if (
+                record.get("filled_quantity", 0) > 0
+                or record.get("status") not in {"CANCELLED", "REJECTED", "EXPIRED"}
+            ):
+                result["reason"] = "linked_parent_external_order_ambiguity"
+                return result
+        result["exposure"] = {
+            symbol: {
+                "expected": qty,
+                "broker_net": net.quantity_for(symbol),
+            }
+            for symbol, qty in expected.items()
+        }
+        if any(
+            item["broker_net"] != item["expected"]
+            for item in result["exposure"].values()
+        ):
+            result["reason"] = "linked_parent_broker_exposure_mismatch"
+            return result
+        result["broker_portfolio_confirmed"] = True
+        result["reason"] = "linked_parent_broker_position_observed"
+        return result
+
+    def linked_portfolio_recovery_plan(self, parent_id: str) -> dict[str, Any]:
+        """Read-only wing-first, partial-fill and group-exit recovery policy.
+
+        Every decision uses a fresh complete broker net-position and orderbook.
+        This never calls place/cancel order; partial or unknown state cannot
+        advance an entry. Short risks must close before long protective wings.
+        """
+        parent = self.get_linked_portfolio_reservation(parent_id)
+        if parent is None:
+            raise ValueError("linked_parent_missing")
+        legs = parent.get("legs")
+        result: dict[str, Any] = {
+            "parent_id": str(parent_id),
+            "state": "RECONCILIATION_REQUIRED",
+            "reason": "broker_snapshot_unverified",
+            "next_roles": [],
+            "cancel_order_ids": [],
+            "group_exit_intents": [],
+            "live_entry_allowed": False,
+            "broker_execution_allowed": False,
+        }
+        if not isinstance(legs, Mapping) or set(legs) not in (
+            {"long_call", "long_put"},
+            {"long_put", "long_call", "short_put", "short_call"},
+        ):
+            result["reason"] = "linked_parent_corrupt"
+            return result
+        attempts = parent.get("child_attempts", {})
+        if not isinstance(attempts, Mapping):
+            result["reason"] = "linked_child_attempt_state_invalid"
+            return result
+        if any(
+            not isinstance(attempt, Mapping)
+            or attempt.get("state") == "UNRESOLVED"
+            for attempt in attempts.values()
+        ):
+            result["reason"] = "linked_child_submission_ambiguous"
+            return result
+        recovering = parent.get("state") == "ABORT_RECOVERY_REQUIRED"
+        position_fetcher = self._resolve_broker_position_fetcher()
+        order_fetcher = self._resolve_broker_order_fetcher()
+        if not callable(position_fetcher) or not callable(order_fetcher):
+            result["reason"] = "broker_fetcher_missing"
+            return result
+        try:
+            broker_positions = position_fetcher()
+            broker_orders = order_fetcher()
+            if inspect.isawaitable(broker_positions) or inspect.isawaitable(
+                broker_orders
+            ):
+                result["reason"] = "async_broker_fetch_unsupported"
+                return result
+            snapshot = decode_position_snapshot(broker_positions)
+            if not isinstance(broker_orders, (list, tuple)):
+                result["reason"] = "broker_orderbook_invalid"
+                return result
+            orderbook: dict[str, dict[str, Any]] = {}
+            for raw in broker_orders:
+                if not isinstance(raw, Mapping):
+                    result["reason"] = "broker_orderbook_invalid"
+                    return result
+                row = _broker_order_payload(raw)
+                oid = str(row.get("order_id") or "")
+                if not oid or oid in orderbook:
+                    result["reason"] = "broker_orderbook_invalid"
+                    return result
+                orderbook[oid] = row
+        except Exception:  # noqa: BLE001 - external boundary fails closed
+            result["reason"] = "broker_snapshot_fetch_failed"
+            return result
+
+        active_status = {"PENDING", "OPEN", "PARTIALLY_FILLED"}
+        terminal_zero = {"CANCELLED", "REJECTED", "EXPIRED"}
+        role_state: dict[str, str] = {}
+        for role, leg in legs.items():
+            if not isinstance(leg, Mapping):
+                result["reason"] = "linked_parent_corrupt"
+                return result
+            symbol = str(leg.get("symbol") or "")
+            qty = leg.get("quantity")
+            side = str(leg.get("side") or "")
+            oid = leg.get("order_id")
+            if (
+                type(qty) is not int
+                or qty <= 0
+                or side not in {"BUY", "SELL"}
+                or not symbol.startswith("NFO:NIFTY")
+            ):
+                result["reason"] = "linked_parent_corrupt"
+                return result
+            signed_qty = snapshot.quantity_for(symbol)
+            signed_expected = qty if side == "BUY" else -qty
+            if (
+                signed_qty * signed_expected < 0
+                or abs(signed_qty) > qty
+            ):
+                result["reason"] = "broker_exposure_outside_parent_limits"
+                return result
+            if oid is None:
+                if signed_qty != 0:
+                    result["reason"] = "unbound_broker_exposure"
+                    return result
+                role_state[role] = "UNBOUND"
+                continue
+            row = orderbook.get(str(oid))
+            if (
+                row is None
+                or row.get("symbol") != symbol
+                or row.get("side") != side
+                or row.get("quantity") != qty
+            ):
+                result["reason"] = "linked_broker_child_unverified"
+                return result
+            status = str(row.get("status") or "")
+            filled = row.get("filled_quantity")
+            if type(filled) is not int or filled < 0 or filled > qty:
+                result["reason"] = "linked_broker_fill_invalid"
+                return result
+            if status in active_status:
+                result["cancel_order_ids"].append(str(oid))
+                role_state[role] = "PENDING"
+            elif status == "FILLED" and filled == qty and signed_qty == signed_expected:
+                role_state[role] = "FILLED"
+            elif status in terminal_zero and filled == 0 and signed_qty == 0:
+                role_state[role] = "TERMINAL_ZERO"
+            else:
+                role_state[role] = "PARTIAL_OR_MISMATCH"
+        parent_order_ids = {
+            str(leg.get("order_id"))
+            for leg in legs.values()
+            if leg.get("order_id")
+        }
+        reserved_symbols = {str(leg["symbol"]) for leg in legs.values()}
+        for oid, row in orderbook.items():
+            if oid in parent_order_ids or row.get("symbol") not in reserved_symbols:
+                continue
+            if (
+                row.get("filled_quantity", 0) > 0
+                or row.get("status") not in terminal_zero
+            ):
+                result["state"] = "RECONCILIATION_REQUIRED"
+                result["reason"] = "external_order_on_parent_symbol"
+                result["next_roles"] = []
+                result["group_exit_intents"] = []
+                return result
+
+        if recovering:
+            result["state"] = "PARTIAL_EXPOSURE_RECOVERY_REQUIRED"
+            result["reason"] = "linked_parent_abort_hold"
+            return result
+        if result["cancel_order_ids"]:
+            result["state"] = "CANCEL_THEN_RECONCILE"
+            result["reason"] = "inflight_child_may_still_fill"
+            return result
+
+        exit_order = (
+            ("short_put", "short_call", "long_put", "long_call")
+            if parent.get("structure") == "IRON_CONDOR"
+            else ("long_call", "long_put")
+        )
+        for role in exit_order:
+            leg = legs[role]
+            signed_qty = snapshot.quantity_for(leg["symbol"])
+            if signed_qty:
+                result["group_exit_intents"].append(
+                    {
+                        "role": role,
+                        "symbol": leg["symbol"],
+                        "side": "SELL" if signed_qty > 0 else "BUY",
+                        "quantity": abs(signed_qty),
+                        "broker_submission_allowed": False,
+                    }
+                )
+        if any(value in {"PARTIAL_OR_MISMATCH", "TERMINAL_ZERO"} for value in role_state.values()):
+            result["state"] = "PARTIAL_EXPOSURE_RECOVERY_REQUIRED"
+            result["reason"] = "linked_child_not_fully_filled"
+            return result
+        if all(value == "FILLED" for value in role_state.values()):
+            result["state"] = "BROKER_PORTFOLIO_OBSERVED"
+            result["reason"] = "verified_all_child_rows_and_signed_net"
+            return result
+
+        stage_order = (
+            ("long_put", "long_call", "short_put", "short_call")
+            if parent.get("structure") == "IRON_CONDOR"
+            else ("long_call", "long_put")
+        )
+        for role in stage_order:
+            if role_state[role] != "UNBOUND":
+                continue
+            if role.startswith("short_") and not all(
+                role_state[wing] == "FILLED"
+                for wing in ("long_put", "long_call")
+            ):
+                result["state"] = "WAIT_PROTECTIVE_WINGS"
+                result["reason"] = "short_entry_requires_both_broker_filled_wings"
+                return result
+            result["next_roles"] = [role]
+            result["state"] = "RESEARCH_NEXT_LEG_ONLY"
+            result["reason"] = "advisory_nonlive_staging"
+            return result
+        result["reason"] = "linked_parent_state_unclassified"
+        return result
+
+    def get_linked_portfolio_reservation(self, parent_id: str) -> dict[str, Any] | None:
+        """Return a detached persisted parent; none is not a trading approval."""
+        with self._lock:
+            record = self._linked_portfolio_reservations.get(str(parent_id))
+            return copy.deepcopy(record) if record is not None else None
+
+    def linked_leg_fill_snapshot(
+        self, trade_lifecycle_id: str, order_ids: Sequence[str]
+    ) -> dict[str, Any]:
+        """Read existing persisted broker fills; never grant live entry.
+
+        This cannot prove protective wing ordering, margin or group exits.
+        Missing or partial evidence fails closed, including after restart.
+        """
+        parent = str(trade_lifecycle_id or "").strip()
+        ids = (
+            tuple(str(order_id or "").strip() for order_id in order_ids)
+            if isinstance(order_ids, (list, tuple))
+            else ()
+        )
+        if (
+            not parent
+            or len(ids) not in {2, 4}
+            or not all(ids)
+            or len(ids) != len(set(ids))
+        ):
+            raise ValueError("linked_leg_identity_invalid")
+        with self._lock:
+            local_orders = {key: self._orders.get(key) for key in ids}
+            terminal_orders = {key: self._terminal_orders.get(key) for key in ids}
+            broker_rows = {
+                key: dict(self._broker_order_ledger.get(key) or {}) for key in ids
+            }
+        legs: dict[str, dict[str, Any]] = {}
+        blockers: list[str] = []
+        for key in ids:
+            local = local_orders[key]
+            terminal = terminal_orders[key] if local is None else None
+            row = broker_rows[key]
+            record = local if local is not None else terminal
+            identity_ok = bool(
+                record is not None
+                and record.trade_lifecycle_id == parent
+                and getattr(record, "symbol", None)
+                and getattr(record, "side", None)
+            )
+            symbol = getattr(record, "symbol", None)
+            side = getattr(record, "side", None)
+            requested = (
+                local.quantity
+                if local is not None
+                else _broker_order_int(row.get("quantity"))
+            )
+            fill_complete = bool(
+                (
+                    local.status == "FILLED"
+                    and local.filled_quantity == requested
+                    if local is not None
+                    else terminal is not None
+                    and terminal.normalized_status == "FILLED"
+                    and terminal.terminal_update_seen
+                    and terminal.cumulative_filled_quantity == requested
+                )
+            )
+            if not identity_ok:
+                reason = "linked_leg_local_identity_missing"
+            elif not row or not row.get("broker_fill_evidence"):
+                reason = "linked_leg_broker_fill_unverified"
+            elif (
+                row.get("classification") != "managed_order"
+                or _canonical_key(row.get("symbol")) != symbol
+                or row.get("side") != side
+                or _broker_order_int(row.get("quantity")) != requested
+            ):
+                reason = "linked_leg_broker_identity_mismatch"
+            elif (
+                row.get("broker_status") not in {"FILLED", "COMPLETE", "COMPLETED"}
+                or not fill_complete
+                or _broker_order_int(row.get("filled_quantity")) != requested
+                or requested <= 0
+            ):
+                reason = "linked_leg_not_fully_filled"
+            else:
+                reason = "linked_leg_broker_fill_observed"
+            if reason != "linked_leg_broker_fill_observed":
+                blockers.append(reason)
+            legs[key] = {
+                "reason": reason,
+                "broker_status": row.get("broker_status") or "UNKNOWN",
+                "broker_filled_quantity": _broker_order_int(
+                    row.get("filled_quantity")
+                ),
+                "symbol": symbol,
+                "side": side,
+                "requested_quantity": requested,
+            }
+        return {
+            "trade_lifecycle_id": parent,
+            "all_legs_broker_filled": not blockers,
+            "reason": blockers[0] if blockers else "linked_leg_broker_fills_observed",
+            "legs": legs,
+            "live_entry_allowed": False,
+            "portfolio_protection_certified": False,
+        }
+
     def get_pending_orders(self, symbol: str | None = None) -> list[Order]:
         """Return tracked orders, optionally filtered by ``symbol``."""
 
@@ -3563,6 +4439,9 @@ class PositionManager:
                     for order_id, lifecycle in self._exit_lifecycles.items()
                 },
                 "broker_order_ledger": ledger,
+                "linked_portfolio_reservations": copy.deepcopy(
+                    self._linked_portfolio_reservations
+                ),
                 "quarantined_broker_exposures": exposures,
                 "cost_basis_unresolved_symbols": sorted(
                     set(self._cost_basis_unresolved_symbols)
@@ -3792,6 +4671,15 @@ class PositionManager:
             payload.get("require_pnl_baseline_for_entries", False)
         )
         _restore_risk_state(self, payload.get("_risk_runtime"))
+        # Malformed persisted parents stay quarantined; never silently release
+        # their symbols for another linked-intent attempt.
+        raw_parents = payload.get("linked_portfolio_reservations", {})
+        if isinstance(raw_parents, Mapping):
+            self._linked_portfolio_reservations = {
+                str(key): dict(value)
+                for key, value in raw_parents.items()
+                if str(key).strip() and isinstance(value, Mapping)
+            }
         _hydrate_registry_state(self, payload)
         with self._lock:
             self._refresh_realized_pnl_locked()
@@ -3937,6 +4825,10 @@ class PositionManager:
     def synchronize_with_broker(self, broker_positions: Any) -> None:
         """Canonicalize broker truth and reconcile restart-safe session P&L state."""
 
+        broker_positions = _materialize_broker_pnl_positions(broker_positions)
+        dedicated_broker_pnl = _broker_supports_dedicated_pnl(self)
+        if dedicated_broker_pnl:
+            broker_positions = _strip_legacy_position_pnl(broker_positions)
         broker_positions = _materialize_broker_positions(broker_positions)
         broker_realized_authoritative = _snapshot_has_authoritative_realized(
             broker_positions
@@ -3976,6 +4868,8 @@ class PositionManager:
                 registry_write = self._registry_state_write_generation
             if registry_write == before_registry_write:
                 self.save_state()
+        if dedicated_broker_pnl:
+            self.refresh_broker_pnl_diagnostic()
 
     def _maybe_seed_pnl_session_baseline(self, payload: Any) -> bool:
         """Initialize today's baseline only from authoritative broker evidence."""
@@ -4070,6 +4964,14 @@ class PositionManager:
         """Validate and atomically replace managed positions from broker truth."""
         try:
             snapshot = decode_position_snapshot(broker_positions)
+            # This symbol-keyed registry represents one MIS position per symbol.
+            # Do not collapse two distinct broker products into the last row
+            # until the registry itself has product-qualified position keys.
+            symbols = [row.symbol for row in snapshot.rows]
+            if len(symbols) != len(set(symbols)):
+                raise PositionSnapshotError(
+                    "multiple broker products cannot share a symbol-keyed position"
+                )
         except Exception as exc:
             with self._lock:
                 self._last_broker_position_snapshot_failure_at = time.time()

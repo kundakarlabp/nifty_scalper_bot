@@ -2,7 +2,8 @@
 
 Runtime role:
 - Generates signals from prepared strategy context.
-- Consumes selected option quote/OHLC/depth/OI fields.
+- Consumes selected option quote/OHLC/depth/OI fields and canonical active-
+  futures cumulative volume plus broker-quoted VWAP without price substitution.
 - Must not select contracts or fetch broker history."""
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import dataclasses
 import datetime as dt
 import math
 import os
+import time as time_module
 from abc import ABC, abstractmethod
 from collections import deque
 from contextlib import suppress
@@ -24,6 +26,12 @@ from nifty_scalper_bot.core.strategy_context_builder import (
 )
 from nifty_scalper_bot.execution.readiness import HistoryReadinessPolicy
 from nifty_scalper_bot.instruments.active_contracts import canonical_nifty_future_symbol
+from nifty_scalper_bot.strategies.futures_volume_quality import (
+    analyze_completed_futures_volume,
+)
+from nifty_scalper_bot.strategies.quote_update_identity import (
+    resolve_quote_update_identity,
+)
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 
 logger = get_logger(__name__)
@@ -1116,6 +1124,9 @@ class StrategyManager:
         self._last_futures_volume: float | None = None
         self._last_futures_volume_date: dt.date | None = None
         self._last_futures_volume_symbol: str | None = None
+        self._last_futures_volume_version: int | None = None
+        self._last_futures_volume_ratio: float | None = None
+        self._last_futures_volume_avg: float | None = None
         self._last_index_ltp: float | None = None
         self._last_index_vwap: float | None = None
         self._last_index_update_ts: float | None = None
@@ -1682,18 +1693,110 @@ class StrategyManager:
         indicators.setdefault("futures_volume_ratio", None)
         indicators.setdefault("futures_volume_source", None)
         indicators.setdefault("futures_volume_trusted", False)
+        indicators.setdefault("futures_volume_ratio_source", "quote_counter_delta")
+        indicators.setdefault("futures_completed_bar_volume_ratio", None)
+        indicators.setdefault("futures_completed_bar_volume_ready", False)
+        indicators.setdefault("futures_completed_bar_volume_provenance", None)
+        indicators.setdefault("futures_completed_bar_volume_symbol", None)
         indicators.setdefault("nifty_index_ltp", None)  # ✅ NEW
         indicators.setdefault("nifty_index_vwap", None)  # ✅ NEW
 
         data_hub = self._data_hub
         if data_hub is None:
             return
+        # Resolve the active contract *before* the first quote fetch, then
+        # share one observation between its volume, LTP and VWAP metrics.
+        active_future = self._resolve_active_futures_symbol_for_metrics()
+
+        # Distinct, causal completed-bar volume evidence; never overwrite the
+        # legacy quote-counter ratio or silently make a second broker request.
+        # IndicatorEngine.get_history is the canonical in-memory history owner.
+        history_getter = getattr(self._indicator_engine, "get_history", None)
+        if active_future and callable(history_getter):
+            try:
+                completed_bars = history_getter(active_future, count=25, field="bars")
+                # The callback can run thousands of times per session. A full
+                # bar-window fingerprint (including revisions and trust flags)
+                # avoids reparsing the same immutable completed-bar evidence.
+                # Never use a time-only TTL: corrected candle volume must
+                # invalidate the cache even during the same minute.
+                cache_key = None
+                if isinstance(completed_bars, (list, tuple)):
+                    cache_key = (
+                        active_future,
+                        tuple(
+                            (
+                                (
+                                    bar.get("timestamp")
+                                    or bar.get("datetime")
+                                    or bar.get("time")
+                                ),
+                                bar.get("volume"),
+                                bar.get("is_complete"),
+                                bar.get("is_provisional"),
+                                bar.get("volume_delta_untrusted"),
+                            )
+                            for bar in completed_bars
+                            if isinstance(bar, Mapping)
+                        ),
+                    )
+                cached = getattr(self, "_futures_completed_bar_quality_cache", None)
+                if (
+                    cache_key is not None
+                    and cached is not None
+                    and cached[0] == cache_key
+                ):
+                    volume_quality = cached[1]
+                else:
+                    volume_quality = analyze_completed_futures_volume(completed_bars)
+                    self._futures_completed_bar_quality_cache = (
+                        (cache_key, volume_quality) if cache_key is not None else None
+                    )
+                    log_throttled(
+                        self._logger,
+                        f"futures_bar_volume_quality:{active_future}",
+                        "FUTURES_COMPLETED_BAR_VOLUME_QUALITY symbol=%s "
+                        "ready=%s ratio=%s baseline=%s last_bar=%s reason=%s "
+                        "latest_volume=%s baseline_mean=%s baseline_min=%s "
+                        "baseline_max=%s extreme_low_relative_volume=%s",
+                        active_future,
+                        volume_quality["ready"],
+                        volume_quality["ratio"],
+                        volume_quality["baseline_count"],
+                        volume_quality["bar_timestamp"],
+                        volume_quality["reason"],
+                        volume_quality.get("latest_volume"),
+                        volume_quality.get("baseline_mean"),
+                        volume_quality.get("baseline_min"),
+                        volume_quality.get("baseline_max"),
+                        volume_quality.get("extreme_low_relative_volume", False),
+                        interval_sec=60.0,
+                    )
+                indicators["futures_completed_bar_volume_provenance"] = volume_quality
+                indicators["futures_completed_bar_volume_symbol"] = active_future
+                indicators["futures_completed_bar_volume_ready"] = bool(
+                    volume_quality["ready"]
+                )
+                indicators["futures_completed_bar_volume_ratio"] = volume_quality[
+                    "ratio"
+                ]
+            except (TypeError, ValueError, AttributeError, KeyError) as exc:
+                self._futures_completed_bar_quality_cache = None
+                self._logger.debug(
+                    "FUTURES_COMPLETED_BAR_VOLUME_UNAVAILABLE symbol=%s error=%s",
+                    active_future,
+                    type(exc).__name__,
+                )
 
         # ═══════════════════════════════════════════════════════════
         # 1. FUTURES VOLUME DATA
         # ═══════════════════════════════════════════════════════════
         try:
-            quote = data_hub.get_quote(self._futures_symbol)
+            quote = (
+                data_hub.get_quote(active_future, allow_pull=False)
+                if active_future
+                else None
+            )
         except Exception as exc:
             self._logger.error(
                 "Failure in StrategyManager._augment_futures_metrics futures quote: %s",
@@ -1705,7 +1808,10 @@ class StrategyManager:
         if quote:
             volume = None
             volume_source = None
-            for key in ("volume_traded_today", "volume_traded"):
+            # Normalized MarketDataManager quotes use volume_cumulative,
+            # while raw broker quotes may use volume_traded_today/traded.
+            # Both represent a session counter, never per-tick volume.
+            for key in ("volume_traded_today", "volume_traded", "volume_cumulative"):
                 candidate = self._extract_float(quote, (key,))
                 if (
                     candidate is not None
@@ -1716,33 +1822,56 @@ class StrategyManager:
                     volume_source = key
                     break
 
-            if volume is not None:
+            # An out-of-order/rolled-back broker counter cannot reset the
+            # strategy's previously trusted session-volume baseline.
+            if volume is not None and not quote.get("volume_delta_untrusted"):
                 current_date = dt.datetime.now().date()
                 same_stream = (
-                    self._last_futures_volume_symbol == self._futures_symbol
+                    self._last_futures_volume_symbol == active_future
                     and self._last_futures_volume_date == current_date
                 )
                 volume_delta: float | None = None
                 trusted = True
+                version, _ = resolve_quote_update_identity(("futures_quote", quote))
+                duplicate = bool(
+                    same_stream
+                    and volume == self._last_futures_volume
+                    and version is not None
+                    and version == self._last_futures_volume_version
+                )
 
                 if not same_stream or self._last_futures_volume is None:
                     self._futures_volume_history.clear()
                     self._last_futures_volume = volume
-                    self._last_futures_volume_symbol = self._futures_symbol
+                    self._last_futures_volume_symbol = active_future
                     self._last_futures_volume_date = current_date
+                    self._last_futures_volume_version = version
+                    self._last_futures_volume_ratio = None
+                    self._last_futures_volume_avg = None
+                elif duplicate:
+                    # Multiple option/context evaluations read the same quote.
+                    # Reuse its measurement without appending synthetic zeroes.
+                    indicators["futures_volume_avg"] = self._last_futures_volume_avg
+                    indicators["futures_volume_ratio"] = self._last_futures_volume_ratio
                 elif volume >= self._last_futures_volume:
-                    volume_delta = volume - self._last_futures_volume
+                    # An unversioned unchanged counter does not prove a new
+                    # observation. Preserve the baseline without inventing a delta.
+                    if volume > self._last_futures_volume or version is not None:
+                        volume_delta = volume - self._last_futures_volume
                     self._last_futures_volume = volume
+                    self._last_futures_volume_version = version
+                    self._last_futures_volume_ratio = None
+                    self._last_futures_volume_avg = None
                 else:
                     trusted = False
                     self._logger.warning(
                         "FUTURES_VOLUME_DECREASE_REJECTED symbol=%s last=%s current=%s",
-                        self._futures_symbol,
+                        active_future,
                         self._last_futures_volume,
                         volume,
                         extra={
                             "event": "FUTURES_VOLUME_DECREASE_REJECTED",
-                            "symbol": self._futures_symbol,
+                            "symbol": active_future,
                             "last_volume": self._last_futures_volume,
                             "current_volume": volume,
                             "volume_source": volume_source,
@@ -1761,13 +1890,15 @@ class StrategyManager:
                         self._futures_volume_history
                     )
                     indicators["futures_volume_avg"] = avg
+                    self._last_futures_volume_avg = avg
                     if avg > 0:
                         indicators["futures_volume_ratio"] = volume_delta / avg
-                        self._logger.info(
+                        self._last_futures_volume_ratio = volume_delta / avg
+                        self._logger.debug(
                             "Condition met: futures_volume_ratio_updated",
                             extra={
                                 "event": "futures_volume_ratio_updated",
-                                "symbol": self._futures_symbol,
+                                "symbol": active_future,
                                 "volume_delta": volume_delta,
                                 "volume_avg": avg,
                                 "volume_ratio": indicators["futures_volume_ratio"],
@@ -1775,168 +1906,130 @@ class StrategyManager:
                             },
                         )
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ 2. INDEX LTP AND VWAP DATA (NEW)
-        # ═══════════════════════════════════════════════════════════
+        # Spot index has an LTP, but it has no exchange-traded volume.
+        # Never relabel futures LTP, quote average price or a fixed-basis
+        # adjustment as an index VWAP. Futures VWAP has its own domain.
         try:
-            index_quote = data_hub.get_quote("NSE:NIFTY", allow_pull=True)
-            if index_quote:
-                index_ltp = self._extract_float(
-                    index_quote, ("last_price", "ltp", "close")
+            index_quote = data_hub.get_quote("NSE:NIFTY", allow_pull=False) or {}
+            index_ltp = self._extract_float(index_quote, ("last_price", "ltp", "close"))
+            indicators["nifty_index_vwap"] = None
+            indicators["nifty_index_vwap_source"] = "untraded_index_no_vwap"
+            index_quote_average = self._extract_float(
+                index_quote, ("vwap", "average_price")
+            )
+            if (
+                index_quote_average is not None
+                and math.isfinite(index_quote_average)
+                and index_quote_average > 0
+            ):
+                indicators["nifty_index_quote_average_price"] = index_quote_average
+
+            now_ts = dt.datetime.now().timestamp()
+            if index_ltp is not None and math.isfinite(index_ltp) and index_ltp > 0:
+                indicators["nifty_index_ltp"] = index_ltp
+                indicators["nifty_index_ltp_source"] = "spot_quote_ltp"
+                self._last_index_ltp = index_ltp
+                self._last_index_update_ts = now_ts
+            elif (
+                self._last_index_ltp is not None
+                and self._last_index_update_ts is not None
+            ):
+                cache_age = now_ts - self._last_index_update_ts
+                if 0 <= cache_age <= 120.0:
+                    indicators["nifty_index_ltp"] = self._last_index_ltp
+                    indicators["nifty_index_ltp_source"] = "spot_quote_ltp_cached"
+                    indicators["nifty_index_ltp_age_s"] = round(cache_age, 2)
+
+            if active_future:
+                # Reuse the exact cached futures quote observed for volume.
+                # Never pull a second broker quote inside strategy evaluation.
+                futures_quote = quote or {}
+                futures_ltp = self._extract_float(
+                    futures_quote, ("last_price", "ltp", "close")
                 )
-                index_vwap = self._extract_float(index_quote, ("vwap", "average_price"))
-
-                if index_ltp and index_ltp > 0:
-                    indicators["nifty_index_ltp"] = index_ltp
-
-                if index_vwap and index_vwap > 0:
-                    indicators["nifty_index_vwap"] = index_vwap
-
-            cache_now = dt.datetime.now().timestamp()
-            if indicators.get("nifty_index_ltp") or indicators.get("nifty_index_vwap"):
-                self._last_index_ltp = indicators.get("nifty_index_ltp")
-                self._last_index_vwap = indicators.get("nifty_index_vwap")
-                self._last_index_update_ts = cache_now
-            else:
-                cache_age = None
-                if self._last_index_update_ts is not None:
-                    cache_age = cache_now - self._last_index_update_ts
-                if cache_age is not None and cache_age <= 120.0:
-                    if not indicators.get("nifty_index_ltp") and self._last_index_ltp:
-                        indicators["nifty_index_ltp"] = self._last_index_ltp
-                    if not indicators.get("nifty_index_vwap") and self._last_index_vwap:
-                        indicators["nifty_index_vwap"] = self._last_index_vwap
-                    log_age = (
-                        cache_now - self._index_cache_log_ts
-                        if self._index_cache_log_ts is not None
-                        else None
-                    )
-                    if log_age is None or log_age >= 60.0:
-                        self._logger.info(
-                            "Condition met: index_cache_used",
-                            extra={
-                                "event": "index_cache_used",
-                                "age_sec": round(cache_age, 1),
-                            },
+                futures_vwap = self._extract_float(
+                    futures_quote, ("vwap", "average_price", "average_traded_price")
+                )
+                if (
+                    futures_ltp is not None
+                    and math.isfinite(futures_ltp)
+                    and futures_ltp > 0
+                ):
+                    indicators["futures_ltp"] = futures_ltp
+                    indicators["nifty_fut_ltp"] = futures_ltp
+                    indicators["futures_ltp_source"] = "active_future_quote_ltp"
+                if (
+                    futures_vwap is not None
+                    and math.isfinite(futures_vwap)
+                    and futures_vwap > 0
+                ):
+                    indicators["futures_vwap"] = futures_vwap
+                    indicators["nifty_fut_vwap"] = futures_vwap
+                    indicators["futures_vwap_source"] = "active_future_quote_vwap"
+                    indicators["futures_vwap_quote_field"] = futures_quote.get(
+                        "vwap_source_field"
+                    ) or (
+                        "vwap"
+                        if futures_quote.get("vwap") is not None
+                        else (
+                            "average_price"
+                            if futures_quote.get("average_price") is not None
+                            else "average_traded_price"
                         )
-                        self._index_cache_log_ts = cache_now
-
-            # ═══════════════════════════════════════════════════════
-            # ✅ FALLBACK: Use futures VWAP if index VWAP unavailable
-            # ═══════════════════════════════════════════════════════
-            if not indicators.get("nifty_index_vwap"):
-                symbols_to_try: list[str] = []
-                active_fut = self._resolve_active_futures_symbol_for_metrics()
-                if active_fut:
-                    symbols_to_try.append(active_fut)
-
-                if not symbols_to_try:
-                    self._logger.warning(
-                        "FUTURES_VWAP_FALLBACK_SKIPPED reason=active_future_unresolved",
-                        extra={
-                            "event": "FUTURES_VWAP_FALLBACK_SKIPPED",
-                            "reason": "active_future_unresolved",
-                            "configured_futures_symbol": self._futures_symbol,
-                        },
                     )
-
-                usable_fut_quote = None
-                working_symbol = None
-
-                for fut_sym in symbols_to_try:
+                    # Evidence from the same quote the strategy consumed; no
+                    # second broker request or artificial index/FUT VWAP.
+                    quote_received = futures_quote.get("received_at")
+                    quote_age_s = None
                     try:
-                        candidate_quote = (
-                            data_hub.get_quote(fut_sym, allow_pull=True) or {}
-                        )
-                        if not candidate_quote:
-                            continue
-                        if (
-                            self._extract_float(
-                                candidate_quote,
-                                ("vwap", "average_price", "last_price", "ltp", "close"),
+                        if quote_received is not None:
+                            quote_age_s = round(
+                                max(0.0, time_module.time() - float(quote_received)),
+                                2,
                             )
-                            is None
-                        ):
-                            continue
-                        usable_fut_quote = candidate_quote
-                        working_symbol = fut_sym
-                        if not getattr(self, "_vwap_source_logged", False):
-                            self._logger.info(
-                                f"✅ Futures VWAP source resolved: {fut_sym}",
-                                extra={
-                                    "event": "futures_vwap_resolved",
-                                    "symbol": fut_sym,
-                                },
-                            )
-                            self._vwap_source_logged = True
-                        break
-                    except Exception as e:
-                        self._logger.debug("Futures symbol %s failed: %s", fut_sym, e)
-                        continue
-
-                if not usable_fut_quote:
-                    self._logger.warning(
-                        "FUTURES_VWAP_FALLBACK_FAILED symbols_tried=%s",
-                        symbols_to_try,
-                        extra={
-                            "event": "futures_vwap_fallback_failed",
-                            "symbols_tried": symbols_to_try,
-                        },
+                    except (TypeError, ValueError, OverflowError):
+                        quote_age_s = None
+                    log_throttled(
+                        self._logger,
+                        f"future_vwap_provenance:{active_future}",
+                        "FUTURES_VWAP_PROVENANCE symbol=%s value=%.4f "
+                        "quote_field=%s quote_source=%s quote_age_s=%s "
+                        "ltp=%s instrument_token=%s",
+                        active_future,
+                        futures_vwap,
+                        indicators["futures_vwap_quote_field"],
+                        futures_quote.get("source"),
+                        quote_age_s,
+                        futures_ltp,
+                        (
+                            futures_quote.get("instrument_token")
+                            or futures_quote.get("token")
+                        ),
+                        interval_sec=300.0,
                     )
-                    return
-
-                fut_quote = usable_fut_quote
-                if fut_quote:
-                    fut_vwap = self._extract_float(fut_quote, ("vwap", "average_price"))
-                    fut_ltp = self._extract_float(
-                        fut_quote, ("last_price", "ltp", "close")
+                elif (
+                    futures_ltp is not None
+                    and math.isfinite(futures_ltp)
+                    and futures_ltp > 0
+                ):
+                    log_throttled(
+                        self._logger,
+                        f"future_vwap_missing:{active_future}",
+                        "FUTURES_VWAP_UNAVAILABLE_LTP_NOT_SUBSTITUTED "
+                        "symbol=%s source=%s mode=%s "
+                        "raw_average_traded_price_present=%s",
+                        active_future,
+                        futures_quote.get("source"),
+                        futures_quote.get("mode"),
+                        futures_quote.get("average_traded_price") is not None,
+                        interval_sec=300.0,
                     )
-
-                    if (not fut_vwap or fut_vwap <= 0) and fut_ltp and fut_ltp > 0:
-                        fut_vwap = fut_ltp
-                        proxy_logged = getattr(self, "_vwap_proxy_logged_symbols", None)
-                        if proxy_logged is None:
-                            proxy_logged = set()
-                            self._vwap_proxy_logged_symbols = proxy_logged
-                        if working_symbol not in proxy_logged:
-                            self._logger.info(
-                                "Condition met: futures_vwap_proxy_used",
-                                extra={
-                                    "event": "futures_vwap_proxy_used",
-                                    "symbol": working_symbol,
-                                    "ltp": fut_ltp,
-                                },
-                            )
-                            proxy_logged.add(working_symbol)
-
-                    if fut_vwap and fut_vwap > 0:
-                        # Adjust for basis (futures typically trades at ~0.2% premium)
-                        basis_adjustment = 0.998
-                        indicators["nifty_index_vwap"] = fut_vwap * basis_adjustment
-                        self._logger.debug(
-                            f"📊 Set nifty_index_vwap={indicators['nifty_index_vwap']:.2f} from {working_symbol}"
-                        )
-
-                    # Also use futures LTP if index LTP unavailable
-                    if (
-                        not indicators.get("nifty_index_ltp")
-                        and fut_ltp
-                        and fut_ltp > 0
-                    ):
-                        indicators["nifty_index_ltp"] = fut_ltp * 0.998
-
-            # ✅ FIX: Set BOTH key variants for strategy compatibility
-            if indicators.get("nifty_index_ltp"):
-                indicators["nifty_fut_ltp"] = indicators["nifty_index_ltp"]
-            if indicators.get("nifty_index_vwap"):
-                indicators["nifty_fut_vwap"] = indicators["nifty_index_vwap"]
-                indicators["futures_vwap"] = indicators["nifty_index_vwap"]
-
-            # Log for debugging
-            if indicators.get("nifty_index_ltp") or indicators.get("nifty_index_vwap"):
-                self._logger.debug(
-                    f"📊 Index data: LTP={indicators.get('nifty_index_ltp')}, "
-                    f"VWAP={indicators.get('nifty_index_vwap')}"
+            else:
+                log_throttled(
+                    self._logger,
+                    "active_futures_missing_vwap_context",
+                    "FUTURES_VWAP_UNAVAILABLE reason=active_future_unresolved",
+                    interval_sec=300.0,
                 )
 
         except Exception as e:

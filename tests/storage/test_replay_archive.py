@@ -1,7 +1,11 @@
 import json
 from datetime import datetime, timezone
 
-from nifty_scalper_bot.storage.replay_archive import ReplayArchive, load_session
+from nifty_scalper_bot.storage.replay_archive import (
+    ReplayArchive,
+    load_session,
+    verify_raw_ingress_session,
+)
 
 
 def test_archive_preserves_depth_basket_history_and_sanitizes_config(tmp_path):
@@ -77,3 +81,209 @@ def test_writer_size_cap_invalidates_evidence(tmp_path):
     assert archive.stats()["failed"] == 1
     with pytest.raises(ValueError, match="replay_capture_incomplete"):
         load_session(tmp_path / "2026-10-01.jsonl")
+
+
+def test_recorder_serializes_only_on_background_writer(tmp_path, monkeypatch):
+    """FULL quote conversion must not run on the WebSocket/tick callback."""
+    import threading
+
+    import nifty_scalper_bot.storage.replay_archive as archive_module
+
+    observed_threads = []
+    original = archive_module.to_json_safe
+
+    def inspect_conversion(payload):
+        observed_threads.append(threading.current_thread().name)
+        return original(payload)
+
+    monkeypatch.setattr(archive_module, "to_json_safe", inspect_conversion)
+    archive = ReplayArchive(tmp_path)
+    t = datetime(2026, 11, 3, 4, 0, tzinfo=timezone.utc)
+    archive.record("snapshot", {"basket": {"selected_ce": "NFO:CE"}}, t)
+    for index in range(200):
+        archive.record(
+            "tick",
+            {
+                "symbol": "NFO:NIFTY26NOV24000CE",
+                "ltp": 101.0 + index / 10,
+                "source": "ws",
+                "depth": {
+                    "buy": [{"price": 100.0, "quantity": 75}],
+                    "sell": [{"price": 101.0, "quantity": 75}],
+                },
+            },
+            t,
+        )
+    archive.close()
+    assert observed_threads
+    assert set(observed_threads) == {"replay-archive"}
+    events = load_session(tmp_path / "2026-11-03.jsonl")
+    assert len(events) == 201
+    assert events[-1]["sequence"] == 201
+    stats = archive.stats()
+    assert stats["written"] == 201
+    assert stats["failed"] == 0
+    assert stats["dropped"] == 0
+    assert stats["queue_capacity"] >= 201
+
+
+def test_recorder_upstream_coalescing_invalidates_replay(tmp_path):
+    import pytest
+
+    upstream = {
+        "raw_ws_receipts": 10,
+        "submitted": 9,
+        "processed": 9,
+        "dropped": 0,
+        "coalesced": 0,
+        "legacy_queue_dropped": 0,
+    }
+    archive = ReplayArchive(tmp_path, upstream_provider=lambda: dict(upstream))
+    now = datetime(2026, 11, 3, 4, 0, tzinfo=timezone.utc)
+    archive.record("snapshot", {"basket": {}}, now)
+    archive.record("tick", {"symbol": "NSE:NIFTY", "ltp": 100}, now)
+    upstream["raw_ws_receipts"] += 2
+    upstream["submitted"] += 2
+    upstream["processed"] += 1
+    upstream["coalesced"] += 1
+    archive.close()
+    sidecar = json.loads((tmp_path / f"{archive.run_id}.integrity.json").read_text())
+    assert sidecar["upstream_start"]["coalesced"] == 0
+    assert sidecar["upstream_latest"]["coalesced"] == 1
+    with pytest.raises(ValueError, match="replay_capture_upstream_loss"):
+        load_session(tmp_path / "2026-11-03.jsonl")
+
+
+def test_recorder_reports_bounded_queue_and_writer_lag(tmp_path):
+    archive = ReplayArchive(tmp_path, capacity=3)
+    now = datetime(2026, 11, 3, 4, 0, tzinfo=timezone.utc)
+    archive.record("snapshot", {}, now)
+    archive.close()
+    sidecar = json.loads((tmp_path / f"{archive.run_id}.integrity.json").read_text())
+    assert sidecar["max_pending"] >= 1
+    assert sidecar["max_pending"] <= 3
+    assert sidecar["queue_capacity"] == 3
+    assert sidecar["max_writer_lag_ms"] >= 0.0
+    assert sidecar["written_by_day"]["2026-11-03"] == 1
+
+
+def test_archive_freezes_nested_depth_before_writer_runs(tmp_path):
+    archive = ReplayArchive(tmp_path)
+    instant = datetime(2026, 11, 3, 4, 0, tzinfo=timezone.utc)
+    archive.record("snapshot", {"basket": {}}, instant)
+    raw = {
+        "symbol": "NFO:NIFTY26NOV24000PE",
+        "ltp": 90.0,
+        "depth": {
+            "buy": [{"price": 89.95, "quantity": 25}],
+            "sell": [{"price": 90.05, "quantity": 50}],
+        },
+        "ohlc": {"open": 90.0},
+    }
+    archive.record("tick", raw, instant)
+    raw["depth"]["buy"][0]["price"] = 999.0
+    raw["ohlc"]["open"] = 999.0
+    archive.close()
+    observed = load_session(tmp_path / "2026-11-03.jsonl")[1]["payload"]
+    assert observed["depth"]["buy"][0]["price"] == 89.95
+    assert observed["ohlc"]["open"] == 90.0
+
+
+def test_replay_headroom_accepts_larger_tape_only_with_disk_reserve(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import nifty_scalper_bot.storage.replay_archive as module
+
+    mib = 1024 * 1024
+    monkeypatch.setattr(
+        module.shutil, "disk_usage", lambda path: SimpleNamespace(free=4 * 1024**3)
+    )
+    larger = ReplayArchive(tmp_path, max_session_bytes=1024 * mib)
+    assert larger.stats()["max_session_bytes"] == 1024 * mib
+    assert larger.stats()["capacity_guard"] == "requested"
+    larger.close()
+
+    monkeypatch.setattr(
+        module.shutil, "disk_usage", lambda path: SimpleNamespace(free=2 * 1024**3)
+    )
+    fallback = ReplayArchive(tmp_path, max_session_bytes=1024 * mib)
+    assert fallback.stats()["max_session_bytes"] == 512 * mib
+    assert fallback.stats()["capacity_guard"] == "insufficient_disk_headroom"
+    fallback.close()
+
+
+def test_raw_wire_receipt_verifier_checks_each_symbol_epoch(tmp_path) -> None:
+    """Wire evidence must match upstream per-epoch counts and event ordering."""
+    from datetime import timedelta
+
+    key = "day_receipt:2026-11-05|NFO:OPT|7|3"
+    observed = {key: 0}
+    archive = ReplayArchive(
+        tmp_path,
+        upstream_provider=lambda: {"capture_errors": 0, **observed},
+    )
+    at = datetime(2026, 11, 5, 4, 0, tzinfo=timezone.utc)
+    archive.record(
+        "snapshot",
+        {"capture_stream": "raw_ws_ingress", "version": 1},
+        at,
+    )
+    for sequence in (1, 2):
+        observed[key] = sequence
+        archive.record(
+            "tick",
+            {
+                "capture_stream": "raw_ws_ingress",
+                "receipt": {
+                    "symbol": "NFO:OPT",
+                    "token": 7,
+                    "generation": 3,
+                    "sequence": sequence,
+                },
+                "wire": {
+                    "instrument_token": 7,
+                    "last_price": 100 + sequence,
+                    "depth": {"buy": [{"price": 100, "quantity": 75}]},
+                },
+            },
+            at + timedelta(milliseconds=sequence),
+        )
+    archive.close()
+    proof = verify_raw_ingress_session(tmp_path / "2026-11-05.jsonl")
+    assert proof["verified"] is True
+    assert proof["wire_events"] == 2
+    assert proof["counts_by_run_and_contract_epoch"][archive.run_id] == {
+        "NFO:OPT|7|3": 2
+    }
+    assert len(proof["sha256"]) == 64
+
+
+def test_raw_wire_verifier_rejects_contract_sequence_holes(tmp_path) -> None:
+    import pytest
+
+    key = "day_receipt:2026-11-05|NFO:OPT|7|3"
+    archive = ReplayArchive(
+        tmp_path, upstream_provider=lambda: {"capture_errors": 0, key: 2}
+    )
+    at = datetime(2026, 11, 5, 4, 0, tzinfo=timezone.utc)
+    archive.record("snapshot", {"capture_stream": "raw_ws_ingress"}, at)
+    for sequence in (1, 3):
+        archive.record(
+            "tick",
+            {
+                "capture_stream": "raw_ws_ingress",
+                "receipt": {
+                    "symbol": "NFO:OPT",
+                    "token": 7,
+                    "generation": 3,
+                    "sequence": sequence,
+                },
+                "wire": {"instrument_token": 7},
+            },
+            at,
+        )
+    archive.close()
+    with pytest.raises(ValueError, match="raw_ingress_contract_epoch_sequence_gap"):
+        verify_raw_ingress_session(tmp_path / "2026-11-05.jsonl")

@@ -916,6 +916,7 @@ def test_entry_gate_pre_broker_telemetry_does_not_claim_attempt(monkeypatch) -> 
 
 def test_gate_to_created_order_to_partial_fill_uses_effective_quantity(
     monkeypatch,
+    tmp_path,
 ) -> None:
     """END-TO-END PR1 PROOF: 130 requested -> gate approves 65 -> the REAL
     managed-order path creates the operative OrderDetails with 65 -> the REAL
@@ -930,6 +931,8 @@ def test_gate_to_created_order_to_partial_fill_uses_effective_quantity(
     from nifty_scalper_bot.execution.position_manager import PositionManager
     from nifty_scalper_bot.utils.rate_limiter import RateLimiter
 
+    # Use a test-owned release lock directory; retain real shared-lock logic.
+    monkeypatch.setenv("NIFTYBOT_CONFIG_DIR", str(tmp_path))
     broker_calls: list[dict[str, Any]] = []
 
     class _Broker:
@@ -1128,3 +1131,28 @@ def test_live_entry_accepts_complete_quote_evidence() -> None:
             "received_at": time.time(),
         }
     ) is None
+
+
+def test_live_entry_rejects_locked_and_crossed_books_with_depth() -> None:
+    for bid, ask in ((100.0, 100.0), (101.0, 100.0)):
+        quote = {
+            "ltp": 100.0,
+            "bid": bid,
+            "ask": ask,
+            "bid_quantity": 500,
+            "ask_quantity": 500,
+            "received_at": time.time(),
+        }
+        assert _reject_reason(quote) == "entry_bid_ask_missing"
+
+
+def test_live_entry_nonfinite_depth_quantity_fails_closed() -> None:
+    quote = {
+        "ltp": 100.0,
+        "bid": 99.5,
+        "ask": 100.5,
+        "bid_quantity": 500,
+        "ask_quantity": float("inf"),
+        "received_at": time.time(),
+    }
+    assert _reject_reason(quote) == "entry_executable_depth_missing"
