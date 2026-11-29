@@ -248,3 +248,44 @@ def test_intermediate_adx_structural_candidates_do_not_authorize_live_regime() -
     directional["verified_completed_bars"] = 10
     result = detector.evaluate("NIFTY", directional)
     assert result.adjustments["shadow_transition_candidate"] is None
+
+
+def test_volume_spike_alone_cannot_establish_price_volatility() -> None:
+    detector = MarketRegimeDetector()
+    for volume in (2.0, 5.0, 100.0):
+        missing = detector.evaluate("NIFTY", {"volume_ratio": volume})
+        assert missing.regime == "unknown"
+        assert missing.adjustments["volatility_risk_confidence"] == 0.0
+        quiet = detector.evaluate(
+            "NIFTY",
+            {
+                "adx": 10.0,
+                "atr": 6.0,
+                "price_series": [25000.0, 25001.0],
+                "realized_volatility": 5.0,
+                "volume_ratio": volume,
+            },
+        )
+        assert quiet.regime == "range"
+        assert quiet.adjustments["volatility_risk_confidence"] == 0.0
+
+
+def test_volume_correction_preserves_independent_price_hazards() -> None:
+    detector = MarketRegimeDetector()
+    volatile = detector.evaluate(
+        "NIFTY",
+        {"atr": 30.0, "volume_ratio": 100.0, "adx": 10.0},
+    )
+    assert volatile.regime == "volatile"
+    assert volatile.adjustments["volatility_risk_confidence"] >= 0.74
+
+    event = detector.evaluate(
+        "NIFTY",
+        {
+            "price_series": [25000.0, 25250.0],
+            "realized_volatility": 50.0,
+            "volume_ratio": 3.0,
+        },
+    )
+    assert event.regime == "event"
+    assert event.reason == "volume_price_spike"
