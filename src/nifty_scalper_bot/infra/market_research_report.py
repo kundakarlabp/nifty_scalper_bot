@@ -12,6 +12,7 @@ Independent rolling-VWAP reclaims are separate from session-VWAP excursions.
 Range markouts consume causal catalog lots scoped to the observed contract phase.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
+Runtime worker summaries expose allowlisted aggregates, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -24,6 +25,7 @@ import bisect
 import json
 import math
 import os
+import re
 import statistics
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
@@ -1226,6 +1228,106 @@ def research_report_log_lines(report: Mapping[str, Any]) -> list[str]:
             lines.append(
                 "RESEARCH_MARKOUT_STRATUM " + encoded({"v": 1, "kind": kind, **row})
             )
+    return lines
+
+
+def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
+    """Export only bounded scalar replay results over the existing log archive."""
+    if status.get("mode") != "runtime":
+        return []
+
+    def fields(row: Mapping[str, Any], keys: Sequence[str]) -> dict[str, Any]:
+        selected: dict[str, Any] = {}
+        for key in keys:
+            value = row.get(key)
+            if (
+                value is None
+                or isinstance(value, bool)
+                or (isinstance(value, (int, float)) and math.isfinite(value))
+                or (
+                    isinstance(value, str)
+                    and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", value)
+                )
+            ):
+                selected[key] = value
+        return selected
+
+    header = fields(
+        status,
+        (
+            "id",
+            "state",
+            "profile",
+            "start",
+            "end",
+            "error_code",
+            "runtime_replay_completed",
+            "requested_work_completed",
+        ),
+    )
+    report = status.get("runtime_replay")
+    if not isinstance(report, Mapping):
+        report = {}
+    sessions = report.get("sessions")
+    if not isinstance(sessions, list):
+        sessions = []
+    header.update(
+        fields(
+            report,
+            (
+                "completed_sessions",
+                "failed_sessions",
+                "budget_exhausted",
+                "deferred_from",
+                "deferred_epoch",
+                "available_sessions_fully_processed",
+                "full_requested_period_covered",
+            ),
+        ),
+        sessions_reported=min(len(sessions), 64),
+        sessions_truncated=len(sessions) > 64,
+        promotion_eligible=False,
+    )
+    lines = [
+        "RESEARCH_RUNTIME_STATUS "
+        + json.dumps(header, separators=(",", ":"), allow_nan=False)
+    ]
+    for index, session in enumerate(sessions[:64], 1):
+        if not isinstance(session, Mapping):
+            continue
+        row = fields(
+            session,
+            ("date", "state", "comparison_state", "error_code", "worker_error_code"),
+        )
+        row.update(id=header.get("id"), session_index=index, promotion_eligible=False)
+        stress = session.get("stress")
+        if isinstance(stress, list):
+            row["stress"] = [
+                fields(
+                    item,
+                    (
+                        "state",
+                        "slippage_bps_per_side",
+                        "baseline_entry_count",
+                        "adaptive_entry_count",
+                        "entry_parity",
+                        "baseline_net",
+                        "adaptive_net",
+                        "net_delta",
+                        "baseline_fees",
+                        "adaptive_fees",
+                        "baseline_drawdown",
+                        "adaptive_drawdown",
+                        "blocker",
+                    ),
+                )
+                for item in stress[:5]
+                if isinstance(item, Mapping)
+            ]
+        lines.append(
+            "RESEARCH_RUNTIME_SESSION "
+            + json.dumps(row, separators=(",", ":"), allow_nan=False)
+        )
     return lines
 
 
