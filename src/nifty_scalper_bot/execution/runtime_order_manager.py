@@ -4,23 +4,33 @@
 Key responsibilities:
     - Apply unresolved-exit entry blocking before broker submission.
     - Run bounded entry recovery and finalize partial-entry reconciliation.
+    - Reject costly VWAP continuation retries against durable first-attempt prices.
+    - Own bracket-anchor provenance and execution preflight quote selection directly;
+      extract cached quote diagnostics once per candidate.
     - Delegate unchanged order operations to ``order_manager_core``.
 
 Operational constraints:
     - Protective exits must bypass entry blocking.
     - Recovery must remain bounded and must not create duplicate broker orders.
+    - Skip downstream partial-fill/bracket reconciliation for regressive
+      broker statuses without new fills; use preserved order status for
+      late cumulative-fill reconciliation.
 """
 
 from __future__ import annotations
 
 import inspect
+import math
 import os
+import threading
+import time
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
 import nifty_scalper_bot.execution.operator_control as _operator_control
 from nifty_scalper_bot.execution import order_manager_core as _core
+from nifty_scalper_bot.execution.affordability import _risk_budget_snapshot
 from nifty_scalper_bot.execution.entry_geometry import (
     release_prebroker_entry_reservation,
 )
@@ -36,6 +46,12 @@ from nifty_scalper_bot.execution.native_entry_gate import (
     block_result,
     configure_provider,
 )
+from nifty_scalper_bot.execution.readiness import resolve_quote_bid_ask_spread
+from nifty_scalper_bot.risk.cost_model import (
+    estimate_protective_stop_limit_loss,
+    estimate_round_trip_cost,
+    evaluate_net_reward_risk,
+)
 from nifty_scalper_bot.risk.net_rr_gate import minimum_target_for_net_rr
 from nifty_scalper_bot.strategies.signal_identity import order_setup_context
 
@@ -43,6 +59,7 @@ _EXIT_IDENTITY_KWARGS = {"linked_entry_order_id", "trade_lifecycle_id", "bracket
 _CORE_PLACE_ORDER_SIGNATURE = inspect.signature(_core.OrderManager.place_order)
 _EXIT_TAG_PREFIXES = ("EXIT", "EXIT_", "SL_", "TP_", "EOD_")
 _REDUCE_TAG_PREFIXES = ("FLATTEN", "EXIT_FLATTEN", "SQUAREOFF", "PANIC")
+_ENTRY_PRICE_ANCHOR_LOCK = threading.RLock()
 
 
 def _truthy_check_risk_disabled(value: Any) -> bool:
@@ -257,8 +274,285 @@ def _cost_adjust_entry_target(manager: Any, kwargs: dict[str, Any]) -> dict[str,
     return adjusted
 
 
+def _maybe_reprice_open_entry(
+    manager: Any,
+    order: Any,
+    payload: Mapping[str, Any],
+) -> bool:
+    """Reprice one unfilled live BUY option order in place within a tiny budget."""
+    enabled = str(
+        os.getenv("ENTRY_OPEN_REPRICE_ENABLED", "true") or "true"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled:
+        return False
+    live_checker = getattr(manager, "is_live_mode", None)
+    if not callable(live_checker):
+        return False
+    try:
+        if not bool(live_checker()):
+            return False
+    except Exception:
+        return False
+    status_obj = getattr(order, "status", None)
+    status = (
+        str(payload.get("status") or getattr(status_obj, "name", status_obj) or "")
+        .strip()
+        .upper()
+        .replace("_", " ")
+    )
+    intent = str(getattr(order, "intent", "") or "").strip().upper()
+    side = str(getattr(order, "side", "") or "").strip().upper()
+    symbol = str(getattr(order, "symbol", "") or "").strip().upper()
+    order_type_obj = getattr(order, "order_type", None)
+    order_type = (
+        str(getattr(order_type_obj, "name", order_type_obj) or "").strip().upper()
+    )
+    filled = max(
+        _positive_int(payload.get("filled_quantity")),
+        _positive_int(getattr(order, "filled_quantity", 0)),
+    )
+    if (
+        status != "OPEN"
+        or intent != "ENTRY"
+        or side != "BUY"
+        or not symbol.endswith(("CE", "PE"))
+        or order_type != "LIMIT"
+        or filled > 0
+    ):
+        return False
+
+    current_price = _positive_float(getattr(order, "price", None))
+    order_id = str(getattr(order, "order_id", "") or "").strip()
+    if current_price is None or not order_id:
+        return False
+    provenance_raw = getattr(order, "trade_provenance", None)
+    provenance = provenance_raw if isinstance(provenance_raw, dict) else {}
+    if provenance is not provenance_raw:
+        setattr(order, "trade_provenance", provenance)
+    anchor_mode = (
+        str(provenance.get("bracket_anchor_mode") or "distance").strip().lower()
+    )
+    if anchor_mode != "distance":
+        return False
+    strategy = (
+        str(
+            provenance.get("strategy_name")
+            or provenance.get("strategy")
+            or getattr(order, "strategy_name", "")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
+    if strategy == "VWAPPRO":
+        # An order callback has no fresh strategy qualification. A new higher
+        # limit must not silently move the original reclaim thesis/target.
+        # Keep the original order's normal timeout/reconciliation unchanged.
+        return False
+    count = _positive_int(provenance.get("entry_open_reprice_count"))
+    try:
+        max_modifications = max(
+            0, int(os.getenv("ENTRY_OPEN_REPRICE_MAX_MODIFICATIONS", "2") or 2)
+        )
+    except ValueError:
+        max_modifications = 2
+    if count >= max_modifications:
+        return False
+
+    now = time.monotonic()
+    try:
+        min_interval = max(
+            0.0,
+            float(os.getenv("ENTRY_OPEN_REPRICE_MIN_INTERVAL_SECONDS", "0.35") or 0.35),
+        )
+    except ValueError:
+        min_interval = 0.35
+    last_at = _positive_float(provenance.get("entry_open_reprice_last_monotonic"))
+    if last_at is not None and now - last_at < min_interval:
+        return False
+
+    quote_getter = getattr(manager, "_get_latest_quote_safe", None)
+    diagnostics = getattr(manager, "_extract_quote_diagnostics", None)
+    if not callable(quote_getter):
+        return False
+    try:
+        raw_quote = quote_getter(symbol) or {}
+    except Exception:
+        return False
+    quote = diagnostics(raw_quote) if callable(diagnostics) else raw_quote
+    if not isinstance(quote, Mapping):
+        return False
+    bid = _positive_float(quote.get("bid"))
+    ask = _positive_float(quote.get("ask"))
+    age_ms = quote.get("age_ms")
+    try:
+        age = float(age_ms) if age_ms is not None else None
+    except (TypeError, ValueError):
+        age = None
+    try:
+        max_age_ms = max(
+            1.0,
+            float(os.getenv("ENTRY_OPEN_REPRICE_MAX_QUOTE_AGE_MS", "1000") or 1000),
+        )
+    except ValueError:
+        max_age_ms = 1000.0
+    if (
+        bid is None
+        or ask is None
+        or ask < bid
+        or age is None
+        or not math.isfinite(age)
+        or age < 0.0
+        or age > max_age_ms
+        or ask <= current_price
+    ):
+        return False
+
+    # Legacy/recovered orders without the original broker-limit identity
+    # cannot prove correct stop reanchoring after a modified-order fill.
+    anchor_price = _positive_float(provenance.get("entry_order_original_limit_price"))
+    if anchor_price is None:
+        return False
+    try:
+        max_deviation_pct = max(
+            0.0,
+            float(os.getenv("ENTRY_OPEN_REPRICE_MAX_DEVIATION_PCT", "0.75") or 0.75),
+        )
+    except ValueError:
+        max_deviation_pct = 0.75
+    deviation_pct = (ask - anchor_price) / anchor_price * 100.0
+    if deviation_pct > max_deviation_pct:
+        return False
+
+    rounder = getattr(manager, "_round_to_tick", None)
+    try:
+        new_price = (
+            float(rounder(ask)) if callable(rounder) else round(ask / 0.05) * 0.05
+        )
+    except Exception:
+        return False
+    new_price = round(new_price, 2)
+    try:
+        min_ticks = max(1, int(os.getenv("ENTRY_OPEN_REPRICE_MIN_TICKS", "1") or 1))
+    except ValueError:
+        min_ticks = 1
+    if new_price - current_price < 0.05 * min_ticks - 1e-9:
+        return False
+
+    # A repriced limit is a new economic decision, not permission to chase
+    # a quote merely because it is within the price-deviation budget.
+    # For distance-anchored brackets, evaluate the planned stop and target
+    # after preserving their initial distances around the new fill price.
+    stop_price = _positive_float(getattr(order, "stop_loss", None))
+    target_price = _positive_float(getattr(order, "take_profit", None))
+    quantity = _positive_int(getattr(order, "quantity", 0))
+    if (
+        stop_price is None
+        or target_price is None
+        or quantity <= 0
+        or not (stop_price < anchor_price < target_price)
+    ):
+        return False
+    delta = new_price - anchor_price
+    economics = evaluate_net_reward_risk(
+        entry_price=new_price,
+        stop_price=stop_price + delta,
+        target_price=target_price + delta,
+        quantity=quantity,
+    )
+    if not economics.allowed:
+        logger = getattr(manager, "_logger", None)
+        log = getattr(logger, "info", None)
+        if callable(log):
+            log(
+                "ENTRY_OPEN_REPRICE_NET_RR_BLOCKED order_id=%s symbol=%s "
+                "net_rr=%.3f minimum=%.3f",
+                order_id,
+                symbol,
+                economics.net_rr,
+                economics.minimum,
+            )
+        return False
+
+    # Re-read canonical remaining risk before changing an accepted broker
+    # order. The earlier preflight cannot authorize higher stop-limit loss.
+    risk_owner = getattr(manager, "_risk_manager", None)
+    lot_size = _positive_int(getattr(order, "resolved_lot_size", 0))
+    try:
+        balance = float(getattr(risk_owner, "account_balance", 0.0) or 0.0)
+        budget = _risk_budget_snapshot(
+            manager,
+            lot_size,
+            available_balance=balance,
+            refresh_risk=True,
+        )[2]
+        risk_at_limit = estimate_protective_stop_limit_loss(
+            entry_price=new_price,
+            stop_price=stop_price + delta,
+            quantity=quantity,
+            half_spread=max(0.0, (ask - bid) / 4.0),
+        )
+        if (
+            budget is None
+            or not math.isfinite(float(budget))
+            or float(budget) <= 0.0
+            or risk_at_limit > float(budget) + 1e-9
+        ):
+            return False
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    modifier = getattr(manager, "modify_order", None)
+    if not callable(modifier):
+        return False
+    try:
+        modified = bool(modifier(order_id, price=new_price))
+    except Exception:
+        modified = False
+    if not modified:
+        return False
+
+    order.price = new_price
+    provenance["entry_open_reprice_anchor_price"] = float(anchor_price)
+    provenance["entry_open_reprice_count"] = count + 1
+    provenance["entry_open_reprice_last_monotonic"] = now
+    provenance["entry_open_reprice_last_price"] = new_price
+    logger = getattr(manager, "_logger", None)
+    log = getattr(logger, "info", None)
+    if callable(log):
+        log(
+            "ENTRY_OPEN_REPRICED order_id=%s symbol=%s old_price=%.2f "
+            "new_price=%.2f count=%s/%s",
+            order_id,
+            symbol,
+            current_price,
+            new_price,
+            count + 1,
+            max_modifications,
+            extra={
+                "event": "ENTRY_OPEN_REPRICED",
+                "order_id": order_id,
+                "symbol": symbol,
+                "old_price": current_price,
+                "new_price": new_price,
+                "count": count + 1,
+                "max_modifications": max_modifications,
+                "anchor_price": anchor_price,
+                "deviation_pct": deviation_pct,
+            },
+        )
+    return True
+
+
 def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
-    """Persist lot-aligned TP1/trailing inputs in TradePlan provenance."""
+    """Persist one canonical bracket-anchor and TP1/trailing provenance."""
+    provenance = getattr(plan, "trade_provenance", {})
+    enriched = dict(provenance) if isinstance(provenance, Mapping) else {}
+    enriched.setdefault(
+        "bracket_anchor_mode",
+        str(getattr(plan, "bracket_anchor_mode", "distance") or "distance"),
+    )
+    setattr(plan, "trade_provenance", enriched)
     if str(getattr(plan, "intent", "ENTRY") or "ENTRY").upper() not in {
         "ENTRY",
         "SCALE_IN",
@@ -266,8 +560,6 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
     }:
         return plan
 
-    provenance = getattr(plan, "trade_provenance", {})
-    enriched = dict(provenance) if isinstance(provenance, Mapping) else {}
     quantity = _positive_int(getattr(plan, "quantity", 0))
     lot_size = _positive_int(getattr(plan, "resolved_lot_size", 0))
     entry = _positive_float(getattr(plan, "entry_price", None))
@@ -316,19 +608,49 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
         tp1_qty = tp1_lots * lot_size
         tp1_price = entry + risk * tp1_r if side == "BUY" else entry - risk * tp1_r
         strictly_before_final = (
-            entry < tp1_price < target
-            if side == "BUY"
-            else target < tp1_price < entry
+            entry < tp1_price < target if side == "BUY" else target < tp1_price < entry
         )
         if tp1_qty >= quantity:
             tp1_skip_reason = "no_remainder"
         elif not strictly_before_final:
             tp1_skip_reason = "not_before_final_target"
         else:
-            enriched.setdefault("tp1_price", float(tp1_price))
-            enriched.setdefault("tp1_qty", int(tp1_qty))
-            tp1_status = "armed"
-            tp1_skip_reason = ""
+            two_order_cost = estimate_round_trip_cost(
+                entry_price=entry,
+                exit_price=target,
+                quantity=quantity,
+                executed_orders=2,
+            )
+            three_order_cost = estimate_round_trip_cost(
+                entry_price=entry,
+                exit_price=target,
+                quantity=quantity,
+                executed_orders=3,
+            )
+            incremental_cost = max(0.0, three_order_cost.total - two_order_cost.total)
+            tp1_gross_reward = abs(tp1_price - entry) * tp1_qty
+            edge_multiple = (
+                tp1_gross_reward / incremental_cost
+                if incremental_cost > 0.0
+                else float("inf")
+            )
+            try:
+                min_incremental_edge = max(
+                    0.0,
+                    float(os.getenv("TP1_MIN_INCREMENTAL_EDGE_MULTIPLE", "2.0") or 2.0),
+                )
+            except ValueError:
+                min_incremental_edge = 2.0
+            enriched["tp1_incremental_cost"] = float(incremental_cost)
+            enriched["tp1_incremental_edge_multiple"] = float(edge_multiple)
+            enriched["tp1_min_incremental_edge_multiple"] = float(min_incremental_edge)
+            if edge_multiple < min_incremental_edge:
+                tp1_skip_reason = "incremental_cost_edge_thin"
+            else:
+                enriched.setdefault("tp1_price", float(tp1_price))
+                enriched.setdefault("tp1_qty", int(tp1_qty))
+                tp1_status = "armed"
+                tp1_skip_reason = ""
 
     enriched["tp1_status"] = tp1_status
     if tp1_skip_reason:
@@ -338,9 +660,7 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
 
     trailing_mult = _positive_float(enriched.get("trailing_atr_mult"))
     if trailing_mult is None:
-        trailing_mult = _positive_float(
-            os.getenv("BRACKET_TRAILING_ATR_MULT", "0")
-        )
+        trailing_mult = _positive_float(os.getenv("BRACKET_TRAILING_ATR_MULT", "0"))
     if trailing_mult is not None:
         enriched["trailing_atr_mult"] = float(trailing_mult)
 
@@ -354,8 +674,322 @@ def _submit_core_with_exit_provenance(manager: Any, plan: Any) -> Any:
     return _core.OrderManager.submit_trade_plan_result(manager, plan)
 
 
+def _submit_with_setup_price_guard(manager: Any, plan: Any) -> Any:
+    """Prevent repeat VWAP continuation buys chasing a first broker attempt.
+
+    The anchor is durably written BEFORE touching the broker, retained if the
+    response is uncertain, and removed only on a proven pre-broker rejection.
+    Exit/reduce orders and other independently identified setups are untouched.
+    """
+
+    def _submit() -> Any:
+        return _recover_submit(_submit_core_with_exit_provenance, manager, plan)
+
+    provenance = getattr(plan, "trade_provenance", None)
+    if not isinstance(provenance, Mapping):
+        return _submit()
+    setup_name = str(provenance.get("setup_name") or "")
+    strategy = str(getattr(plan, "strategy_name", "") or "")
+    if (
+        setup_name != "vwap_continuation"
+        or strategy.replace("_", "").upper() != "VWAPPRO"
+        or str(getattr(plan, "intent", "ENTRY") or "ENTRY").upper() != "ENTRY"
+        or str(getattr(plan, "side", "") or "").upper() != "BUY"
+        or not manager.is_live_mode()
+    ):
+        return _submit()
+
+    contract = provenance.get("setup_contract")
+    setup_id = (
+        str(contract.get("setup_id") or "") if isinstance(contract, Mapping) else ""
+    ) or str(provenance.get("setup_id") or "")
+    signal_id = str(getattr(plan, "signal_id", "") or "")
+    symbol = str(getattr(plan, "symbol", "") or "").strip().upper()
+    if not symbol or not (setup_id or signal_id):
+        # No stable identity; the canonical plan validator still owns rejection.
+        return _submit()
+    try:
+        price = float(getattr(plan, "entry_price", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return _submit()
+    if not math.isfinite(price) or price <= 0:
+        return _submit()
+
+    state_owner = getattr(manager, "_positions", None)
+    reader = getattr(state_owner, "get_risk_circuit_state", None)
+    writer = getattr(state_owner, "persist_risk_circuit_state", None)
+    date_reader = getattr(state_owner, "_trading_date_ist", None)
+    if not callable(reader) or not callable(writer) or not callable(date_reader):
+        return _core.TradePlanSubmitResult(
+            accepted=False,
+            reason="entry_price_guard_state_unavailable",
+            broker_attempted=False,
+        )
+    now = time.time()
+    today = str(date_reader())
+    key = "|".join((symbol, strategy.upper(), setup_id or signal_id))
+    newly_reserved = False
+    with _ENTRY_PRICE_ANCHOR_LOCK:
+        try:
+            circuit = reader()
+            if not isinstance(circuit, Mapping):
+                raise ValueError("entry anchor circuit invalid")
+            prior = (
+                circuit.get("entry_attempt_price_anchors")
+                if circuit.get("trading_date") == today
+                else None
+            )
+            anchors = dict(prior) if isinstance(prior, Mapping) else {}
+            anchors = {
+                str(k): v
+                for k, v in anchors.items()
+                if isinstance(v, Mapping)
+                and isinstance(v.get("at"), (int, float))
+                and 0 <= now - float(v["at"]) <= 900
+            }
+            record = anchors.get(key)
+            if record is not None:
+                first = float(record["price"])
+                if first <= 0 or not math.isfinite(first):
+                    raise ValueError("invalid persisted entry anchor")
+                drift = (price - first) / first * 100.0
+                if drift > 2.0:
+                    logger = getattr(manager, "_logger", None)
+                    warn = getattr(logger, "warning", None)
+                    if callable(warn):
+                        warn(
+                            (
+                                "ENTRY_SAME_SETUP_PRICE_CHASE_BLOCKED symbol=%s "
+                                "drift_pct=%.2f"
+                            ),
+                            symbol,
+                            drift,
+                            extra={
+                                "event": "ENTRY_SAME_SETUP_PRICE_CHASE_BLOCKED",
+                                "symbol": symbol,
+                                "signal_id": signal_id,
+                                "setup_id": setup_id,
+                                "first_price": first,
+                                "candidate_price": price,
+                                "drift_pct": drift,
+                                "limit_pct": 2.0,
+                            },
+                        )
+                    return _core.TradePlanSubmitResult(
+                        accepted=False,
+                        reason="same_setup_adverse_reprice",
+                        details={
+                            "symbol": symbol,
+                            "setup_id": setup_id,
+                            "first_price": first,
+                            "candidate_price": price,
+                            "drift_pct": round(drift, 4),
+                            "limit_pct": 2.0,
+                        },
+                        broker_attempted=False,
+                    )
+            else:
+                if len(anchors) >= 128:
+                    oldest = min(anchors, key=lambda k: float(anchors[k]["at"]))
+                    anchors.pop(oldest)
+                anchors[key] = {"price": price, "at": now}
+                writer(entry_attempt_price_anchors=anchors)
+                newly_reserved = True
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return _core.TradePlanSubmitResult(
+                accepted=False,
+                reason="entry_price_guard_persistence_unavailable",
+                broker_attempted=False,
+            )
+
+    result = _submit()
+    if newly_reserved and not bool(getattr(result, "broker_attempted", False)):
+        with _ENTRY_PRICE_ANCHOR_LOCK:
+            try:
+                circuit = reader()
+                current = circuit.get("entry_attempt_price_anchors")
+                if isinstance(current, Mapping):
+                    retained = dict(current)
+                    if retained.get(key) == {"price": price, "at": now}:
+                        retained.pop(key, None)
+                        writer(entry_attempt_price_anchors=retained)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                # Fail closed: retaining an unnecessary anchor is safer than
+                # forgetting a possibly broker-attempted buy across a restart.
+                logger = getattr(manager, "_logger", None)
+                warn = getattr(logger, "warning", None)
+                if callable(warn):
+                    warn("ENTRY_PRICE_ANCHOR_CLEANUP_UNCONFIRMED symbol=%s", symbol)
+    return result
+
+
+def _depth_top_quantity(quote: Any, side: str) -> int:
+    """Return positive top-level executable quantity from Zerodha FULL depth."""
+    if not isinstance(quote, Mapping):
+        return 0
+    depth = quote.get("depth")
+    if not isinstance(depth, Mapping):
+        return 0
+    levels = depth.get(side)
+    if not isinstance(levels, (list, tuple)) or not levels:
+        return 0
+    top = levels[0]
+    if not isinstance(top, Mapping):
+        return 0
+    for key in ("quantity", "qty"):
+        value = top.get(key)
+        try:
+            parsed = int(float(value or 0))
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0:
+            return parsed
+    return 0
+
+
+def _cached_quote(provider: Any, symbol: str) -> Mapping[str, Any] | None:
+    """Read cached quote evidence without triggering broker/HTTP pulls."""
+    getter = getattr(provider, "get_latest_tick", None)
+    if callable(getter):
+        try:
+            quote = getter(symbol)
+        except Exception:
+            quote = None
+        if isinstance(quote, Mapping) and quote:
+            return quote
+
+    getter = getattr(provider, "get_quote", None)
+    if callable(getter):
+        try:
+            quote = getter(symbol, allow_pull=False)
+        except TypeError:
+            quote = None
+        except Exception:
+            quote = None
+        if isinstance(quote, Mapping) and quote:
+            return quote
+
+    getter = getattr(provider, "get_tick", None)
+    if callable(getter):
+        try:
+            quote = getter(symbol)
+        except Exception:
+            quote = None
+        if isinstance(quote, Mapping) and quote:
+            return quote
+    return None
+
+
 class RuntimeOrderManager(_core.OrderManager):
     """Production order manager with native recovery and entry gating."""
+
+    def _extract_quote_diagnostics(self, quote: Mapping[str, Any]) -> dict[str, Any]:
+        """Extend core diagnostics with existing Zerodha FULL depth fields."""
+        diagnostics = dict(_core.OrderManager._extract_quote_diagnostics(self, quote))
+        if not isinstance(quote, Mapping):
+            return diagnostics
+
+        current_bid = float(diagnostics.get("bid") or 0.0)
+        current_ask = float(diagnostics.get("ask") or 0.0)
+        if current_bid <= 0.0 or current_ask <= 0.0:
+            bid, ask, spread_pct, _source = resolve_quote_bid_ask_spread(dict(quote))
+            if bid is not None and ask is not None and bid > 0.0 and ask > bid:
+                diagnostics["bid"] = float(bid)
+                diagnostics["ask"] = float(ask)
+                diagnostics["spread"] = float(ask - bid)
+                if spread_pct is not None:
+                    diagnostics["spread_pct"] = float(spread_pct)
+
+        try:
+            bid_qty = int(diagnostics.get("bid_qty") or 0)
+        except (TypeError, ValueError):
+            bid_qty = 0
+        try:
+            ask_qty = int(diagnostics.get("ask_qty") or 0)
+        except (TypeError, ValueError):
+            ask_qty = 0
+        if bid_qty <= 0:
+            bid_qty = _depth_top_quantity(quote, "buy")
+            diagnostics["bid_qty"] = bid_qty
+        if ask_qty <= 0:
+            ask_qty = _depth_top_quantity(quote, "sell")
+            diagnostics["ask_qty"] = ask_qty
+        diagnostics["depth_qty"] = max(0, bid_qty) + max(0, ask_qty)
+        return diagnostics
+
+    def _get_latest_quote_safe(self, symbol: str) -> dict[str, Any] | None:
+        """Prefer executable cached evidence, then freshness; never pull implicitly."""
+        best = None
+        best_age = None
+        best_rank = 0
+        best_fresh = False
+        # A stale full book cannot defeat a current executable top-of-book.
+        fresh_limit_ms = float(_core.app_settings.ORDER_MAX_QUOTE_AGE_MS)
+        normalized_symbol = _core.normalize_symbol(symbol)
+        seen_providers: set[int] = set()
+
+        for attr in (
+            "_market_data_manager",
+            "market_data_manager",
+            "_market_data",
+            "_data_hub",
+            "data_hub",
+        ):
+            provider = getattr(self, attr, None)
+            if provider is None or id(provider) in seen_providers:
+                continue
+            seen_providers.add(id(provider))
+            candidate = _cached_quote(provider, symbol)
+            if not isinstance(candidate, Mapping) or not candidate:
+                continue
+            candidate_symbol = str(candidate.get("symbol") or "").strip()
+            if (
+                candidate_symbol
+                and _core.normalize_symbol(candidate_symbol) != normalized_symbol
+            ):
+                continue
+            try:
+                diagnostics = self._extract_quote_diagnostics(candidate)
+                candidate_ltp = float(diagnostics.get("ltp") or 0.0)
+                age = diagnostics.get("age_ms")
+                candidate_age = float(age) if age is not None else None
+                bid = float(diagnostics.get("bid") or 0.0)
+                ask = float(diagnostics.get("ask") or 0.0)
+                bid_qty = int(diagnostics.get("bid_qty") or 0)
+                ask_qty = int(diagnostics.get("ask_qty") or 0)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                continue
+            if (
+                candidate_ltp <= 0.0
+                or candidate_age is None
+                or not math.isfinite(candidate_age)
+                or candidate_age < 0.0
+            ):
+                continue
+            candidate_rank = 0
+            if 0.0 < bid < ask:
+                candidate_rank = 2 if bid_qty > 0 and ask_qty > 0 else 1
+            candidate_fresh = candidate_age <= fresh_limit_ms
+            if (
+                best is None
+                or (candidate_fresh and not best_fresh)
+                or (
+                    candidate_fresh == best_fresh
+                    and (
+                        candidate_rank > best_rank
+                        or (
+                            candidate_rank == best_rank
+                            and (best_age is None or candidate_age < best_age)
+                        )
+                    )
+                )
+            ):
+                best = candidate
+                best_age = candidate_age
+                best_rank = candidate_rank
+                best_fresh = candidate_fresh
+
+        return dict(best) if isinstance(best, Mapping) else None
 
     def emergency_stop(self, reason: str = "telegram_emergency") -> dict[str, Any]:
         """Pause entries, cancel pending orders and flatten open exposure."""
@@ -566,11 +1200,7 @@ class RuntimeOrderManager(_core.OrderManager):
         blocked = self._blocked("submit_trade_plan_result", (plan,), {})
         if blocked is not NO_BLOCK:
             return blocked
-        return _recover_submit(
-            _submit_core_with_exit_provenance,
-            self,
-            plan,
-        )
+        return _submit_with_setup_price_guard(self, plan)
 
     def submit_trade_plan(self, *args: Any, **kwargs: Any) -> Any:
         blocked = self._blocked("submit_trade_plan", args, kwargs)
@@ -633,7 +1263,9 @@ class RuntimeOrderManager(_core.OrderManager):
     def _place_order_native(self, *args: Any, **kwargs: Any) -> Any:
         effective_kwargs = dict(kwargs)
         managed_strategy = getattr(self, "_managed_strategy_name", None)
-        current_strategy = str(effective_kwargs.get("strategy_name") or "").strip().lower()
+        current_strategy = (
+            str(effective_kwargs.get("strategy_name") or "").strip().lower()
+        )
         if managed_strategy and current_strategy in {"", "manual"}:
             effective_kwargs["strategy_name"] = managed_strategy
         blocked = self._blocked("place_order", args, effective_kwargs)
@@ -696,8 +1328,11 @@ class RuntimeOrderManager(_core.OrderManager):
     def _apply_broker_order_update(self, order_update: dict[str, Any]) -> Any:
         updated = super()._apply_broker_order_update(order_update)
         if updated is not None:
+            effective_update = dict(order_update)
+            if self._parse_status(order_update.get("status")) != updated.status:
+                effective_update["status"] = updated.status.name
             try:
-                _finalize_partial_entry(self, updated, order_update)
+                _finalize_partial_entry(self, updated, effective_update)
             except Exception as exc:
                 logger = getattr(self, "_logger", None)
                 log = getattr(logger, "error", None)
@@ -712,7 +1347,8 @@ class RuntimeOrderManager(_core.OrderManager):
                             "error_type": type(exc).__name__,
                         },
                     )
-        self._sync_filled_exit_bracket(updated, order_update)
+            _maybe_reprice_open_entry(self, updated, effective_update)
+            self._sync_filled_exit_bracket(updated, effective_update)
         return updated
 
     def _update_from_response(
@@ -720,9 +1356,14 @@ class RuntimeOrderManager(_core.OrderManager):
         order: Any,
         payload: dict[str, Any],
     ) -> Any:
+        if self._is_stale_broker_order_update(order, payload):
+            return order
         updated = super()._update_from_response(order, payload)
+        effective_update = dict(payload)
+        if self._parse_status(payload.get("status")) != updated.status:
+            effective_update["status"] = updated.status.name
         try:
-            _finalize_partial_entry(self, updated, payload)
+            _finalize_partial_entry(self, updated, effective_update)
         except Exception as exc:
             logger = getattr(self, "_logger", None)
             log = getattr(logger, "error", None)
@@ -737,7 +1378,9 @@ class RuntimeOrderManager(_core.OrderManager):
                         "error_type": type(exc).__name__,
                     },
                 )
-        self._sync_filled_exit_bracket(updated, payload)
+        if updated is not None:
+            _maybe_reprice_open_entry(self, updated, effective_update)
+        self._sync_filled_exit_bracket(updated, effective_update)
         return updated
 
 
@@ -746,6 +1389,7 @@ __all__ = [
     "_normalise_protective_intent_kwargs",
     "_place_order_with_prebroker_reservation_cleanup",
     "_cost_adjust_entry_target",
+    "_maybe_reprice_open_entry",
     "_enrich_trade_plan_exit_provenance",
     "_strip_exit_identity_kwargs",
     "_submit_core_with_exit_provenance",

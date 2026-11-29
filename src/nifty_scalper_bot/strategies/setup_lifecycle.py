@@ -66,6 +66,7 @@ class SetupLifecycleRecord:
     reason: str | None
     first_seen_ts: float
     updated_ts: float
+    last_observed_ts: float | None = None
     transitions: int = 1
 
 
@@ -77,6 +78,7 @@ class SetupLifecycleRegistry:
         self._lock = threading.RLock()
         self._records: OrderedDict[str, SetupLifecycleRecord] = OrderedDict()
         self._transition_counts: Counter[str] = Counter()
+        self._last_transition_ts: dict[str, float] = {}
 
     @staticmethod
     def key(strategy: object, setup_id: object, side: object = "") -> str:
@@ -111,9 +113,13 @@ class SetupLifecycleRegistry:
                 next_rank = _RANK.get(resolved, previous_rank + 1)
                 if resolved not in _TERMINAL and next_rank < previous_rank:
                     return previous
-                same_reason = str(reason or "") == str(previous.reason or "")
-                if previous_stage == resolved and same_reason:
-                    previous.updated_ts = now
+                if previous_stage == resolved:
+                    # Repeated evaluations and changing explanations are not
+                    # another transition through the same lifecycle stage.
+                    # Preserve updated_ts for actual stage-change age, while
+                    # tracking the most recent observation separately.
+                    previous.last_observed_ts = now
+                    previous.reason = str(reason) if reason not in (None, "") else None
                     self._records.move_to_end(key)
                     return previous
                 first_seen = previous.first_seen_ts
@@ -131,11 +137,13 @@ class SetupLifecycleRegistry:
                 reason=str(reason) if reason not in (None, "") else None,
                 first_seen_ts=first_seen,
                 updated_ts=now,
+                last_observed_ts=now,
                 transitions=transitions,
             )
             self._records[key] = record
             self._records.move_to_end(key)
             self._transition_counts[resolved.value] += 1
+            self._last_transition_ts[resolved.value] = now
             while len(self._records) > self._limit:
                 self._records.popitem(last=False)
         LOGGER.info(
@@ -161,7 +169,53 @@ class SetupLifecycleRegistry:
         )
         return record
 
+    def expire_unselected_option_setups(
+        self, selected_ce: str, selected_pe: str
+    ) -> int:
+        """Close observability records for option contracts no longer selected.
+
+        This registry is observational only: expiration must never cancel orders,
+        invalidate strategy-native state or change any execution admission gate.
+        An incomplete/invalid contract selection is not sufficient proof that an
+        earlier setup has expired.
+        """
+        ce = str(selected_ce or "").strip()
+        pe = str(selected_pe or "").strip()
+        if (
+            not ce.startswith("NFO:")
+            or not ce.endswith("CE")
+            or not pe.startswith("NFO:")
+            or not pe.endswith("PE")
+        ):
+            return 0
+        selected = {ce, pe}
+        expired = 0
+        with self._lock:
+            old_setups = [
+                (record.strategy, record.setup_id, record.symbol, record.side)
+                for record in self._records.values()
+                if (
+                    SetupStage(record.stage) not in _TERMINAL
+                    and record.symbol.startswith("NFO:")
+                    and record.symbol.endswith(("CE", "PE"))
+                    and record.symbol not in selected
+                )
+            ]
+            for strategy, setup_id, symbol, side in old_setups:
+                result = self.transition(
+                    SetupStage.EXPIRED,
+                    strategy=strategy,
+                    setup_id=setup_id,
+                    symbol=symbol,
+                    side=side,
+                    reason="selected_option_contract_rotated",
+                )
+                if result is not None and result.stage == SetupStage.EXPIRED.value:
+                    expired += 1
+        return expired
+
     def snapshot(self) -> dict[str, Any]:
+        now = time.time()
         with self._lock:
             active = [
                 asdict(item)
@@ -173,11 +227,35 @@ class SetupLifecycleRegistry:
                 for item in self._records.values()
                 if SetupStage(item.stage) in _TERMINAL
             )
+            last_transition_ts = dict(self._last_transition_ts)
+            # Each lifecycle key is one underlying strategy setup, regardless
+            # of repeated option evaluations or manager veto observations.
+            smc_wait_reasons = {
+                "smc_independent_confirmation_missing",
+                "capacity_retry_independent_confirmation_missing",
+                "independent_confirmation_missing",
+            }
+            smc_waits: Counter[str] = Counter(
+                str(item.reason)
+                for item in self._records.values()
+                if str(item.strategy).strip().upper() == "SMC"
+                and item.stage == SetupStage.TRIGGER_QUALIFIED.value
+                and item.reason in smc_wait_reasons
+            )
             return {
                 "active_count": len(active),
+                "smc_confirmation_wait": {
+                    "unique_active_setups": sum(smc_waits.values()),
+                    "by_reason": dict(sorted(smc_waits.items())),
+                },
                 "active": active,
                 "terminal_counts": dict(terminal),
                 "transition_counts": dict(self._transition_counts),
+                "last_transition_ts": last_transition_ts,
+                "last_transition_age_sec": {
+                    stage: round(max(0.0, now - ts), 3)
+                    for stage, ts in last_transition_ts.items()
+                },
                 "tracked_count": len(self._records),
             }
 

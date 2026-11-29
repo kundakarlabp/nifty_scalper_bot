@@ -1,6 +1,10 @@
 # Deployment & Monitoring Guide
 
-This document summarises how to deploy the Nifty Scalper bot, run the new backtesting engine, and operate the accompanying monitoring stack.
+This document covers **optional local research/backtesting infrastructure**.
+The **LIVE bot runs only on AWS Lightsail**. Its daily operations, automatic
+GitHub-to-Lightsail deployment, and Supabase-only remote monitoring use the
+single-path runbook: [Production operations](../ops/nifty_single_path_runbook.md).
+Do not launch the Docker/Prometheus/Grafana compose stack as a second live bot.
 
 ## Backtesting
 
@@ -27,14 +31,13 @@ The engine writes interactive reports into `backtest_reports/` by default.
 
 This builds the Docker image and launches the compose stack (bot, Prometheus, Grafana).
 
-## Systemd service
+## Production Lightsail service
 
-Copy `deploy/systemd/nifty-scalper.service` to `/etc/systemd/system/` and enable it:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now nifty-scalper.service
-```
+Use [the canonical Lightsail operations guide](../../deploy/LIGHTSAIL_SETUP.md)
+and `deploy/lightsail_setup.sh` for initial provisioning. The active
+`niftybot` engine and isolated `niftybot-admin` / `niftybot-streamlit`
+services are managed through `deploy/lightsail_release.sh`; do not install
+historical `nifty-scalper` or `nifty-admin` units.
 
 ## Monitoring stack
 
@@ -56,4 +59,14 @@ Run scheduled backups via:
 ./scripts/backup_data.sh
 ```
 
-Old backups (>14 days) are automatically rotated.
+Only existing `logs/` and `data/` directories are copied. The old root
+`config/` directory no longer exists; production credentials remain outside
+the checkout and are deliberately excluded from these backups. Local `backups/`
+is ignored by Git and Docker. Backups older than 14 days are rotated.
+
+## Broker and engine diagnostics
+
+Use the existing read-only engine endpoints (`/livez`, `/health/trading`,
+`/trading/status`) and operator console for health and broker-auth status.
+Retired standalone health launchers and AMO order-placement smoke scripts must
+not be used as alternative production or validation entrypoints.

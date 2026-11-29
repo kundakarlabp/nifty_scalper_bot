@@ -1,0 +1,284 @@
+"""Tests for passive selected CE/PE parity and bounded rejection sampling."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from nifty_scalper_bot.core.research_observability import (
+    observe_completed_selected_pair,
+    record_strategy_rejection_sample,
+    sample_selected_option_parity,
+)
+
+CE = "NFO:NIFTY26N0323700CE"
+PE = "NFO:NIFTY26N0323700PE"
+STAMP = datetime(2026, 11, 3, 8, 0, tzinfo=timezone.utc)
+
+
+def _bar(volume: int, timestamp: datetime = STAMP) -> dict:
+    return {
+        "timestamp": timestamp,
+        "open": 10.0,
+        "high": 11.0,
+        "low": 9.0,
+        "close": 10.5,
+        "volume": volume,
+        "is_complete": True,
+    }
+
+
+def _owner(
+    indicator: dict[str, list[dict]],
+    canonical: dict[str, list[dict]],
+):
+    hub = SimpleNamespace(
+        get_selected_option_symbols=lambda: (CE, PE),
+        get_ohlc_bars=lambda symbol, limit: canonical.get(symbol, [])[-limit:],
+    )
+    engine = SimpleNamespace(
+        get_history=lambda symbol, count, field: indicator.get(symbol, [])[-count:]
+    )
+    return SimpleNamespace(
+        _data_hub=hub,
+        _indicator_engine=engine,
+        _signal_observability_lock=threading.RLock(),
+    )
+
+
+def test_parity_samples_both_options_once_per_minute(caplog) -> None:
+    owner = _owner(
+        {CE: [_bar(6_989_060)], PE: [_bar(7_854_730)]},
+        {CE: [_bar(6_989_060)], PE: [_bar(7_854_730)]},
+    )
+    at = STAMP + timedelta(minutes=1, seconds=8)
+    with caplog.at_level(logging.INFO):
+        result = sample_selected_option_parity(owner, at=at)
+        assert sample_selected_option_parity(owner, at=at) == []
+    assert len(result) == 2
+    assert all(item["status"] == "same_minute_volume_match" for item in result)
+    assert {item["symbol"] for item in result} == {CE, PE}
+    assert caplog.text.count("OPTION_COMPLETED_VOLUME_PARITY") == 2
+
+
+def test_parity_does_not_call_zero_or_different_minute_verified() -> None:
+    owner = _owner(
+        {CE: [_bar(0)], PE: [_bar(400)]},
+        {
+            CE: [_bar(0)],
+            PE: [_bar(400, STAMP + timedelta(minutes=1))],
+        },
+    )
+    status = {
+        record["symbol"]: record["status"]
+        for record in sample_selected_option_parity(
+            owner, at=STAMP + timedelta(minutes=1)
+        )
+    }
+    assert status[CE] == "zero_volume_match_unverified"
+    assert status[PE] == "different_completed_minutes"
+
+
+def test_parity_selects_matching_canonical_minute_not_latest_tail() -> None:
+    owner = _owner(
+        {CE: [_bar(7_854_730)], PE: [_bar(1_234_560)]},
+        {
+            CE: [_bar(7_854_730), _bar(1, STAMP + timedelta(minutes=1))],
+            PE: [_bar(1_234_560)],
+        },
+    )
+    observed = sample_selected_option_parity(owner, at=STAMP + timedelta(minutes=1))
+    assert all(row["status"] == "same_minute_volume_match" for row in observed)
+
+
+def test_parity_uses_latest_common_minute_and_exposes_flush_lag() -> None:
+    owner = _owner(
+        {
+            CE: [_bar(150), _bar(250, STAMP + timedelta(minutes=1))],
+            PE: [_bar(300), _bar(400, STAMP + timedelta(minutes=1))],
+        },
+        {CE: [_bar(150)], PE: [_bar(300)]},
+    )
+    observed = sample_selected_option_parity(owner, at=STAMP + timedelta(minutes=2))
+    assert len(observed) == 2
+    assert all(row["status"] == "same_minute_volume_match" for row in observed)
+    assert all(row["compared_common_minute"] == STAMP.isoformat() for row in observed)
+    assert all(row["comparison_used_older_common_minute"] for row in observed)
+    assert all(row["latest_sources_aligned"] is False for row in observed)
+    assert all(row["volume_difference"] == 0 for row in observed)
+
+
+def test_parity_does_not_hide_genuine_older_same_minute_divergence() -> None:
+    owner = _owner(
+        {CE: [_bar(150), _bar(250, STAMP + timedelta(minutes=1))]},
+        {CE: [_bar(175)]},
+    )
+    observed = sample_selected_option_parity(owner, at=STAMP + timedelta(minutes=2))
+    ce = next(row for row in observed if row["symbol"] == CE)
+    assert ce["status"] == "same_minute_volume_mismatch"
+    assert ce["volume_difference"] == -25
+    assert ce["comparison_used_older_common_minute"]
+    assert ce["latest_sources_aligned"] is False
+
+
+def test_rejections_are_exact_contract_minute_samples_not_fake_setups(caplog) -> None:
+    owner = _owner({}, {})
+    at = STAMP + timedelta(minutes=2, seconds=4)
+    with caplog.at_level(logging.INFO):
+        a = record_strategy_rejection_sample(
+            owner,
+            strategy="SMC",
+            symbol=CE,
+            reason="underlying_no_liquidity_sweep",
+            indicators={"latest_bar_ts": STAMP},
+            at=at,
+        )
+        b = record_strategy_rejection_sample(
+            owner,
+            strategy="SMC",
+            symbol=CE,
+            reason="smc_underlying_side_mismatch",
+            indicators={},
+            at=at,
+        )
+        c = record_strategy_rejection_sample(
+            owner,
+            strategy="VWAPPro",
+            symbol=PE,
+            reason="distance_outside_band",
+            indicators={},
+            at=at,
+        )
+    assert a is not None and b is None and c is not None
+    assert "setup_id" not in a
+    assert a["decision_at"] == at.isoformat()
+    assert caplog.text.count("RESEARCH_STRATEGY_REJECTION") == 2
+    assert (
+        record_strategy_rejection_sample(
+            owner,
+            strategy="SMC",
+            symbol=CE,
+            reason="underlying_no_liquidity_sweep",
+            indicators={},
+            at=at + timedelta(minutes=1),
+        )
+        is not None
+    )
+
+
+def test_rejection_stores_trend_evidence_without_depth_or_secrets(caplog) -> None:
+    owner = _owner({}, {})
+    with caplog.at_level(logging.INFO):
+        row = record_strategy_rejection_sample(
+            owner,
+            strategy="VWAPPro",
+            symbol=CE,
+            reason="distance_outside_band",
+            indicators={
+                "ltp": 28.35,
+                "vwap": 20.39,
+                "atr": float("nan"),
+                "bid": 28.25,
+                "ask": 28.35,
+                "selected_ce": CE,
+                "quote_update_version": 1177,
+                "depth": {"full_book": "never_archive_in_journal"},
+                "api_secret": "NOT_FOR_RESEARCH",
+            },
+            at=STAMP,
+        )
+    assert row is not None
+    assert row["context"]["ltp"] == 28.35
+    assert row["context"]["vwap"] == 20.39
+    assert row["context"]["selected_ce"] == CE
+    assert "atr" not in row["context"]
+    assert "depth" not in row["context"]
+    assert "api_secret" not in row["context"]
+    assert "NOT_FOR_RESEARCH" not in caplog.text
+    assert "never_archive_in_journal" not in caplog.text
+
+
+def test_passive_parity_waits_for_both_canonical_closes_without_strategy_vote() -> None:
+    next_minute = STAMP + timedelta(minutes=1)
+    indicator = {
+        CE: [_bar(200, next_minute)],
+        PE: [_bar(250, next_minute)],
+    }
+    canonical = {
+        CE: [_bar(200, next_minute)],
+        PE: [_bar(240)],
+    }
+    owner = _owner(indicator, canonical)
+    mdm = SimpleNamespace(
+        get_latest_closed_bar=lambda symbol: (
+            canonical[symbol][-1] if canonical.get(symbol) else None
+        )
+    )
+    assert (
+        observe_completed_selected_pair(
+            owner, {"symbol": CE, "timestamp": next_minute}, mdm
+        )
+        == []
+    )
+    canonical[PE].append(_bar(250, next_minute))
+    observed = observe_completed_selected_pair(
+        owner, {"symbol": PE, "timestamp": next_minute}, mdm
+    )
+    assert len(observed) == 2
+    assert {item["status"] for item in observed} == {"same_minute_volume_match"}
+    assert (
+        observe_completed_selected_pair(
+            owner, {"symbol": PE, "timestamp": next_minute}, mdm
+        )
+        == []
+    )
+
+
+def test_rejection_retains_independent_futures_bar_volume() -> None:
+    owner = _owner({}, {})
+    sample = record_strategy_rejection_sample(
+        owner,
+        strategy="VWAPPro",
+        symbol=CE,
+        reason="distance_outside_band",
+        indicators={
+            "regime": "trend",
+            "regime_stable": "trend",
+            "regime_raw": "range",
+            "regime_gate_allowed": True,
+            "regime_evidence_status": "transition_pending",
+            "futures_volume_ratio": 0.0,
+            "futures_completed_bar_volume_ratio": 1.25,
+            "futures_completed_bar_volume_ready": True,
+            "futures_completed_bar_volume_symbol": "NFO:NIFTY26NOVFUT",
+            "futures_completed_bar_volume_provenance": {
+                "raw_depth": "must_not_enter_bounded_sample"
+            },
+        },
+        at=STAMP,
+    )
+    assert sample is not None
+    context = sample["context"]
+    assert context["regime"] == "trend"
+    assert context["regime_stable"] == "trend"
+    assert context["regime_raw"] == "range"
+    assert context["regime_gate_allowed"] is True
+    assert context["regime_evidence_status"] == "transition_pending"
+    assert context["futures_volume_ratio"] == 0.0
+    assert context["futures_completed_bar_volume_ratio"] == 1.25
+    assert context["futures_completed_bar_volume_ready"] is True
+    assert context["futures_completed_bar_volume_symbol"] == "NFO:NIFTY26NOVFUT"
+    assert "futures_completed_bar_volume_provenance" not in context
+    assert (
+        record_strategy_rejection_sample(
+            owner,
+            strategy="VWAPPro",
+            symbol=CE,
+            reason="distance_outside_band",
+            indicators={},
+            at=STAMP,
+        )
+        is None
+    )

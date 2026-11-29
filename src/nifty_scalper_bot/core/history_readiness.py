@@ -2,6 +2,7 @@
 
 Runtime role:
 - Pure computation layer for symbol hydration status and history readiness.
+- Any option marked execution-ready requires its own verified token and quote.
 - Owns the canonical readiness functions consumed by app.py's live-arming gate
   and by the runner: build_symbol_hydration_status, _hydration_status_map,
   compute_history_readiness, compute_selected_option_history_readiness,
@@ -543,12 +544,19 @@ def build_symbol_hydration_status(
         if isinstance(history, Mapping):
             runner_bars = len(list(history.get(normalized, []) or []))
         indicator = getattr(runner, "_indicator_engine", None)
-        get_history = getattr(indicator, "get_history", None)
-        if callable(get_history):
+        count_history = getattr(indicator, "history_count", None)
+        if callable(count_history):
             try:
-                indicator_bars = len(list(get_history(normalized) or []))
+                indicator_bars = max(0, int(count_history(normalized)))
             except Exception:
                 indicator_bars = 0
+        else:
+            get_history = getattr(indicator, "get_history", None)
+            if callable(get_history):
+                try:
+                    indicator_bars = len(list(get_history(normalized) or []))
+                except Exception:
+                    indicator_bars = 0
         if runner_bars == 0 and indicator_bars > 0:
             runner_bars = indicator_bars
     evaluated_at_utc = now_utc or datetime.now(timezone.utc)
@@ -664,7 +672,7 @@ def build_symbol_hydration_status(
     ready_for_execution = bool(
         ready_for_evaluation
         and (
-            not selected_role
+            role not in {"selected_ce", "selected_pe", "option_context"}
             or (token is not None and tradable_quote and quote_ready.reason == "ready")
         )
     )

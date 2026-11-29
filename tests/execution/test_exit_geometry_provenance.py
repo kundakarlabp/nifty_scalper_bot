@@ -32,6 +32,28 @@ def _plan(*, quantity: int = 130, provenance=None) -> TradePlan:
     )
 
 
+def test_bracket_anchor_provenance_is_owned_by_runtime_without_facade_patch() -> None:
+    plan = _plan(quantity=65)
+    plan.bracket_anchor_mode = "absolute_level"
+
+    _enrich_trade_plan_exit_provenance(plan)
+    _enrich_trade_plan_exit_provenance(plan)
+
+    assert plan.trade_provenance["bracket_anchor_mode"] == "absolute_level"
+    assert _enrich_trade_plan_exit_provenance.__module__ == runtime_module.__name__
+
+
+def test_nonentry_plan_preserves_bracket_anchor_without_adding_tp1() -> None:
+    plan = _plan(quantity=65)
+    plan.intent = "EXIT"
+    plan.bracket_anchor_mode = "absolute_level"
+
+    _enrich_trade_plan_exit_provenance(plan)
+
+    assert plan.trade_provenance["bracket_anchor_mode"] == "absolute_level"
+    assert "tp1_status" not in plan.trade_provenance
+
+
 def test_multilot_plan_gets_lot_aligned_tp1() -> None:
     plan = _plan(quantity=130)
 
@@ -42,6 +64,22 @@ def test_multilot_plan_gets_lot_aligned_tp1() -> None:
     assert plan.trade_provenance["tp1_qty"] == 65
     assert plan.trade_provenance["initial_reward_risk"] == 2.0
     assert plan.trade_provenance["tp1_status"] == "armed"
+
+
+def test_auto_tp1_is_skipped_when_incremental_order_cost_has_thin_edge(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("TP1_R_MULT", "0.05")
+    monkeypatch.setenv("TP1_MIN_INCREMENTAL_EDGE_MULTIPLE", "2.0")
+    plan = _plan(quantity=130)
+
+    _enrich_trade_plan_exit_provenance(plan)
+
+    assert "tp1_price" not in plan.trade_provenance
+    assert "tp1_qty" not in plan.trade_provenance
+    assert plan.trade_provenance["tp1_status"] == "skipped"
+    assert plan.trade_provenance["tp1_skip_reason"] == "incremental_cost_edge_thin"
+    assert plan.trade_provenance["tp1_incremental_edge_multiple"] < 2.0
 
 
 def test_single_lot_plan_does_not_create_fractional_tp1() -> None:

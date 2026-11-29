@@ -2,6 +2,9 @@
 
 Runtime role:
 - Low-level Zerodha REST adapter for instruments, quotes, orders, and history.
+- get_order_history preserves exact Kite order transitions for broker audit;
+  get_order_status reuses that fetch for the latest authoritative status.
+- Public instrument downloads cannot clear or consume an authenticated re-probe.
 - Provides broker data to owner modules.
 - Must not own live contract selection."""
 
@@ -351,17 +354,6 @@ class ZerodhaKiteClient(BaseBrokerClient):
         )
         return any(token in text for token in auth_tokens)
 
-    @staticmethod
-    def _request_proves_authentication(endpoint: str) -> bool:
-        """Return whether a successful endpoint response proves token validity."""
-        path = str(endpoint or "").split("?", 1)[0].strip()
-        parts = [part for part in path.split("/") if part]
-        # Zerodha's instrument master is intentionally unauthenticated. It may
-        # succeed with an expired/invalid access token, so it cannot clear the
-        # authentication latch. Historical candle routes live below
-        # /instruments/historical/... and remain authenticated evidence.
-        return not (parts and parts[0].lower() == "instruments" and len(parts) <= 2)
-
     def _clear_rest_caches(self) -> None:
         self._positions_cache = None
         self._orders_cache = None
@@ -394,19 +386,13 @@ class ZerodhaKiteClient(BaseBrokerClient):
             f"Zerodha authentication invalid: {self._auth_invalid_reason}"
         )
 
-    def _raise_if_authentication_latched(
-        self, *, request_proves_authentication: bool = True
-    ) -> None:
+    def _raise_if_authentication_latched(self) -> None:
         if not self._auth_invalid:
-            return
-        if not request_proves_authentication:
-            # Public instrument-master requests remain usable while auth is
-            # latched, but they neither consume nor satisfy the auth re-probe.
             return
         now = self._log_time_fn()
         if now >= self._auth_reprobe_next:
-            # Let exactly one authenticated request through per interval as a
-            # re-probe; only authenticated success may clear the latch.
+            # Let exactly one request through per interval as a re-probe;
+            # a success clears the latch via _reset_transient_state.
             self._auth_reprobe_next = now + self._auth_reprobe_interval
             return
         raise BrokerAuthenticationError(
@@ -725,7 +711,6 @@ class ZerodhaKiteClient(BaseBrokerClient):
         """
         Place order with Robust Idempotency, Symbol Parsing & Type Mapping.
         """
-        import uuid
 
         # 1. Construct Param Dictionary
         params = kwargs.copy()
@@ -1254,16 +1239,36 @@ class ZerodhaKiteClient(BaseBrokerClient):
         data = cast(dict[str, Any], response.get("data", {}))
         return cast(list[dict], data.get("candles", []))
 
-    def get_order_status(self, order_id: str) -> dict:
-        """Get order status from broker."""
-
+    def get_order_history(self, order_id: str) -> list[dict[str, Any]]:
+        """Fetch all broker order-state transitions for this exact order ID."""
         self._acquire_bucket(self._GENERAL_BUCKET)
         response = self._ensure_json(self._make_request("GET", f"/orders/{order_id}"))
-        orders = cast(list[dict], response.get("data", []))
-        for order in reversed(orders):
-            if str(order.get("order_id")) == str(order_id):
-                return order
-        return {}
+        rows = response.get("data")
+        if not isinstance(rows, list) or any(
+            not isinstance(row, Mapping) for row in rows
+        ):
+            raise BrokerError("Malformed Zerodha order-history response")
+        return [
+            dict(row) for row in rows if str(row.get("order_id") or "") == str(order_id)
+        ]
+
+    def get_order_status(self, order_id: str) -> dict:
+        """Return the latest state using the same authoritative history fetch."""
+        history = self.get_order_history(order_id)
+        return history[-1] if history else {}
+
+    def get_order_trades(self, order_id: str) -> list[dict]:
+        """Read broker-confirmed executions for one exact Kite order ID."""
+        self._acquire_bucket(self._GENERAL_BUCKET)
+        response = self._ensure_json(
+            self._make_request("GET", f"/orders/{order_id}/trades")
+        )
+        trades = response.get("data")
+        if not isinstance(trades, list) or any(
+            not isinstance(trade, dict) for trade in trades
+        ):
+            raise BrokerError("Malformed Zerodha order-trades response")
+        return cast(list[dict], trades)
 
     def get_order_charges(
         self,
@@ -1348,8 +1353,8 @@ class ZerodhaKiteClient(BaseBrokerClient):
         )
         return cast(dict[str, Any], response.get("data", {}))
 
-    def get_orders(self) -> list[dict]:
-        """Get all Zerodha orders for the trading day (Log-Silent if empty)."""
+    def get_orders(self, *, allow_cache_fallback: bool = True) -> list[dict]:
+        """Read day orders; strict callers can reject stale fallback on failure."""
         LOGGER.debug(
             "Entered ZerodhaKiteClient.get_orders",
             extra={"event": "zerodha_get_orders_start"},
@@ -1399,10 +1404,19 @@ class ZerodhaKiteClient(BaseBrokerClient):
                 exc,
                 extra={"event": "zerodha_get_orders_error"},
             )
-            cached = self._load_rest_cache(self._orders_cache, label=label)
-            if cached is not None:
-                return cast(list[dict], cached)
+            if allow_cache_fallback:
+                cached = self._load_rest_cache(self._orders_cache, label=label)
+                if cached is not None:
+                    return cast(list[dict], cached)
             raise
+
+    def get_pnl_snapshot(self) -> dict[str, Any]:
+        """Return native broker account/tradebook P&L evidence (diagnostic)."""
+        from nifty_scalper_bot.data.rest.broker_pnl_snapshot import (
+            _zerodha_get_pnl_snapshot,
+        )
+
+        return _zerodha_get_pnl_snapshot(self)
 
     def get_positions(self) -> list[dict[str, Any]]:
         """Return one authoritative Zerodha net-position snapshot.
@@ -2786,10 +2800,12 @@ class ZerodhaKiteClient(BaseBrokerClient):
         """
 
         url = endpoint if endpoint.startswith("/") else f"/{endpoint}"
-        request_proves_authentication = self._request_proves_authentication(url)
-        self._raise_if_authentication_latched(
-            request_proves_authentication=request_proves_authentication
-        )
+        # Instrument-master downloads are not proof of token validity. Keep
+        # the authenticated re-probe window available for protected endpoints.
+        parts = url.split("?", 1)[0].strip("/").split("/")
+        proves_authentication = not (parts[0] == "instruments" and len(parts) <= 2)
+        if proves_authentication:
+            self._raise_if_authentication_latched()
         label = operation_label or (url.lstrip("/") or "zerodha")
         should_retry, on_retry = self._build_retry_handlers(endpoint=url)
 
@@ -2813,7 +2829,7 @@ class ZerodhaKiteClient(BaseBrokerClient):
             if raw_response:
                 if response.is_success:
                     self._reset_transient_state(
-                        authenticated_success=request_proves_authentication
+                        authenticated_success=proves_authentication
                     )
                     return response
                 self._reset_transient_state(authenticated_success=False)
@@ -2856,7 +2872,7 @@ class ZerodhaKiteClient(BaseBrokerClient):
                         else "authentication_failed"
                     )
                 self._reset_transient_state(
-                    authenticated_success=request_proves_authentication
+                    authenticated_success=proves_authentication
                 )
                 return payload
 

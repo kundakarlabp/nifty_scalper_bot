@@ -7,19 +7,39 @@ Runtime role:
 - Evaluates strategies using prepared DataHub/ActiveContractBasket context.
 - Propagates selected option/futures context to strategy code.
 - Must not select contracts or call broker instruments.
+- Raw regime safety denials block option signals even in adaptive mode;
+  adaptive weighting is applied only after the canonical regime gate passes.
+  Preserve completed-bar identity and broader context through final admission.
+  Read-only range observations share one selected-basket path across
+  canonical and strategy-level regime denials. Persist early canonical veto
+  decisions for trace-matched runner attribution without changing admission.
+- get_regime_hard_block_count exposes the existing cumulative option-evaluation
+  safety vetoes for accurate, read-only runner interval summaries.
+- can_evaluate_verified_reversal exposes an opt-in evaluation-only capability;
+  actual reversal admission remains owned by the verified range vote contract.
+- _derive_context_direction applies an ATR-scaled floor to EMA spreads and
+  percentage-normalized VWAP slopes; material conflicts still fail closed.
+- Context snapshots retain actual same-contract market time and quote VWAP.
 
 Direction-authority invariant:
 - OPTION PREMIUM DATA MUST NEVER AUTHORIZE UNDERLYING DIRECTION.
 - Only fresh NIFTY spot/futures context may authorize CE/PE direction.
+- _context_snapshot_fresh rejects non-finite or future-dated underlying ticks;
+  direction observations reject non-finite source confidence and age;
+  the same bounded freshness rule is used before arbitrating spot/futures.
 - Direction, freshness age and source are one atomic observation.
 - Fresh spot/futures disagreement fails closed; source order never breaks ties.
-- The final option combiner gate independently revalidates direction alignment."""
+- The final option combiner gate independently revalidates direction alignment.
+- SMC-only independent confirmation cannot veto a separately confirmed VWAP
+  trigger on the same underlying side; opposing context still fails closed.
+- Bounded research parity and sampled no-vote telemetry never authorize entry."""
 
 from __future__ import annotations
 
 import logging
 import os
 import re
+import threading
 import time
 import typing as t
 from abc import ABC, abstractmethod
@@ -30,30 +50,45 @@ from math import isfinite, sqrt
 from statistics import mean, pstdev
 
 from nifty_scalper_bot.config import settings as app_settings
-from nifty_scalper_bot.config.regime_ontology import normalize_regime
+from nifty_scalper_bot.config.env_utils import parse_float_env
+from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
 from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_signal_family,
     canonical_strategy_role,
     normalize_strategy_name,
+    range_vwap_live_enabled,
+    strategy_regime_eligible,
 )
+from nifty_scalper_bot.core.active_basket import active_contract_selection_from_basket
 from nifty_scalper_bot.core.adaptive_calibration import (
     AdaptiveParameterStore,
     WalkForwardOptimizer,
 )
 from nifty_scalper_bot.core.market_regime import RegimeSnapshot
 from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
+from nifty_scalper_bot.core.option_volume_diagnostics import describe_option_volume_evidence
+from nifty_scalper_bot.core.research_observability import (
+    record_strategy_rejection_sample,
+)
 from nifty_scalper_bot.core.strategy_vote_policy import (
     independent_same_side_confirmation,
     partition_votes,
+    range_legacy_context_mismatch_only,
+    verified_range_vwap_reversal,
 )
+from nifty_scalper_bot.core.smc_flow_confirmation import SustainedSMCFlow
 from nifty_scalper_bot.core.underlying_direction import (
     UnderlyingDirectionObservation,
     UnderlyingDirectionState,
     arbitrate_underlying_direction,
 )
 from nifty_scalper_bot.infra.metrics import METRICS
+from nifty_scalper_bot.risk.cost_model import evaluate_net_reward_risk
 from nifty_scalper_bot.instruments.active_contracts import canonical_nifty_future_symbol
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteStrategy
+from nifty_scalper_bot.strategies.elite_strategies.range_vwap_reclaim import (
+    has_ist_session_anchor,
+)
 from nifty_scalper_bot.strategies.entry_evidence import infer_option_side
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
 from nifty_scalper_bot.core.strategy_context_builder import (
@@ -66,7 +101,7 @@ from nifty_scalper_bot.strategies.signal_generator import (
 )
 from nifty_scalper_bot.utils.logging import get_logger, log_state_change, log_throttled
 from nifty_scalper_bot.utils.symbols import normalize_symbol
-from nifty_scalper_bot.execution.readiness import HistoryReadinessPolicy
+from nifty_scalper_bot.execution.readiness import HistoryReadinessPolicy, quote_timestamp_quality_allows_hard_readiness
 from nifty_scalper_bot.execution.quote_readiness import resolve_tick_age_seconds
 
 log = get_logger(__name__)
@@ -95,6 +130,34 @@ def _safe_float_value(value: t.Any) -> float | None:
     return result
 
 
+def _context_snapshot_fresh(
+    ctx: t.Mapping[str, t.Any], *, max_age_seconds: float, now_ts: float
+) -> bool:
+    """Only valid non-future underlying timestamps may prove freshness."""
+    if ctx.get("context_market_time_valid") is False:
+        return False
+    raw_tick_ts_ms = ctx.get("last_tick_ts_ms")
+    if raw_tick_ts_ms not in (None, "", 0, 0.0):
+        try:
+            tick_ts_ms = float(raw_tick_ts_ms)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        # A future real tick cannot be rescued by cached quote-age or a
+        # different fallback timestamp.
+        if not isfinite(tick_ts_ms) or tick_ts_ms <= 0 or tick_ts_ms > now_ts * 1000.0:
+            return False
+        if tick_ts_ms > 10_000_000_000:
+            return now_ts - tick_ts_ms / 1000.0 <= max_age_seconds
+    age_seconds = resolve_tick_age_seconds(ctx)
+    if age_seconds is not None:
+        return isfinite(age_seconds) and 0.0 <= age_seconds <= max_age_seconds
+    try:
+        ts = float(ctx.get("timestamp") or ctx.get("context_timestamp_epoch") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return isfinite(ts) and ts > 0 and 0.0 <= now_ts - ts <= max_age_seconds
+
+
 def _normalise_ohlcv_bars(bars: t.Any) -> list[dict[str, float]]:
     normalised: list[dict[str, float]] = []
     rows: t.Iterable[t.Any]
@@ -119,6 +182,12 @@ def _normalise_ohlcv_bars(bars: t.Any) -> list[dict[str, float]]:
     for bar in rows:
         if not isinstance(bar, t.Mapping):
             continue
+        if (
+            bar.get("is_complete") is False
+            or bar.get("is_provisional") is True
+            or bar.get("provisional") is True
+        ):
+            continue
         raw_open = bar.get("open") if bar.get("open") is not None else bar.get("o")
         raw_high = bar.get("high") if bar.get("high") is not None else bar.get("h")
         raw_low = bar.get("low") if bar.get("low") is not None else bar.get("l")
@@ -131,7 +200,28 @@ def _normalise_ohlcv_bars(bars: t.Any) -> list[dict[str, float]]:
         volume_v = _safe_float_value(raw_volume)
         if open_v is None or high_v is None or low_v is None or close_v is None:
             continue
-        normalised.append({"open": open_v, "high": high_v, "low": low_v, "close": close_v, "volume": float(volume_v if volume_v is not None else 0.0)})
+        if not all(isfinite(value) for value in (open_v, high_v, low_v, close_v)):
+            continue
+        if volume_v is not None and not isfinite(volume_v):
+            continue
+        result = {"open": open_v, "high": high_v, "low": low_v, "close": close_v, "volume": float(volume_v if volume_v is not None else 0.0)}
+        # Preserve canonical completed-bar timestamps through both normalising
+        # passes; OHLC alone cannot prove a structure feature follows its sweep.
+        raw_ts = bar.get("bar_ts_epoch")
+        if raw_ts is None:
+            raw_ts = bar.get("timestamp") or bar.get("date")
+        if isinstance(raw_ts, datetime):
+            raw_ts = raw_ts.timestamp() if raw_ts.tzinfo is not None else None
+        elif isinstance(raw_ts, str):
+            try:
+                parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                raw_ts = parsed.timestamp() if parsed.tzinfo is not None else None
+            except ValueError:
+                raw_ts = None
+        epoch = _safe_float_value(raw_ts)
+        if epoch is not None and isfinite(epoch) and epoch > 1_000_000_000:
+            result["bar_ts_epoch"] = epoch / 1000.0 if epoch > 1e12 else epoch
+        normalised.append(result)
     return normalised
 
 
@@ -174,7 +264,7 @@ def resolve_canonical_vwap(indicators: t.Mapping[str, t.Any] | None) -> float | 
     payload = indicators or {}
     for key in ("exchange_vwap", "session_vwap", "vwap"):
         value = _safe_float_value(payload.get(key))
-        if value is not None and value > 0:
+        if value is not None and isfinite(value) and value > 0:
             return value
     return None
 
@@ -210,30 +300,39 @@ def _enrich_smc_pre_strategy(
 
     latest = ohlcv[-1]
     previous = ohlcv[-2]
-    closes = [bar["close"] for bar in ohlcv[-5:]]
+    recent_window = ohlcv[-5:]
+    closes = [bar["close"] for bar in recent_window]
+    def _latest_timestamp(matching: t.Iterable[dict[str, float]]) -> float | None:
+        return max((bar["bar_ts_epoch"] for bar in matching if "bar_ts_epoch" in bar), default=None)
     symbol_side = "CE" if str(symbol).upper().endswith("CE") else "PE" if str(symbol).upper().endswith("PE") else ""
     direction_bias = str(enriched.get("direction_bias") or enriched.get("underlying_direction_bias") or "").upper()
     side = symbol_side if symbol_side in {"CE", "PE"} else direction_bias if direction_bias in {"CE", "PE"} else ""
 
     bos_side: str | None = None
+    bos_ts_epoch: float | None = None
     bos_confirmed = False
     if latest_high is not None and any(close > latest_high for close in closes):
         if side in {"", "CE"}:
             bos_confirmed = True
             bos_side = "CE"
+            bos_ts_epoch = _latest_timestamp(bar for bar in recent_window if bar["close"] > latest_high)
     if latest_low is not None and any(close < latest_low for close in closes):
         if side in {"", "PE"}:
             bos_confirmed = True
             bos_side = "PE"
+            bos_ts_epoch = _latest_timestamp(bar for bar in recent_window if bar["close"] < latest_low)
 
     choch_side: str | None = None
+    choch_ts_epoch: float | None = None
     choch_confirmed = False
     if direction_bias == "CE" and latest_low is not None and any(close < latest_low for close in closes):
         choch_confirmed = True
         choch_side = "PE"
+        choch_ts_epoch = _latest_timestamp(bar for bar in recent_window if bar["close"] < latest_low)
     elif direction_bias == "PE" and latest_high is not None and any(close > latest_high for close in closes):
         choch_confirmed = True
         choch_side = "CE"
+        choch_ts_epoch = _latest_timestamp(bar for bar in recent_window if bar["close"] > latest_high)
 
     premium_current = latest["close"]
     fallback_price = _safe_float_value(enriched.get("current_price") or enriched.get("ltp") or enriched.get("price"))
@@ -242,22 +341,40 @@ def _enrich_smc_pre_strategy(
     premium_prev_close = previous["close"]
     premium_vwap = resolve_canonical_vwap(enriched)
     if premium_vwap is None:
-        volume_sum = sum(max(0.0, bar["volume"]) for bar in ohlcv)
-        if volume_sum > 0:
-            premium_vwap = sum(((bar["high"] + bar["low"] + bar["close"]) / 3.0) * max(0.0, bar["volume"]) for bar in ohlcv) / volume_sum
-        # No volume-backed VWAP exists. Falling back to the current premium made
-        # prev_close < price read as a VWAP reclaim on zero evidence, so the
-        # feature stays absent instead of being manufactured.
+        # The rolling proxy must not combine previous-session options with
+        # today's VWAP. Missing bar timestamps cannot prove session isolation.
+        same_session_bars: list[dict[str, float]] = []
+        if all("bar_ts_epoch" in bar for bar in ohlcv):
+            session_date = datetime.fromtimestamp(
+                latest["bar_ts_epoch"], timezone.utc
+            ).date()
+            same_session_bars = [
+                bar for bar in ohlcv
+                if datetime.fromtimestamp(
+                    bar["bar_ts_epoch"], timezone.utc
+                ).date() == session_date
+            ]
+        if len(same_session_bars) >= 2:
+            volume_sum = sum(max(0.0, bar["volume"]) for bar in same_session_bars)
+            if volume_sum > 0:
+                premium_vwap = sum(
+                    ((bar["high"] + bar["low"] + bar["close"]) / 3.0)
+                    * max(0.0, bar["volume"])
+                    for bar in same_session_bars
+                ) / volume_sum
+        # No verified session-volume VWAP exists; never manufacture a reclaim.
 
     tolerance = max(abs(premium_current) * 0.003, 0.05)
     recent_bars = ohlcv[-5:]
-    retest_confirmed = False
+    retest_matches: list[dict[str, float]] = []
     if latest_high is not None and side in {"", "CE"}:
-        retest_confirmed = any(abs(bar["low"] - latest_high) <= tolerance or abs(bar["close"] - latest_high) <= tolerance for bar in recent_bars)
-    if not retest_confirmed and latest_low is not None and side in {"", "PE"}:
-        retest_confirmed = any(abs(bar["high"] - latest_low) <= tolerance or abs(bar["close"] - latest_low) <= tolerance for bar in recent_bars)
-    if not retest_confirmed and premium_vwap is not None:
-        retest_confirmed = any(bar["low"] - tolerance <= premium_vwap <= bar["high"] + tolerance for bar in recent_bars)
+        retest_matches = [bar for bar in recent_bars if abs(bar["low"] - latest_high) <= tolerance or abs(bar["close"] - latest_high) <= tolerance]
+    if not retest_matches and latest_low is not None and side in {"", "PE"}:
+        retest_matches = [bar for bar in recent_bars if abs(bar["high"] - latest_low) <= tolerance or abs(bar["close"] - latest_low) <= tolerance]
+    if not retest_matches and premium_vwap is not None:
+        retest_matches = [bar for bar in recent_bars if bar["low"] - tolerance <= premium_vwap <= bar["high"] + tolerance]
+    retest_confirmed = bool(retest_matches)
+    retest_ts_epoch = _latest_timestamp(retest_matches)
 
     current_body = abs(latest["close"] - latest["open"])
     previous_body = abs(previous["close"] - previous["open"])
@@ -273,20 +390,47 @@ def _enrich_smc_pre_strategy(
         "swing_low": latest_low,
         "bos_confirmed": bos_confirmed,
         "bos_side": bos_side,
+        "bos_ts_epoch": bos_ts_epoch,
         "choch_confirmed": choch_confirmed,
         "choch_side": choch_side,
+        "choch_ts_epoch": choch_ts_epoch,
         "retest_confirmed": retest_confirmed,
+        "retest_ts_epoch": retest_ts_epoch,
         "premium_current": premium_current,
         "premium_prev_close": premium_prev_close,
         "premium_vwap": premium_vwap,
         "premium_reclaim": premium_reclaim,
+        "premium_reclaim_ts_epoch": latest.get("bar_ts_epoch") if premium_reclaim else None,
         "bullish_reversal": bullish_reversal,
         "bearish_reversal": bearish_reversal,
         "smc_enrichment_source": "strategy_manager_pre_strategy",
+        # The manager generates option-OHLC BOS/CHOCH only when the provider
+        # did not already supply a feature. Never overwrite its provenance.
+        "smc_bos_source_domain": (
+            "prepared_indicator_unverified"
+            if indicators.get("bos_confirmed") is not None
+            else "option_premium"
+        ),
+        "smc_choch_source_domain": (
+            "prepared_indicator_unverified"
+            if indicators.get("choch_confirmed") is not None
+            else "option_premium"
+        ),
         "smc_enrichment_bars": bar_count,
         "smc_enrichment_lookahead_safe": True,
     }
+    # Upstream booleans may be from a different timeframe/provider; never
+    # attach our derived bar timestamp to somebody else's event claim.
+    timestamp_parent = {
+        "bos_ts_epoch": "bos_confirmed",
+        "choch_ts_epoch": "choch_confirmed",
+        "retest_ts_epoch": "retest_confirmed",
+        "premium_reclaim_ts_epoch": "premium_reclaim",
+    }
     for key, value in derived.items():
+        parent = timestamp_parent.get(key)
+        if parent and indicators.get(parent) is not None:
+            continue
         if enriched.get(key) is None:
             enriched[key] = value
 
@@ -1257,6 +1401,13 @@ class StrategyManager(_BaseStrategyManager):
             orchestrator=orchestrator,
             futures_symbol=futures_symbol,
         )
+        # Same PositionManager risk snapshot that already survives restarts.
+        # No alternative journal or broker idempotency owner is introduced.
+        for strategy in strategies:
+            if getattr(strategy, "name", "") == "RangeVWAPReclaim":
+                attach = getattr(strategy, "attach_persistent_guard", None)
+                if callable(attach):
+                    attach(position_manager)
         self._regime_signal_getter = regime_signal_getter
         self._regime_manager = market_regime_manager
         self._performance: dict[str, StrategyPerformance] = {}
@@ -1271,9 +1422,16 @@ class StrategyManager(_BaseStrategyManager):
         self._use_regime_adaptive = bool(app_settings.USE_REGIME_ADAPTIVE)
         self._observability_counters: dict[str, int] = {
             "signals_blocked_by_regime": 0,
+            "regime_gate_denials_observed": 0,
+            "regime_adaptive_fallback_evaluations": 0,
             "signals_blocked_by_risk": 0,
             "orders_submitted": 0,
         }
+        self._signal_observability_lock = threading.RLock()
+        self._strategy_eval_counts_window: dict[str, int] = {}
+        self._strategy_eval_counts_total: dict[str, int] = {}
+        self._strategy_no_vote_counts_window: dict[str, dict[str, int]] = {}
+        self._strategy_no_vote_counts_total: dict[str, dict[str, int]] = {}
         self._adaptive_store = AdaptiveParameterStore(
             window_trades=app_settings.ADAPTIVE_WINDOW_TRADES
         )
@@ -1307,6 +1465,55 @@ class StrategyManager(_BaseStrategyManager):
         """Return the latest fail-closed decision for *symbol*, if present."""
         symbol_norm = str(normalize_symbol(symbol) or symbol or "").strip().upper()
         return self._last_no_signal_decision_by_symbol.get(symbol_norm)
+
+    def _record_strategy_evaluation_observability(self, strategy_name: str) -> None:
+        """Count one completed strategy invocation without changing admission."""
+        key = str(strategy_name or "unknown")
+        with self._signal_observability_lock:
+            self._strategy_eval_counts_window[key] = (
+                self._strategy_eval_counts_window.get(key, 0) + 1
+            )
+            self._strategy_eval_counts_total[key] = (
+                self._strategy_eval_counts_total.get(key, 0) + 1
+            )
+
+    def _record_strategy_no_vote_observability(
+        self, strategy_name: str, reason: str
+    ) -> None:
+        """Count one strategy-owned no-vote reason for operator diagnostics."""
+        key = str(strategy_name or "unknown")
+        reason_key = str(reason or "none")
+        with self._signal_observability_lock:
+            bucket = self._strategy_no_vote_counts_window.setdefault(key, {})
+            bucket[reason_key] = bucket.get(reason_key, 0) + 1
+            total_bucket = self._strategy_no_vote_counts_total.setdefault(key, {})
+            total_bucket[reason_key] = total_bucket.get(reason_key, 0) + 1
+
+    def get_signal_observability_snapshot(
+        self, *, reset_window: bool = False
+    ) -> dict[str, t.Any]:
+        """Return completed per-strategy evaluations and no-vote reasons."""
+        with self._signal_observability_lock:
+            snapshot = {
+                "completed_strategy_evaluations_window": dict(
+                    self._strategy_eval_counts_window
+                ),
+                "completed_strategy_evaluations_total": dict(
+                    self._strategy_eval_counts_total
+                ),
+                "no_vote_reason_counts_by_strategy_window": {
+                    strategy: dict(reasons)
+                    for strategy, reasons in self._strategy_no_vote_counts_window.items()
+                },
+                "no_vote_reason_counts_by_strategy_total": {
+                    strategy: dict(reasons)
+                    for strategy, reasons in self._strategy_no_vote_counts_total.items()
+                },
+            }
+            if reset_window:
+                self._strategy_eval_counts_window.clear()
+                self._strategy_no_vote_counts_window.clear()
+        return snapshot
 
     @staticmethod
     def _canonical_no_signal_root_cause(
@@ -1531,6 +1738,40 @@ class StrategyManager(_BaseStrategyManager):
                         "event": "strategy_entry_accepted_hook_error",
                         "strategy": resolved_name,
                         "side": side,
+                    },
+                )
+            return
+
+    def notify_entry_rejected(
+        self,
+        strategy_name: str,
+        side: str,
+        *,
+        setup_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Notify the originating strategy after deterministic pre-broker rejection."""
+        resolved_name = str(strategy_name or "").strip()
+        if not resolved_name:
+            return
+        for strategy in self._strategies:
+            if str(getattr(strategy, "name", "") or "") != resolved_name:
+                continue
+            hook = getattr(strategy, "notify_entry_rejected", None)
+            if not callable(hook):
+                return
+            try:
+                hook(side, setup_id=setup_id, reason=reason)
+            except Exception as exc:  # noqa: BLE001 - rejection already decided
+                log.error(
+                    "Failure in strategy entry-rejected hook: %s",
+                    exc,
+                    exc_info=exc,
+                    extra={
+                        "event": "strategy_entry_rejected_hook_error",
+                        "strategy": resolved_name,
+                        "side": side,
+                        "reason": reason,
                     },
                 )
             return
@@ -2115,7 +2356,36 @@ class StrategyManager(_BaseStrategyManager):
                 ema_50 = _history_ema(50)
                 if ema_50 is not None:
                     ema_50_source = "indicator_engine_history"
+        # The context-only fast path does not run option quote enrichment.
+        # Read the same underlying contract from the canonical cached facade.
+        hub = getattr(self, "_data_hub", None)
+        quote = None
+        if hub is not None:
+            try:
+                quote = _get_cached_quote_for_eval(hub, symbol)
+            except Exception:  # noqa: BLE001 - missing proof remains unavailable
+                quote = None
+        quote_ms = _safe_float_value((quote or {}).get("last_tick_ts_ms") or (quote or {}).get("timestamp_ms"))
+        market_time_valid = bool(quote_ms is not None and isfinite(quote_ms) and quote_ms > 10_000_000_000 and quote_ms <= time.time() * 1000.0 and quote_timestamp_quality_allows_hard_readiness(dict(quote or {})))
+        require_market_time = hub is not None and os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "LIVE"
+        quote_ltp = _safe_float_value((quote or {}).get("ltp") or (quote or {}).get("last_price"))
+        quote_vwap = _safe_float_value((quote or {}).get("vwap") or (quote or {}).get("average_price"))
+        live_price = quote_ltp if market_time_valid and quote_ltp is not None and isfinite(quote_ltp) and quote_ltp > 0 else _num("ltp", "close", "price")
+        exchange_vwap = quote_vwap if role == "futures_context" and market_time_valid and quote_vwap is not None and isfinite(quote_vwap) and quote_vwap > 0 else None
+        market_now = time.time()
+        market_epoch = quote_ms / 1000.0 if market_time_valid else (None if require_market_time else market_now)
+        history_bars = None
+        history_counter = getattr(getattr(self, "_indicator_engine", None), "history_count", None)
+        if callable(history_counter):
+            try:
+                history_bars = max(0, int(history_counter(symbol)))
+            except (TypeError, ValueError, OverflowError):
+                pass
         direction_inputs = dict(indicators)
+        if live_price is not None:
+            direction_inputs.update(ltp=live_price, price=live_price)
+        if exchange_vwap is not None:
+            direction_inputs["exchange_vwap"] = exchange_vwap
         direction_inputs.update(
             futures_volume_ratio=futures_volume_ratio,
             vwap_slope=vwap_slope,
@@ -2128,6 +2398,8 @@ class StrategyManager(_BaseStrategyManager):
             direction_inputs,
             role=role,
         )
+        if require_market_time and (market_epoch is None or market_now - market_epoch > self._live_context_max_age_seconds()):
+            derived_direction, derived_confidence, derived_reasons = None, 0.0, ["underlying_market_time_unavailable_or_stale"]
         stabilised = self._stabilize_context_direction(
             symbol=symbol,
             role=role,
@@ -2141,10 +2413,19 @@ class StrategyManager(_BaseStrategyManager):
         self._context_snapshot_version = int(getattr(self, "_context_snapshot_version", 0) or 0) + 1
         snapshot_version = self._context_snapshot_version
         snapshot = {
-            "symbol": symbol, "role": role, "context_kind": context_kind, "timestamp": time.time(),
+            "symbol": symbol, "role": role, "context_kind": context_kind, "timestamp": market_epoch,
             "context_snapshot_version": snapshot_version,
-            "ltp": _num("ltp", "close", "price"), "close": _num("close", "ltp", "price"),
-            "vwap": _num("exchange_vwap", "session_vwap", "vwap"),
+            "history_bars": history_bars,
+            "ltp": live_price, "close": _num("close", "ltp", "price"),
+            "last_tick_ts_ms": quote_ms if market_time_valid else None,
+            "context_market_time_valid": market_time_valid if require_market_time or quote_ms is not None else None,
+            "vwap": exchange_vwap if exchange_vwap is not None else _num("exchange_vwap", "session_vwap", "vwap"),
+            "vwap_source": (
+                "active_future_quote_vwap"
+                if role == "futures_context"
+                and (exchange_vwap is not None or (not require_market_time and _num("exchange_vwap") is not None))
+                else "unverified_derived"
+            ),
             "ema_fast": ema_fast,
             "ema_slow": ema_slow, "ema_50": ema_50,
             "ema_fast_source": ema_fast_source,
@@ -2156,8 +2437,9 @@ class StrategyManager(_BaseStrategyManager):
             "direction_bias": derived_direction,
             "underlying_direction_bias": derived_direction,
             "underlying_direction_confidence": derived_confidence,
+            "direction_score_kind": "evidence_corroboration_not_probability",
             "direction_context_reasons": derived_reasons,
-            "context_timestamp_epoch": time.time(),
+            "context_timestamp_epoch": market_epoch,
             "regime": indicators.get("regime") or indicators.get("market_regime"),
             "futures_volume_ratio_source": futures_volume_ratio_source,
             "vwap_slope_source": vwap_slope_source,
@@ -2298,6 +2580,23 @@ class StrategyManager(_BaseStrategyManager):
         )
         return stable
 
+    def can_evaluate_verified_reversal(self) -> bool:
+        """Allow evaluating an enabled structural range reversal, not approving it.
+
+        The combiner must still attest completed futures structure, option flow,
+        executable economics and the absolute risk ceiling before any order.
+        Ordinary SMC/VWAP/ORB entries retain their strict direction contract.
+        """
+        if not range_vwap_live_enabled():
+            return False
+        disabled = getattr(self, "_disabled_strategies", set()) or set()
+        return any(
+            str(getattr(strategy, "name", "") or "") not in disabled
+            and normalize_strategy_name(getattr(strategy, "name", ""))
+            == "range_vwap_reclaim"
+            for strategy in (getattr(self, "_strategies", ()) or ())
+        )
+
     def _derive_context_direction(
         self, indicators: t.Mapping[str, t.Any], *, role: str
     ) -> tuple[str | None, float, list[str]]:
@@ -2306,8 +2605,9 @@ class StrategyManager(_BaseStrategyManager):
             if value is None:
                 return None
             try:
-                return float(value)
-            except (TypeError, ValueError):
+                parsed = float(value)
+                return parsed if isfinite(parsed) else None
+            except (TypeError, ValueError, OverflowError):
                 return None
         close = _f("close") or _f("ltp") or _f("price")
         ltp = _f("ltp") or _f("last_price") or _f("price")
@@ -2324,6 +2624,20 @@ class StrategyManager(_BaseStrategyManager):
         vwap_slope = _f("vwap_slope")
         ema_slope = _f("ema_slope")
         futures_volume_ratio = _f("futures_volume_ratio")
+        underlying_atr = _f("atr")
+        # Normalise price-space comparisons only; VWAP/EMA slope input units
+        # are not interchangeable with underlying price units.
+        noise_setting = parse_float_env(
+            os.getenv("STRATEGY_CONTEXT_PRICE_NOISE_FLOOR_ATR"), 0.05
+        )
+        noise_floor_atr = (
+            min(0.20, max(0.0, noise_setting)) if isfinite(noise_setting) else 0.05
+        )
+        noise_points = (
+            noise_floor_atr * underlying_atr
+            if underlying_atr is not None and underlying_atr > 0.0
+            else 0.0
+        )
         reasons: list[str] = []
         location_votes: list[str] = []
         trend_votes: list[str] = []
@@ -2337,6 +2651,10 @@ class StrategyManager(_BaseStrategyManager):
             bucket: list[str],
         ) -> None:
             if lhs is None or rhs is None:
+                return
+            if abs(lhs - rhs) <= noise_points:
+                if noise_points > 0.0:
+                    reasons.append("direction_price_inside_atr_noise_floor")
                 return
             if lhs > rhs:
                 bucket.append("CE")
@@ -2373,6 +2691,8 @@ class StrategyManager(_BaseStrategyManager):
             down_reason="ltp_below_open",
             bucket=location_votes,
         )
+        # EMA crossovers within the same ATR-scaled noise floor are neutral,
+        # not reliable opposing votes against a larger price displacement.
         _vote_from_pair(
             ema_fast,
             ema_slow,
@@ -2380,8 +2700,17 @@ class StrategyManager(_BaseStrategyManager):
             down_reason="ema_fast_below_slow",
             bucket=trend_votes,
         )
+        # get_session_vwap_slope returns percentage points, not index points.
+        # Convert the ATR noise floor into percentage space before comparing.
+        vwap_slope_noise_pct = (
+            100.0 * noise_points / abs(close)
+            if close is not None and close > 0 and noise_points > 0
+            else 0.0
+        )
         if vwap_slope is not None:
-            if vwap_slope > 0:
+            if vwap_slope_noise_pct > 0 and abs(vwap_slope) <= vwap_slope_noise_pct:
+                reasons.append("vwap_slope_inside_atr_noise_floor")
+            elif vwap_slope > 0:
                 trend_votes.append("CE")
                 reasons.append("vwap_slope_positive")
             elif vwap_slope < 0:
@@ -2424,15 +2753,20 @@ class StrategyManager(_BaseStrategyManager):
             return None, 0.0, [*reasons, "direction_family_conflict"]
 
         side = trend_side
-        # Confidence is provenance telemetry only. Admission depends on the
-        # explicit structural agreement above, never on a numeric threshold.
-        confidence = 0.80
+        # An ordinal corroboration score, not a calibrated win probability.
+        # Both location and trend families must already agree.
+        evidence_score = min(
+            0.95,
+            0.80
+            + 0.02 * max(0, len(location_votes) - 1)
+            + 0.02 * max(0, len(trend_votes) - 1),
+        )
         if tick_side == side:
-            confidence = min(0.90, confidence + 0.05)
+            evidence_score = min(0.95, evidence_score + 0.03)
         elif tick_side is not None:
-            confidence = max(0.50, confidence - 0.05)
+            evidence_score = max(0.50, evidence_score - 0.03)
             reasons.append("tick_direction_disagrees")
-        return side, confidence, reasons
+        return side, round(evidence_score, 2), reasons
 
     @staticmethod
     def _context_direction_valid(ctx: t.Mapping[str, t.Any]) -> bool:
@@ -2451,6 +2785,97 @@ class StrategyManager(_BaseStrategyManager):
             log.warning("STRATEGY_REQUIRED_INDICATOR_UNION_FAILED error=%s", exc, extra={"event": "STRATEGY_REQUIRED_INDICATOR_UNION_FAILED"})
         required.update({"symbol","ltp","price","close","open","high","low","vwap","exchange_vwap","atr","volume","avg_volume","direction_bias","underlying_direction_bias","underlying_direction_confidence","context_age_seconds","futures_volume_ratio","futures_vwap","futures_vwap_slope","ema_fast","ema_slow","ema_50","ema_slope","vwap_slope","bos_confirmed","choch_confirmed","retest_confirmed","premium_reclaim","bullish_reversal","liquidity_sweep_confirmed","liquidity_sweep_confirmed_bear","prior_swing_low","prior_swing_high","spread_pct","bid","ask","selected_ce","selected_pe","is_selected_option","strike_distance_from_atm","data_age_seconds","stale_data_used"})
         return required
+
+    def _observe_denied_range_research(
+        self, symbol: str, regime_manager: t.Any, *,
+        blocked_reason: str = "canonical_regime_gate_block",
+        regime_gate_allowed: bool | None = False,
+    ) -> None:
+        """Record selected-contract observations without running a live strategy."""
+        if classify_symbol_role(symbol) != "tradable_option" or self._data_hub is None:
+            return
+        try:
+            basket = self._data_hub.get_active_contract_basket()
+            selection = active_contract_selection_from_basket(basket)
+            ce, pe = selection.selected_ce, selection.selected_pe
+            if normalize_symbol(symbol) not in {
+                normalize_symbol(str(ce or "")), normalize_symbol(str(pe or ""))
+            }:
+                return
+            future = canonical_nifty_future_symbol(selection.futures_symbol)
+            if future is None:
+                return
+            stable = regime_manager.get_latest_snapshot() if regime_manager is not None else None
+            raw_getter = getattr(regime_manager, "get_raw_snapshot", None)
+            raw = raw_getter() if callable(raw_getter) else None
+            stable_name = getattr(stable, "regime", None)
+            raw_name = getattr(raw, "regime", None)
+            context = {
+                "decision_at": datetime.now(timezone.utc),
+                "active_futures_symbol": future,
+                "selected_ce": ce,
+                "selected_pe": pe,
+                "regime": raw_name or stable_name or "UNKNOWN",
+                "regime_raw": raw_name,
+                "regime_gate_allowed": regime_gate_allowed,
+                "regime_transition_pending": normalize_regime(raw_name) is not normalize_regime(stable_name),
+                "regime_shadow_transition": (
+                    raw.adjustments.get("shadow_transition_candidate")
+                    if isinstance(raw, RegimeSnapshot) else None
+                ),
+            }
+            # Retain only broker-owned lot metadata so the archived full-lot
+            # bid/ask tape can label this observation later. No quote or risk
+            # model is inferred, and no option pricing is performed here.
+            metadata = (
+                basket.get("metadata")
+                if isinstance(basket, t.Mapping)
+                else getattr(basket, "metadata", None)
+            )
+            lots = (
+                metadata.get("option_lot_size_by_symbol")
+                if isinstance(metadata, t.Mapping)
+                and metadata.get("source") == "instrument_manager"
+                else None
+            )
+            lot = (
+                lots.get(normalize_symbol(symbol))
+                if isinstance(lots, t.Mapping)
+                else None
+            )
+            if type(lot) is int and 0 < lot < 10000:
+                context["lot_size"] = lot
+            else:
+                metadata_getter = getattr(
+                    self._data_hub, "get_option_contract_metadata", None
+                )
+                row = metadata_getter(symbol) if callable(metadata_getter) else None
+                if (
+                    isinstance(row, t.Mapping)
+                    and str(row.get("name") or "").upper() == "NIFTY"
+                    and str(row.get("instrument_type") or "").upper() == symbol[-2:]
+                ):
+                    raw_lot = row.get("lot_size")
+                    lot_size = _safe_float_value(raw_lot)
+                    if (
+                        lot_size is not None
+                        and isfinite(lot_size)
+                        and 0 < lot_size < 10000
+                        and lot_size.is_integer()
+                        and not isinstance(raw_lot, bool)
+                    ):
+                        context["lot_size"] = int(lot_size)
+            for strategy in self._strategies:
+                if getattr(strategy, "name", "") != "RangeVWAPReclaim":
+                    continue
+                observer = getattr(strategy, "observe_research_excursion", None)
+                if callable(observer):
+                    observer(symbol, context, blocked_reason=blocked_reason)
+                break
+        except Exception as exc:
+            log_throttled(log, f"range_denied_observation_failed:{symbol}",
+                "RANGE_DENIED_OBSERVATION_FAILED symbol=%s error=%s", symbol, str(exc),
+                interval_sec=60.0, level=logging.WARNING)
 
     def generate_signal(
         self,
@@ -2687,7 +3112,8 @@ class StrategyManager(_BaseStrategyManager):
                 reasons = tuple(regime_manager.get_filter_reasons())
                 regime_allowed = bool(allowed)
                 regime_reasons = tuple(reasons)
-                regime_snapshot = regime_manager.get_latest_snapshot()
+                execution_snapshot = getattr(regime_manager, "get_execution_snapshot", None)
+                regime_snapshot = execution_snapshot() if callable(execution_snapshot) else regime_manager.get_latest_snapshot()
                 self._log_regime_gate_decision(
                     symbol=symbol,
                     allowed=allowed,
@@ -2695,49 +3121,29 @@ class StrategyManager(_BaseStrategyManager):
                     snapshot=regime_snapshot,
                 )
                 if not allowed:
+                    # This method handles tradable options; context symbols
+                    # returned through _generate_context_only above. Adaptive
+                    # weighting must never override the canonical safety veto.
+                    self._observability_counters["regime_gate_denials_observed"] += 1
                     self._observability_counters["signals_blocked_by_regime"] += 1
-                    log_throttled(
-                        log,
-                        key=f"regime_scale_fallback:{symbol}",
-                        msg="strategy_regime_scale_fallback",
-                        interval_sec=30.0,
-                        extra={
-                            "event": "strategy_regime_scale_fallback",
-                            "symbol": symbol,
-                            "gate_reasons": list(reasons),
-                            "scale": 1.0,
-                        },
+                    _log_reject(
+                        "regime_gate_block",
+                        {"gate_reasons": reasons, "gate": "regime_manager"},
                     )
-                if not allowed and not self._use_regime_adaptive:
-                    if symbol_role in {"spot_context", "futures_context"}:
-                        log_throttled(
-                            log,
-                            f"context_regime_gate_bypassed:{symbol}",
-                            (
-                                "CONTEXT_REGIME_GATE_BYPASSED "
-                                "symbol=%s role=%s reason=context_snapshot_update_not_trade_entry"
-                            ),
-                            symbol,
-                            symbol_role,
-                            interval_sec=60.0,
-                            level=logging.INFO,
-                            extra={
-                                "event": "CONTEXT_REGIME_GATE_BYPASSED",
-                                "symbol": symbol,
-                                "symbol_role": symbol_role,
-                                "gate_reasons": list(reasons),
-                                "reason": "context_snapshot_update_not_trade_entry",
-                            },
-                        )
-                    else:
-                        _log_reject(
-                            "regime_gate_block",
-                            {"gate_reasons": reasons, "gate": "regime_manager"},
-                        )
-                        _emit_no_signal("regime_gate_block", {"gate_reasons": reasons})
-                        no_signal_reasons.append("regime_gate_block")
-                        _emit_strategy_exit()
-                        return None
+                    self._observe_denied_range_research(symbol, regime_manager)
+                    _emit_no_signal("regime_gate_block", {"gate_reasons": reasons})
+                    no_signal_reasons.append("regime_gate_block")
+                    self._record_no_signal_decision(
+                        symbol=symbol_norm,
+                        category="strategy_regime_blocked",
+                        reason=reasons[0] if reasons else "regime_gate_block",
+                        blocked_at="regime_gate",
+                        indicators=indicators,
+                        trace_id=trace_id,
+                        final_block_reason="regime_gate_block",
+                    )
+                    _emit_strategy_exit()
+                    return None
             except Exception as exc:  # noqa: BLE001
                 log.error(
                     "Failure in StrategyManager regime gate: %s",
@@ -2745,31 +3151,76 @@ class StrategyManager(_BaseStrategyManager):
                     exc_info=exc,
                     extra={"event": "strategy_regime_gate_error", "symbol": symbol},
                 )
+                self._observability_counters["signals_blocked_by_regime"] += 1
+                _log_reject("regime_gate_error", {"error_type": type(exc).__name__})
+                _emit_no_signal("regime_gate_error")
+                no_signal_reasons.append("regime_gate_error")
+                self._record_no_signal_decision(
+                    symbol=symbol_norm,
+                    category="strategy_error",
+                    reason="regime_gate_error",
+                    blocked_at="regime_gate",
+                    indicators=indicators,
+                    trace_id=trace_id,
+                    final_block_reason="regime_gate_error",
+                )
+                _emit_strategy_exit()
+                return None
         if regime_snapshot is not None and isinstance(
             regime_snapshot.adjustments, t.Mapping
         ):
             adjustments = dict(regime_snapshot.adjustments)
         regime_scale = self._extract_regime_scale(adjustments)
-        if regime_manager is not None:
-            try:
-                if (
-                    regime_allowed is False
-                    and self._use_regime_adaptive
-                ):
-                    regime_scale = min(
-                        regime_scale, max(self._regime_fallback_scale, 0.0)
-                    )
-            except Exception as exc:
-                log.error(
-                    "Failure in StrategyManager.generate_signal regime fallback: %s",
-                    exc,
-                    exc_info=exc,
-                )
         regime_name = (
             regime_snapshot.regime
             if isinstance(regime_snapshot, RegimeSnapshot)
             else None
         )
+        stable_regime_name = regime_name
+        raw_regime_snapshot = None
+        if regime_manager is not None:
+            stable_regime_name = getattr(regime_manager.get_latest_snapshot(), "regime", None)
+            raw_getter = getattr(regime_manager, "get_raw_snapshot", None)
+            if callable(raw_getter):
+                raw_regime_snapshot = raw_getter()
+        raw_regime_name = getattr(raw_regime_snapshot, "regime", None)
+        raw_regime_reason = getattr(raw_regime_snapshot, "reason", None)
+        regime_decision_action = (
+            "manager_allowed" if regime_allowed is True else "unavailable"
+        )
+        regime_transition_pending = bool(
+            raw_regime_name is not None
+            and stable_regime_name is not None
+            and normalize_regime(stable_regime_name)
+            is not normalize_regime(raw_regime_name)
+        )
+        if regime_allowed is True and regime_transition_pending:
+            regime_decision_action = "transition_pending"
+        if regime_manager is not None:
+            log_throttled(
+                log,
+                f"regime_decision_context:{symbol}",
+                "REGIME_DECISION_CONTEXT symbol=%s stable=%s raw=%s raw_reason=%s manager_allowed=%s action=%s scale=%.3f",
+                symbol,
+                stable_regime_name,
+                raw_regime_name,
+                raw_regime_reason,
+                regime_allowed,
+                regime_decision_action,
+                regime_scale,
+                interval_sec=60.0,
+                extra={
+                    "event": "REGIME_DECISION_CONTEXT",
+                    "symbol": symbol,
+                    "stable_regime": stable_regime_name,
+                    "effective_regime": regime_name,
+                    "raw_regime": raw_regime_name,
+                    "raw_reason": raw_regime_reason,
+                    "manager_allowed": regime_allowed,
+                    "action": regime_decision_action,
+                    "position_scale": regime_scale,
+                },
+            )
         log.debug(
             "strategy_regime_scaling",
             extra={
@@ -2781,12 +3232,26 @@ class StrategyManager(_BaseStrategyManager):
             },
         )
         indicators = dict(indicators)
+        if regime_name is not None:
+            # The transition-filtered label is contextual, not raw confirmation.
+            indicators["regime"] = regime_name
+        indicators["regime_stable"] = stable_regime_name
+        indicators["regime_raw"] = raw_regime_name
+        indicators["regime_transition_pending"] = regime_transition_pending
+        indicators["regime_gate_allowed"] = regime_allowed
+        indicators["regime_evidence_status"] = regime_decision_action
+        indicators["regime_shadow_transition"] = (
+            raw_regime_snapshot.adjustments.get("shadow_transition_candidate")
+            if isinstance(raw_regime_snapshot, RegimeSnapshot) else None
+        )
+        indicators.setdefault("decision_at", datetime.now(timezone.utc).isoformat())
         indicators.setdefault("ltp", current_price)
         indicators.setdefault("price", current_price)
         indicators.setdefault("close", current_price)
         indicators["symbol_role"] = symbol_role
         indicators["_regime_adjustments"] = adjustments
         self._augment_futures_metrics(indicators)
+        opt_quote = None
         # ✅ FIX S3: Inject exchange VWAP for options
         if self._data_hub is not None:
             try:
@@ -3025,6 +3490,9 @@ class StrategyManager(_BaseStrategyManager):
             active_fut = self._resolve_active_futures_symbol_for_metrics()
             fut_ctx_symbol = canonical_nifty_future_symbol((fut_ctx or {}).get("symbol") if isinstance(fut_ctx, dict) else None)
             active_fut_canonical = canonical_nifty_future_symbol(active_fut)
+            # Canonical cached contract identity for read-only range research.
+            # Derived from the existing resolver, not from an option strike.
+            indicators["active_futures_symbol"] = active_fut_canonical
             if fut_ctx_symbol and active_fut_canonical and fut_ctx_symbol != active_fut_canonical:
                 fut_ctx = {}
                 indicators.setdefault("context_discard_reasons", []).append("stale_futures_context_discarded")
@@ -3042,14 +3510,9 @@ class StrategyManager(_BaseStrategyManager):
             max_context_age = self._live_context_max_age_seconds()
             now_ts = time.time()
             def _fresh(ctx: t.Mapping[str, t.Any]) -> bool:
-                age_seconds = resolve_tick_age_seconds(ctx)
-                if age_seconds is not None:
-                    return age_seconds <= max_context_age
-                try:
-                    ts = float(ctx.get("timestamp") or ctx.get("context_timestamp_epoch") or 0.0)
-                    return ts > 0 and (now_ts - ts) <= max_context_age
-                except (TypeError, ValueError):
-                    return False
+                return _context_snapshot_fresh(
+                    ctx, max_age_seconds=max_context_age, now_ts=now_ts
+                )
             spot_fresh = _fresh(spot_ctx)
             fut_fresh = _fresh(fut_ctx)
             spot_direction_valid = self._context_direction_valid(spot_ctx)
@@ -3071,6 +3534,16 @@ class StrategyManager(_BaseStrategyManager):
                 indicators.setdefault("spot_context", spot_ctx)
             if fut_fresh:
                 indicators["futures_context"] = fut_ctx
+                indicators["futures_ltp"] = fut_ctx.get("ltp")
+                if (fut_ctx.get("vwap_source") == "active_future_quote_vwap"
+                    and indicators.get("futures_vwap_source") != "active_future_quote_vwap"):
+                    indicators["futures_vwap"] = fut_ctx.get("vwap")
+                    indicators["futures_vwap_source"] = (
+                        "active_future_quote_vwap"
+                    )
+            if spot_fresh:
+                indicators["range_spot_ltp"] = spot_ctx.get("ltp")
+                indicators["range_spot_context_time"] = spot_ctx.get("timestamp")
             # Underlying direction is an independent market-context authority.
             # Option-premium indicators may trigger a setup but must never authorize
             # the NIFTY direction used to choose CE versus PE.
@@ -3115,16 +3588,23 @@ class StrategyManager(_BaseStrategyManager):
                         age_s = max(0.0, now_ts - ts) if ts > 0 else None
                     except (TypeError, ValueError):
                         age_s = None
-                if age_s is None or age_s > max_context_age:
+                if (
+                    age_s is None
+                    or not isfinite(age_s)
+                    or age_s < 0.0
+                    or age_s > max_context_age
+                ):
                     return None
                 try:
                     confidence_value = float(confidence or 0.0)
-                except (TypeError, ValueError):
-                    confidence_value = 0.0
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                if not isfinite(confidence_value):
+                    return None
                 return UnderlyingDirectionObservation(
                     bias=bias_norm,
                     confidence=confidence_value,
-                    age_seconds=max(0.0, float(age_s)),
+                    age_seconds=float(age_s),
                     source=source,
                 )
 
@@ -3140,6 +3620,7 @@ class StrategyManager(_BaseStrategyManager):
             indicators.pop("direction_context_source", None)
             indicators.pop("underlying_direction_state", None)
             indicators.pop("direction_transition", None)
+            indicators.pop("range_neutral_context_verified", None)
             indicators.pop("direction_resolution_reason", None)
 
             spot_observation = _resolve_underlying_observation(
@@ -3258,6 +3739,7 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["direction_bias"] = observation.bias
                 indicators["underlying_direction_bias"] = observation.bias
                 indicators["underlying_direction_confidence"] = observation.confidence
+                indicators["direction_score_kind"] = "evidence_corroboration_not_probability"
                 indicators["context_age_seconds"] = observation.age_seconds
                 indicators["context_fresh"] = True
                 indicators["direction_context_source"] = observation.source
@@ -3286,6 +3768,37 @@ class StrategyManager(_BaseStrategyManager):
                     interval_sec=30.0,
                     level=logging.INFO,
                 )
+            elif (
+                normalize_regime(indicators.get("regime")) is MarketRegime.RANGE
+                and spot_fresh
+                and fut_fresh
+                and not spot_direction_valid
+                and not fut_direction_valid
+                and all(
+                    ctx.get("close") is not None
+                    and ctx.get("vwap") is not None
+                    and ctx.get("ema_fast") is not None
+                    and ctx.get("ema_slow") is not None
+                    and not any(
+                        "conflict" in str(reason)
+                        for reason in (ctx.get("direction_context_reasons") or [])
+                    )
+                    for ctx in (spot_ctx, fut_ctx)
+                )
+                and spot_tick_age_s is not None
+                and fut_tick_age_s is not None
+                and 0 <= max(spot_tick_age_s, fut_tick_age_s) <= max_context_age
+            ):
+                # A proven fresh neutral range is distinct from transition.
+                # It carries no synthetic CE/PE directional authority.
+                indicators["underlying_direction_state"] = UnderlyingDirectionState.NEUTRAL.value
+                indicators["range_neutral_context_verified"] = True
+                indicators["context_fresh"] = True
+                indicators["context_age_seconds"] = max(spot_tick_age_s, fut_tick_age_s)
+                indicators["direction_transition"] = False
+                indicators["direction_resolution_reason"] = "fresh_range_neutral"
+                indicators["direction_context_source"] = "spot_futures_neutral"
+                context_available = True
             else:
                 indicators.pop("direction_bias", None)
                 indicators.pop("underlying_direction_bias", None)
@@ -3304,8 +3817,8 @@ class StrategyManager(_BaseStrategyManager):
                     symbol,
                     bool(spot_ctx),
                     bool(fut_ctx),
-                    (now_ts - float(spot_ctx.get("timestamp", now_ts))) if spot_ctx else None,
-                    (now_ts - float(fut_ctx.get("timestamp", now_ts))) if fut_ctx else None,
+                    spot_tick_age_s,
+                    fut_tick_age_s,
                     indicators.get("selected_ce"),
                     indicators.get("selected_pe"),
                     interval_sec=30.0,
@@ -3339,10 +3852,11 @@ class StrategyManager(_BaseStrategyManager):
                     },
                 )
 
-            if fut_fresh and fut_ctx.get("futures_volume_ratio") is not None:
+            # Keep the freshly read quote-counter measurement; a context
+            # snapshot must not overwrite it or relabel derived VWAP as broker VWAP.
+            if (fut_fresh and indicators.get("futures_volume_ratio") is None
+                and fut_ctx.get("futures_volume_ratio") is not None):
                 indicators["futures_volume_ratio"] = fut_ctx.get("futures_volume_ratio")
-            if fut_fresh and fut_ctx.get("vwap") is not None:
-                indicators["futures_vwap"] = fut_ctx.get("vwap")
             if fut_fresh and fut_ctx.get("vwap_slope") is not None:
                 indicators["futures_vwap_slope"] = fut_ctx.get("vwap_slope")
 
@@ -3414,6 +3928,61 @@ class StrategyManager(_BaseStrategyManager):
                 )
                 continue
             strategy_name = str(getattr(strategy, "name", "") or "")
+            regime_blocked = bool(
+                symbol_is_option
+                and indicators.get("regime") is not None
+                and (
+                    not strategy_regime_eligible(strategy_name, indicators.get("regime"))
+                    or (stable_regime_name is not None and not strategy_regime_eligible(strategy_name, stable_regime_name))
+                    or (
+                        raw_regime_name is not None
+                        and not strategy_regime_eligible(strategy_name, raw_regime_name)
+                    )
+                )
+            )
+            direction_blocked = bool(
+                symbol_is_option
+                and indicators.get("underlying_direction_state")
+                == UnderlyingDirectionState.NEUTRAL.value
+                and strategy_name in {"SMC", "VWAPPro", "ORBPro"}
+            )
+            if regime_blocked or direction_blocked:
+                stage = "regime" if regime_blocked else "underlying_direction"
+                log_throttled(
+                    log,
+                    f"strategy_stage_reject:{symbol}:{strategy_name}:{stage}",
+                    "STRATEGY_STAGE_REJECTION stage=%s strategy=%s symbol=%s regime=%s direction_state=%s reason=not_eligible",
+                    stage,
+                    strategy_name,
+                    symbol,
+                    normalize_regime(indicators.get("regime")).value,
+                    indicators.get("underlying_direction_state"),
+                    interval_sec=60.0,
+                    extra={
+                        "event": "STRATEGY_STAGE_REJECTION",
+                        "stage": stage,
+                        "strategy": strategy_name,
+                        "symbol": symbol,
+                        "regime": normalize_regime(indicators.get("regime")).value,
+                        "reason": "not_eligible",
+                    },
+                )
+                reason = (
+                    "strategy_regime_ineligible"
+                    if regime_blocked
+                    else "strategy_direction_ineligible"
+                )
+                strategy_reasons[strategy_name] = reason
+                no_vote_reason_counts[reason] = no_vote_reason_counts.get(reason, 0) + 1
+                self._record_strategy_no_vote_observability(strategy_name, reason)
+                if strategy_name == "RangeVWAPReclaim" and symbol_is_option:
+                    # Use the same atomic selected-basket research boundary as
+                    # the canonical denial, not an option indicator's cached identity.
+                    self._observe_denied_range_research(
+                        symbol, regime_manager, blocked_reason=reason,
+                        regime_gate_allowed=regime_allowed,
+                    )
+                continue
             if strategy_name in {"VWAPPro", "OrderFlow"} and not symbol_is_option:
                 strategy_reasons[strategy_name] = "context_symbol_skipped_for_option_strategy"
                 no_vote_reason_counts["context_symbol_skipped_for_option_strategy"] = (
@@ -3459,6 +4028,64 @@ class StrategyManager(_BaseStrategyManager):
                 )
                 continue
             try:
+                if strategy_name == "RangeVWAPReclaim" and symbol_is_option:
+                    fut_id = indicators.get("active_futures_symbol")
+                    local_getter = getattr(
+                        self._data_hub, "get_ohlc_bars", None
+                    )
+                    in_memory_getter = getattr(
+                        self._indicator_engine, "get_history", None
+                    )
+                    if (
+                        fut_id
+                        and callable(local_getter)
+                        and callable(in_memory_getter)
+                    ):
+                        observed = in_memory_getter(
+                            fut_id, count=400, field="bars"
+                        ) or []
+                        # Reuse the strategy's timezone-aware 09:15 parser;
+                        # UTC-encoded 03:45 bars must not trigger extra reads.
+                        if not has_ist_session_anchor(
+                            observed,
+                            decision_at=indicators.get("decision_at")
+                            or datetime.now(timezone.utc),
+                        ):
+                            # Existing local pipeline only; any missing source,
+                            # symbol or availability timestamp fails in strategy.
+                            key = (
+                                str(fut_id),
+                                int(time.time() // 60),
+                            )
+                            last_key = getattr(
+                                self, "_range_history_recovery_key", None
+                            )
+                            if key != last_key:
+                                self._range_history_recovery_key = key
+                                self._range_history_recovery_rows = (
+                                    local_getter(fut_id, limit=400) or []
+                                )
+                            indicators["range_local_history_recovery"] = (
+                                getattr(
+                                    self, "_range_history_recovery_rows", []
+                                )
+                            )
+                if strategy_name == "RangeVWAPReclaim" and symbol_is_option:
+                    # Reuse the existing DataHub/instrument SSOT only for this
+                    # strategy. The fresh, same-evaluation spot and option bid/ask
+                    # replace unproven cached Greeks; no extra REST quote pull.
+                    model_getter = getattr(
+                        self._data_hub, "get_option_model_snapshot", None
+                    )
+                    if callable(model_getter):
+                        model = model_getter(
+                            symbol,
+                            spot_price=indicators.get("range_spot_ltp"),
+                            bid=indicators.get("bid"),
+                            ask=indicators.get("ask"),
+                        )
+                        if isinstance(model, t.Mapping) and model:
+                            indicators.update(model)
                 if strategy_name == "SMC":
                     now = time.monotonic()
                     last_diag_map = getattr(self, "_smc_history_diag_last_emitted", {})
@@ -3511,6 +4138,16 @@ class StrategyManager(_BaseStrategyManager):
                 base_signal = strategy.generate_signal(
                     symbol, indicators, current_price, position
                 )
+                # Transfer producer-owned same-evaluation quote evidence only.
+                # Range research must not read an arbitrary indicator holdoff
+                # boolean or reuse the previous option quote's confirmation.
+                if strategy_name == "OrderFlow" and symbol_is_option:
+                    indicators.pop("range_orderflow_confirmation", None)
+                    flow_metadata = getattr(base_signal, "metadata", None)
+                    if isinstance(flow_metadata, t.Mapping):
+                        indicators["range_orderflow_confirmation"] = dict(
+                            flow_metadata
+                        )
             except Exception as exc:  # noqa: BLE001
                 errors.append(strategy.name)
                 error_strategies.append(strategy.name)
@@ -3521,11 +4158,118 @@ class StrategyManager(_BaseStrategyManager):
                     exc_info=exc,
                 )
                 continue
+            self._record_strategy_evaluation_observability(strategy_name)
             if base_signal is None:
                 empty.append(strategy.name)
                 reason = str(getattr(strategy, "last_no_vote_reason", "none") or "none")
+                self._record_strategy_no_vote_observability(strategy_name, reason)
                 no_vote_reason_counts[reason] = no_vote_reason_counts.get(reason, 0) + 1
                 strategy_reasons[strategy.name] = reason
+                if symbol_is_option and strategy_name in {"SMC", "VWAPPro", "ORBPro"}:
+                    try:
+                        record_strategy_rejection_sample(
+                            self, strategy=strategy_name, symbol=symbol,
+                            reason=reason, indicators=indicators,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass  # Research recording is never an entry gate.
+                # Quote freshness does not prove that this option candle traded.
+                # A bounded, per-symbol sample distinguishes an absent volume
+                # field from a genuine zero without relaxing this no-vote gate.
+                if strategy_name == "VWAPPro" and reason == "option_candle_no_trades":
+                    # This is strictly a sampled diagnostic. The no-vote
+                    # remains unchanged. Sampling before history calls also
+                    # bounds the read overhead, not only the log emission.
+                    seen = getattr(self, "_option_volume_parity_sampled_at", None)
+                    if not isinstance(seen, dict):
+                        seen = {}
+                        self._option_volume_parity_sampled_at = seen
+                    now_sample = time.monotonic()
+                    if now_sample - float(seen.get(symbol, -1e10)) >= 60.0:
+                        seen[symbol] = now_sample
+                        latest_bar = None
+                        indicator_complete = None
+                        canonical_complete = None
+                        history_getter = getattr(
+                            self._indicator_engine, "get_history", None
+                        )
+                        if callable(history_getter):
+                            try:
+                                history_tail = history_getter(
+                                    symbol, count=5, field="bars"
+                                )
+                                if history_tail:
+                                    if isinstance(history_tail[-1], t.Mapping):
+                                        latest_bar = history_tail[-1]
+                                    indicator_complete = next(
+                                        (
+                                            bar
+                                            for bar in reversed(history_tail)
+                                            if isinstance(bar, t.Mapping)
+                                            and bar.get("is_complete") is not False
+                                            and bar.get("is_provisional") is not True
+                                        ),
+                                        None,
+                                    )
+                            except Exception:
+                                pass  # Read-only diagnostic must not affect admission.
+                        if self._data_hub is not None:
+                            get_canonical_bars = getattr(
+                                self._data_hub, "get_ohlc_bars", None
+                            )
+                            if callable(get_canonical_bars):
+                                try:
+                                    bars = get_canonical_bars(symbol, limit=1)
+                                    if bars and isinstance(bars[-1], t.Mapping):
+                                        canonical_complete = bars[-1]
+                                except Exception:
+                                    pass
+                        evidence = describe_option_volume_evidence(
+                            indicators,
+                            latest_bar=latest_bar,
+                            quote=(
+                                opt_quote if isinstance(opt_quote, t.Mapping) else None
+                            ),
+                            indicator_completed_bar=indicator_complete,
+                            canonical_completed_bar=canonical_complete,
+                        )
+                        log_throttled(
+                            log,
+                            f"vwap_zero_volume:{symbol}",
+                            "VWAP_OPTION_VOLUME_REJECT symbol=%s raw_volume=%r avg_volume=%r bar_ts=%s bar_complete=%s bar_provisional=%s quote_version=%s data_age_s=%s history_source=%s evidence_state=%s history_bar_volume=%s quote_delta=%s quote_cumulative=%s quote_transition=%s quote_source=%s parity=%s indicator_completed_ts=%s indicator_completed_volume=%s canonical_completed_ts=%s canonical_completed_volume=%s",
+                            symbol,
+                            indicators.get("volume"),
+                            indicators.get("avg_volume"),
+                            evidence["history_bar_ts"],
+                            evidence["history_bar_complete"],
+                            evidence["history_bar_provisional"],
+                            indicators.get("quote_update_version"),
+                            indicators.get("data_age_seconds"),
+                            indicators.get("history_source"),
+                            evidence["state"],
+                            evidence["history_bar_volume"],
+                            evidence["quote_volume_delta"],
+                            evidence["quote_volume_cumulative"],
+                            evidence["quote_volume_transition_state"],
+                            evidence["quote_source"],
+                            evidence["completed_bar_parity"],
+                            evidence["indicator_completed_ts"],
+                            evidence["indicator_completed_volume"],
+                            evidence["canonical_completed_ts"],
+                            evidence["canonical_completed_volume"],
+                            interval_sec=60.0,
+                            level=logging.INFO,
+                            extra={
+                                "event": "VWAP_OPTION_VOLUME_REJECT",
+                                "symbol": symbol,
+                                "raw_volume": indicators.get("volume"),
+                                "bar_ts": evidence["history_bar_ts"],
+                                "quote_version": indicators.get(
+                                    "quote_update_version"
+                                ),
+                                "volume_evidence": evidence,
+                            },
+                        )
                 continue
             adjusted = base_signal
             signals.append(adjusted)
@@ -3535,6 +4279,7 @@ class StrategyManager(_BaseStrategyManager):
                 reason = "strategy_contract_side_conflict"
                 no_vote_reason_counts[reason] = no_vote_reason_counts.get(reason, 0) + 1
                 strategy_reasons[strategy.name] = reason
+                self._record_strategy_no_vote_observability(strategy_name, reason)
                 recorder = getattr(strategy, "_record_evaluation_failure", None)
                 if callable(recorder):
                     # A contract violation is a strategy fault, not a no-trade.
@@ -3553,8 +4298,29 @@ class StrategyManager(_BaseStrategyManager):
                     },
                 )
                 continue
-            vote.metadata["regime_name"] = str(regime_name or "UNKNOWN")
-            vote.metadata["regime_routing_mode"] = "observe_only"
+            vote.metadata["regime_name"] = normalize_regime(
+                indicators.get("regime")
+            ).value
+            vote.metadata["regime_routing_mode"] = (
+                "eligibility_checked"
+                if indicators.get("regime") is not None
+                else "strategy_owned_unknown_regime"
+            )
+            setup_type = str(vote.metadata.get("setup_type") or "").lower()
+            strategy_key = normalize_strategy_name(strategy_name)
+            vote.metadata["setup_category"] = (
+                "range_mean_reversion"
+                if strategy_key == "range_vwap_reclaim"
+                else "opening_breakout"
+                if strategy_key == "orb_pro"
+                else "liquidity_sweep_reclaim"
+                if strategy_key == "smc_lite"
+                else "trend_pullback_retest"
+                if "retest" in setup_type
+                else "trend_continuation"
+                if strategy_key == "vwap_pro"
+                else "context"
+            )
             signal_votes.append((adjusted, vote))
 
         # Preserve every structurally valid vote. MAX_STRATEGY_VOTES is kept
@@ -3751,6 +4517,48 @@ class StrategyManager(_BaseStrategyManager):
                 no_vote_reason_counts=no_vote_reason_counts,
             )
         if combined and bool(getattr(combined, "metadata", {}).get("is_approved")):
+            # Persist the regime source distinction through the order/ledger
+            # boundary; a stable TREND label is not raw detector verification.
+            if isinstance(combined.metadata, dict):
+                combined.metadata.setdefault("regime_stable", stable_regime_name)
+                combined.metadata.setdefault("regime_effective", regime_name)
+                combined.metadata.setdefault("regime_raw", raw_regime_name)
+                combined.metadata.setdefault("regime_gate_allowed", regime_allowed)
+                combined.metadata.setdefault(
+                    "regime_completed_bar_timestamp", adjustments.get("completed_bar_timestamp")
+                )
+                combined.metadata.setdefault(
+                    "regime_broader_context",
+                    {
+                        key: adjustments.get(key)
+                        for key in (
+                            "verified_completed_bars",
+                            "atr_bps",
+                            "broader_60bar_displacement_bps",
+                            "broader_60bar_directional_efficiency",
+                        )
+                    },
+                )
+                combined.metadata.setdefault(
+                    "regime_evidence_status", regime_decision_action
+                )
+            log_throttled(
+                log,
+                f"strategy_stage_qualified:{symbol}",
+                "STRATEGY_STAGE_QUALIFIED stage=setup symbol=%s strategy=%s setup_category=%s regime=%s economic_ranking_live=%s",
+                symbol,
+                (combined.metadata or {}).get("strategy"),
+                (combined.metadata or {}).get("setup_category"),
+                normalize_regime(indicators.get("regime")).value,
+                False,
+                interval_sec=15.0,
+                extra={
+                    "event": "STRATEGY_STAGE_QUALIFIED",
+                    "stage": "setup",
+                    "symbol": symbol,
+                    "setup_category": (combined.metadata or {}).get("setup_category"),
+                },
+            )
             exit_result = "signal"
             signal_action = combined.action
             _emit_strategy_exit()
@@ -3883,7 +4691,13 @@ class StrategyManager(_BaseStrategyManager):
         strike_distance_from_atm = metadata.get("strike_distance_from_atm", indicators.get("strike_distance_from_atm"))
         try:
             strike_distance = float(strike_distance_from_atm)
-            near_atm = strike_distance <= near_atm_threshold
+            near_atm = bool(
+                isfinite(strike_distance)
+                and 0.0 <= strike_distance
+                and isfinite(near_atm_threshold)
+                and 0.0 <= near_atm_threshold
+                and strike_distance <= near_atm_threshold
+            )
         except (TypeError, ValueError):
             strike_distance = None
             near_atm = False
@@ -4049,6 +4863,17 @@ class StrategyManager(_BaseStrategyManager):
             )
             return None
         side = next(iter(trigger_sides))
+        # Only this dedicated completed-futures reversal may oppose the older
+        # trend classifier. Require its verified option-flow and cash-risk
+        # evidence; no other strategy inherits an exception.
+        range_reversal_verified = bool(
+            len(trigger_votes) == 1
+            and verified_range_vwap_reversal(
+                dict(trigger_votes[0][0].metadata or {}),
+                strategy=trigger_votes[0][1].strategy,
+                side=side,
+            )
+        )
 
         direction = str(
             indicator_map.get("underlying_direction_bias")
@@ -4058,7 +4883,13 @@ class StrategyManager(_BaseStrategyManager):
         direction_state = str(
             indicator_map.get("underlying_direction_state") or ""
         ).upper()
-        if direction not in {"CE", "PE"}:
+        neutral_range_reversal = bool(
+            range_reversal_verified
+            and direction_state == UnderlyingDirectionState.NEUTRAL.value
+            and indicator_map.get("range_neutral_context_verified") is True
+            and normalize_regime(indicator_map.get("regime")) is MarketRegime.RANGE
+        )
+        if direction not in {"CE", "PE"} and not neutral_range_reversal:
             _record_no_signal(
                 "context_direction_unavailable",
                 "underlying_direction_unavailable",
@@ -4080,7 +4911,7 @@ class StrategyManager(_BaseStrategyManager):
         # Continuation-only live admission. Counter-trend entries require a future,
         # separately modeled reversal contract based on underlying structure; option
         # premium behaviour or OrderFlow may never override underlying direction.
-        if side != direction:
+        if side != direction and not range_reversal_verified:
             _record_no_signal(
                 "countertrend_block",
                 "countertrend_requires_structural_reversal_contract",
@@ -4116,14 +4947,53 @@ class StrategyManager(_BaseStrategyManager):
             )
             return None
 
+        # Capture SMC provenance before filtering unconfirmed votes: a valid
+        # VWAP vote must not erase SMC's distinct confirmation-wait record.
+        smc_trigger_votes = [
+            (signal, evidence)
+            for signal, evidence in trigger_votes
+            if str(evidence.strategy or "").strip().upper() == "SMC"
+        ]
+
+        def _observe_smc_confirmation_wait(reason: str) -> None:
+            # Keep the already-qualified trigger's lifecycle stage. A move
+            # back to CONFIRMING would be ignored by the monotonic registry.
+            # This is observability only: no additional vote or admission.
+            for candidate_signal, evidence in smc_trigger_votes:
+                metadata = dict(candidate_signal.metadata or {})
+                setup_id = metadata.get("setup_id") or (
+                    evidence.metadata or {}
+                ).get("setup_id")
+                if not setup_id:
+                    continue
+                transition_setup(
+                    SetupStage.TRIGGER_QUALIFIED,
+                    strategy="SMC",
+                    setup_id=setup_id,
+                    symbol=candidate_signal.symbol,
+                    side=side,
+                    reason=reason,
+                )
+
         conflicting_context = [
             evidence
             for _signal, evidence in context_votes
             if self._context_vote_is_timestamped(evidence)
             and bool((evidence.metadata or {}).get("context_quality_eligible"))
             and bool((evidence.metadata or {}).get("effective_context_conflict"))
+            and not (
+                range_reversal_verified
+                and range_legacy_context_mismatch_only(
+                    evidence,
+                    expected_symbol=symbol_norm,
+                    expected_quote_version=indicator_map.get("quote_update_version"),
+                )
+            )
         ]
         if conflicting_context:
+            # Preserve the SMC trigger lifecycle even when adverse fresh OFI
+            # vetoes admission. This is attribution only, not a new entry.
+            _observe_smc_confirmation_wait("fresh_opposing_context")
             _record_no_signal(
                 "context_conflict",
                 "fresh_opposing_context",
@@ -4145,7 +5015,133 @@ class StrategyManager(_BaseStrategyManager):
         independent_trigger_confirmation, confirming_trigger_strategies = (
             independent_same_side_confirmation(trigger_votes)
         )
-        if not independent_trigger_confirmation and not same_side_context:
+        capacity_retry_requires_consensus = any(
+            str(evidence.strategy or "").strip().upper() == "SMC"
+            and bool(
+                (signal.metadata or {}).get("capacity_rejection_retry")
+                or (evidence.metadata or {}).get("capacity_rejection_retry")
+            )
+            for signal, evidence in trigger_votes
+        )
+        # A one-second OrderFlow/OFI vote is context, not independent SMC
+        # entry confirmation. Keep OrderFlow's adverse-context veto above,
+        # but require a separate strategy or independent trigger for SMC.
+        smc_trigger_present = bool(smc_trigger_votes)
+        # Research opt-in: independently timed sustained option-book evidence
+        # can corroborate a fully qualified underlying SMC structural trigger.
+        # OrderFlow remains context-only. Broker/risk gates remain mandatory.
+        smc_sustained_flow_confirmed = False
+        smc_flow_enabled = (
+            str(os.getenv("SMC_SUSTAINED_FLOW_CONFIRMATION_ENABLED", "false"))
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"}
+        )
+        # Observe the SAME setup-keyed two-book mechanism even when admission
+        # is disabled. This yields a non-trading counterfactual audit without
+        # inventing a second SMC arbiter or silently changing live eligibility.
+        if (
+            smc_trigger_present
+            and not independent_trigger_confirmation
+            and not capacity_retry_requires_consensus
+        ):
+            smc_setup_ids = {
+                str(
+                    (signal.metadata or {}).get("setup_id")
+                    or (evidence.metadata or {}).get("setup_id")
+                    or ""
+                )
+                for signal, evidence in trigger_votes
+                if str(evidence.strategy or "").strip().upper() == "SMC"
+            }
+            if len(smc_setup_ids) == 1 and next(iter(smc_setup_ids)):
+                tracker = getattr(self, "_smc_sustained_flow_tracker", None)
+                if tracker is None:
+                    tracker = SustainedSMCFlow()
+                    self._smc_sustained_flow_tracker = tracker
+                smc_sustained_flow_observed = tracker.observe(
+                    setup_id=next(iter(smc_setup_ids)),
+                    symbol=symbol_norm,
+                    side=side,
+                    votes=context_votes,
+                    monotonic_now=time.monotonic(),
+                )
+                if smc_sustained_flow_observed:
+                    log.info(
+                        "SMC_SUSTAINED_FLOW_PROOF symbol=%s setup_id=%s admission_enabled=%s",
+                        symbol_norm,
+                        next(iter(smc_setup_ids)),
+                        smc_flow_enabled,
+                        extra={
+                            "event": "SMC_SUSTAINED_FLOW_PROOF",
+                            "symbol": symbol_norm,
+                            "setup_id": next(iter(smc_setup_ids)),
+                            "admission_enabled": smc_flow_enabled,
+                            "is_counterfactual": not smc_flow_enabled,
+                        },
+                    )
+                smc_sustained_flow_confirmed = bool(
+                    smc_flow_enabled and smc_sustained_flow_observed
+                )
+        # SMC's stricter independent-confirmation contract belongs to SMC,
+        # not to unrelated valid triggers sharing the same option candidate.
+        # In particular, an unconfirmed SMC sweep must never veto a VWAPPro
+        # trigger that independently qualifies on fresh same-side OrderFlow.
+        smc_orderflow_only = bool(
+            smc_trigger_present
+            and not independent_trigger_confirmation
+            and same_side_context
+            and not smc_sustained_flow_confirmed
+            and all(
+                str(evidence.strategy or "").strip().upper() == "ORDERFLOW"
+                for evidence in same_side_context
+            )
+        )
+        smc_confirmation_block_reason = (
+            "capacity_retry_independent_confirmation_missing"
+            if capacity_retry_requires_consensus and not independent_trigger_confirmation
+            else "smc_independent_confirmation_missing"
+            if smc_orderflow_only
+            else None
+        )
+        excluded_unconfirmed_triggers: list[str] = []
+        if smc_confirmation_block_reason is not None:
+            remaining_triggers = [
+                (signal, evidence)
+                for signal, evidence in trigger_votes
+                if str(evidence.strategy or "").strip().upper() != "SMC"
+            ]
+            if not remaining_triggers:
+                _record_no_signal(
+                    "strategy_confirmation_missing",
+                    smc_confirmation_block_reason,
+                    "context_contract",
+                    trigger_vote_count=len(trigger_votes),
+                    context_vote_count=len(context_votes),
+                )
+                _observe_smc_confirmation_wait(smc_confirmation_block_reason)
+                return None
+            trigger_votes = remaining_triggers
+            excluded_unconfirmed_triggers.append("SMC")
+            _observe_smc_confirmation_wait(smc_confirmation_block_reason)
+            log.info(
+                "STRATEGY_TRIGGER_EXCLUDED symbol=%s strategy=SMC reason=%s remaining=%s",
+                symbol_norm,
+                smc_confirmation_block_reason,
+                [evidence.strategy for _signal, evidence in trigger_votes],
+                extra={
+                    "event": "STRATEGY_TRIGGER_EXCLUDED",
+                    "symbol": symbol_norm,
+                    "strategy": "SMC",
+                    "reason": smc_confirmation_block_reason,
+                },
+            )
+        if (
+            not independent_trigger_confirmation
+            and not same_side_context
+            and not smc_sustained_flow_confirmed
+            and not range_reversal_verified
+        ):
             context_diagnostics = [
                 {
                     "strategy": evidence.strategy,
@@ -4167,6 +5163,24 @@ class StrategyManager(_BaseStrategyManager):
                     "ofi_1s_normalized": (evidence.metadata or {}).get(
                         "ofi_1s_normalized"
                     ),
+                    "ofi_3s_normalized": (evidence.metadata or {}).get(
+                        "ofi_3s_normalized"
+                    ),
+                    "ofi_update_count_3s": (evidence.metadata or {}).get(
+                        "ofi_update_count_3s"
+                    ),
+                    "ofi_3s_span_seconds": (evidence.metadata or {}).get(
+                        "ofi_3s_span_seconds"
+                    ),
+                    "ofi_sustained_confirmation": bool(
+                        (evidence.metadata or {}).get("ofi_sustained_confirmation")
+                    ),
+                    "ofi_reversal_holdoff_active": bool(
+                        (evidence.metadata or {}).get("ofi_reversal_holdoff_active")
+                    ),
+                    "alignment_block_reason": (evidence.metadata or {}).get(
+                        "context_alignment_block_reason"
+                    ),
                     "depth_imbalance": (evidence.metadata or {}).get(
                         "depth_imbalance"
                     ),
@@ -4177,15 +5191,24 @@ class StrategyManager(_BaseStrategyManager):
                 }
                 for _signal, evidence in context_votes
             ]
+            reason_codes = sorted(
+                {
+                    str(item.get("alignment_block_reason") or "not_aligned")
+                    for item in context_diagnostics
+                }
+            )
             log.info(
-                "STRATEGY_CONFIRMATION_MISSING symbol=%s side=%s context=%s",
+                "STRATEGY_CONFIRMATION_MISSING symbol=%s side=%s "
+                "reason_codes=%s context=%s",
                 symbol_norm,
                 side,
+                ",".join(reason_codes) if reason_codes else "no_context_votes",
                 context_diagnostics,
                 extra={
                     "event": "STRATEGY_CONFIRMATION_MISSING",
                     "symbol": symbol_norm,
                     "side": side,
+                    "reason_codes": reason_codes,
                     "context_diagnostics": context_diagnostics,
                 },
             )
@@ -4196,14 +5219,94 @@ class StrategyManager(_BaseStrategyManager):
                 trigger_vote_count=len(trigger_votes),
                 context_vote_count=len(context_votes),
             )
+            _observe_smc_confirmation_wait("independent_confirmation_missing")
             return None
 
+        # Observational comparison of already-approved structural candidates.
+        # Keep first-eligible selection unchanged until cost-adjusted,
+        # chronological evidence can support a quality-ranked alternative.
+        qualified_trigger_candidates = [
+            {
+                "strategy": evidence.strategy,
+                "signal_family": canonical_signal_family(evidence.strategy),
+                "setup_id": (
+                    str(
+                        (signal.metadata or {}).get("setup_id")
+                        or (evidence.metadata or {}).get("setup_id")
+                        or ""
+                    )
+                    or None
+                ),
+                "setup_category": (evidence.metadata or {}).get("setup_category"),
+            }
+            for signal, evidence in trigger_votes
+        ]
         primary_signal, primary_evidence = trigger_votes[0]
         metadata = dict(primary_signal.metadata or {})
+        # Observability only: the live primary remains first-eligible until
+        # comparable, chronological fill-based evidence supports a selector.
+        economic_shadow: list[dict[str, t.Any]] = []
+        quote_ask = _safe_float_value(indicator_map.get("ask"))
+        quote_bid = _safe_float_value(indicator_map.get("bid"))
+        if (
+            quote_ask is not None
+            and quote_bid is not None
+            and isfinite(quote_ask)
+            and isfinite(quote_bid)
+            and 0 < quote_bid < quote_ask
+        ):
+            for candidate_signal, evidence in trigger_votes:
+                stop = _safe_float_value(candidate_signal.stop_loss)
+                target = _safe_float_value(candidate_signal.take_profit)
+                qty = _safe_float_value(candidate_signal.quantity)
+                if (
+                    str(candidate_signal.symbol or "").upper() != symbol_norm
+                    or candidate_signal.action != "BUY"
+                    or stop is None
+                    or target is None
+                    or qty is None
+                    or not all(isfinite(v) for v in (stop, target, qty))
+                    or not (0 < stop < quote_ask < target)
+                    or qty < 1
+                    or not qty.is_integer()
+                ):
+                    continue
+                try:
+                    estimate = evaluate_net_reward_risk(
+                        entry_price=quote_ask,
+                        stop_price=stop,
+                        target_price=target,
+                        quantity=int(qty),
+                        half_spread=(quote_ask - quote_bid) / 2.0,
+                    )
+                except (ArithmeticError, TypeError, ValueError):
+                    # Research comparisons cannot veto an approved LIVE trigger.
+                    continue
+                economic_shadow.append(
+                    {
+                        "strategy": evidence.strategy,
+                        "setup_category": (evidence.metadata or {}).get(
+                            "setup_category"
+                        ),
+                        "net_rr_proxy": round(estimate.net_rr, 3),
+                        "net_reward_proxy": round(estimate.net_reward, 2),
+                        "net_risk_proxy": round(estimate.net_risk, 2),
+                        "cost_model": "shared_round_trip_quote_proxy",
+                    }
+                )
+        economic_shadow.sort(key=lambda row: row["net_rr_proxy"], reverse=True)
         approval_path = (
-            "aligned_trigger_consensus"
-            if independent_trigger_confirmation
-            else "single_trigger_context_confirmed"
+            "range_completed_futures_reversal_with_option_flow"
+            if range_reversal_verified
+            else (
+                "aligned_trigger_consensus"
+                if independent_trigger_confirmation
+                else (
+                    "smc_sustained_orderflow_confirmed"
+                    if smc_sustained_flow_confirmed
+                    else "single_trigger_context_confirmed"
+                )
+            )
         )
         context_strategies = sorted(
             {str(evidence.strategy) for evidence in same_side_context}
@@ -4222,6 +5325,9 @@ class StrategyManager(_BaseStrategyManager):
                     "passed": True,
                     "side": side,
                     "underlying_direction": direction,
+                    "reversal_exemption": bool(
+                        range_reversal_verified and side != direction
+                    ),
                     "underlying_state": direction_state or None,
                     "source": indicator_map.get("direction_context_source"),
                     "age_seconds": indicator_map.get("context_age_seconds"),
@@ -4235,11 +5341,66 @@ class StrategyManager(_BaseStrategyManager):
                 "confirmation_contract": {
                     "passed": True,
                     "trigger_consensus": independent_trigger_confirmation,
+                    "smc_sustained_flow_confirmed": smc_sustained_flow_confirmed,
+                    "range_option_flow_verified": range_reversal_verified,
                     "confirming_trigger_strategies": confirming_trigger_strategies,
                     "context_strategies": context_strategies,
                 },
                 "confirming_trigger_strategies": confirming_trigger_strategies,
                 "context_confirmation_strategies": context_strategies,
+                "context_confirmation_evidence": [
+                    {
+                        "strategy": evidence.strategy,
+                        "side": evidence.side,
+                        "reasons": list(evidence.reasons),
+                        **{
+                            key: evidence.metadata[key]
+                            for key in (
+                                "vote_timestamp",
+                                "quote_update_version",
+                                "quote_update_version_source",
+                                "tick_age_ms",
+                                "context_age_seconds",
+                                "flow_confirmation_source",
+                                "flow_supports_side",
+                                "context_alignment_source",
+                                "context_alignment_block_reason",
+                                "context_fresh",
+                                "quote_readiness_allowed",
+                                "context_quality_eligible",
+                                "effective_context_alignment",
+                                "ofi_ready",
+                                "ofi_1s_normalized",
+                                "ofi_update_count_1s",
+                                "ofi_3s_normalized",
+                                "ofi_3s_complete",
+                                "ofi_supports_side",
+                                "ofi_conflicts_side",
+                                "ofi_update_count_3s",
+                                "ofi_3s_span_seconds",
+                                "ofi_sustained_confirmation",
+                                "ofi_reversal_holdoff_active",
+                                "depth_imbalance",
+                                "depth_supports_side",
+                                "spread_pct",
+                            )
+                            if key in evidence.metadata
+                        },
+                    }
+                    for evidence in same_side_context
+                ],
+                "excluded_unconfirmed_triggers": excluded_unconfirmed_triggers,
+                "primary_selection_policy": "first_eligible_trigger",
+                "qualified_trigger_candidates": qualified_trigger_candidates,
+                "setup_category": (primary_evidence.metadata or {}).get(
+                    "setup_category"
+                ),
+                "shadow_economic_comparison": economic_shadow,
+                "shadow_economic_ranking_used_for_entry": False,
+                # confidence=1.0 here is a binary gate result, not a
+                # calibrated probability of winning a net-cost trade.
+                "confidence_semantics": "binary_structural_admission",
+                "confidence_calibrated": False,
             }
         )
         transition_setup(
@@ -4283,6 +5444,10 @@ class StrategyManager(_BaseStrategyManager):
 
         if key in self._observability_counters:
             self._observability_counters[key] += 1
+
+    def get_regime_hard_block_count(self) -> int:
+        """Return cumulative canonical regime vetoes of option evaluations."""
+        return int(self._observability_counters.get("signals_blocked_by_regime", 0))
 
     def _extract_regime_scale(self, adjustments: t.Mapping[str, t.Any]) -> float:
         """Args: adjustments. Returns: float. Raises: Exception."""

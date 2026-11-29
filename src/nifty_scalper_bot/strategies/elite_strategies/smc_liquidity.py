@@ -1,10 +1,24 @@
+"""Underlying-led SMC liquidity-sweep, reclaim and displacement strategy.
+
+Runtime role: discover causal futures-based structural setups for tradable
+options and emit candidates only when directional, temporal and local
+confirmation conditions hold. Safety boundary: manager enrichment must
+timestamp every live local indicator used to corroborate the sweep;
+StrategyManager and the live-safety guard independently own final admission.
+A trend sweep needs distinct volume, timed structure, or retest/reclaim proof;
+price displacement alone is not sufficient.
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import math
 import os
+import time
 from typing import Any, Mapping
 
+from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
 from nifty_scalper_bot.execution.readiness import HistoryReadinessPolicy
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import (
     EliteSignal,
@@ -14,6 +28,7 @@ from nifty_scalper_bot.strategies.elite_strategies.config_models import (
     SMCStrategyConfig,
 )
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
+from nifty_scalper_bot.strategies.smc_entry_quality import assess_smc_entry_extension
 from nifty_scalper_bot.strategies.runtime_context_contract import (
     resolve_context_age_seconds,
 )
@@ -72,7 +87,8 @@ def _safe_float(value: Any) -> float | None:
     try:
         if value is None:
             return None
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 
@@ -109,6 +125,8 @@ class SMCStrategy(EliteStrategy):
             "atr",
             "direction_bias",
             "underlying_direction_bias",
+            "regime",
+            "market_regime",
             "bos_confirmed",
             "choch_confirmed",
             "retest_confirmed",
@@ -143,7 +161,10 @@ class SMCStrategy(EliteStrategy):
             high = _safe_float(raw.get("high"))
             low = _safe_float(raw.get("low"))
             close = _safe_float(raw.get("close"))
-            volume = _safe_float(raw.get("volume")) or 0.0
+            volume_value = _safe_float(raw.get("volume"))
+            if raw.get("volume") is not None and volume_value is None:
+                continue
+            volume = volume_value if volume_value is not None else 0.0
             if ts is None or None in {open_price, high, low, close}:
                 continue
             assert (
@@ -152,7 +173,11 @@ class SMCStrategy(EliteStrategy):
                 and low is not None
                 and close is not None
             )
-            if min(open_price, high, low, close) <= 0:
+            if (
+                min(open_price, high, low, close) <= 0
+                or volume < 0
+                or not (low <= open_price <= high and low <= close <= high)
+            ):
                 continue
             completed.append(
                 {
@@ -165,7 +190,18 @@ class SMCStrategy(EliteStrategy):
                 }
             )
         completed.sort(key=lambda row: row["timestamp"])
-        return completed
+        distinct: list[dict[str, Any]] = []
+        for row in completed:
+            if distinct and row["timestamp"] == distinct[-1]["timestamp"]:
+                # Replayed/retransmitted candles cannot increase structural
+                # warm-up, pivot density, ATR or relative-volume sample size.
+                # Contradictory finalized OHLCV is untrusted, not an alternate
+                # market-structure observation.
+                if row != distinct[-1]:
+                    return []
+                continue
+            distinct.append(row)
+        return distinct
 
     @staticmethod
     def _atr(rows: list[dict[str, Any]], period: int = 14) -> float:
@@ -207,17 +243,17 @@ class SMCStrategy(EliteStrategy):
         return current / average if average > 0 else 0.0
 
     @staticmethod
-    def _latest_confirmed_pivots(
+    def _confirmed_pivot_candidates(
         rows: list[dict[str, Any]], *, strength: int, lookback: int
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Return latest confirmed pivot low/high before the evaluation bar."""
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return look-ahead-safe confirmed pivot candidates before the current bar."""
         if len(rows) < (strength * 2) + 2:
-            return None, None
+            return [], []
         history = rows[:-1]
         start = max(strength, len(history) - max(lookback, strength * 2 + 1))
         stop = len(history) - strength
-        pivot_low: dict[str, Any] | None = None
-        pivot_high: dict[str, Any] | None = None
+        lows: list[dict[str, Any]] = []
+        highs: list[dict[str, Any]] = []
 
         for index in range(start, stop):
             left = history[index - strength : index]
@@ -230,10 +266,192 @@ class SMCStrategy(EliteStrategy):
             neighbor_lows = [float(item["low"]) for item in (*left, *right)]
             neighbor_highs = [float(item["high"]) for item in (*left, *right)]
             if low <= min(neighbor_lows) and low < max(neighbor_lows):
-                pivot_low = row
+                lows.append({**row, "_pivot_index": index})
             if high >= max(neighbor_highs) and high > min(neighbor_highs):
-                pivot_high = row
-        return pivot_low, pivot_high
+                highs.append({**row, "_pivot_index": index})
+        return lows, highs
+
+    def _sweep_geometry_limits(self, atr: float) -> dict[str, float]:
+        """Return the single SMC sweep/reclaim geometry contract."""
+        atr = max(1.0, float(atr))
+        min_sweep_atr = max(0.0, safe_float_env("SMC_MIN_SWEEP_ATR", 0.08))
+        max_sweep_atr = max(
+            min_sweep_atr,
+            safe_float_env("SMC_MAX_SWEEP_ATR", 0.75),
+        )
+        reclaim_buffer_atr = max(
+            0.0,
+            safe_float_env("SMC_RECLAIM_BUFFER_ATR", 0.03),
+        )
+        configured_cap = max(0.05, float(self._cfg.sweep_distance_points or 0.05))
+        return {
+            "atr": atr,
+            "min_sweep_atr": min_sweep_atr,
+            "max_sweep_atr": max_sweep_atr,
+            "reclaim_buffer_atr": reclaim_buffer_atr,
+            "configured_cap": configured_cap,
+            "effective_min": max(0.05, min(configured_cap, atr * min_sweep_atr)),
+            "max_depth": atr * max_sweep_atr,
+            "reclaim_buffer": atr * reclaim_buffer_atr,
+        }
+
+    def _rank_liquidity_pivots(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        strength: int,
+        lookback: int,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Prefer visible multi-touch/major levels among those the current bar tests."""
+        lows, highs = self._confirmed_pivot_candidates(
+            rows, strength=strength, lookback=lookback
+        )
+        major_strength = max(4, strength + 1)
+        major_lows, major_highs = self._confirmed_pivot_candidates(
+            rows,
+            strength=major_strength,
+            lookback=max(lookback, (major_strength * 2) + 1),
+        )
+        major_low_indexes = {
+            int(item["_pivot_index"]) for item in major_lows if "_pivot_index" in item
+        }
+        major_high_indexes = {
+            int(item["_pivot_index"]) for item in major_highs if "_pivot_index" in item
+        }
+        atr = self._atr(rows)
+        limits = self._sweep_geometry_limits(atr)
+        equal_tolerance = max(0.05, atr * 0.08)
+        current = rows[-1]
+
+        def _select(
+            candidates: list[dict[str, Any]],
+            *,
+            level_key: str,
+            major_indexes: set[int],
+            is_low: bool,
+        ) -> dict[str, Any] | None:
+            if not candidates:
+                return None
+            enriched: list[dict[str, Any]] = []
+            for candidate in candidates:
+                level = float(candidate[level_key])
+                touches = sum(
+                    1
+                    for other in candidates
+                    if abs(float(other[level_key]) - level) <= equal_tolerance
+                )
+                index = int(candidate["_pivot_index"])
+                major = index in major_indexes
+                equal_cluster = touches >= 2
+                kind = (
+                    f"equal_{'low' if is_low else 'high'}"
+                    if equal_cluster
+                    else (
+                        f"major_swing_{'low' if is_low else 'high'}"
+                        if major
+                        else f"swing_{'low' if is_low else 'high'}"
+                    )
+                )
+                priority = 3 if equal_cluster else (2 if major else 1)
+                enriched.append(
+                    {
+                        **candidate,
+                        "liquidity_level_type": kind,
+                        "liquidity_touch_count": touches,
+                        "liquidity_level_priority": priority,
+                        "liquidity_level_age_bars": max(1, len(rows) - 1 - index),
+                        "liquidity_major_pivot": major,
+                    }
+                )
+
+            tested: list[dict[str, Any]] = []
+            valid_tested: list[dict[str, Any]] = []
+            for item in enriched:
+                level = float(item[level_key])
+                breached = (
+                    float(current["low"]) < level
+                    if is_low
+                    else float(current["high"]) > level
+                )
+                if not breached:
+                    continue
+                depth = (
+                    level - float(current["low"])
+                    if is_low
+                    else float(current["high"]) - level
+                )
+                reclaim = (
+                    float(current["close"]) - level
+                    if is_low
+                    else level - float(current["close"])
+                )
+                tested.append(item)
+                if (
+                    depth >= limits["effective_min"]
+                    and depth <= limits["max_depth"]
+                    and reclaim >= limits["reclaim_buffer"]
+                ):
+                    valid_tested.append(item)
+
+            # A distant visible level that was decisively broken must not mask
+            # a nearer level with valid sweep/reclaim geometry. If no tested
+            # level is valid, diagnose the nearest breach instead of allowing
+            # significance ranking to change shallow/deep failure semantics.
+            if valid_tested:
+                return max(
+                    valid_tested,
+                    key=lambda item: (
+                        int(item["liquidity_level_priority"]),
+                        int(item["liquidity_touch_count"]),
+                        -int(item["liquidity_level_age_bars"]),
+                    ),
+                )
+            if tested:
+                return min(
+                    tested,
+                    key=lambda item: (
+                        (
+                            float(item[level_key]) - float(current["low"])
+                            if is_low
+                            else float(current["high"]) - float(item[level_key])
+                        ),
+                        -int(item["liquidity_level_priority"]),
+                        int(item["liquidity_level_age_bars"]),
+                    ),
+                )
+            return max(
+                enriched,
+                key=lambda item: (
+                    int(item["liquidity_level_priority"]),
+                    int(item["liquidity_touch_count"]),
+                    -int(item["liquidity_level_age_bars"]),
+                ),
+            )
+
+        return (
+            _select(
+                lows,
+                level_key="low",
+                major_indexes=major_low_indexes,
+                is_low=True,
+            ),
+            _select(
+                highs,
+                level_key="high",
+                major_indexes=major_high_indexes,
+                is_low=False,
+            ),
+        )
+
+    def _latest_confirmed_pivots(
+        self, rows: list[dict[str, Any]], *, strength: int, lookback: int
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Return the highest-significance confirmed liquidity levels in play."""
+        return self._rank_liquidity_pivots(
+            rows,
+            strength=strength,
+            lookback=lookback,
+        )
 
     def _underlying_snapshot(
         self, indicators: Mapping[str, Any]
@@ -245,11 +463,16 @@ class SMCStrategy(EliteStrategy):
             (str(indicators.get("futures_symbol") or "").strip(), "futures"),
             (str(indicators.get("spot_symbol") or "").strip(), "spot_fallback"),
         )
-        option_anchor = _coerce_datetime(
+        raw_option_anchor = (
             indicators.get("latest_bar_ts")
             or indicators.get("bar_timestamp")
             or indicators.get("setup_candle_timestamp")
         )
+        option_anchor = _coerce_datetime(raw_option_anchor)
+        # An explicitly malformed option clock cannot be treated as missing:
+        # doing so would allow the latest futures bar to authorize past votes.
+        if raw_option_anchor not in (None, "") and option_anchor is None:
+            return None
         max_lag_seconds = max(
             60.0,
             safe_float_env("SMC_UNDERLYING_MAX_LAG_SECONDS", 120.0),
@@ -259,15 +482,20 @@ class SMCStrategy(EliteStrategy):
             if not underlying_symbol:
                 continue
             rows = self._read_completed_bars(underlying_symbol)
+            if option_anchor is not None:
+                # Both the latest candle AND pivot/ATR/volume history must be
+                # causal relative to the selected option's completed bar.
+                # A futures feed ahead of that bar must not hide earlier valid
+                # completed futures context or supply future confirmations.
+                rows = [row for row in rows if row["timestamp"] <= option_anchor]
             if len(rows) < required:
                 continue
             current = rows[-1]
             current_ts = current["timestamp"]
-            if (
-                option_anchor is not None
-                and abs((option_anchor - current_ts).total_seconds()) > max_lag_seconds
-            ):
-                continue
+            if option_anchor is not None:
+                lag_seconds = (option_anchor - current_ts).total_seconds()
+                if lag_seconds < 0 or lag_seconds > max_lag_seconds:
+                    continue
             pivot_low, pivot_high = self._latest_confirmed_pivots(
                 rows, strength=strength, lookback=lookback
             )
@@ -368,70 +596,72 @@ class SMCStrategy(EliteStrategy):
         self, snapshot: Mapping[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         current = snapshot["current"]
-        atr = max(1.0, float(snapshot["atr"]))
-        min_sweep_atr = max(0.0, safe_float_env("SMC_MIN_SWEEP_ATR", 0.08))
-        max_sweep_atr = max(
-            min_sweep_atr,
-            safe_float_env("SMC_MAX_SWEEP_ATR", 0.75),
+        limits = self._sweep_geometry_limits(float(snapshot["atr"]))
+        atr = limits["atr"]
+        min_sweep_atr = limits["min_sweep_atr"]
+        max_sweep_atr = limits["max_sweep_atr"]
+        reclaim_buffer_atr = limits["reclaim_buffer_atr"]
+        configured_cap = limits["configured_cap"]
+        effective_min = limits["effective_min"]
+        reclaim_buffer = limits["reclaim_buffer"]
+
+        def _diagnose(
+            pivot: Any,
+            *,
+            level_key: str,
+            bullish: bool,
+        ) -> dict[str, Any]:
+            if not isinstance(pivot, Mapping) or pivot.get(level_key) is None:
+                return {"exists": False, "valid": False, "reason": "missing_pivot"}
+            level = float(pivot[level_key])
+            depth = (
+                level - float(current["low"])
+                if bullish
+                else float(current["high"]) - level
+            )
+            reclaim = (
+                float(current["close"]) - level
+                if bullish
+                else level - float(current["close"])
+            )
+            return {
+                "exists": depth > 0,
+                "valid": bool(
+                    depth >= effective_min
+                    and depth <= atr * max_sweep_atr
+                    and reclaim >= reclaim_buffer
+                ),
+                "level": level,
+                "depth_points": max(0.0, depth),
+                "depth_atr": max(0.0, depth) / atr,
+                "reclaim_points": reclaim,
+                "reclaim_atr": reclaim / atr,
+                "too_shallow": bool(0 < depth < effective_min),
+                "too_deep": bool(depth > atr * max_sweep_atr),
+                "reclaim_failed": bool(depth > 0 and reclaim < reclaim_buffer),
+                "liquidity_level_type": str(
+                    pivot.get("liquidity_level_type") or f"swing_{level_key}"
+                ),
+                "liquidity_touch_count": int(pivot.get("liquidity_touch_count") or 1),
+                "liquidity_level_priority": int(
+                    pivot.get("liquidity_level_priority") or 1
+                ),
+                "liquidity_level_age_bars": int(
+                    pivot.get("liquidity_level_age_bars") or 0
+                ),
+                "liquidity_major_pivot": bool(pivot.get("liquidity_major_pivot")),
+            }
+
+        bullish = _diagnose(
+            snapshot.get("pivot_low"),
+            level_key="low",
+            bullish=True,
         )
-        reclaim_buffer_atr = max(0.0, safe_float_env("SMC_RECLAIM_BUFFER_ATR", 0.03))
-        configured_cap = max(0.05, float(self._cfg.sweep_distance_points or 0.05))
-        effective_min = max(0.05, min(configured_cap, atr * min_sweep_atr))
-        reclaim_buffer = atr * reclaim_buffer_atr
-
-        bullish: dict[str, Any] = {
-            "exists": False,
-            "valid": False,
-            "reason": "missing_pivot",
-        }
-        pivot_low = snapshot.get("pivot_low")
-        if isinstance(pivot_low, Mapping) and pivot_low.get("low") is not None:
-            level = float(pivot_low["low"])
-            depth = level - float(current["low"])
-            reclaim = float(current["close"]) - level
-            bullish = {
-                "exists": depth > 0,
-                "valid": bool(
-                    depth >= effective_min
-                    and depth <= atr * max_sweep_atr
-                    and reclaim >= reclaim_buffer
-                ),
-                "level": level,
-                "depth_points": max(0.0, depth),
-                "depth_atr": max(0.0, depth) / atr,
-                "reclaim_points": reclaim,
-                "reclaim_atr": reclaim / atr,
-                "too_shallow": bool(0 < depth < effective_min),
-                "too_deep": bool(depth > atr * max_sweep_atr),
-                "reclaim_failed": bool(depth > 0 and reclaim < reclaim_buffer),
-            }
-
-        bearish: dict[str, Any] = {
-            "exists": False,
-            "valid": False,
-            "reason": "missing_pivot",
-        }
-        pivot_high = snapshot.get("pivot_high")
-        if isinstance(pivot_high, Mapping) and pivot_high.get("high") is not None:
-            level = float(pivot_high["high"])
-            depth = float(current["high"]) - level
-            reclaim = level - float(current["close"])
-            bearish = {
-                "exists": depth > 0,
-                "valid": bool(
-                    depth >= effective_min
-                    and depth <= atr * max_sweep_atr
-                    and reclaim >= reclaim_buffer
-                ),
-                "level": level,
-                "depth_points": max(0.0, depth),
-                "depth_atr": max(0.0, depth) / atr,
-                "reclaim_points": reclaim,
-                "reclaim_atr": reclaim / atr,
-                "too_shallow": bool(0 < depth < effective_min),
-                "too_deep": bool(depth > atr * max_sweep_atr),
-                "reclaim_failed": bool(depth > 0 and reclaim < reclaim_buffer),
-            }
+        bearish = _diagnose(
+            snapshot.get("pivot_high"),
+            level_key="high",
+            bullish=False,
+        )
 
         self.last_sweep_diagnostics = {
             "effective_min_sweep_points": effective_min,
@@ -479,6 +709,15 @@ class SMCStrategy(EliteStrategy):
             "effective_min_sweep_points": float(
                 self.last_sweep_diagnostics["effective_min_sweep_points"]
             ),
+            "liquidity_level_type": str(desired.get("liquidity_level_type") or "swing"),
+            "liquidity_touch_count": int(desired.get("liquidity_touch_count") or 1),
+            "liquidity_level_priority": int(
+                desired.get("liquidity_level_priority") or 1
+            ),
+            "liquidity_level_age_bars": int(
+                desired.get("liquidity_level_age_bars") or 0
+            ),
+            "liquidity_major_pivot": bool(desired.get("liquidity_major_pivot")),
             "recovered_from_history": bool(recovered_from_history),
         }
 
@@ -509,71 +748,114 @@ class SMCStrategy(EliteStrategy):
                 self._last_emitted_bar[event_key] = confirmation_ts
             return
 
-    def _event_consumed_or_invalidated_before_current(
+    def notify_entry_rejected(
+        self,
+        side: str,
+        *,
+        setup_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Require a later completed-bar confirmation after capacity rejection."""
+        if str(reason or "").strip() != "no_affordable_execution_candidate":
+            return
+        resolved_side = str(side or "").strip().upper()
+        resolved_setup_id = str(setup_id or "").strip()
+        if resolved_side not in {"CE", "PE"} or not resolved_setup_id:
+            return
+        for event_key, event in self._events.items():
+            underlying_symbol, event_side = event_key
+            if event_side != resolved_side:
+                continue
+            event_setup_id = self._setup_id(
+                underlying_symbol,
+                event_side,
+                event["sweep_ts"],
+            )
+            if event_setup_id != resolved_setup_id:
+                continue
+            confirmation_ts = event.get("confirmation_ts")
+            if isinstance(confirmation_ts, datetime):
+                event["retry_after_confirmation_ts"] = confirmation_ts
+            return
+
+    def _bar_terminates_event(
         self,
         rows: list[dict[str, Any]],
-        candidate_index: int,
+        index: int,
         event: Mapping[str, Any],
     ) -> bool:
-        """Reject stale reconstruction when uninterrupted runtime already acted."""
+        """Return whether one completed bar invalidates or confirms an SMC event."""
+        row = rows[index]
         side = str(event["side"])
+        close = float(row["close"])
         extreme = float(event["sweep_extreme"])
+        if (side == "CE" and close <= extreme) or (side == "PE" and close >= extreme):
+            return True
+
+        atr = max(1.0, self._atr(rows[: index + 1]))
+        body = abs(close - float(row["open"]))
         displacement_min = max(
             0.05,
             safe_float_env("SMC_CONFIRMATION_DISPLACEMENT_ATR", 0.25),
         )
-        for index in range(candidate_index + 1, len(rows) - 1):
-            row = rows[index]
-            close = float(row["close"])
-            if (side == "CE" and close <= extreme) or (
-                side == "PE" and close >= extreme
-            ):
-                return True
-            atr = max(1.0, self._atr(rows[: index + 1]))
-            body = abs(close - float(row["open"]))
-            price_confirmation = (
-                close > float(event["sweep_bar_high"])
-                if side == "CE"
-                else close < float(event["sweep_bar_low"])
-            )
-            if price_confirmation and (body / atr) >= displacement_min:
-                return True
-        return False
+        price_confirmation = (
+            close > float(event["sweep_bar_high"])
+            if side == "CE"
+            else close < float(event["sweep_bar_low"])
+        )
+        return bool(price_confirmation and (body / atr) >= displacement_min)
 
     def _recover_recent_sweep_event(
         self,
         snapshot: Mapping[str, Any],
         contract_side: str,
     ) -> dict[str, Any] | None:
-        """Recover one still-unconfirmed underlying sweep after state loss.
+        """Replay the bounded completed-bar SMC lifecycle after state loss.
 
-        Reconstruction uses only completed futures/spot history already owned by
-        the SMC structure source. It never reads option-premium history and it
-        refuses a sweep if an intervening completed bar would already have
-        confirmed or invalidated the setup.
+        Recovery follows the same one-event-at-a-time semantics as uninterrupted
+        runtime. A bar used to expire, invalidate, or confirm an active setup
+        cannot simultaneously arm a new recovered setup.
         """
         rows = [
             dict(row) for row in snapshot.get("rows", []) if isinstance(row, Mapping)
         ]
         if len(rows) < 2 or contract_side not in {"CE", "PE"}:
             return None
+
         current_ts = snapshot["current_ts"]
         max_age_minutes = max(1.0, safe_float_env("SMC_CONFIRMATION_MAX_MINUTES", 5.0))
-        recovery_bars = _env_int("SMC_RECOVERY_LOOKBACK_BARS", 5)
-        recovery_bars = min(recovery_bars, 20)
+        recovery_bars = min(_env_int("SMC_RECOVERY_LOOKBACK_BARS", 5), 20)
         strength = _env_int("SMC_PIVOT_STRENGTH", 2)
-        lookback = _env_int("SMC_PIVOT_LOOKBACK", 30, minimum=(strength * 2) + 1)
+        lookback = _env_int(
+            "SMC_PIVOT_LOOKBACK",
+            30,
+            minimum=(strength * 2) + 1,
+        )
         earliest = max((strength * 2) + 1, len(rows) - 1 - recovery_bars)
+        active_event: dict[str, Any] | None = None
 
-        for index in range(len(rows) - 2, earliest - 1, -1):
-            prefix = rows[: index + 1]
-            candidate = prefix[-1]
+        for index in range(earliest, len(rows) - 1):
+            candidate = rows[index]
             candidate_ts = candidate["timestamp"]
-            age_minutes = (current_ts - candidate_ts).total_seconds() / 60.0
-            if age_minutes <= 0 or age_minutes > max_age_minutes:
+
+            if active_event is not None:
+                age_minutes = (
+                    candidate_ts - active_event["sweep_ts"]
+                ).total_seconds() / 60.0
+                if age_minutes > max_age_minutes or self._bar_terminates_event(
+                    rows,
+                    index,
+                    active_event,
+                ):
+                    active_event = None
+                # The active setup owned this bar even when it terminated here.
                 continue
+
+            prefix = rows[: index + 1]
             pivot_low, pivot_high = self._latest_confirmed_pivots(
-                prefix, strength=strength, lookback=lookback
+                prefix,
+                strength=strength,
+                lookback=lookback,
             )
             candidate_snapshot = {
                 "source": snapshot["source"],
@@ -589,34 +871,38 @@ class SMCStrategy(EliteStrategy):
             }
             bullish, bearish = self._sweep_diagnostics(candidate_snapshot)
             desired = bullish if contract_side == "CE" else bearish
-            if not bool(desired.get("valid")):
-                continue
-            event = self._build_sweep_event(
-                candidate_snapshot,
-                contract_side,
-                desired,
-                recovered_from_history=True,
-            )
-            if self._event_consumed_or_invalidated_before_current(rows, index, event):
-                continue
-            LOGGER.info(
-                "SMC_SWEEP_RECOVERED structure_symbol=%s option_side=%s sweep_ts=%s current_ts=%s source=%s",
-                snapshot["symbol"],
-                contract_side,
-                candidate_ts,
-                current_ts,
-                snapshot["source"],
-                extra={
-                    "event": "SMC_SWEEP_RECOVERED",
-                    "structure_symbol": snapshot["symbol"],
-                    "side": contract_side,
-                    "sweep_timestamp": candidate_ts,
-                    "current_timestamp": current_ts,
-                    "structure_source": snapshot["source"],
-                },
-            )
-            return event
-        return None
+            if bool(desired.get("valid")):
+                active_event = self._build_sweep_event(
+                    candidate_snapshot,
+                    contract_side,
+                    desired,
+                    recovered_from_history=True,
+                )
+
+        if active_event is None:
+            return None
+        age_minutes = (current_ts - active_event["sweep_ts"]).total_seconds() / 60.0
+        if age_minutes <= 0 or age_minutes > max_age_minutes:
+            return None
+
+        LOGGER.info(
+            "SMC_SWEEP_RECOVERED structure_symbol=%s option_side=%s "
+            "sweep_ts=%s current_ts=%s source=%s",
+            snapshot["symbol"],
+            contract_side,
+            active_event["sweep_ts"],
+            current_ts,
+            snapshot["source"],
+            extra={
+                "event": "SMC_SWEEP_RECOVERED",
+                "structure_symbol": snapshot["symbol"],
+                "side": contract_side,
+                "sweep_timestamp": active_event["sweep_ts"],
+                "current_timestamp": current_ts,
+                "structure_source": snapshot["source"],
+            },
+        )
+        return active_event
 
     @staticmethod
     def _side_from_symbol(symbol: str) -> str:
@@ -707,23 +993,98 @@ class SMCStrategy(EliteStrategy):
                 return None
 
             event = self._events.get(event_key)
+            current_sweep_diagnostics: tuple[dict[str, Any], dict[str, Any]] | None = (
+                None
+            )
             if event is None:
                 event = self._recover_recent_sweep_event(snapshot, contract_side)
                 if event is not None:
-                    self._events[event_key] = event
+                    recovered_side = str(event["side"])
+                    recovered_invalidated = (
+                        recovered_side == "CE"
+                        and float(current["close"]) <= float(event["sweep_extreme"])
+                    ) or (
+                        recovered_side == "PE"
+                        and float(current["close"]) >= float(event["sweep_extreme"])
+                    )
+                    if recovered_invalidated:
+                        current_sweep_diagnostics = self._sweep_diagnostics(snapshot)
+                        current_desired = (
+                            current_sweep_diagnostics[0]
+                            if contract_side == "CE"
+                            else current_sweep_diagnostics[1]
+                        )
+                        if bool(current_desired.get("valid")):
+                            event = None
+                    if event is not None:
+                        self._events[event_key] = event
+                else:
+                    current_sweep_diagnostics = self._sweep_diagnostics(snapshot)
             if event is not None:
                 max_age_minutes = max(
                     1.0,
                     safe_float_env("SMC_CONFIRMATION_MAX_MINUTES", 5.0),
                 )
+                # A completed candle can lag a live option quote by minutes.
+                # Use the canonical quote timestamp if present; never let an
+                # older quote make a sweep appear younger than its latest bar.
+                quote_ts = _coerce_datetime(
+                    indicators.get("last_tick_ts_ms")
+                    or indicators.get("timestamp_ms")
+                    or indicators.get("last_tick_timestamp")
+                )
+                observation_ts = max(current_ts, quote_ts) if quote_ts else current_ts
                 age_minutes = max(
                     0.0,
-                    (current_ts - event["sweep_ts"]).total_seconds() / 60.0,
+                    (observation_ts - event["sweep_ts"]).total_seconds() / 60.0,
                 )
+
                 if age_minutes > max_age_minutes:
                     self._events.pop(event_key, None)
                     self._no_vote("smc_sweep_expired")
                     return None
+
+                # The first confirmed vote is an execution opportunity, not
+                # permission to keep buying the same sweep minutes later.
+                # Preserve retries while independent OrderFlow evidence matures.
+                first_confirmation_ts = event.get("first_vote_confirmation_ts")
+                first_vote_mono = event.get("first_vote_monotonic")
+                retry_window_seconds = max(
+                    30.0, safe_float_env("SMC_CONFIRMED_VOTE_MAX_SECONDS", 120.0)
+                )
+                confirmation_age = (
+                    max(0.0, (current_ts - first_confirmation_ts).total_seconds())
+                    if isinstance(first_confirmation_ts, datetime)
+                    else 0.0
+                )
+                runtime_age = (
+                    max(0.0, time.monotonic() - float(first_vote_mono))
+                    if is_live and isinstance(first_vote_mono, (int, float))
+                    else 0.0
+                )
+                if max(confirmation_age, runtime_age) > retry_window_seconds:
+                    self._events.pop(event_key, None)
+                    self._last_emitted_bar[event_key] = current_ts
+                    self._no_vote("smc_confirmed_vote_expired")
+                    return None
+
+                # A broker rejection must not turn an already-invalidated
+                # premium thesis into a cheap late entry. This uses the
+                # original 1.5-ATR/3%-premium risk band, not a score gate.
+                # A sweep can be evaluated on multiple eligible CE/PE
+                # contracts. Preserve each contract's original premium risk
+                # anchor; another contract must never rebase it.
+                premiums = event.get("first_vote_premiums_by_symbol")
+                first_vote = None
+                if isinstance(premiums, dict):
+                    first_vote = premiums.get(symbol)
+                if is_live and first_vote is not None:
+                    first_premium, first_risk = first_vote
+                    if first_risk > 0 and current_price <= first_premium - first_risk:
+                        self._events.pop(event_key, None)
+                        self._last_emitted_bar[event_key] = current_ts
+                        self._no_vote("smc_pre_entry_premium_invalidated")
+                        return None
 
                 side = str(event["side"])
                 if side == "CE" and float(current["close"]) <= float(
@@ -741,6 +1102,14 @@ class SMCStrategy(EliteStrategy):
 
                 if current_ts <= event["sweep_ts"]:
                     self._no_vote("smc_awaiting_confirmation")
+                    return None
+
+                rejected_confirmation_ts = event.get("retry_after_confirmation_ts")
+                if (
+                    isinstance(rejected_confirmation_ts, datetime)
+                    and current_ts <= rejected_confirmation_ts
+                ):
+                    self._no_vote("smc_retry_requires_fresh_confirmation")
                     return None
 
                 atr = max(1.0, float(snapshot["atr"]))
@@ -776,22 +1145,77 @@ class SMCStrategy(EliteStrategy):
                 # Enrichment supplies a side for each structure event. A break
                 # against the option being bought cannot confirm that entry.
                 # Older providers without side metadata retain their vote.
+                # Manager-derived option features are usable for THIS sweep
+                # only if their completed-bar event happened afterwards and
+                # no later than the underlying confirmation bar. An older BOS,
+                # retest or reclaim is not independent current corroboration.
+                manager_enriched = (
+                    indicators.get("smc_enrichment_source")
+                    == "strategy_manager_pre_strategy"
+                )
+
+                sweep_epoch = event["sweep_ts"].timestamp()
+                confirmation_epoch = current_ts.timestamp()
+
+                def _feature_after_sweep(feature: str, timestamp_key: str) -> bool:
+                    if not bool(indicators.get(feature)):
+                        return False
+                    if not manager_enriched:
+                        # An unversioned prepared indicator may be historical.
+                        # Only non-live research/replay keeps this compatibility.
+                        # Real LIVE entries require sweep-relative event time
+                        # provenance from the canonical enrichment pass.
+                        return not is_live
+                    evidence_ts = _safe_float(indicators.get(timestamp_key))
+                    return bool(
+                        evidence_ts is not None
+                        and sweep_epoch < evidence_ts <= confirmation_epoch
+                    )
+
                 bos_confirmed = (
-                    bool(indicators.get("bos_confirmed"))
+                    _feature_after_sweep("bos_confirmed", "bos_ts_epoch")
                     and str(indicators.get("bos_side") or contract_side).upper()
                     == contract_side
                 )
                 choch_confirmed = (
-                    bool(indicators.get("choch_confirmed"))
+                    _feature_after_sweep("choch_confirmed", "choch_ts_epoch")
                     and str(indicators.get("choch_side") or contract_side).upper()
                     == contract_side
                 )
                 structure_confirmed = bool(bos_confirmed or choch_confirmed)
+                structure_domains = {
+                    str(
+                        indicators.get(
+                            "smc_bos_source_domain"
+                            if name == "bos"
+                            else "smc_choch_source_domain"
+                        )
+                        or "prepared_indicator_unverified"
+                    )
+                    for name, confirmed in (
+                        ("bos", bos_confirmed),
+                        ("choch", choch_confirmed),
+                    )
+                    if confirmed
+                }
+                if not structure_confirmed:
+                    structure_domain: str | None = None
+                elif manager_enriched and structure_domains == {"option_premium"}:
+                    structure_domain = "option_premium"
+                elif manager_enriched and "option_premium" in structure_domains:
+                    structure_domain = "mixed_or_unverified"
+                else:
+                    structure_domain = "prepared_indicator_unverified"
                 retest_confirmed = bool(
-                    indicators.get("retest_confirmed")
-                    or indicators.get("mitigation_confirmed")
+                    _feature_after_sweep("retest_confirmed", "retest_ts_epoch")
+                    or (
+                        not manager_enriched
+                        and bool(indicators.get("mitigation_confirmed"))
+                    )
                 )
-                premium_reclaim = bool(indicators.get("premium_reclaim"))
+                premium_reclaim = _feature_after_sweep(
+                    "premium_reclaim", "premium_reclaim_ts_epoch"
+                )
                 direction_aligned = (
                     effective_direction in {"CE", "PE"}
                     and effective_direction == contract_side
@@ -816,20 +1240,70 @@ class SMCStrategy(EliteStrategy):
                 balanced_sweep_depth = 0.12 <= depth_atr <= 0.50
                 if balanced_sweep_depth:
                     reasons.append("balanced_sweep_depth")
+                # Weak sweeps need an independently meaningful structural
+                # or volume corroboration; a simple retest/premium feature
+                # alone is insufficient to validate a shallow liquidity grab.
+                if depth_atr < 0.12 and not (
+                    structure_confirmed or bool(event["volume_confirmation"])
+                ):
+                    self._no_vote("smc_shallow_sweep_unconfirmed")
+                    return None
 
-                independent_confirmation = bool(
-                    bool(event["volume_confirmation"])
-                    or structure_confirmed
-                    or retest_confirmed
-                    or premium_reclaim
+                local_support_sources = [
+                    name
+                    for name, present in (
+                        ("volume", bool(event["volume_confirmation"])),
+                        ("structure", structure_confirmed),
+                        ("retest", retest_confirmed),
+                        ("premium_reclaim", premium_reclaim),
+                    )
+                    if present
+                ]
+                local_support_present = bool(local_support_sources)
+                raw_regime = indicators.get("regime") or indicators.get("market_regime")
+                regime = normalize_regime(raw_regime)
+                if raw_regime is not None and regime in {
+                    MarketRegime.UNKNOWN,
+                    MarketRegime.LOW_ACTIVITY,
+                }:
+                    self._no_vote("smc_regime_unverified_or_inactive")
+                    return None
+                # A single BOS/CHOCH generated from the option premium is
+                # correlated with the same option's flow/price observation.
+                # In RANGE it cannot independently validate the futures sweep.
+                # Accept a distinct futures-volume expansion OR a causally
+                # timestamped option retest plus reclaim. TREND retains its
+                # existing structural-confirmation contract.
+                range_quality_support = bool(
+                    event["volume_confirmation"]
+                    or (retest_confirmed and premium_reclaim)
                 )
+                quality_corroborated = bool(
+                    range_quality_support
+                    or (regime != MarketRegime.RANGE and structure_confirmed)
+                )
+                if regime == MarketRegime.RANGE and not range_quality_support:
+                    self._no_vote(
+                        "smc_range_correlated_structure_only"
+                        if structure_confirmed
+                        else "smc_range_corroboration_missing"
+                    )
+                    return None
+                # In TREND, price displacement by itself is not independent
+                # proof of a lasting reversal. Require the existing distinct
+                # traded-volume, causally dated BOS/CHOCH, or retest-and-reclaim
+                # evidence. No additional OrderFlow vote is manufactured here.
+                if regime != MarketRegime.RANGE and not quality_corroborated:
+                    self._no_vote("smc_trend_corroboration_missing")
+                    return None
+                # SMC owns the structural setup. StrategyManager already owns
+                # independent confirmation (fresh OrderFlow or another trigger);
+                # do not duplicate that gate with correlated option features here.
                 structural_failures: list[str] = []
                 if not direction_aligned:
                     structural_failures.append("smc_direction_conflict")
                 if not context_fresh:
                     structural_failures.append("underlying_context_stale")
-                if not independent_confirmation:
-                    structural_failures.append("smc_independent_confirmation_missing")
                 if structural_failures:
                     self._no_vote(structural_failures[0])
                     LOGGER.info(
@@ -876,6 +1350,27 @@ class SMCStrategy(EliteStrategy):
                     1 for name in feature_names if indicators.get(name) is not None
                 ) / float(len(feature_names))
                 context_age_seconds = resolve_context_age_seconds(indicators)
+                # Observational only: a confirmed sweep can still be very late
+                # or premium-extended. Do not transplant the VWAP entry veto.
+                vwap_source, option_vwap = next(
+                    (
+                        (key, indicators[key])
+                        for key in ("exchange_vwap", "session_vwap", "vwap")
+                        if indicators.get(key) is not None
+                    ),
+                    ("unavailable", None),
+                )
+                smc_extension_audit = assess_smc_entry_extension(
+                    premium=current_price,
+                    premium_vwap=option_vwap,
+                    option_atr=option_atr,
+                    sweep_age_minutes=age_minutes,
+                    vwap_source=vwap_source,
+                )
+                capacity_rejection_retry = isinstance(
+                    event.get("retry_after_confirmation_ts"),
+                    datetime,
+                )
                 metadata = {
                     "strategy": "SMC",
                     "strategy_name": "SMC",
@@ -921,6 +1416,10 @@ class SMCStrategy(EliteStrategy):
                     "reclaim_distance_atr": float(event["reclaim_atr"]),
                     "displacement_atr": round(displacement_atr, 3),
                     "structure_confirmed": structure_confirmed,
+                    # The sweep/displacement is underlying-led, but the
+                    # manager's BOS/CHOCH can be computed from option OHLC.
+                    # This origin label is diagnostic, not an extra vote.
+                    "structure_confirmation_domain": structure_domain,
                     "momentum_confirmed": True,
                     "structure_or_momentum_confirmed": True,
                     "smc_sweep_type": (
@@ -935,6 +1434,11 @@ class SMCStrategy(EliteStrategy):
                     "effective_min_sweep_points": float(
                         event["effective_min_sweep_points"]
                     ),
+                    "liquidity_level_type": str(event["liquidity_level_type"]),
+                    "liquidity_touch_count": int(event["liquidity_touch_count"]),
+                    "liquidity_level_priority": int(event["liquidity_level_priority"]),
+                    "liquidity_level_age_bars": int(event["liquidity_level_age_bars"]),
+                    "liquidity_major_pivot": bool(event["liquidity_major_pivot"]),
                     "underlying_atr": atr,
                     "underlying_invalidation_level": underlying_invalidation,
                     "premium_stop_distance": max(
@@ -945,7 +1449,12 @@ class SMCStrategy(EliteStrategy):
                     "premium_target_rr": 2.0,
                     "partial_features_used": False,
                     "feature_completeness": feature_completeness,
-                    "smc_independent_confirmation": independent_confirmation,
+                    "smc_local_support_present": local_support_present,
+                    "smc_local_support_sources": local_support_sources,
+                    "smc_regime": regime.value,
+                    "smc_quality_corroborated": quality_corroborated,
+                    "sweep_age_minutes": round(age_minutes, 4),
+                    "smc_entry_extension_audit": smc_extension_audit,
                     "smc_block_reason": "",
                     "latest_bar_ts": current_ts,
                     "setup_candle_timestamp": current_ts,
@@ -953,11 +1462,35 @@ class SMCStrategy(EliteStrategy):
                     "sweep_recovered_from_history": bool(
                         event.get("recovered_from_history")
                     ),
+                    "capacity_rejection_retry": capacity_rejection_retry,
                 }
                 # Generating a preliminary vote must not consume the structural
                 # setup. StrategyManager may still be waiting for asynchronous
                 # OrderFlow confirmation. Broker-accepted entry owns consumption.
+                # A deterministic capacity rejection can, however, require the
+                # same sweep to earn a fresh completed-bar confirmation.
+                event.pop("retry_after_confirmation_ts", None)
                 event["confirmation_ts"] = current_ts
+                if "first_vote_confirmation_ts" not in event:
+                    event["first_vote_confirmation_ts"] = current_ts
+                    event["first_vote_monotonic"] = time.monotonic()
+                premium_anchors = event.setdefault("first_vote_premiums_by_symbol", {})
+                premium_anchors.setdefault(
+                    symbol,
+                    (
+                        current_price,
+                        max(1.0, option_atr * 1.5, current_price * 0.03),
+                    ),
+                )
+                log_throttled(
+                    LOGGER,
+                    f"smc_extension_audit:{symbol}:{metadata['setup_id']}",
+                    "SMC_ENTRY_EXTENSION_AUDIT symbol=%s setup_id=%s result=%s",
+                    symbol,
+                    metadata["setup_id"],
+                    smc_extension_audit,
+                    interval_sec=30.0,
+                )
                 LOGGER.info(
                     "STRATEGY_EVIDENCE strategy=SMC side=%s source=%s "
                     "sweep_depth_atr=%.3f displacement_atr=%.3f",
@@ -978,7 +1511,10 @@ class SMCStrategy(EliteStrategy):
                     metadata=metadata,
                 )
 
-            bullish, bearish = self._sweep_diagnostics(snapshot)
+            if current_sweep_diagnostics is None:
+                bullish, bearish = self._sweep_diagnostics(snapshot)
+            else:
+                bullish, bearish = current_sweep_diagnostics
             desired = bullish if contract_side == "CE" else bearish
             opposite = bearish if contract_side == "CE" else bullish
 

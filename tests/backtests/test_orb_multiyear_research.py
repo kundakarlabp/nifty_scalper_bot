@@ -2,6 +2,8 @@
 
 import io
 import json
+import logging
+import os
 import zipfile
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -40,6 +42,35 @@ def test_opening_selection_cannot_use_later_contract_liquidity():
     assert select_atm_pair(10001, "2016-12-29", available, "2017-01-02") is None
 
 
+def test_opening_option_selection_uses_candle_label_metadata_not_ticker():
+    """A 09:16 bar-end is eligible; a 09:16 bar-start is too late."""
+    old_ce = option_frame("CE", ["09:16", "10:00"])
+    old_pe = option_frame("PE", ["09:16", "10:00"])
+    # Ticker name must not override the separately declared time convention.
+    old_ce["symbol"] = "NIFTY10000CE"
+    old_pe["symbol"] = "NIFTY10000PE"
+    old_ce.attrs["bar_start_labels"] = False
+    old_pe.attrs["bar_start_labels"] = False
+    available = {(10000, "CE"): old_ce, (10000, "PE"): old_pe}
+    assert select_atm_pair(10001, "2017-01-25", available, "2017-01-02") is not None
+
+    newer_ce = option_frame("CE", ["09:16", "10:00"])
+    newer_pe = option_frame("PE", ["09:15", "10:00"])
+    newer_ce.attrs["bar_start_labels"] = True
+    newer_pe.attrs["bar_start_labels"] = True
+    available = {(10000, "CE"): newer_ce, (10000, "PE"): newer_pe}
+    assert select_atm_pair(10001, "2018-03-29", available, "2017-01-02") is None
+    newer_ce.loc[newer_ce["time"] == "09:16", "time"] = "09:15"
+    assert select_atm_pair(10001, "2018-03-29", available, "2017-01-02") is not None
+
+
+def test_opening_pair_does_not_substitute_preopening_trade():
+    ce = option_frame("CE", ["09:14", "10:00"])
+    pe = option_frame("PE", ["09:16", "10:00"])
+    available = {(10000, "CE"): ce, (10000, "PE"): pe}
+    assert select_atm_pair(10001, "2017-01-25", available, "2017-01-02") is None
+
+
 def test_selection_rejects_tiny_stress_samples_and_missing_scenarios():
     results = [
         {
@@ -67,6 +98,258 @@ def test_selection_rejects_tiny_stress_samples_and_missing_scenarios():
         "data_quality": {"unresolved_exit_count": 1},
     }
     assert select_candidate(contaminated) is None
+
+
+def test_multiyear_research_preserves_zero_trade_stage_funnel(monkeypatch):
+    """No-trade results must disclose which admission stage lost candidates."""
+    import logging
+
+    from scripts import research_orb_multiyear as research
+
+    def fake_session(*args, **kwargs):
+        return {
+            "trades": [],
+            "unresolved_trades": [],
+            "worst_case_stress_trades": [],
+            "no_vote_reasons": {"underlying_direction_unavailable": 3},
+            "entry_funnel": {
+                "evaluations": 4,
+                "signals_emitted": 1,
+                "geometry_valid": 0,
+                "next_bar_intents": 0,
+                "accepted_fills": 0,
+            },
+            "orb_replay_regimes": {"RANGE": 2, "TREND": 1},
+            "data_quality": {
+                "orb_direction_resolution_minutes": {
+                    "spot_futures_agree": 2,
+                    "fresh_spot_futures_disagreement": 1,
+                },
+                "orb_replay_coverage": {
+                    "matched_market_minutes": 3,
+                    "missing_option_minutes": 1,
+                },
+            },
+            "structural_gate_failures": {"futures_vwap_slope_alignment": 1},
+        }
+
+    monkeypatch.setattr(research, "run_orb_session_research", fake_session)
+    # run_task intentionally configures isolated research mode in its worker.
+    for key in (
+        "EXECUTION_MODE",
+        "STRATEGY_MODE",
+        "ORB_ENABLED",
+        "BROKER_API_KEY",
+        "BROKER_API_SECRET",
+    ):
+        monkeypatch.setenv(key, "offline_research_test")
+    previous_logging_level = logging.root.manager.disable
+    try:
+        result = research.run_task(
+            (
+                "/not-used",
+                {"name": "raw_reference", "overrides": {}, "minimum_net_rr": None},
+                10.0,
+                ["2017-01-02", "2017-01-03"],
+            )
+        )
+    finally:
+        logging.disable(previous_logging_level)
+
+    assert result["metrics"]["trade_count"] == 0
+    assert result["metrics"]["expectancy"] is None
+    assert result["research_evidence_status"] == "NO_EXECUTABLE_TRADES"
+    assert result["entry_funnel"] == {
+        "evaluations": 8,
+        "signals_emitted": 2,
+        "geometry_valid": 0,
+        "next_bar_intents": 0,
+        "accepted_fills": 0,
+    }
+    assert result["no_vote_reasons"]["underlying_direction_unavailable"] == 6
+    diagnostics = result["context_diagnostics"]
+    assert diagnostics["basis"] == "one_observation_per_matched_market_minute"
+    assert diagnostics["matched_market_minutes"] == 6
+    assert diagnostics["attributed_direction_minutes"] == 6
+    assert diagnostics["attributed_regime_minutes"] == 6
+    assert diagnostics["direction_resolution_minutes"] == {
+        "spot_futures_agree": 4,
+        "fresh_spot_futures_disagreement": 2,
+    }
+    assert diagnostics["regime_minutes"] == {"RANGE": 4, "TREND": 2}
+    assert diagnostics["coverage_minutes"]["missing_option_minutes"] == 2
+    assert diagnostics["structural_gate_failures_by_option_evaluation"] == {
+        "futures_vwap_slope_alignment": 2
+    }
+
+
+def test_causal_gate_ablation_preserves_identical_data_and_no_trade_abstention(
+    monkeypatch, tmp_path
+):
+    from scripts import research_orb_multiyear as study
+
+    seen = []
+
+    def fake_research(directory, *, causal_gate_profile, **kwargs):
+        seen.append((str(directory), causal_gate_profile, kwargs))
+        return {
+            "entry_funnel": {
+                "evaluations": 10,
+                "signals_emitted": 0,
+                "geometry_valid": 0,
+                "next_bar_intents": 0,
+                "accepted_fills": 0,
+            },
+            "metrics": {"trade_count": 0, "net_pnl": 0},
+            "data_quality": {"unresolved_exit_count": 0},
+            "no_vote_reasons": {"underlying_direction_unavailable": 2},
+            "structural_gate_failures": {"balanced_opening_range": 1},
+            "orb_admission_economics": {},
+            "orb_bounded_target_repair": {},
+            "orb_repaired_target_entries": 0,
+            "trades": [],
+            "unresolved_trades": [],
+        }
+
+    monkeypatch.setattr(study, "run_orb_session_research", fake_research)
+    previous_env = dict(os.environ)
+    previous_logging_level = logging.root.manager.disable
+    row = study.run_orb_causal_gate_day((str(tmp_path), "2017-01-02"))
+    assert dict(os.environ) == previous_env
+    assert logging.root.manager.disable == previous_logging_level
+    assert len(row["arms"]) == 6
+    assert len(seen) == 7
+    assert len({entry[0] for entry in seen}) == 1
+    assert seen[-1][1] == "without_three_vetoes"
+    assert seen[-1][2]["simulate_bounded_orb_target_repair"] is True
+    assert {entry[2]["slippage_bps"] for entry in seen} == {10.0}
+    assert {entry[2]["minimum_net_rr"] for entry in seen} == {1.5}
+    report = study.summarize_orb_causal_gate_days([row])
+    for profile in row["arms"]:
+        observed = report["development"][profile]
+        assert observed["session_count"] == 1
+        assert observed["entry_funnel"]["evaluations"] == 10
+        assert observed["entry_funnel"]["signals_emitted"] == 0
+        assert observed["metrics"]["trade_count"] == 0
+        assert observed["paired_entry_overlap_with_reference"] == 0
+        assert observed["counterfactual_only_entries"] == 0
+    assert report["final"]["production_reference"]["session_count"] == 0
+    assert (
+        report["development"]["bounded_repair_counterfactual"]["target_repaired_fills"]
+        == 0
+    )
+    assert (
+        report["development"]["bounded_repair_counterfactual"][
+            "paired_net_pnl_difference"
+        ]
+        == 0
+    )
+    row["bounded_repair_counterfactual"]["unresolved_trades"] = [
+        {"unresolved_reason": "history_gap_unresolved"}
+    ]
+    with pytest.raises(ValueError, match="orb_repair_settlement_ledger_not_conserved"):
+        study.summarize_orb_causal_gate_days([row])
+    row["bounded_repair_counterfactual"]["entry_funnel"]["accepted_fills"] = 1
+    incomplete = study.summarize_orb_causal_gate_days([row])
+    assert (
+        incomplete["development"]["bounded_repair_counterfactual"][
+            "paired_net_pnl_difference"
+        ]
+        is None
+    )
+    row["bounded_repair_counterfactual"]["unresolved_trades"] = []
+    row["bounded_repair_counterfactual"]["entry_funnel"]["accepted_fills"] = 0
+
+    # A historical signal may be rejected for economics or absent next bar.
+    # Every initiated next-bar intent must be accounted for exactly once.
+    sample = row["arms"]["without_three_vetoes"]
+    sample["entry_funnel"]["next_bar_intents"] = 3
+    sample["no_vote_reasons"].update(
+        {"cost_net_rr_rejected": 2, "next_minute_unavailable": 1}
+    )
+    sample["orb_admission_economics"] = {
+        "evaluated": 2,
+        "rejected": 2,
+        "passed": 0,
+        "gross_pass_net_fail": 2,
+    }
+    sample["orb_bounded_target_repair"] = {"viable": 1, "not_viable": 1}
+    attributed = study.summarize_orb_causal_gate_days([row])
+    economics = attributed["development"]["without_three_vetoes"]["admission_economics"]
+    assert economics["conserved"] is True
+    assert economics["cost_rejection_pct"] == pytest.approx(66.67)
+    assert economics["gross_payoff_passed_but_net_failed"] == 2
+    assert economics["bounded_target_repair_viable"] == 1
+    assert economics["bounded_target_repair_not_viable"] == 1
+    sample["orb_bounded_target_repair"]["not_viable"] = 0
+    with pytest.raises(ValueError, match="orb_cost_repair_diagnostic_not_conserved"):
+        study.summarize_orb_causal_gate_days([row])
+    sample["orb_bounded_target_repair"]["not_viable"] = 1
+    sample["no_vote_reasons"].pop("next_minute_unavailable")
+    with pytest.raises(ValueError, match="orb_admission_funnel_not_conserved"):
+        study.summarize_orb_causal_gate_days([row])
+
+    with pytest.raises(ValueError, match="orb_gate_duplicate_day"):
+        study.summarize_orb_causal_gate_days([row, row])
+
+
+def test_bounded_target_repair_rejects_negative_resolved_holdout_and_abstains():
+    from scripts import research_orb_multiyear as study
+
+    def record(pnl, *, trades=1, unresolved=0, paired=None):
+        return {
+            "metrics": {
+                "trade_count": trades,
+                "gross_pnl": pnl + 20,
+                "fees": 20,
+                "net_pnl": pnl,
+            },
+            "unresolved_exit_count": unresolved,
+            "paired_net_pnl_difference": paired,
+        }
+
+    def phases(dev, val, final):
+        return {
+            name: {"bounded_repair_counterfactual": sample}
+            for name, sample in zip(
+                ("development", "validation", "final"),
+                (dev, val, final),
+                strict=True,
+            )
+        }
+
+    negative = study.review_orb_bounded_repair_evidence(
+        phases(record(-100, unresolved=1), record(-40), record(-60))
+    )
+    assert negative["verdict"] == "REJECTED_NEGATIVE_VALIDATION_OR_FINAL_NET_PNL"
+    assert negative["promotion_eligible"] is False
+    assert negative["outcomes_complete"] is False
+    assert negative["resolved_net_pnl"] == -200
+    assert negative["resolved_gross_pnl"] == -140
+    assert negative["resolved_fees"] == 60
+    assert negative["net_pnl_difference_vs_baseline"] is None
+
+    missing = study.review_orb_bounded_repair_evidence(
+        phases(record(10), record(20, unresolved=1), record(30))
+    )
+    assert missing["verdict"] == "INCONCLUSIVE_UNRESOLVED_EXITS"
+    assert missing["promotion_eligible"] is False
+
+    no_trades = study.review_orb_bounded_repair_evidence(
+        phases(record(0, trades=0), record(0, trades=0), record(0, trades=0))
+    )
+    assert no_trades["verdict"] == "INSUFFICIENT_OUT_OF_SAMPLE_TRADES"
+
+    favorable = study.review_orb_bounded_repair_evidence(
+        phases(
+            record(10, paired=5),
+            record(20, paired=10),
+            record(30, paired=15),
+        )
+    )
+    assert favorable["verdict"] == "RESEARCH_ONLY_NOT_INDEPENDENTLY_VALIDATED"
+    assert favorable["net_pnl_difference_vs_baseline"] == 30
+    assert favorable["promotion_eligible"] is False
 
 
 def test_nested_csv_and_txt_copies_are_not_double_counted():
@@ -187,8 +470,10 @@ def test_compact_context_preserves_actual_orb_trades(monkeypatch, tmp_path):
     )["strategies"]["ORBPro"]
     assert compact["metrics"] == baseline["metrics"]
     assert len(compact["trades"]) == len(baseline["trades"])
-    if not baseline["trades"]:
-        return
+    assert baseline["trades"], (
+        "ORB full/compact parity fixture produced zero trades: matching two "
+        "empty ledgers is not a meaningful execution-parity test"
+    )
 
     economic_fields = (
         "entry_time",

@@ -108,6 +108,12 @@ def _strategy(
     )
 
 
+def test_orb_does_not_require_legacy_option_opening_range_indicators() -> None:
+    required = _strategy({}).get_required_indicators()
+
+    assert {"orb_high", "orb_low", "orb_ready"}.isdisjoint(required)
+
+
 def test_orb_uses_configured_futures_opening_range_not_option_premium(
     monkeypatch,
 ) -> None:
@@ -167,6 +173,74 @@ def test_same_completed_breakout_bar_cannot_vote_twice(monkeypatch) -> None:
     assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
 
 
+def test_orb_frequency_is_restart_deterministic_after_prior_emission(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MAX_EVENTS_PER_SIDE", "1")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    engine = _IndicatorEngine({FUTURE: rows})
+    continuous = ORBProStrategy(
+        ORBProStrategyConfig(orb_minutes=15),
+        indicator_engine=engine,
+    )
+    first = _base_indicators("CE", rows[-1]["timestamp"])
+
+    assert continuous.generate_signal(CE, first, 50.0) is not None
+
+    # Return inside the range to close the first structural event.
+    rows.append(
+        _bar(
+            16,
+            open_=24_018.0,
+            high=24_019.0,
+            low=24_010.0,
+            close=24_015.0,
+            volume=1_000.0,
+        )
+    )
+    reset = _base_indicators("CE", rows[-1]["timestamp"])
+    assert continuous.generate_signal(CE, reset, 50.0) is None
+
+    # A second independent breakout must not depend on whether the process
+    # restarted between the two setups.
+    rows.append(
+        _bar(
+            17,
+            open_=24_015.0,
+            high=24_038.0,
+            low=24_014.0,
+            close=24_034.0,
+            volume=3_000.0,
+        )
+    )
+    second = _base_indicators("CE", rows[-1]["timestamp"])
+    restarted = ORBProStrategy(
+        ORBProStrategyConfig(orb_minutes=15),
+        indicator_engine=engine,
+    )
+
+    continuous_signal = continuous.generate_signal(CE, second, 50.0)
+    restarted_signal = restarted.generate_signal(CE, second, 50.0)
+
+    assert continuous_signal is not None
+    assert restarted_signal is not None
+    continuous_setup_id = continuous_signal.metadata["setup_id"]
+    restarted_setup_id = restarted_signal.metadata["setup_id"]
+    assert continuous_setup_id == restarted_setup_id
+
+
 def test_retest_must_follow_breakout_before_retest_branch_votes(monkeypatch) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
     monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
@@ -176,10 +250,10 @@ def test_retest_must_follow_breakout_before_retest_branch_votes(monkeypatch) -> 
         _bar(
             15,
             open_=24_014.0,
-            high=24_028.0,
+            high=24_034.0,
             low=24_012.0,
-            close=24_025.0,
-            volume=1_100.0,
+            close=24_030.0,
+            volume=1_600.0,
         )
     )
     engine = _IndicatorEngine({FUTURE: rows})
@@ -188,7 +262,7 @@ def test_retest_must_follow_breakout_before_retest_branch_votes(monkeypatch) -> 
         indicator_engine=engine,
     )
     first = _base_indicators("CE", rows[-1]["timestamp"])
-    first["futures_price"] = 24_025.0
+    first["futures_price"] = 24_030.0
 
     assert strategy.generate_signal(CE, first, 50.0) is None
     assert strategy.last_no_vote_reason == "awaiting_orb_retest"
@@ -196,21 +270,237 @@ def test_retest_must_follow_breakout_before_retest_branch_votes(monkeypatch) -> 
     rows.append(
         _bar(
             16,
-            open_=24_022.0,
-            high=24_030.0,
+            open_=24_024.0,
+            high=24_026.0,
             low=24_019.0,
-            close=24_027.0,
-            volume=1_400.0,
+            close=24_021.0,
+            volume=400.0,
         )
     )
     second = _base_indicators("CE", rows[-1]["timestamp"])
-    second["futures_price"] = 24_027.0
+    second["futures_price"] = 24_021.0
     signal = strategy.generate_signal(CE, second, 50.0)
 
     assert signal is not None
     assert signal.metadata["entry_branch"] == "retest"
     assert signal.metadata["retest_confirmed"] is True
     assert signal.metadata["breakout_timestamp"] != signal.metadata["retest_timestamp"]
+    assert signal.metadata["underlying_volume_ratio"] > 1.2
+    assert signal.metadata["underlying_current_volume_ratio"] < 1.2
+    assert signal.metadata["underlying_penetration_atr"] >= 0.2
+    assert signal.metadata["underlying_current_penetration_atr"] < 0.2
+
+
+def test_retest_cannot_rescue_low_participation_breakout(monkeypatch, caplog) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=900.0,
+        )
+    )
+    engine = _IndicatorEngine({FUTURE: rows})
+    strategy = ORBProStrategy(
+        ORBProStrategyConfig(orb_minutes=15),
+        indicator_engine=engine,
+    )
+
+    first = _base_indicators("CE", rows[-1]["timestamp"])
+    assert strategy.generate_signal(CE, first, 50.0) is None
+    assert strategy.last_no_vote_reason == "awaiting_orb_retest"
+
+    rows.append(
+        _bar(
+            16,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=4_000.0,
+        )
+    )
+    second = _base_indicators("CE", rows[-1]["timestamp"])
+
+    with caplog.at_level("INFO"):
+        assert strategy.generate_signal(CE, second, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_structural_contract_not_passed"
+    assert strategy.last_structural_failure_reasons == (
+        "underlying_volume_confirmation",
+    )
+    assert any(
+        "ORB_STRUCTURAL_EVIDENCE_REJECTED" in record.getMessage()
+        and "underlying_volume_confirmation" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_retest_tolerance_stays_anchored_to_breakout_volatility(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=1_600.0,
+        )
+    )
+    engine = _IndicatorEngine({FUTURE: rows})
+    strategy = ORBProStrategy(
+        ORBProStrategyConfig(orb_minutes=15),
+        indicator_engine=engine,
+    )
+
+    first = _base_indicators("CE", rows[-1]["timestamp"])
+    assert strategy.generate_signal(CE, first, 50.0) is None
+    assert strategy.last_no_vote_reason == "awaiting_orb_retest"
+
+    # A large upper wick inflates the later ATR. Its low is still too far above
+    # the boundary to be a retest under the breakout-time tolerance.
+    rows.append(
+        _bar(
+            16,
+            open_=24_028.0,
+            high=24_300.0,
+            low=24_025.0,
+            close=24_030.0,
+            volume=400.0,
+        )
+    )
+    second = _base_indicators("CE", rows[-1]["timestamp"])
+    assert strategy.generate_signal(CE, second, 50.0) is None
+    assert strategy.last_no_vote_reason == "awaiting_orb_retest"
+
+    rows.append(
+        _bar(
+            17,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    third = _base_indicators("CE", rows[-1]["timestamp"])
+    signal = strategy.generate_signal(CE, third, 50.0)
+
+    assert signal is not None
+    assert signal.metadata["entry_branch"] == "retest"
+
+
+def test_missed_prior_retest_cannot_be_replayed_on_later_bar(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=1_600.0,
+        )
+    )
+    engine = _IndicatorEngine({FUTURE: rows})
+    strategy = ORBProStrategy(
+        ORBProStrategyConfig(orb_minutes=15),
+        indicator_engine=engine,
+    )
+    first = _base_indicators("CE", rows[-1]["timestamp"])
+
+    assert strategy.generate_signal(CE, first, 50.0) is None
+    assert strategy.last_no_vote_reason == "awaiting_orb_retest"
+
+    # Minute 16 is a valid first retest, but the strategy is not evaluated on it.
+    rows.append(
+        _bar(
+            16,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    rows.append(
+        _bar(
+            17,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    later = _base_indicators("CE", rows[-1]["timestamp"])
+
+    assert strategy.generate_signal(CE, later, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_retest_missed"
+
+
+def test_missed_prior_invalidation_blocks_later_retest(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=1_600.0,
+        )
+    )
+    engine = _IndicatorEngine({FUTURE: rows})
+    strategy = ORBProStrategy(
+        ORBProStrategyConfig(orb_minutes=15),
+        indicator_engine=engine,
+    )
+    first = _base_indicators("CE", rows[-1]["timestamp"])
+
+    assert strategy.generate_signal(CE, first, 50.0) is None
+    assert strategy.last_no_vote_reason == "awaiting_orb_retest"
+
+    # Minute 16 invalidates the breakout while the strategy is not evaluated.
+    rows.append(
+        _bar(
+            16,
+            open_=24_018.0,
+            high=24_020.0,
+            low=24_006.0,
+            close=24_010.0,
+            volume=400.0,
+        )
+    )
+    rows.append(
+        _bar(
+            17,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    later = _base_indicators("CE", rows[-1]["timestamp"])
+
+    assert strategy.generate_signal(CE, later, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_breakout_invalidated"
 
 
 def test_option_premium_breakout_without_underlying_breakout_does_not_vote(
@@ -262,12 +552,51 @@ def test_pe_breakout_keeps_long_option_stop_below_entry(monkeypatch) -> None:
     assert signal.metadata["breakout_side"] == "PE"
 
 
-def test_futures_unavailable_uses_spot_context_but_never_executes_spot(
+def test_futures_unavailable_does_not_use_non_traded_spot_volume(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = _opening_rows()
+    for row in rows:
+        row["volume"] = 0.0
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=0.0,
+        )
+    )
+    strategy = _strategy({SPOT: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    indicators["futures_price"] = None
+    indicators["spot_price"] = 24_030.0
+
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
+
+
+def test_prior_session_volume_cannot_dilute_current_breakout_participation(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
     monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
-    rows = _opening_rows()
+    prior_session = []
+    for minute in range(5):
+        row = _bar(
+            minute,
+            open_=23_900.0,
+            high=23_910.0,
+            low=23_890.0,
+            close=23_900.0,
+            volume=100_000.0,
+        )
+        row["timestamp"] = row["timestamp"] - timedelta(days=1)
+        prior_session.append(row)
+
+    rows = [*prior_session, *_opening_rows()]
     rows.append(
         _bar(
             15,
@@ -278,17 +607,53 @@ def test_futures_unavailable_uses_spot_context_but_never_executes_spot(
             volume=3_000.0,
         )
     )
-    strategy = _strategy({SPOT: rows})
-    indicators = _base_indicators("CE", rows[-1]["timestamp"])
-    indicators["futures_price"] = None
-    indicators["spot_price"] = 24_030.0
-
-    signal = strategy.generate_signal(CE, indicators, 50.0)
+    strategy = _strategy({FUTURE: rows})
+    signal = strategy.generate_signal(
+        CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+    )
 
     assert signal is not None
-    assert signal.symbol == CE
-    assert signal.metadata["opening_range_source"] == "spot_fallback"
-    assert signal.metadata["underlying_symbol"] == SPOT
+    assert signal.metadata["underlying_volume_ratio"] == pytest.approx(3.0)
+    assert (
+        signal.metadata["underlying_volume_ratio_basis"]
+        == "same_session_prior_completed_bars"
+    )
+
+
+def test_short_orb_atr_ignores_previous_session_gap(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    prior_session = []
+    for minute in range(10):
+        row = _bar(
+            minute,
+            open_=23_000.0,
+            high=23_005.0,
+            low=22_995.0,
+            close=23_000.0,
+        )
+        row["timestamp"] = row["timestamp"] - timedelta(days=1)
+        prior_session.append(row)
+
+    rows = [*prior_session, *_opening_rows()[:5]]
+    rows.append(
+        _bar(
+            5,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows}, orb_minutes=5)
+    signal = strategy.generate_signal(
+        CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+    )
+
+    assert signal is not None
+    assert signal.metadata["underlying_atr"] < 50.0
+    assert signal.metadata["underlying_atr_basis"] == "same_session_completed_bars"
 
 
 def test_late_breakout_outside_orb_entry_lifetime_fails_closed(monkeypatch) -> None:
@@ -344,27 +709,29 @@ def test_incomplete_opening_range_cannot_generate_breakout(
     assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
 
 
-def test_incomplete_futures_range_can_use_complete_spot_range(monkeypatch) -> None:
+def test_incomplete_futures_range_cannot_be_rescued_by_spot_index(monkeypatch) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
-    rows = _opening_rows()
-    rows.append(
-        _bar(
-            15,
-            open_=24_008.0,
-            high=24_034.0,
-            low=24_006.0,
-            close=24_030.0,
-            volume=3_000.0,
+    futures_rows = _opening_rows()
+    spot_rows = [dict(row) for row in futures_rows]
+    breakout = _bar(
+        15,
+        open_=24_008.0,
+        high=24_034.0,
+        low=24_006.0,
+        close=24_030.0,
+        volume=3_000.0,
+    )
+    futures_rows.append(breakout)
+    spot_rows.append({**breakout, "volume": 0.0})
+    strategy = _strategy({FUTURE: futures_rows[1:], SPOT: spot_rows})
+
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", breakout["timestamp"]), 50.0
         )
+        is None
     )
-    strategy = _strategy({FUTURE: rows[1:], SPOT: rows})
-
-    signal = strategy.generate_signal(
-        CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
-    )
-
-    assert signal is not None
-    assert signal.metadata["opening_range_source"] == "spot_fallback"
+    assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
 
 
 @pytest.mark.parametrize("orb_minutes", [5, 10, 15])
@@ -394,3 +761,595 @@ def test_opening_range_backfill_restores_same_bar_evaluation(
     assert signal is not None
     assert signal.metadata["opening_range_complete"] is True
     assert signal.metadata["orb_window_minutes"] == orb_minutes
+
+
+def test_missing_post_range_minute_cannot_create_fresh_orb_breakout(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(_bar(15, open_=24_002.0, high=24_012.0, low=23_998.0, close=24_010.0))
+    rows.append(
+        _bar(
+            17,
+            open_=24_010.0,
+            high=24_044.0,
+            low=24_008.0,
+            close=24_040.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_post_range_data_gap"
+
+    # History backfill may make the same latest completed bar eligible.
+    rows.insert(
+        -1,
+        _bar(16, open_=24_010.0, high=24_016.0, low=24_006.0, close=24_011.0),
+    )
+    recovered = strategy.generate_signal(CE, indicators, 50.0)
+    assert recovered is not None
+    assert recovered.metadata["entry_branch"] == "momentum"
+
+
+def test_missing_bar_between_orb_breakout_and_retest_is_not_confirmation(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=1_600.0,
+        )
+    )
+    rows.append(
+        _bar(
+            17,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    result = strategy.generate_signal(
+        CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+    )
+
+    assert result is None
+    assert strategy.last_no_vote_reason == "orb_post_range_data_gap"
+
+
+def test_impossible_futures_breakout_candle_never_authorizes_orb(monkeypatch) -> None:
+    """A close above the quoted high cannot be breakout confirmation."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = _opening_rows()
+    impossible = _bar(
+        15,
+        open_=24_008.0,
+        high=23_990.0,
+        low=24_006.0,
+        close=24_030.0,
+        volume=3_000.0,
+    )
+    rows.append(impossible)
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", impossible["timestamp"])
+
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
+
+
+def test_orb_does_not_use_futures_bar_ahead_of_option_observation(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    option_timestamp = rows[-1]["timestamp"]
+    rows.append(_bar(16, open_=24_030.0, high=24_042.0, low=24_025.0, close=24_035.0))
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", option_timestamp)
+
+    signal = strategy.generate_signal(CE, indicators, 50.0)
+    assert signal is not None
+    assert signal.metadata["breakout_timestamp"] == option_timestamp.timestamp()
+    assert signal.metadata["underlying_entry"] == 24_030.0
+
+
+def test_orb_does_not_trade_using_future_breakout_before_option_bar(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-2]["timestamp"])
+
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
+
+
+def test_orb_allows_same_bar_retry_after_direction_context_recovers(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    indicators["underlying_direction_bias"] = "PE"
+    indicators["direction_bias"] = "PE"
+
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    indicators["underlying_direction_bias"] = "CE"
+    indicators["direction_bias"] = "CE"
+    assert strategy.generate_signal(CE, indicators, 50.0) is not None
+
+
+def test_orb_uses_entry_acceptance_not_preliminary_signal_to_consume_setup(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    signal = strategy.generate_signal(CE, indicators, 50.0)
+    assert signal is not None
+    key = ("2026-09-01", FUTURE, "CE")
+    assert strategy._events[key]["status"] == "AWAITING_RETEST"
+
+    strategy.notify_entry_accepted("PE", setup_id=signal.metadata["setup_id"])
+    strategy.notify_entry_accepted("CE", setup_id="different-setup")
+    assert strategy._events[key]["status"] == "AWAITING_RETEST"
+    strategy.notify_entry_accepted("CE", setup_id=signal.metadata["setup_id"])
+    assert strategy._events[key]["status"] == "EMITTED"
+
+
+@pytest.mark.parametrize("invalid_anchor", ["not-a-timestamp", float("inf")])
+def test_orb_invalid_explicit_option_timestamp_cannot_bypass_causality(
+    monkeypatch, invalid_anchor
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    indicators["latest_bar_ts"] = invalid_anchor
+
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
+
+
+@pytest.mark.parametrize("duplicate_minute", [0, 8, 15])
+def test_orb_rejects_duplicate_completed_futures_minute(monkeypatch, duplicate_minute):
+    """A complete timestamp set is not sufficient if a minute is duplicated."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    rows.insert(duplicate_minute + 1, dict(rows[duplicate_minute]))
+    strategy = _strategy({FUTURE: rows})
+
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
+
+
+@pytest.mark.parametrize(
+    ("unavailable", "reason"),
+    [
+        ({"context_fresh": False}, "underlying_context_stale"),
+        ({"futures_vwap_slope": None}, "orb_futures_vwap_slope_unavailable"),
+    ],
+)
+def test_orb_retries_same_bar_after_required_context_recovers(
+    monkeypatch, unavailable, reason
+):
+    """Temporary missing context must not permanently consume a valid breakout."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    indicators.update(unavailable)
+
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == reason
+
+    indicators["context_fresh"] = True
+    indicators["futures_vwap_slope"] = 1.0
+    assert strategy.generate_signal(CE, indicators, 50.0) is not None
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+
+
+@pytest.mark.parametrize("premium", [0.05, float("nan"), float("inf"), float("-inf")])
+def test_orb_does_not_emit_non_executable_option_premium(monkeypatch, premium) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), premium
+        )
+        is None
+    )
+    # The shared EliteStrategy guard already rejects a negative premium before
+    # ORB can record its own no-vote reason.
+    if premium != float("-inf"):
+        assert strategy.last_no_vote_reason == "stale_or_invalid_data"
+
+
+@pytest.mark.parametrize("side, symbol", [("CE", CE), ("PE", PE)])
+def test_orb_target_uses_actual_capped_stop_distance(monkeypatch, side, symbol) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    if side == "CE":
+        rows.append(
+            _bar(
+                15,
+                open_=24_008.0,
+                high=24_034.0,
+                low=24_006.0,
+                close=24_030.0,
+                volume=3_000.0,
+            )
+        )
+    else:
+        rows.append(
+            _bar(
+                15,
+                open_=23_992.0,
+                high=23_994.0,
+                low=23_960.0,
+                close=23_965.0,
+                volume=3_000.0,
+            )
+        )
+    strategy = _strategy({FUTURE: rows})
+    premium = 0.30
+
+    signal = strategy.generate_signal(
+        symbol, _base_indicators(side, rows[-1]["timestamp"]), premium
+    )
+
+    assert signal is not None
+    assert 0.0 < signal.stop_loss < premium < signal.take_profit
+    actual_distance = premium - signal.stop_loss
+    assert actual_distance == pytest.approx(0.25)
+    assert signal.metadata["premium_stop_distance"] == pytest.approx(actual_distance)
+    assert (signal.take_profit - premium) / actual_distance == pytest.approx(
+        signal.metadata["premium_target_rr"]
+    )
+
+
+@pytest.mark.parametrize("raw_atr", [float("nan"), float("inf"), "unavailable"])
+def test_orb_ignores_nonfinite_optional_premium_atr(monkeypatch, raw_atr) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    indicators["atr"] = raw_atr
+    signal = _strategy({FUTURE: rows}).generate_signal(CE, indicators, 50.0)
+
+    assert signal is not None
+    assert signal.stop_loss == pytest.approx(49.25)
+    assert signal.take_profit == pytest.approx(51.35)
+
+
+@pytest.mark.parametrize("bad_config", ["inf", "-inf", "nan"])
+def test_orb_nonfinite_numeric_configuration_uses_safe_defaults(
+    monkeypatch, bad_config
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    baseline = _strategy({FUTURE: rows}).generate_signal(CE, indicators, 50.0)
+    assert baseline is not None
+
+    monkeypatch.setenv("ORB_PREMIUM_STOP_ATR_MULT", bad_config)
+    monkeypatch.setenv("ORB_TARGET_RR", bad_config)
+    actual = _strategy({FUTURE: rows}).generate_signal(CE, indicators, 50.0)
+
+    assert actual is not None
+    assert actual.stop_loss == pytest.approx(baseline.stop_loss)
+    assert actual.take_profit == pytest.approx(baseline.take_profit)
+
+
+def test_orb_retest_retries_same_bar_after_slope_alignment_recovers(
+    monkeypatch,
+) -> None:
+    """Dynamic slope may recover; breakout evidence and bar remain immutable."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=1_600.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    first = _base_indicators("CE", rows[-1]["timestamp"])
+    assert strategy.generate_signal(CE, first, 50.0) is None
+    rows.append(
+        _bar(
+            16,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    context = _base_indicators("CE", rows[-1]["timestamp"])
+    context["futures_vwap_slope"] = -1.0
+    assert strategy.generate_signal(CE, context, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_futures_vwap_slope_not_aligned"
+    key = ("2026-09-01", FUTURE, "CE")
+    assert strategy._events[key]["status"] == "AWAITING_RETEST"
+    assert key not in strategy._last_bar_by_key
+    context["futures_vwap_slope"] = 1.0
+    recovered = strategy.generate_signal(CE, context, 50.0)
+    assert recovered is not None
+    assert recovered.metadata["entry_branch"] == "retest"
+    assert (
+        recovered.metadata["breakout_timestamp"]
+        < recovered.metadata["retest_timestamp"]
+    )
+
+
+def test_orb_wrong_slope_at_breakout_can_only_recover_with_later_retest(
+    monkeypatch,
+) -> None:
+    """Do not manufacture a late same-bar momentum signal from recovered context."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    context = _base_indicators("CE", rows[-1]["timestamp"])
+    context["futures_vwap_slope"] = -1.0
+    assert strategy.generate_signal(CE, context, 50.0) is None
+    key = ("2026-09-01", FUTURE, "CE")
+    assert strategy._events[key]["status"] == "AWAITING_RETEST"
+    context["futures_vwap_slope"] = 1.0
+    assert strategy.generate_signal(CE, context, 50.0) is None
+    assert strategy.last_no_vote_reason == "awaiting_orb_retest"
+    rows.append(
+        _bar(
+            16,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    retest = _base_indicators("CE", rows[-1]["timestamp"])
+    signal = strategy.generate_signal(CE, retest, 50.0)
+    assert signal is not None
+    assert signal.metadata["entry_branch"] == "retest"
+
+
+def test_orb_immutable_breakout_volume_failure_remains_terminal(
+    monkeypatch,
+) -> None:
+    """A slope recovery cannot override inadequate breakout participation."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=900.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    rows.append(
+        _bar(
+            16,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    context = _base_indicators("CE", rows[-1]["timestamp"])
+    assert strategy.generate_signal(CE, context, 50.0) is None
+    assert "underlying_volume_confirmation" in strategy.last_structural_failure_reasons
+    key = ("2026-09-01", FUTURE, "CE")
+    assert strategy._events[key]["status"] == "CONTRACT_REJECTED"
+    context["futures_vwap_slope"] = 1.0
+    assert strategy.generate_signal(CE, context, 50.0) is None
+    assert strategy._events[key]["status"] == "CONTRACT_REJECTED"
+
+
+def test_first_post_range_futures_bar_evaluated_once_across_strike_rotation(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    strategy = _strategy({FUTURE: rows})
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "underlying_orb_not_ready"
+
+    breakout = _bar(
+        15,
+        open_=24_008.0,
+        high=24_034.0,
+        low=24_006.0,
+        close=24_030.0,
+        volume=3_000.0,
+    )
+    rows.append(breakout)
+    indicators = _base_indicators("CE", breakout["timestamp"])
+    assert strategy.generate_signal(CE, indicators, 50.0) is not None
+    rotated_ce = CE[:-7] + "24100CE"
+    assert strategy.generate_signal(rotated_ce, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+    assert len(strategy._last_bar_by_key) == 1
+
+    # A genuinely new completed futures minute permits one new evaluation,
+    # but cannot replay the already-emitted breakout.
+    next_bar = _bar(
+        16,
+        open_=24_030.0,
+        high=24_036.0,
+        low=24_026.0,
+        close=24_032.0,
+        volume=1_200.0,
+    )
+    rows.append(next_bar)
+    next_indicators = _base_indicators("CE", next_bar["timestamp"])
+    assert strategy.generate_signal(rotated_ce, next_indicators, 50.0) is None
+    assert strategy.generate_signal(CE, next_indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+    assert len(strategy._last_bar_by_key) == 1

@@ -1,8 +1,15 @@
 """Utility classes for calculating technical indicators.
 
-This module provides a :class:`PriceHistory` container for efficiently storing
-OHLCV (open, high, low, close, volume) data and an :class:`IndicatorEngine`
-that calculates common technical indicators from the stored price history.
+Responsibility: store canonical symbol-scoped OHLCV history in PriceHistory and
+calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
+contract is owned here rather than duplicated in strategy or regime callers.
+The completed-regime snapshot uses one contiguous, verified session history
+and publishes causal 30-bar structural features for transition research.
+Session VWAP slope uses the same validated as-of session anchors as VWAP.
+
+Safety: missing or insufficient underlying bar history must never be turned
+into fabricated indicator evidence; live broker execution and risk guards live
+outside this module.
 """
 
 from __future__ import annotations
@@ -278,6 +285,9 @@ class IndicatorEngine:
         self._last_valid_vwap: Dict[str, float] = {}
         self._last_valid_vwap_at: Dict[str, datetime] = {}
         self._lock = threading.RLock()
+        # Only unresolved absence episodes are retained. Repeated lookups are
+        # not separate failures and must not dominate log-throttle summaries.
+        self._missing_history_episodes: Dict[str, tuple[datetime, bool]] = {}
         self._logger = get_logger(__name__)
 
     def set_runtime_context(
@@ -312,6 +322,24 @@ class IndicatorEngine:
                 "bid_ask_source",
                 "tick_direction",
                 "data_age_seconds",
+                "quote_update_version",
+                "quote_update_version_source",
+                # Preserve the authoritative runner's short-window WS order flow.
+                # Dropping these fields here previously made every context
+                # evaluation report ofi_ready=False despite live book updates.
+                "ofi_ready",
+                "ofi_event",
+                "ofi_1s",
+                "ofi_3s",
+                "ofi_1s_normalized",
+                "ofi_3s_normalized",
+                "ofi_3s_span_seconds",
+                "ofi_update_count_1s",
+                "ofi_update_count_3s",
+                "ofi_1s_complete",
+                "ofi_3s_complete",
+                "ofi_source",
+                "queue_imbalance_top",
                 "selected_ce",
                 "selected_pe",
                 "atm_strike",
@@ -385,6 +413,12 @@ class IndicatorEngine:
                 is_provisional=is_provisional,
             )
             self._cache.pop(symbol, None)
+            missing_episode = self._missing_history_episodes.pop(symbol, None)
+            history_count = len(history)
+        if missing_episode is not None:
+            self._log_history_recovery(
+                symbol, missing_episode, history_count, source="price_update"
+            )
 
     def ingest_bar(self, symbol: str, bar: Any) -> None:
         """Ingest normalized/live bar. Args: symbol, bar. Returns: None. Raises: Exception."""
@@ -532,6 +566,11 @@ class IndicatorEngine:
                 self._histories[symbol] = new_history
                 self._cache.pop(symbol, None)
                 final_count = len(new_history)
+                missing_episode = self._missing_history_episodes.pop(symbol, None)
+            if missing_episode is not None:
+                self._log_history_recovery(
+                    symbol, missing_episode, final_count, source=source
+                )
             event_name = (
                 "INDICATOR_HISTORY_RESEEDED"
                 if final_count >= max(1, int(min_bars or 1))
@@ -555,6 +594,36 @@ class IndicatorEngine:
             )
             raise
 
+    def _log_history_recovery(
+        self,
+        symbol: str,
+        episode: tuple[datetime, bool],
+        bars: int,
+        *,
+        source: str,
+    ) -> None:
+        """Report one terminal resolution of a previously missing history."""
+        elapsed = max(0.0, (datetime.now(timezone.utc) - episode[0]).total_seconds())
+        try:
+            self._logger.info(
+                "INDICATOR_HISTORY_RECOVERED symbol=%s bars=%d "
+                "missing_duration_s=%.3f source=%s",
+                symbol,
+                bars,
+                elapsed,
+                source,
+                extra={
+                    "event": "INDICATOR_HISTORY_RECOVERED",
+                    "bypass_filters": True,
+                    "symbol": symbol,
+                    "bars": bars,
+                    "missing_duration_s": round(elapsed, 3),
+                    "source": source,
+                },
+            )
+        except Exception:  # noqa: BLE001 - diagnostics must not block data ingestion
+            pass
+
     def history_count(self, symbol: str) -> int:
         """Return symbol history length. Args: symbol. Returns: count. Raises: none."""
         with self._lock:
@@ -568,7 +637,7 @@ class IndicatorEngine:
         *,
         field: Literal["close", "bars"] = "close",
     ) -> list[Any]:
-        """Return history; missing-history diagnostics are throttled natively."""
+        """Return history with one log per missing episode/session transition."""
         LOGGER.debug(
             "Entered IndicatorEngine.get_history",
             extra={"event": "indicator_engine_get_history_enter", "symbol": symbol},
@@ -585,29 +654,32 @@ class IndicatorEngine:
                         market_open_now = is_market_open_now()
                     except Exception:
                         market_open_now = True
-                    if market_open_now:
-                        log_throttled(
-                            LOGGER,
-                            f"indicator_history_missing:{symbol}",
-                            "Condition met: indicator_history_missing",
-                            interval_sec=60.0,
-                            level=logging.INFO,
-                            extra={
-                                "event": "indicator_engine_history_missing",
-                                "symbol": symbol,
-                            },
+                    previous = self._missing_history_episodes.get(symbol)
+                    if previous is None or previous[1] != market_open_now:
+                        first_seen = (
+                            previous[0]
+                            if previous is not None
+                            else datetime.now(timezone.utc)
                         )
-                    else:
-                        log_throttled(
-                            LOGGER,
-                            f"indicator_history_missing_offmarket:{symbol}",
-                            "Condition met: indicator_history_missing (market_closed)",
-                            interval_sec=900.0,
-                            level=logging.DEBUG,
+                        self._missing_history_episodes[symbol] = (
+                            first_seen,
+                            market_open_now,
+                        )
+                        LOGGER.log(
+                            logging.INFO if market_open_now else logging.DEBUG,
+                            "Condition met: indicator_history_missing symbol=%s "
+                            "market_open=%s first_seen=%s",
+                            symbol,
+                            market_open_now,
+                            first_seen.isoformat(),
                             extra={
                                 "event": "indicator_engine_history_missing",
+                                "bypass_filters": True,
                                 "symbol": symbol,
-                                "market_session_state": "closed",
+                                "first_seen": first_seen.isoformat(),
+                                "market_session_state": (
+                                    "open" if market_open_now else "closed"
+                                ),
                             },
                         )
                     return []
@@ -656,6 +728,123 @@ class IndicatorEngine:
         except Exception as e:  # noqa: BLE001
             LOGGER.error("Failure in IndicatorEngine.get_history: %s", e, exc_info=True)
             return []
+
+    def get_completed_regime_inputs(
+        self, symbol: str, *, now: datetime
+    ) -> dict[str, float | list[float]]:
+        """Calculate regime features from one verified completed session snapshot."""
+        if now.tzinfo is None:
+            return {}
+        local_now = now.astimezone(_INDIA_TZ)
+        session_open = local_now.replace(hour=9, minute=15, second=0, microsecond=0)
+        session_close = local_now.replace(hour=15, minute=30, second=0, microsecond=0)
+        observed: dict[datetime, tuple[float, float, float, float, float]] = {}
+        try:
+            for row in self.get_history(symbol, count=400, field="bars"):
+                if (
+                    row.get("is_complete") is not True
+                    or row.get("is_provisional") is True
+                ):
+                    continue
+                raw_stamp = row.get("timestamp")
+                stamp = (
+                    raw_stamp
+                    if isinstance(raw_stamp, datetime)
+                    else datetime.fromisoformat(str(raw_stamp).replace("Z", "+00:00"))
+                )
+                if stamp.tzinfo is None:
+                    return {}
+                stamp = stamp.astimezone(_INDIA_TZ)
+                if not session_open <= stamp < session_close:
+                    continue
+                if stamp.second or stamp.microsecond:
+                    return {}
+                if (local_now - stamp).total_seconds() < 60:
+                    continue
+                values = (
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                    float(row["volume"]),
+                )
+                opening, high, low, close, volume = values
+                if (
+                    not all(np.isfinite(value) for value in values)
+                    or not 0 < low <= min(opening, close) <= max(opening, close) <= high
+                    or volume < 0
+                ):
+                    return {}
+                if stamp in observed and observed[stamp] != values:
+                    return {}
+                observed[stamp] = values
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return {}
+        ordered = sorted(observed)
+        if not ordered or (local_now - ordered[-1]).total_seconds() > 180:
+            return {}
+        start = len(ordered) - 1
+        while start > 0:
+            if ordered[start] - ordered[start - 1] != timedelta(minutes=1):
+                break
+            start -= 1
+        stamps = ordered[start:]
+        if len(stamps) < 6:
+            return {}
+        rows = [observed[stamp] for stamp in stamps]
+        highs = [row[1] for row in rows]
+        lows = [row[2] for row in rows]
+        closes = [row[3] for row in rows]
+        volumes = [row[4] for row in rows]
+        features: dict[str, float | list[float]] = {
+            "completed_bar_timestamp": stamps[-1].timestamp(),
+            "verified_completed_bars": float(len(stamps)),
+            "price": closes[-1],
+            "close": closes[-1],
+            "price_series": closes[-16:],
+        }
+        if len(closes) >= 15:
+            atr = self._calculate_atr(highs, lows, closes, 14)
+            features["atr"] = atr
+            features["atr_bps"] = atr / closes[-1] * 10000.0
+            if len(closes) >= 30 and atr > 0:
+                local = closes[-30:]
+                move = local[-1] - local[0]
+                travel = sum(abs(b - a) for a, b in zip(local, local[1:]))
+                # The midpoint of the observed window is descriptive, not
+                # a historic entry level or a retrospectively executable signal.
+                center = sum(local) / len(local)
+                signs = [1 if x > center else -1 for x in local if x != center]
+                features["local_30bar_center_crossings"] = float(
+                    sum(a != b for a, b in zip(signs, signs[1:]))
+                )
+                features["local_30bar_displacement_atr"] = move / atr
+                if travel > 0:
+                    features["local_30bar_directional_efficiency"] = abs(move) / travel
+        if len(closes) >= 21:
+            features["ema_fast"] = self._calculate_ema(closes, 9)
+            features["ema_slow"] = self._calculate_ema(closes, 21)
+        if len(closes) >= 28:
+            features["adx"] = self._calculate_adx(highs, lows, closes, 14)
+        if len(closes) >= 60:
+            broad = closes[-60:]
+            displacement = broad[-1] - broad[0]
+            travel = sum(abs(b - a) for a, b in zip(broad, broad[1:]))
+            features["broader_60bar_displacement_bps"] = displacement / broad[0] * 10000
+            if travel > 0:
+                features["broader_60bar_directional_efficiency"] = (
+                    abs(displacement) / travel
+                )
+        # An index has no directly traded volume. Only a traded futures
+        # contract can supply the corroborating volume ratio.
+        if (
+            symbol.upper().endswith("FUT")
+            and len(volumes) >= 21
+            and all(value > 0 for value in volumes[-21:])
+        ):
+            baseline = sum(volumes[-21:-1]) / 20
+            features["volume_spike_ratio"] = volumes[-1] / baseline
+        return features
 
     def get_indicators(
         self, symbol: str, names: Iterable[str] | None = None
@@ -789,6 +978,16 @@ class IndicatorEngine:
             context = self._runtime_context.get(symbol, {})
             for key, value in context.items():
                 requested.setdefault(key, value)
+            # The generic "ema" is EMA(20), not the fast/slow pair requested
+            # by regime and strategy consumers. Resolve missing named inputs
+            # from this symbol's existing history; never invent short history.
+            # Preserve any explicitly supplied runtime context values.
+            for ema_name, period in (("ema_fast", 9), ("ema_slow", 21)):
+                if ema_name not in all_names or requested.get(ema_name) is not None:
+                    continue
+                computed = self.get_ema(symbol, period=period)
+                if computed is not None and np.isfinite(computed):
+                    requested[ema_name] = float(computed)
             if "tick_direction" in all_names or "tick_direction" in requested:
                 runtime_tick = str(context.get("tick_direction") or "").upper()
                 if runtime_tick:
@@ -990,9 +1189,10 @@ class IndicatorEngine:
                     )
                     if not bool(provisional)
                 ]
-                if filtered_pairs:
-                    prices = [pair[0] for pair in filtered_pairs]
-                    volumes = [pair[1] for pair in filtered_pairs]
+                if not filtered_pairs:
+                    return None
+                prices = [pair[0] for pair in filtered_pairs]
+                volumes = [pair[1] for pair in filtered_pairs]
 
             # Pre-check: skip calculation if all volumes are zero
             if not volumes or all(v == 0 for v in volumes):
@@ -1025,94 +1225,153 @@ class IndicatorEngine:
             "stale": True,
         }
 
-    def get_session_vwap(self, symbol: str) -> float | None:
-        """Return the session-anchored VWAP for *symbol*. NEVER raises.
+    def get_session_vwap_at(self, symbol: str, timestamp: datetime) -> float | None:
+        """Return completed-bar session VWAP *as of* this exact bar, never later.
 
-        get_vwap() is a rolling `period`-bar volume-weighted mean, which is not
-        VWAP. This anchors at the session open, matching the exchange figure.
+        Used by the optional VWAP retest research path. Missing session-open
+        history, an unfinished target bar or ambiguous history fails closed,
+        rather than approximating a historical value using today's final VWAP.
+        """
+        if not isinstance(timestamp, datetime):
+            return None
+        at = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+        at = at.astimezone(timezone.utc)
+        session_open, session_close = self._session_bounds(at)
+        if not session_open <= at < session_close:
+            return None
+        rows = self.get_history(symbol, field="bars")
+        cumulative_turnover = cumulative_volume = 0.0
+        found_open = found_target = False
+        seen: dict[datetime, tuple[float, float, float, float, float]] = {}
+        try:
+            for row in rows:
+                stamp = row.get("timestamp")
+                if not isinstance(stamp, datetime):
+                    continue
+                observed = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+                observed = observed.astimezone(timezone.utc)
+                if not session_open <= observed <= at:
+                    continue
+                # An omitted or off-grid minute may conceal traded volume.
+                # Preserve zero-volume finalized candles as interval evidence,
+                # but never silently synthesize an absent historical minute.
+                if (observed - session_open).total_seconds() % 60 != 0:
+                    return None
+                if (
+                    row.get("is_complete") is not True
+                    or row.get("is_provisional") is True
+                ):
+                    if observed == at:
+                        return None
+                    continue
+                values = (
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                    float(row["volume"]),
+                )
+                opening, high, low, close, volume = values
+                if (
+                    not all(np.isfinite(value) for value in values)
+                    or min(opening, high, low, close) <= 0
+                    or not low <= min(opening, close) <= max(opening, close) <= high
+                    or volume < 0
+                ):
+                    return None
+                prior = seen.get(observed)
+                if prior is not None:
+                    if prior != values:
+                        return None
+                    continue
+                seen[observed] = values
+                found_open |= observed == session_open
+                found_target |= observed == at and volume > 0
+                if volume > 0:
+                    cumulative_turnover += ((high + low + close) / 3.0) * volume
+                    cumulative_volume += volume
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        expected_minutes = int((at - session_open).total_seconds() // 60) + 1
+        if not (
+            found_open
+            and found_target
+            and cumulative_volume > 0
+            and len(seen) == expected_minutes
+        ):
+            return None
+        return cumulative_turnover / cumulative_volume
+
+    def get_session_vwap(self, symbol: str) -> float | None:
+        """Return a complete-session, finalized typical-price VWAP or None.
+
+        A short mid-session tail is not a session VWAP. Reuse the existing
+        as-of owner to require the 09:15 opening minute, contiguous finalized
+        candles and the exact timestamp. Never substitute rolling VWAP.
         """
         try:
             with self._lock:
                 history = self._histories.get(symbol)
             if history is None or len(history) == 0:
                 return None
-            timestamps = history.get_timestamps()
-            if not timestamps:
-                return None
-            session_open, _session_close = self._session_bounds(timestamps[-1])
-            closes = history.get_closes()
-            highs = history.get_highs()
-            lows = history.get_lows()
-            volumes = history.get_volumes()
+            stamps = history.get_timestamps()
+            complete = history.get_completeness()
             provisional = history.get_provisional_flags()
-            cum_pv = 0.0
-            cum_vol = 0.0
-            for index, stamp in enumerate(timestamps):
-                if stamp is None or stamp < session_open:
-                    continue
-                if provisional and index < len(provisional) and provisional[index]:
-                    continue
-                if index >= len(volumes) or index >= len(closes):
-                    continue
-                volume = float(volumes[index] or 0.0)
-                if volume <= 0:
-                    continue
-                high = (
-                    float(highs[index]) if index < len(highs) else float(closes[index])
-                )
-                low = float(lows[index]) if index < len(lows) else float(closes[index])
-                typical = (high + low + float(closes[index])) / 3.0
-                cum_pv += typical * volume
-                cum_vol += volume
-            if cum_vol <= 0:
+            if (
+                not stamps
+                or len(complete) != len(stamps)
+                or len(provisional) != len(stamps)
+            ):
                 return None
-            value = cum_pv / cum_vol
-            return value if value > 0 else None
+            session_open, session_close = self._session_bounds(stamps[-1])
+            for index in range(len(stamps) - 1, -1, -1):
+                stamp = stamps[index]
+                if not session_open <= stamp < session_close:
+                    break
+                if complete[index] and not provisional[index]:
+                    # The current live minute is frequently unfinished. Use
+                    # its immediately preceding closed bar, never an older
+                    # stale bar or a prior day's VWAP.
+                    if stamps[-1] - stamp > timedelta(minutes=1):
+                        return None
+                    return self.get_session_vwap_at(symbol, stamp)
+            return None
         except Exception:  # noqa: BLE001 - indicator pipeline must not crash
             return None
 
     def get_session_vwap_slope(self, symbol: str, *, lookback: int = 3) -> float | None:
-        """Return percentage change in session VWAP over finalized volume bars."""
+        """Return percentage change between verified session VWAP observations."""
         try:
+            if lookback < 1:
+                return None
+            # The same immutable history observation must supply both endpoints.
+            # Reuse the existing as-of validation rather than trusting partial
+            # arrays or constructing an independent cumulative VWAP.
             with self._lock:
-                history = self._histories.get(symbol)
-            if history is None or lookback < 1:
-                return None
-            timestamps = history.get_timestamps()
-            if not timestamps:
-                return None
-            session_open, _session_close = self._session_bounds(timestamps[-1])
-            closes = history.get_closes()
-            highs = history.get_highs()
-            lows = history.get_lows()
-            volumes = history.get_volumes()
-            provisional = history.get_provisional_flags()
-            cumulative_vwaps: list[float] = []
-            cum_pv = 0.0
-            cum_vol = 0.0
-            for index, stamp in enumerate(timestamps):
-                if stamp is None or stamp < session_open:
-                    continue
-                if provisional and index < len(provisional) and provisional[index]:
-                    continue
-                if index >= len(volumes) or index >= len(closes):
-                    continue
-                volume = float(volumes[index] or 0.0)
-                if volume <= 0:
-                    continue
-                close = float(closes[index])
-                high = float(highs[index]) if index < len(highs) else close
-                low = float(lows[index]) if index < len(lows) else close
-                cum_pv += ((high + low + close) / 3.0) * volume
-                cum_vol += volume
-                cumulative_vwaps.append(cum_pv / cum_vol)
-            if len(cumulative_vwaps) <= lookback:
-                return None
-            current = cumulative_vwaps[-1]
-            reference = cumulative_vwaps[-(lookback + 1)]
-            if reference <= 0:
-                return None
-            return ((current / reference) - 1.0) * 100.0
+                rows = self.get_history(symbol, field="bars")
+                if not rows:
+                    return None
+                latest = rows[-1]["timestamp"]
+                session_open, session_close = self._session_bounds(latest)
+                stamps = sorted(
+                    {
+                        row["timestamp"]
+                        for row in rows
+                        if session_open <= row["timestamp"] < session_close
+                        and row.get("is_complete") is True
+                        and row.get("is_provisional") is not True
+                        and float(row["volume"]) > 0
+                    }
+                )
+                if len(stamps) <= lookback:
+                    return None
+                if latest - stamps[-1] > timedelta(minutes=1):
+                    return None
+                current = self.get_session_vwap_at(symbol, stamps[-1])
+                reference = self.get_session_vwap_at(symbol, stamps[-(lookback + 1)])
+                if current is None or reference is None or reference <= 0:
+                    return None
+                return ((current / reference) - 1.0) * 100.0
         except Exception:  # noqa: BLE001 - indicator pipeline must not crash
             return None
 
@@ -1946,7 +2205,11 @@ class IndicatorEngine:
         adx = sum(dx_values[:period]) / period
         for value in dx_values[period:]:
             adx += (value - adx) / period
-        return float(adx)
+        # Wilder's formula is mathematically bounded; contain floating-point
+        # roundoff at the indicator owner instead of accepting invalid external ADX.
+        if not np.isfinite(adx):
+            raise ValueError("Non-finite ADX calculation")
+        return min(100.0, max(0.0, float(adx)))
 
     def _calculate_vwap(self, prices: list[float], volumes: list[int]) -> float | None:
         """Internal VWAP calculation.

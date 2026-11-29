@@ -64,9 +64,7 @@ def test_failed_auth_reprobe_keeps_latch_and_never_logs_restored(monkeypatch, ca
     client._client.close()
 
 
-def test_public_instrument_success_cannot_restore_auth_latch(
-    monkeypatch, caplog
-) -> None:
+def test_public_instrument_success_cannot_restore_auth_latch(monkeypatch, caplog) -> None:
     """Unauthenticated instrument dumps are not proof that a Kite token recovered."""
     client = ZerodhaKiteClient(api_key="k", access_token="t")
     calls: list[str] = []
@@ -107,6 +105,7 @@ def test_public_instrument_success_cannot_restore_auth_latch(
         client.get_available_balance("equity")
     assert client.auth_invalid is True
 
+    reprobe_next = client._auth_reprobe_next
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         instrument_response = client._make_request(
@@ -118,6 +117,7 @@ def test_public_instrument_success_cannot_restore_auth_latch(
 
     assert instrument_response.status_code == 200
     assert client.auth_invalid is True
+    assert client._auth_reprobe_next == reprobe_next
     assert not any(
         getattr(record, "event", "") == "ZERODHA_AUTH_RESTORED"
         or "ZERODHA_AUTH_RESTORED" in record.getMessage()

@@ -3,6 +3,9 @@
 This module is deliberately not an execution or accounting authority. It derives
 one query-friendly row per trade_id from events already accepted by TradeJournal
 and writes that row in the same SQLite transaction.
+A validated bracket decision_ts supplies the causal signal time when approval
+journaling is delayed, independent of broker acknowledgment and fill times.
+Safety: this read model neither admits trades nor modifies broker order state.
 """
 
 from __future__ import annotations
@@ -55,7 +58,8 @@ INSERT INTO trade_ledger (
     decision_at, entry_submitted_at, entry_filled_at, bracket_armed_at,
     exit_triggered_at, exit_submitted_at, exit_filled_at, closed_at,
     created_at, updated_at, last_event_name, build_sha,
-    costs_json, execution_quality_json, outcome_json
+    costs_json, execution_quality_json, outcome_json,
+    entry_evidence_json
 ) VALUES (
     :trade_id, :signal_id, :trace_id, :strategy, :symbol, :side,
     :state, :state_rank, :entry_order_id, :exit_order_id, :quantity,
@@ -66,7 +70,8 @@ INSERT INTO trade_ledger (
     :decision_at, :entry_submitted_at, :entry_filled_at, :bracket_armed_at,
     :exit_triggered_at, :exit_submitted_at, :exit_filled_at, :closed_at,
     :created_at, :updated_at, :last_event_name, :build_sha,
-    :costs_json, :execution_quality_json, :outcome_json
+    :costs_json, :execution_quality_json, :outcome_json,
+    :entry_evidence_json
 )
 ON CONFLICT(trade_id) DO UPDATE SET
     signal_id = COALESCE(trade_ledger.signal_id, excluded.signal_id),
@@ -182,7 +187,11 @@ ON CONFLICT(trade_id) DO UPDATE SET
         WHEN trade_ledger.ledger_complete = 1 THEN 1
         ELSE {_monotonic_merge_sql("ledger_complete")}
     END,
-    decision_at = COALESCE(trade_ledger.decision_at, excluded.decision_at),
+    decision_at = CASE
+        WHEN trade_ledger.decision_at IS NULL THEN excluded.decision_at
+        WHEN excluded.decision_at IS NULL THEN trade_ledger.decision_at
+        ELSE MIN(trade_ledger.decision_at, excluded.decision_at)
+    END,
     entry_submitted_at = COALESCE(
         trade_ledger.entry_submitted_at, excluded.entry_submitted_at
     ),
@@ -205,18 +214,16 @@ ON CONFLICT(trade_id) DO UPDATE SET
         THEN excluded.last_event_name
         ELSE trade_ledger.last_event_name
     END,
-    build_sha = CASE
-        WHEN excluded.build_sha IS NOT NULL
-          AND (
-              trade_ledger.build_sha IS NULL
-              OR excluded.updated_at >= trade_ledger.updated_at
-          )
-        THEN excluded.build_sha
-        ELSE trade_ledger.build_sha
-    END,
+    -- Freeze the earliest known strategy/runtime revision for attribution.
+    -- A later close, delayed exit or replay event must never rewrite the
+    -- entry-side lineage to a different deployment.
+    build_sha = COALESCE(trade_ledger.build_sha, excluded.build_sha),
     costs_json = {_monotonic_merge_sql("costs_json")},
     execution_quality_json = {_monotonic_merge_sql("execution_quality_json")},
-    outcome_json = {_monotonic_merge_sql("outcome_json")}
+    outcome_json = {_monotonic_merge_sql("outcome_json")},
+    entry_evidence_json = COALESCE(
+        trade_ledger.entry_evidence_json, excluded.entry_evidence_json
+    )
 """
 
 
@@ -265,13 +272,16 @@ def ensure_trade_ledger_schema(conn: sqlite3.Connection) -> None:
             build_sha TEXT,
             costs_json TEXT,
             execution_quality_json TEXT,
-            outcome_json TEXT
+            outcome_json TEXT,
+            entry_evidence_json TEXT
         )
         """)
     existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(trade_ledger)")}
     for column in ("initial_stop_price", "initial_target_price"):
         if column not in existing:
             conn.execute(f"ALTER TABLE trade_ledger ADD COLUMN {column} REAL")
+    if "entry_evidence_json" not in existing:
+        conn.execute("ALTER TABLE trade_ledger ADD COLUMN entry_evidence_json TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_trade_ledger_signal_id "
         "ON trade_ledger(signal_id)"
@@ -528,11 +538,28 @@ def _build_trade_row(event: Mapping[str, Any]) -> dict[str, Any] | None:
             event.get("price"),
         )
 
+    research_value = meta.get("research_context")
+    entry_evidence = (
+        dict(research_value)
+        if event_name == "candidate.approved" and isinstance(research_value, Mapping)
+        else {}
+    )
+
     ledger_complete = None
     if "ledger_complete" in outcome:
         ledger_complete = int(bool(outcome.get("ledger_complete")))
     elif "ledger_complete" in meta:
         ledger_complete = int(bool(meta.get("ledger_complete")))
+
+    # The post-order candidate.approved event is not the original strategy
+    # decision time. Bracket registration preserves the earlier decision_ts.
+    decision_ts = _number(meta.get("decision_ts"))
+    if (
+        event_name != "bracket.registered"
+        or decision_ts is None
+        or not 0.0 <= timestamp - decision_ts <= 300.0
+    ):
+        decision_ts = None
 
     return {
         "trade_id": trade_id,
@@ -570,9 +597,13 @@ def _build_trade_row(event: Mapping[str, Any]) -> dict[str, Any] | None:
         ),
         "ledger_complete": ledger_complete,
         "decision_at": (
-            timestamp
-            if event_name in {"signal.evaluated", "candidate.approved"}
-            else None
+            decision_ts
+            if decision_ts is not None
+            else (
+                timestamp
+                if event_name in {"signal.evaluated", "candidate.approved"}
+                else None
+            )
         ),
         "entry_submitted_at": (
             timestamp if event_name == "order.acknowledged" else None
@@ -590,6 +621,17 @@ def _build_trade_row(event: Mapping[str, Any]) -> dict[str, Any] | None:
         "costs_json": _mapping_json(costs),
         "execution_quality_json": _mapping_json(quality),
         "outcome_json": _mapping_json(outcome),
+        "entry_evidence_json": (
+            _mapping_json(
+                {
+                    **entry_evidence,
+                    "decision_at_epoch": timestamp,
+                    "build_sha": event.get("build_sha"),
+                }
+            )
+            if entry_evidence
+            else None
+        ),
     }
 
 

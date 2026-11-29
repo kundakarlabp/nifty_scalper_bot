@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from nifty_scalper_bot.backtesting.completed_trade_analysis import (
@@ -235,6 +237,46 @@ def test_walk_forward_stability_reports_oos_consistency_without_verdict() -> Non
     assert stability.aggregate_oos.net_pnl == 0.0
 
 
+def test_oos_path_aggregates_cross_fold_drawdown_and_realized_statistics() -> None:
+    values = [1.0, 1.0, 1.0, 1.0, 5.0, -2.0, -5.0, 1.0]
+    trades = canonicalize_completed_trades(
+        [
+            _trade(
+                f"t{index}",
+                float(index),
+                gross_pnl=net + 20.0,
+                net_pnl=net,
+            )
+            for index, net in enumerate(values, start=1)
+        ]
+    )
+    folds = chronological_walk_forward(trades, min_train_trades=4, test_trades=2)
+
+    stability = walk_forward_stability(folds)
+
+    assert stability.ready is True
+    assert [fold.test_summary.max_drawdown for fold in folds] == [2.0, 5.0]
+    assert stability.aggregate_oos.max_drawdown == 7.0
+    assert stability.aggregate_oos.trade_count == 4
+    assert stability.aggregate_oos.average_win == 3.0
+    assert stability.aggregate_oos.average_loss == -3.5
+    assert stability.aggregate_oos.profit_factor == pytest.approx(0.8571)
+
+
+def test_oos_path_incompleteness_is_reported_not_promoted() -> None:
+    trades = canonicalize_completed_trades(
+        [_trade(f"t{index}", float(index)) for index in range(1, 9)]
+    )
+    folds = chronological_walk_forward(trades, min_train_trades=4, test_trades=2)
+    incomplete = replace(folds[0], test_trades=())
+
+    stability = walk_forward_stability((incomplete, folds[1]))
+
+    assert stability.ready is False
+    assert "incomplete_oos_trade_path:2<4" in stability.blockers
+    assert stability.aggregate_oos.trade_count == 2
+
+
 def test_walk_forward_stability_rejects_invalid_minimum_folds() -> None:
     with pytest.raises(ValueError, match="minimum_folds"):
         walk_forward_stability((), minimum_folds=0)
@@ -401,6 +443,66 @@ def test_execution_data_quality_flags_explicit_stale_quote_exits() -> None:
     assert quality.median_exit_fill_latency_seconds == 0.7
     assert quality.total_execution_shortfall_cost == 50.0
     assert quality.blockers == ("known_stale_quote_exit_trades:1",)
+
+
+def test_execution_quality_requires_paired_finite_slippage_on_same_trade() -> None:
+    """Populated JSON keys and unpaired observations cannot certify coverage."""
+    trades = canonicalize_completed_trades(
+        [
+            _trade(
+                "both",
+                1.0,
+                execution_quality={
+                    "entry_slippage_bps": -4.0,
+                    "exit_slippage_bps": 4.0,
+                },
+            ),
+            _trade(
+                "missing-exit",
+                2.0,
+                execution_quality={
+                    "entry_slippage_bps": 1.5,
+                    "exit_slippage_bps": None,
+                },
+            ),
+            _trade(
+                "boolean-entry",
+                3.0,
+                execution_quality={
+                    "entry_slippage_bps": True,
+                    "exit_slippage_bps": 7.0,
+                },
+            ),
+            _trade(
+                "nan-entry",
+                4.0,
+                execution_quality={
+                    "entry_slippage_bps": float("nan"),
+                    "exit_slippage_bps": 0.0,
+                },
+            ),
+            _trade(
+                "better-exit",
+                5.0,
+                execution_quality={
+                    "entry_slippage_bps": 3.0,
+                    "exit_slippage_bps": -2.0,
+                    "exit_slippage_cost": -9.0,
+                },
+            ),
+        ]
+    )
+
+    report = execution_data_quality(trades)
+    assert report.total_trades == 5
+    assert report.measured_quality_trades == 2
+    assert report.measured_quality_fraction == 0.4
+    assert report.entry_slippage_samples == 3
+    assert report.exit_slippage_samples == 4
+    assert report.median_entry_slippage_bps == 1.5
+    assert report.median_exit_slippage_bps == 2.0
+    assert report.total_execution_shortfall_cost == -9.0
+    assert report.blockers == ("execution_quality_coverage:2/5",)
 
 
 def test_candidate_decision_funnel_preserves_reasons_and_structural_provenance() -> (

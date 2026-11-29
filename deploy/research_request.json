@@ -1,1 +1,6 @@
-{"id":"research-20261007-02","days":30,"mode":"components"}
+{
+  "id": "research-20261129-paired-adaptive-01",
+  "days": 8,
+  "mode": "runtime",
+  "profile": "paired_adaptive"
+}

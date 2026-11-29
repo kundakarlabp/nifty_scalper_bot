@@ -1,18 +1,30 @@
-"""Background maintenance tasks for order history persistence."""
+"""Background operational maintenance and replication tasks.
+
+Responsibilities: Schedule trade replication, archived market logs, heartbeats,
+order-history rotation, verified replay compression and optional Drive backups.
+The start_replay_compaction_task worker invokes archival strictly off-market.
+Safety: Maintenance cannot alter strategy decisions, broker orders or risk;
+Drive credentials remain outside the application and uploads never run in-market.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 from pathlib import Path
 from time import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, cast
 
 from nifty_scalper_bot.infra.daily_log_archive import (
     archive_interval_seconds,
     build_daily_log_archiver,
 )
 from nifty_scalper_bot.infra.log_rotation import rotate_order_history_archive
+from nifty_scalper_bot.infra.runtime_heartbeat import (
+    build_runtime_heartbeat,
+    heartbeat_interval_seconds,
+)
 from nifty_scalper_bot.infra.supabase_trade_replication import (
     build_supabase_trade_replicator,
     replication_interval_seconds,
@@ -122,6 +134,87 @@ def start_daily_log_archive_task() -> asyncio.Task[Any] | None:
             task_name="archive_daily_market_logs",
         )
     )
+
+
+def start_replay_compaction_task() -> asyncio.Task[Any] | None:
+    """Compress validated prior-day feed archives strictly off market hours."""
+    if os.getenv("REPLAY_ARCHIVE_COMPACTION_ENABLED", "true").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return None
+
+    def compact() -> list[dict[str, object]]:
+        from nifty_scalper_bot.config.paths import get_data_dir
+        from nifty_scalper_bot.storage.replay_compaction import (
+            compact_prior_sessions,
+        )
+
+        reports = cast(
+            list[dict[str, object]],
+            compact_prior_sessions(get_data_dir() / "replay_archive"),
+        )
+        for item in reports:
+            if item.get("complete_integrity_verified"):
+                LOGGER.info(
+                    "REPLAY_ARCHIVE_COMPACTED day=%s bytes=%s",
+                    item["session_date"],
+                    item["compressed_bytes"],
+                )
+            else:
+                LOGGER.warning(
+                    "REPLAY_ARCHIVE_COMPACTION_SKIPPED day=%s reason=%s",
+                    item["session_date"],
+                    item.get("error_type", "invalid_archive"),
+                )
+        remote = os.getenv("REPLAY_GDRIVE_REMOTE", "").strip()
+        if remote:
+            from nifty_scalper_bot.storage.replay_drive_backup import (
+                backup_prior_sessions,
+            )
+
+            try:
+                for saved in backup_prior_sessions(get_data_dir(), remote=remote):
+                    LOGGER.info(
+                        "REPLAY_DRIVE_BACKUP day=%s status=%s files=%s",
+                        saved["day"],
+                        saved["status"],
+                        saved.get("files", 0),
+                    )
+            except (OSError, RuntimeError, ValueError) as exc:
+                LOGGER.warning(
+                    "REPLAY_DRIVE_BACKUP_FAILED error_type=%s",
+                    type(exc).__name__,
+                )
+        return reports
+
+    task: asyncio.Task[Any] = safe_task(
+        run_periodic_task(
+            task_fn=lambda: asyncio.to_thread(compact),
+            interval_sec=3600,
+            task_name="compact_completed_replay_archive",
+            run_immediately=True,
+        )
+    )
+    return task
+
+
+def start_runtime_heartbeat_task() -> asyncio.Task[Any] | None:
+    """Independently mirror local health; never interrupt the trading engine."""
+    sender = build_runtime_heartbeat()
+    if sender is None:
+        return None
+    task: asyncio.Task[Any] = safe_task(
+        run_periodic_task(
+            task_fn=lambda: asyncio.to_thread(sender.report_once),
+            interval_sec=heartbeat_interval_seconds(),
+            task_name="mirror_runtime_heartbeat",
+            run_immediately=True,
+        )
+    )
+    return task
 
 
 def start_trade_replication_task(

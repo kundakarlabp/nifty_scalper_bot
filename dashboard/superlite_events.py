@@ -1,4 +1,13 @@
-"""Low-overhead parsing of actionable Nifty bot journal events."""
+"""Purpose: Parse engine journal lines into a compact operator event feed.
+
+Responsibilities:
+- parse_event extracts timestamps, event types and structured detail fields.
+- deduplicate_events and filter_events prepare bounded event views.
+- csv_bytes exports selected rows with credential redaction.
+
+Boundaries: Parsed logs are observations, not canonical trade state.
+Safety: Keep secrets redacted and preserve distinctions for hard errors.
+"""
 from __future__ import annotations
 
 import csv
@@ -6,7 +15,10 @@ import io
 import re
 from collections.abc import Iterable
 
-from dashboard.event_buffer import SECRET
+SECRET = re.compile(
+    r"(?i)(api[_ -]?key|api[_ -]?secret|access[_ -]?token|"
+    r"request[_ -]?token|password)\s*[:=]\s*\S+"
+)
 
 STAMP = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} IST)\]")
 FIELD = re.compile(r"\b([a-zA-Z][a-zA-Z0-9_]*)=([^\s,}]+)")
@@ -56,6 +68,7 @@ EVENT_WORDS = {
     "POSITION", "BROKER", "AUTH", "READY", "BLOCKER", "RISK", "COOLDOWN",
     "ERROR", "FAIL", "WARN", "DEGRADED", "STARTUP", "SHUTDOWN", "HYDRATION",
     "SUBSCRIPTION", "RECONCIL", "CONTRACT_SSOT", "LIVE_READINESS",
+    "CANDIDATE_REJECTED",
     *HISTORY_DIAGNOSTICS,
 }
 NULLS = {"", "none", "null", "nil", "false", "0", "unknown", "n/a", "na"}

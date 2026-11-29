@@ -1,9 +1,12 @@
-"""Minimum executable-lot affordability for live readiness.
+"""Purpose: Evaluate whether one chosen NIFTY option lot is affordable.
 
-This module evaluates one supplied contract and never chooses a strike. Callers
-may use the result only after strategy, side, expiry and liquidity ranking; the
-authoritative order-manager margin/risk gates still run immediately before
-submission.
+Responsibilities:
+- evaluate_minimum_lot_affordability combines cash, lot, margin and stop risk.
+- MinimumLotAffordability reports determinate/blocked state and reasons.
+- Reuse shared cost and margin estimators, not duplicate heuristics.
+
+Boundaries: Does not select strikes, approve signals or place orders.
+Safety: Final risk, margin and broker preflight still govern submission.
 """
 
 from __future__ import annotations
@@ -13,7 +16,11 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping
 
-from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
+from nifty_scalper_bot.execution.margin_engine import estimate_fallback_cash_required
+from nifty_scalper_bot.risk.cost_model import (
+    estimate_protective_stop_limit_loss,
+    estimate_round_trip_cost,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,11 +48,14 @@ class MinimumLotAffordability:
     plan_stop_distance: float | None = None
     plan_cost_inclusive_risk: float | None = None
     plan_risk_affordable: bool | None = None
+    plan_stop_limit_cost_inclusive_risk: float | None = None
     capacity_blocker: str | None = None
     max_daily_loss: float | None = None
     current_day_loss: float | None = None
     completed_trade_costs_today: float | None = None
     day_loss_source: str | None = None
+    cash_shortfall: float | None = None
+    plan_risk_shortfall: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -97,6 +107,8 @@ def _risk_budget_snapshot(
     lot_size: int,
     *,
     available_balance: float | None = None,
+    refresh_risk: bool = False,
+    risk_snapshot: Any | None = None,
 ) -> tuple[
     float | None,
     float | None,
@@ -136,8 +148,35 @@ def _risk_budget_snapshot(
         getattr(manager, "_completed_trade_costs_today", None), minimum=0.0
     )
     day_loss_source = "risk_switches"
+
+    # The final order gate refreshes realised P&L before checking daily risk.
+    # Refresh only for a materialised stop/entry, not periodic cash readiness.
+    # Otherwise a recent losing trade can leave selection with yesterday's
+    # (or pre-fill) allowance while the final gate correctly rejects it.
+    authoritative = risk_snapshot
+    reader = getattr(manager, "snapshot", None)
+    if refresh_risk and authoritative is None and callable(reader):
+        try:
+            authoritative = reader()
+        except Exception:
+            authoritative = None
+        if authoritative is None:
+            authoritative = object()  # fail closed; no stale switch fallback
+    if refresh_risk and authoritative is not None:
+        max_day_loss = _finite_float(
+            getattr(authoritative, "max_day_loss", None), minimum=0.0
+        )
+        current_day_loss = _finite_float(
+            getattr(authoritative, "day_loss", None), minimum=0.0
+        )
+        if max_day_loss is None or current_day_loss is None:
+            day_loss_source = "risk_snapshot_unavailable"
+        else:
+            day_loss_source = "risk_snapshot"
+            if max_day_loss > 0.0:
+                remaining = max(max_day_loss - current_day_loss, 0.0)
     switches = getattr(manager, "_switches", None)
-    if switches is not None:
+    if day_loss_source == "risk_switches" and switches is not None:
         max_day_loss = _finite_float(
             getattr(switches, "max_day_loss", None), minimum=0.0
         )
@@ -154,7 +193,11 @@ def _risk_budget_snapshot(
                 remaining = 0.0
 
     budgets = [value for value in (per_trade, remaining) if value is not None]
-    effective = min(budgets) if budgets else None
+    effective = (
+        None
+        if day_loss_source == "risk_snapshot_unavailable"
+        else min(budgets) if budgets else None
+    )
     max_stop_distance = (
         effective / float(lot_size) if effective is not None and lot_size > 0 else None
     )
@@ -179,13 +222,17 @@ def evaluate_minimum_lot_affordability(
     fallback_balance: Any | None = None,
     plan_entry_price: Any | None = None,
     plan_stop_loss: Any | None = None,
+    risk_snapshot: Any | None = None,
 ) -> MinimumLotAffordability:
     """Evaluate whether one supplied BUY option lot is cash executable.
 
-    Readiness mirrors the MarginEngine cash-capacity path: ask premium × lot
-    size × margin factor, with the configured margin buffer reducing executable
-    cash. Risk-budget fields remain diagnostic unless the caller supplies the
-    materialized entry and stop. In particular,
+    Readiness mirrors the MarginEngine long-option cash-capacity path: the BUY
+    premium debit is ask × lot size, with the configured margin buffer retaining
+    one explicit cash reserve. The margin-factor setting remains observable for
+    legacy non-option fallback paths but is not stacked onto a fully paid option
+    BUY. Risk-budget fields remain diagnostic unless the caller supplies the
+    materialized entry and stop, except where even a one-tick stop on one
+    option lot exceeds the known daily budget. In particular,
     ``candidate_min_risk_distance`` is a transaction-cost/net-R:R modelling
     quantity, not an actual strategy stop, so it must never veto a contract.
     The final materialized stop is still enforced by MarginEngine and
@@ -259,7 +306,13 @@ def evaluate_minimum_lot_affordability(
             balance_source,
         )
 
-    required = ask * lot_size * margin_factor
+    required = estimate_fallback_cash_required(
+        symbol=normalized_symbol,
+        side="BUY",
+        price=ask,
+        quantity=lot_size,
+        margin_factor=margin_factor,
+    )
     executable_capacity = available * margin_buffer
     cash_affordable = bool(required > 0 and executable_capacity >= required)
     (
@@ -275,6 +328,8 @@ def evaluate_minimum_lot_affordability(
         order_manager,
         lot_size,
         available_balance=available,
+        refresh_risk=plan_entry_price is not None or plan_stop_loss is not None,
+        risk_snapshot=risk_snapshot,
     )
 
     # Keep the historical floor fields for observability/API compatibility, but
@@ -294,6 +349,15 @@ def evaluate_minimum_lot_affordability(
         if minimum_viable_risk_distance is not None
         else None
     )
+    # Unlike the transaction-cost R:R model above, this is an impossibility
+    # proof: no valid NFO option stop can be smaller than one price tick.
+    # Final live admission still checks the actual stop plus estimated costs.
+    tick_size = _finite_float(_field(quote, "tick_size"), minimum=0.0) or 0.05
+    one_tick_stop_unaffordable = bool(
+        normalized_symbol.upper().startswith("NFO:")
+        and effective_one_lot_risk_budget is not None
+        and effective_one_lot_risk_budget + 1e-9 < tick_size * lot_size
+    )
     risk_floor_affordable: bool | None = None
     if one_lot_minimum_risk is not None and effective_one_lot_risk_budget is not None:
         risk_floor_affordable = bool(
@@ -306,6 +370,7 @@ def evaluate_minimum_lot_affordability(
     plan_stop_distance: float | None = None
     plan_cost_inclusive_risk: float | None = None
     plan_risk_affordable: bool | None = None
+    plan_stop_limit_cost_inclusive_risk: float | None = None
     if plan_entry is not None and plan_stop is not None and plan_entry > plan_stop:
         plan_stop_distance = plan_entry - plan_stop
         # Mirror OrderManager's protected BUY price and distance reanchoring so
@@ -327,9 +392,20 @@ def evaluate_minimum_lot_affordability(
             half_spread=cost_model_half_spread,
         ).total
         plan_cost_inclusive_risk = plan_stop_distance * lot_size + stop_cost
-        if effective_one_lot_risk_budget is not None:
+        if protected_stop > 0.0:
+            plan_stop_limit_cost_inclusive_risk = estimate_protective_stop_limit_loss(
+                entry_price=protected_entry,
+                stop_price=protected_stop,
+                quantity=lot_size,
+                half_spread=cost_model_half_spread,
+            )
+        if (
+            effective_one_lot_risk_budget is not None
+            and plan_stop_limit_cost_inclusive_risk is not None
+        ):
             plan_risk_affordable = bool(
-                plan_cost_inclusive_risk <= effective_one_lot_risk_budget + 1e-9
+                max(plan_cost_inclusive_risk, plan_stop_limit_cost_inclusive_risk)
+                <= effective_one_lot_risk_budget + 1e-9
             )
 
     if not cash_affordable:
@@ -348,10 +424,30 @@ def evaluate_minimum_lot_affordability(
             else "risk_budget_unavailable"
         )
         capacity_blocker = "risk"
+    elif one_tick_stop_unaffordable:
+        affordable = False
+        reason = "minimum_lot_one_tick_risk_unaffordable"
+        capacity_blocker = "risk"
     else:
         affordable = True
         reason = "affordable"
         capacity_blocker = None
+
+    # Quantify why a genuine one-lot option is infeasible, without changing
+    # the stop, contract-selection policy, risk ceiling or broker admission.
+    # A missing authoritative budget remains unknown, never a zero shortfall.
+    cash_shortfall = max(0.0, required - executable_capacity)
+    plan_risk_shortfall = (
+        max(
+            0.0,
+            max(plan_cost_inclusive_risk, plan_stop_limit_cost_inclusive_risk)
+            - effective_one_lot_risk_budget,
+        )
+        if plan_cost_inclusive_risk is not None
+        and plan_stop_limit_cost_inclusive_risk is not None
+        and effective_one_lot_risk_budget is not None
+        else None
+    )
 
     return MinimumLotAffordability(
         normalized_symbol,
@@ -377,11 +473,14 @@ def evaluate_minimum_lot_affordability(
         plan_stop_distance=plan_stop_distance,
         plan_cost_inclusive_risk=plan_cost_inclusive_risk,
         plan_risk_affordable=plan_risk_affordable,
+        plan_stop_limit_cost_inclusive_risk=plan_stop_limit_cost_inclusive_risk,
         capacity_blocker=capacity_blocker,
         max_daily_loss=max_daily_loss,
         current_day_loss=current_day_loss,
         completed_trade_costs_today=completed_trade_costs_today,
         day_loss_source=day_loss_source,
+        cash_shortfall=cash_shortfall,
+        plan_risk_shortfall=plan_risk_shortfall,
     )
 
 

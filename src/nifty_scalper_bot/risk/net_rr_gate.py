@@ -1,4 +1,13 @@
-"""Final transaction-cost-aware reward-to-risk gate for option entries."""
+"""Purpose: Evaluate final option-entry reward/risk after transaction costs.
+
+Responsibilities:
+- NetRRResult reports net and gross reward/risk with execution friction.
+- Final gate combines selected stop, target, quantity and cost assumptions.
+- Reuse cost_model for fees instead of separate approximations.
+
+Boundaries: This pure risk check does not submit, resize or reconcile broker orders.
+Safety: Infeasible or uncertain net expectancy fails the final entry gate.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from nifty_scalper_bot.risk.cost_model import (
+    estimate_protective_stop_limit_loss,
     estimate_round_trip_cost,
     evaluate_net_reward_risk,
     minimum_net_reward_risk,
@@ -27,6 +37,7 @@ class NetRRResult:
     target_cost: float
     stop_cost: float
     half_spread: float
+    stop_limit_net_risk: float | None = None
 
 
 def _positive(value: Any) -> float | None:
@@ -176,6 +187,12 @@ def evaluate_final_net_rr(signal: Any) -> NetRRResult | None:
         target_cost=economics.target_cost.total,
         stop_cost=economics.stop_cost.total,
         half_spread=half_spread,
+        stop_limit_net_risk=estimate_protective_stop_limit_loss(
+            entry_price=entry,
+            stop_price=stop,
+            quantity=quantity,
+            half_spread=cost_half_spread,
+        ),
     )
 
 
@@ -241,7 +258,7 @@ def minimum_target_for_net_rr(signal: Any, *, tick_size: float = 0.05) -> float 
             entry_price=entry,
             exit_price=candidate,
             quantity=quantity,
-            half_spread=half_spread,
+            half_spread=cost_half_spread,
         ).total
         net_reward = (candidate - entry) * quantity - target_cost
         return net_reward / net_risk if net_reward > 0.0 else 0.0

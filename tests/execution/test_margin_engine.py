@@ -50,6 +50,23 @@ def _inputs(**overrides: float | int | str | None) -> MarginInputs:
     return MarginInputs(**base)  # type: ignore[arg-type]
 
 
+def test_non_option_fallback_retains_configured_margin_factor() -> None:
+    engine = MarginEngine(
+        broker=object(), data_hub=None, lot_size_resolver=None, clock=lambda: 0.0
+    )
+    decision = engine.plan(
+        _inputs(
+            symbol="NIFTY",
+            requested_qty=1,
+            max_lots_per_trade=1,
+            margin_factor=1.1,
+        )
+    )
+
+    assert decision.ok
+    assert decision.est_required == pytest.approx(110.0)
+
+
 def test_plan_steps_down_fallback_margin_to_affordable_quantity() -> None:
     engine = MarginEngine(
         broker=object(), data_hub=None, lot_size_resolver=None, clock=lambda: 0.0
@@ -255,6 +272,26 @@ def test_option_one_lot_accepted_as_broker_units() -> None:
     assert decision.quantity == 65
 
 
+def test_long_option_fallback_margin_uses_single_cash_reserve() -> None:
+    decision = _opt_engine().plan(
+        _opt_inputs(
+            price=153.2,
+            stop_loss=152.0,
+            balance=11_355.70,
+            per_trade_risk_pct=100.0,
+            per_trade_cap_pct=100.0,
+            margin_factor=1.1,
+            margin_buffer=0.9,
+            max_lots_per_trade=1,
+        )
+    )
+
+    assert decision.ok
+    assert decision.quantity == 65
+    assert decision.est_required == pytest.approx(153.2 * 65)
+    assert decision.available == pytest.approx(11_355.70)
+
+
 def test_option_two_lots_accepted() -> None:
     decision = _opt_engine().plan(
         _opt_inputs(requested_qty=130, balance=2_000_000.0)
@@ -305,3 +342,57 @@ def test_option_affordability_uses_selected_premium_not_underlying() -> None:
     assert decision.ok
     assert decision.quantity == 65
     assert decision.est_required == pytest.approx(7_800.0)
+
+
+class _FundsHub:
+    def __init__(self, amount=None, snapshot=None):
+        self.amount = amount
+        self.snapshot = snapshot
+
+    def get_available_balance(self, *, force=False):
+        return self.amount
+
+    def get_account_snapshot(self, *, force=False):
+        return self.snapshot or {}
+
+
+def test_broker_verified_zero_cash_cannot_reuse_nonzero_margin_input() -> None:
+    engine = MarginEngine(
+        broker=object(),
+        data_hub=_FundsHub(amount=0.0),
+        lot_size_resolver=None,
+        clock=lambda: 0.0,
+    )
+    decision = engine.plan(_opt_inputs(balance=15_059.20))
+    assert not decision.ok
+    assert decision.available == pytest.approx(0.0)
+    assert decision.quantity == 0
+
+
+def test_missing_broker_funds_fails_closed_when_data_hub_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    engine = MarginEngine(
+        broker=object(),
+        data_hub=_FundsHub(amount=None),
+        lot_size_resolver=None,
+        clock=lambda: 0.0,
+    )
+    decision = engine.plan(_opt_inputs(balance=15_059.20))
+    assert not decision.ok
+    assert decision.available == pytest.approx(0.0)
+    assert decision.quantity == 0
+
+
+def test_zero_cash_in_broker_snapshot_is_authoritative() -> None:
+    hub = _FundsHub(
+        amount=None,
+        snapshot={"equity": {"available": {"live_balance": 0.0}}},
+    )
+    engine = MarginEngine(
+        broker=object(), data_hub=hub, lot_size_resolver=None, clock=lambda: 0.0
+    )
+    decision = engine.plan(_opt_inputs(balance=15_059.20))
+    assert not decision.ok
+    assert decision.available == pytest.approx(0.0)

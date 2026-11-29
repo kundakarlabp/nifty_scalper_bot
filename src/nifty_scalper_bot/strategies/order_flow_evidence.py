@@ -91,6 +91,7 @@ class TemporalOfiAccumulator:
             "ofi_3s": 0.0,
             "ofi_1s_normalized": 0.0,
             "ofi_3s_normalized": 0.0,
+            "ofi_3s_span_seconds": 0.0,
             "ofi_update_count_1s": 0,
             "ofi_update_count_3s": 0,
             "ofi_1s_complete": True,
@@ -122,11 +123,30 @@ class TemporalOfiAccumulator:
         observed_at: float,
     ) -> dict[str, object]:
         """Return latest OFI snapshot after one accepted canonical tick."""
+        source = str(quote.get("source") or "").strip().lower()
+        ws_sources = {"ws", "ws_full", "full", "websocket", "stream"}
+        # A REST/polling snapshot cannot establish temporal exchange book flow.
+        if source and source not in ws_sources:
+            return self._baseline_snapshot(0.0, 0.0)
         book = self._best_book(quote)
         now = self._float(observed_at)
         if book is None or now is None or now <= 0.0:
-            with self._lock:
-                self._state.pop(symbol, None)
+            depth = quote.get("depth")
+            sparse_ws = (
+                source in ws_sources
+                and now is not None
+                and now > 0.0
+                and (
+                    not isinstance(depth, Mapping)
+                    or not depth.get("buy")
+                    or not depth.get("sell")
+                )
+            )
+            # Incomplete WS packets are not usable OFI, but must not erase
+            # recent FULL-book history. Malformed FULL books/clocks still reset.
+            if not sparse_ws:
+                with self._lock:
+                    self._state.pop(symbol, None)
             return self._baseline_snapshot(0.0, 0.0)
         bid, ask, bid_qty, ask_qty = book
         version: object = update_version
@@ -187,6 +207,8 @@ class TemporalOfiAccumulator:
                 now=now,
                 seconds=3.0,
             )
+            recent_3s = [event[0] for event in events if now - event[0] <= 3.0]
+            span_3s = (recent_3s[-1] - recent_3s[0]) if len(recent_3s) >= 2 else 0.0
             snapshot = {
                 "ofi_ready": count_1s >= 2
                 and (not truncated_at or now - truncated_at > 1.0),
@@ -195,6 +217,7 @@ class TemporalOfiAccumulator:
                 "ofi_3s": ofi_3s,
                 "ofi_1s_normalized": normalized_1s,
                 "ofi_3s_normalized": normalized_3s,
+                "ofi_3s_span_seconds": max(0.0, span_3s),
                 "ofi_update_count_1s": count_1s,
                 "ofi_update_count_3s": count_3s,
                 "ofi_1s_complete": not truncated_at or now - truncated_at > 1.0,
