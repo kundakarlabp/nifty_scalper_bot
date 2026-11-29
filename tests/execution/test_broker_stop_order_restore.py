@@ -25,6 +25,12 @@ def _restore(monkeypatch, tmp_path, raw_type):
                     "client_order_id": "stop:entry-1",
                     "tag": "protective-stop",
                     "intent": "EXIT",
+                    "trigger_price": 96.0,
+                    "stop_loss": 96.0,
+                    "take_profit": 120.0,
+                    "instrument_token": 1234,
+                    "resolved_lot_size": 65,
+                    "trade_provenance": {"entry_order_original_limit_price": 100.0},
                 }
             }
         ),
@@ -60,6 +66,12 @@ def test_saved_order_restores_type_and_client_identity(
     assert manager._client_order_index["stop:entry-1"] == "stop-1"
     assert restored.tag == "protective-stop"
     assert restored.intent == "EXIT"
+    assert restored.trigger_price == 96.0
+    assert restored.stop_loss == 96.0
+    assert restored.take_profit == 120.0
+    assert restored.instrument_token == 1234
+    assert restored.resolved_lot_size == 65
+    assert restored.trade_provenance["entry_order_original_limit_price"] == 100.0
 
 
 @pytest.mark.parametrize("raw_type", ["UNKNOWN_BROKER_ORDER", None])

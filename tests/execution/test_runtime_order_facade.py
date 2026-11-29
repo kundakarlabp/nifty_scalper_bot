@@ -1140,9 +1140,29 @@ def test_open_live_entry_reprices_same_order_within_small_budget(monkeypatch) ->
         settings=SimpleNamespace(per_trade_risk_pct=5.0),
         snapshot=lambda: SimpleNamespace(max_day_loss=5_000.0, day_loss=0.0),
     )
-    quote = {"bid": 100.8, "ask": 101.0, "age_ms": 10.0}
+    quote = {
+        "bid": 100.8,
+        "ask": 101.0,
+        "age_ms": 10.0,
+        "source": "ws",
+        "source_timestamp_valid": True,
+        "depth_available": True,
+        "tradable_quote": True,
+        "bid_qty": 65,
+        "ask_qty": 65,
+        "depth_qty": 130,
+    }
     manager._get_latest_quote_safe = lambda _symbol: dict(quote)
     manager._extract_quote_diagnostics = lambda payload: dict(payload)
+
+    def validate(_plan):
+        return order_manager_core.OrderPreflightResult(
+            True, details={"quote": dict(quote)}
+        )
+
+    manager._validate_trade_plan = validate
+    manager._apply_entry_margin_gate = lambda plan, _price: (plan, None)
+    manager._persist_order_snapshot = lambda _order: None
     manager._lock = threading.RLock()
     entry = order_manager_core.OrderDetails(
         order_id="ENTRY-REPRICE",
@@ -1156,9 +1176,19 @@ def test_open_live_entry_reprices_same_order_within_small_budget(monkeypatch) ->
         take_profit=112.0,
         intent="ENTRY",
         resolved_lot_size=65,
+        requested_lots=1,
         trade_provenance={
             "bracket_anchor_mode": "distance",
             "entry_order_original_limit_price": 100.5,
+            "entry_reprice_guard": {
+                "entry_price": 100.5,
+                "strategy_name": "SMC",
+                "max_quote_age_ms": 1000,
+                "max_spread_pct": 1.0,
+                "min_depth_qty": 65,
+                "max_signal_age_seconds": 0.0,
+                "max_entry_drift_pct": 1.0,
+            },
         },
     )
     manager._orders = {entry.order_id: entry}
@@ -1186,6 +1216,22 @@ def test_open_live_entry_reprices_same_order_within_small_budget(monkeypatch) ->
         "filled_quantity": 0,
         "pending_quantity": 65,
     }
+    quote["source"] = "rest"
+    RuntimeOrderManager._apply_broker_order_update(manager, payload)
+    assert modified == []
+    quote["source"] = "ws"
+    quote["ask_qty"] = 1
+    RuntimeOrderManager._apply_broker_order_update(manager, payload)
+    assert modified == []
+    quote["ask_qty"] = 65
+    manager._apply_entry_margin_gate = lambda _plan, _price: (None, object())
+    RuntimeOrderManager._apply_broker_order_update(manager, payload)
+    assert modified == []
+    manager._apply_entry_margin_gate = lambda plan, _price: (plan, None)
+    entry.trade_provenance["entry_open_reprice_restored"] = True
+    RuntimeOrderManager._apply_broker_order_update(manager, payload)
+    assert modified == []
+    entry.trade_provenance.pop("entry_open_reprice_restored")
     RuntimeOrderManager._apply_broker_order_update(manager, payload)
     assert modified == [("ENTRY-REPRICE", {"price": 101.0})]
     assert entry.price == 101.0
@@ -1213,6 +1259,13 @@ def test_open_entry_repricing_refuses_post_cost_unprofitable_geometry(
         "bid": 100.85,
         "ask": 101.0,
         "age_ms": 10.0,
+        "source": "ws",
+        "source_timestamp_valid": True,
+        "depth_available": True,
+        "tradable_quote": True,
+        "bid_qty": 65,
+        "ask_qty": 65,
+        "depth_qty": 130,
     }
     manager._extract_quote_diagnostics = lambda payload: dict(payload)
     manager._lock = threading.RLock()
@@ -1228,6 +1281,20 @@ def test_open_entry_repricing_refuses_post_cost_unprofitable_geometry(
         take_profit=106.0,
         intent="ENTRY",
         resolved_lot_size=65,
+        requested_lots=1,
+        trade_provenance={
+            "bracket_anchor_mode": "distance",
+            "entry_order_original_limit_price": 100.5,
+            "entry_reprice_guard": {
+                "entry_price": 100.5,
+                "strategy_name": "SMC",
+                "max_quote_age_ms": 1000,
+                "max_spread_pct": 1.0,
+                "min_depth_qty": 65,
+                "max_signal_age_seconds": 0.0,
+                "max_entry_drift_pct": 1.0,
+            },
+        },
     )
     manager._orders = {entry.order_id: entry}
     manager._positions = SimpleNamespace(

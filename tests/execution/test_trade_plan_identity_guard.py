@@ -174,6 +174,15 @@ def test_order_details_persists_lifecycle_contract_identity() -> None:
         contract_expiry="2026-07-30",
         exchange_order_id="ex-1",
         signal_id="sig-1",
+        stop_loss=95.0,
+        take_profit=115.0,
+        trigger_price=96.0,
+        product="MIS",
+        applied_filled_quantity=10,
+        trade_provenance={
+            "entry_order_original_limit_price": 100.5,
+            "entry_open_reprice_count": 1,
+        },
     )
 
     payload = core.OrderManager._serialize(
@@ -186,6 +195,11 @@ def test_order_details_persists_lifecycle_contract_identity() -> None:
     assert restored.bracket_id == "bracket-1"
     assert restored.instrument_token == 123
     assert restored.contract_expiry == "2026-07-30"
+    assert restored.stop_loss == 95.0
+    assert restored.take_profit == 115.0
+    assert restored.trigger_price == 96.0
+    assert restored.applied_filled_quantity == 10
+    assert restored.trade_provenance == order.trade_provenance
 
 
 def test_live_trade_plan_requires_active_basket_before_broker_attempt(

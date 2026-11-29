@@ -3,6 +3,7 @@
 Runtime role:
 - THE production order path. Places, modifies, and tracks orders against the
   broker (Kite), handling retries, idempotency, and lifecycle transitions.
+- Restores persisted order protection, identity and original entry geometry.
 - Coordinates with the bracket manager (SL/TP), position manager, and risk
   guardrails around each order.
 - on_broker_stream_update journals Kite account order-state evidence and sends
@@ -159,6 +160,7 @@ from nifty_scalper_bot.utils.pricing import (
 
 from nifty_scalper_bot.utils.rate_limiter import RateLimiter
 from nifty_scalper_bot.utils.reasons import canonical
+from nifty_scalper_bot.utils.serialization import to_json_safe
 from nifty_scalper_bot.utils.symbols import is_strategy_instrument, normalize_symbol
 
 # Consumed deterministic signal ids are persisted inside the existing position
@@ -9736,7 +9738,31 @@ class OrderManager:
                         signal_id=record.get("signal_id"),
                         trade_lifecycle_id=record.get("trade_lifecycle_id"),
                         linked_entry_order_id=record.get("linked_entry_order_id"),
+                        stop_loss=_positive_exit_provenance_value(
+                            record.get("stop_loss")
+                        ),
+                        take_profit=_positive_exit_provenance_value(
+                            record.get("take_profit")
+                        ),
+                        trigger_price=_positive_exit_provenance_value(
+                            record.get("trigger_price")
+                        ),
+                        bracket_id=record.get("bracket_id"),
+                        basket_version=record.get("basket_version"),
+                        instrument_token=self._coerce_int(
+                            record.get("instrument_token")
+                        ),
+                        contract_expiry=record.get("contract_expiry"),
+                        requested_lots=int(record.get("requested_lots", 0) or 0),
+                        resolved_lot_size=int(record.get("resolved_lot_size", 0) or 0),
+                        trade_provenance=(
+                            dict(record["trade_provenance"])
+                            if isinstance(record.get("trade_provenance"), Mapping)
+                            else {}
+                        ),
                     )
+                    if order.intent == "ENTRY":
+                        order.trade_provenance["entry_open_reprice_restored"] = True
 
                     with self._lock:
                         self._orders[oid] = order
@@ -13863,6 +13889,12 @@ class OrderManager:
             "requested_lots": order.requested_lots,
             "resolved_lot_size": order.resolved_lot_size,
             "entry_lifecycle_state": order.entry_lifecycle_state,
+            "stop_loss": order.stop_loss,
+            "take_profit": order.take_profit,
+            "trigger_price": order.trigger_price,
+            "product": order.product,
+            "applied_filled_quantity": order.applied_filled_quantity,
+            "trade_provenance": to_json_safe(order.trade_provenance),
         }
 
     def _serialize_bracket_state(self, state: BracketState) -> BracketDict:
@@ -13965,6 +13997,21 @@ class OrderManager:
                 timestamp=timestamp,
                 filled_quantity=int(payload.get("filled_quantity", 0)),
                 average_price=avg_price,  # Mapped correctly
+                fill_price=_positive_exit_provenance_value(payload.get("fill_price")),
+                applied_filled_quantity=int(
+                    payload.get("applied_filled_quantity", 0) or 0
+                ),
+                stop_loss=_positive_exit_provenance_value(payload.get("stop_loss")),
+                take_profit=_positive_exit_provenance_value(payload.get("take_profit")),
+                trigger_price=_positive_exit_provenance_value(
+                    payload.get("trigger_price")
+                ),
+                product=str(payload.get("product") or "MIS"),
+                trade_provenance=(
+                    dict(payload["trade_provenance"])
+                    if isinstance(payload.get("trade_provenance"), Mapping)
+                    else {}
+                ),
                 tag=payload.get("tag"),
                 client_order_id=payload.get("client_order_id"),
                 rejection_reason=payload.get("rejection_reason"),
@@ -14155,6 +14202,8 @@ class OrderManager:
                 except ValueError as exc:
                     self._logger.error("Failure in restore_open_orders: %s", exc)
                     continue
+                if order.intent == "ENTRY":
+                    order.trade_provenance["entry_open_reprice_restored"] = True
                 self._orders[order.order_id] = order
                 history_index = self._resolve_history_index(order.order_id)
                 if history_index is not None:
