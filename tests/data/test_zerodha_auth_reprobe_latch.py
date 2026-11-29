@@ -64,7 +64,7 @@ def test_failed_auth_reprobe_keeps_latch_and_never_logs_restored(monkeypatch, ca
     client._client.close()
 
 
-def test_public_instrument_success_cannot_restore_auth_latch(monkeypatch, caplog) -> None:
+def test_instrument_dump_cannot_restore_auth_latch(monkeypatch, caplog) -> None:
     """Unauthenticated instrument dumps are not proof that a Kite token recovered."""
     client = ZerodhaKiteClient(api_key="k", access_token="t")
     calls: list[str] = []
