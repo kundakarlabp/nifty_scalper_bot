@@ -2871,9 +2871,7 @@ class ZerodhaKiteClient(BaseBrokerClient):
                         if isinstance(payload, Mapping)
                         else "authentication_failed"
                     )
-                self._reset_transient_state(
-                    authenticated_success=proves_authentication
-                )
+                self._reset_transient_state(authenticated_success=proves_authentication)
                 return payload
 
             if response.status_code == 429:
