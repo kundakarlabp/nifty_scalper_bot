@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from pathlib import Path
@@ -37,6 +38,27 @@ def test_raw_capture_precedes_lossy_enqueue_callback(monkeypatch) -> None:
     mdm._enqueue_latest_tick_for_drain = lambda *_a: observed.append("queue")
     mdm._enqueue_tick_threadsafe({"instrument_token": 123})
     assert observed == ["receipt", "capture", "queue"]
+
+
+def test_native_ingress_preserves_preloop_buffer_and_excludes_rest() -> None:
+    mdm = _capture_owner()
+    mdm._main_loop = None
+    observed = []
+    mdm._record_raw_ws_receive = lambda *_a: observed.append("receipt")
+    mdm._capture_raw_ws_ingress = lambda *_a: observed.append("capture")
+    mdm._enqueue_latest_tick_for_drain = lambda *_a: observed.append("queue")
+    mdm._emit_priority_summaries_if_due = lambda: None
+
+    mdm._enqueue_tick_threadsafe({"instrument_token": 123})
+    assert observed == ["receipt", "capture", "queue"]
+    observed.clear()
+    mdm._enqueue_tick_threadsafe({"instrument_token": 123, "source": "rest_poll"})
+    assert observed == ["queue"]
+
+    observed.clear()
+    mdm._main_loop = SimpleNamespace(is_running=lambda: True)
+    asyncio.run(mdm.push_tick({"instrument_token": 123, "source": "poll"}))
+    assert observed == ["queue"]
 
 
 def test_raw_wire_capture_preserves_original_nested_depth_and_epoch(

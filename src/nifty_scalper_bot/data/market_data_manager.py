@@ -16,6 +16,8 @@ Runtime role:
   shared asyncio executor, and exports bounded latency percentiles (worker
   dispatch/await samples are per batch; individual tick samples remain per tick).
 - Restricts replay capture to the exchange session, without gating live quotes.
+- Owns native bounded ingress (including pre-loop buffering); legacy hardening
+  must not replace it. REST fallback cannot count as WebSocket receipt proof.
 - Optional pre-queue raw receipt capture uses ReplayArchive; initialization is
   before transport start, and capture failure invalidates research only.
 
@@ -425,6 +427,8 @@ class MarketDataManager:
     _native_candle_flush_lifecycle_owner = True
 
     _tick_accounting_hardening_installed = True
+
+    _native_tick_ingress_owner = True
 
     def __init__(
         self,
@@ -7082,8 +7086,13 @@ class MarketDataManager:
         """Queue one raw websocket tick through the supported bounded ingress path."""
         payload = dict(raw_tick)
         raw_receive_mono = time.monotonic()
-        self._record_raw_ws_receive(payload, raw_receive_mono)
-        self._capture_raw_ws_ingress(payload)
+        if (
+            str(payload.get("source") or "ws").lower()
+            in {"ws", "ws_full", "full", "websocket"}
+            and payload.get("timestamp_source") != "rest_poll"
+        ):
+            self._record_raw_ws_receive(payload, raw_receive_mono)
+            self._capture_raw_ws_ingress(payload)
         payload.setdefault("_enqueued_monotonic", raw_receive_mono)
         loop = self._main_loop
         if loop is None or not loop.is_running():
@@ -7114,8 +7123,13 @@ class MarketDataManager:
         except Exception:  # pragma: no cover — defensive
             return
         raw_receive_mono = time.monotonic()
-        self._record_raw_ws_receive(tick_payload, raw_receive_mono)
-        self._capture_raw_ws_ingress(tick_payload)
+        if (
+            str(tick_payload.get("source") or "ws").lower()
+            in {"ws", "ws_full", "full", "websocket"}
+            and tick_payload.get("timestamp_source") != "rest_poll"
+        ):
+            self._record_raw_ws_receive(tick_payload, raw_receive_mono)
+            self._capture_raw_ws_ingress(tick_payload)
         tick_payload.setdefault("_enqueued_monotonic", raw_receive_mono)
         # Ingress receipt is not a substitute for a missing market timestamp.
         tick_payload.setdefault("_mdm_received_at", time.time())
