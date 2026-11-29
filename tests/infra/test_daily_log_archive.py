@@ -225,3 +225,60 @@ def test_exchange_holiday_keeps_logs_without_replay_research(monkeypatch) -> Non
     result = archiver.archive_once(datetime(2026, 11, 24, 16, 0, tzinfo=IST))
     assert result["finalized"] is True
     assert calls[0]["log_text"] == "holiday journal"
+
+
+def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> None:
+    import json
+
+    from nifty_scalper_bot.infra import market_research_report
+    from nifty_scalper_bot.ops import research_jobs
+
+    status = {
+        "id": "paired-test",
+        "mode": "runtime",
+        "state": "completed",
+        "runtime_replay_completed": True,
+        "operator_token": "SECRET",
+        "runtime_replay": {
+            "completed_sessions": 1,
+            "sessions": [
+                {
+                    "date": "2026-11-26",
+                    "state": "completed",
+                    "raw_quotes": ["SECRET"],
+                    "stress": [
+                        {
+                            "state": "MODELED_PAIRED_COMPARISON",
+                            "slippage_bps_per_side": 25,
+                            "entry_parity": True,
+                            "baseline_net": -100.0,
+                            "adaptive_net": 50.0,
+                            "net_delta": 150.0,
+                            "private_path": "/private/SECRET",
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    monkeypatch.setattr(research_jobs, "read_status", lambda _root: status)
+    monkeypatch.setattr(
+        market_research_report, "capture_storage_status", lambda _day: {}
+    )
+    calls = []
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda _start, _end: "journal",
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
+    )
+    archiver._capture_storage_probe_enabled = True
+    archiver.archive_once(datetime(2026, 11, 30, 10, 0, tzinfo=IST))
+    text = calls[0]["log_text"]
+    assert "SECRET" not in text
+    header = json.loads(text.split("RESEARCH_RUNTIME_STATUS ", 1)[1].splitlines()[0])
+    assert header["completed_sessions"] == 1
+    assert header["promotion_eligible"] is False
+    row = json.loads(text.split("RESEARCH_RUNTIME_SESSION ", 1)[1].splitlines()[0])
+    assert row["stress"][0]["net_delta"] == 150.0
+    assert row["stress"][0]["entry_parity"] is True
+    assert row["promotion_eligible"] is False
