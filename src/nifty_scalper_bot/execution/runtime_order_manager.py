@@ -6,6 +6,7 @@ Key responsibilities:
     - Run bounded entry recovery and finalize partial-entry reconciliation.
     - Reject costly VWAP continuation retries against durable first-attempt prices.
     - Revalidate original entry limits before repricing an unfilled broker order.
+    - Finalize automatic TP1 only after protected entry price and sizing are final.
     - Own bracket-anchor provenance and execution preflight quote selection directly;
       extract cached quote diagnostics once per candidate.
     - Delegate unchanged order operations to ``order_manager_core``.
@@ -606,7 +607,10 @@ def _maybe_reprice_open_entry(
     # attempt before touching the broker, without holding the lock during I/O.
     with manager._lock:
         if (
-            getattr(order, "filled_quantity", 0)
+            age + (time.monotonic() - now) * 1000.0 > max_age_ms
+            or manager._orders.get(order_id) is not order
+            or getattr(order, "trade_provenance", None) is not provenance
+            or getattr(order, "filled_quantity", 0)
             or getattr(order, "price", None) != current_price
             or order.status in _core.OrderManager.FINAL_STATUSES
             or _positive_int(provenance.get("entry_open_reprice_count")) != count
@@ -661,8 +665,13 @@ def _maybe_reprice_open_entry(
     return True
 
 
-def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
-    """Persist one canonical bracket-anchor and TP1/trailing provenance."""
+def _enrich_trade_plan_exit_provenance(
+    plan: Any,
+    *,
+    finalize_tp1: bool = True,
+    final_entry_price: float | None = None,
+) -> Any:
+    """Persist bracket provenance; defer auto-TP1 until final sizing if needed."""
     provenance = getattr(plan, "trade_provenance", {})
     enriched = dict(provenance) if isinstance(provenance, Mapping) else {}
     enriched.setdefault(
@@ -679,13 +688,17 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
 
     quantity = _positive_int(getattr(plan, "quantity", 0))
     lot_size = _positive_int(getattr(plan, "resolved_lot_size", 0))
-    entry = _positive_float(getattr(plan, "entry_price", None))
+    entry = _positive_float(
+        final_entry_price
+        if final_entry_price is not None
+        else getattr(plan, "entry_price", None)
+    )
     stop = _positive_float(getattr(plan, "stop_loss", None))
     target = _positive_float(getattr(plan, "take_profit", None))
     side = str(getattr(plan, "side", "BUY") or "BUY").upper()
 
     if lot_size > 0:
-        enriched.setdefault("resolved_lot_size", lot_size)
+        enriched["resolved_lot_size"] = lot_size
 
     risk = None
     reward = None
@@ -693,9 +706,14 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
         risk = entry - stop if side == "BUY" else stop - entry
         reward = target - entry if side == "BUY" else entry - target
         if risk > 0.0 and reward > 0.0:
-            enriched.setdefault("initial_risk_points", float(risk))
-            enriched.setdefault("initial_reward_points", float(reward))
-            enriched.setdefault("initial_reward_risk", float(reward / risk))
+            if final_entry_price is not None:
+                enriched["initial_risk_points"] = float(risk)
+                enriched["initial_reward_points"] = float(reward)
+                enriched["initial_reward_risk"] = float(reward / risk)
+            else:
+                enriched.setdefault("initial_risk_points", float(risk))
+                enriched.setdefault("initial_reward_points", float(reward))
+                enriched.setdefault("initial_reward_risk", float(reward / risk))
         else:
             risk = reward = None
 
@@ -703,20 +721,56 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
         os.getenv("ENABLE_TP1_SCALE_OUT", "true") or "true"
     ).strip().lower() in {"1", "true", "yes", "on"}
     total_lots = quantity // lot_size if lot_size > 0 else 0
+    auto_tp1 = enriched.get("tp1_source") == "auto_cost_gated" or (
+        not enriched.get("tp1_source") and "tp1_incremental_cost" in enriched
+    )
+    if auto_tp1:
+        for key in (
+            "tp1_price",
+            "tp1_qty",
+            "tp1_source",
+            "tp1_incremental_cost",
+            "tp1_incremental_edge_multiple",
+            "tp1_min_incremental_edge_multiple",
+            "tp1_final_entry_price",
+        ):
+            enriched.pop(key, None)
     existing_tp1_price = _positive_float(enriched.get("tp1_price"))
     existing_tp1_qty = _positive_int(enriched.get("tp1_qty"))
     tp1_status = "skipped"
     tp1_skip_reason = "unknown"
 
     if existing_tp1_price is not None and existing_tp1_qty > 0:
-        tp1_status = "armed"
-        tp1_skip_reason = ""
+        if not finalize_tp1:
+            tp1_status = "pending_reanchor"
+            tp1_skip_reason = "pending_final_entry"
+        elif (
+            lot_size > 0
+            and existing_tp1_qty % lot_size == 0
+            and existing_tp1_qty < quantity
+            and entry is not None
+            and target is not None
+            and (
+                entry < existing_tp1_price < target
+                if side == "BUY"
+                else target < existing_tp1_price < entry
+            )
+        ):
+            tp1_status = "armed"
+            tp1_skip_reason = ""
+        else:
+            enriched.pop("tp1_price", None)
+            enriched.pop("tp1_qty", None)
+            tp1_skip_reason = "explicit_tp1_invalid_final_geometry"
     elif lot_size <= 0:
         tp1_skip_reason = "lot_size_unresolved"
     elif not tp1_enabled:
         tp1_skip_reason = "disabled"
     elif total_lots < 2:
         tp1_skip_reason = "single_lot"
+    elif not finalize_tp1:
+        tp1_status = "pending_reanchor"
+        tp1_skip_reason = "pending_final_entry"
     elif risk is None or reward is None or entry is None or target is None:
         tp1_skip_reason = "invalid_geometry"
     else:
@@ -761,11 +815,13 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
             enriched["tp1_incremental_cost"] = float(incremental_cost)
             enriched["tp1_incremental_edge_multiple"] = float(edge_multiple)
             enriched["tp1_min_incremental_edge_multiple"] = float(min_incremental_edge)
+            enriched["tp1_final_entry_price"] = float(entry)
             if edge_multiple < min_incremental_edge:
                 tp1_skip_reason = "incremental_cost_edge_thin"
             else:
-                enriched.setdefault("tp1_price", float(tp1_price))
-                enriched.setdefault("tp1_qty", int(tp1_qty))
+                enriched["tp1_price"] = float(tp1_price)
+                enriched["tp1_qty"] = int(tp1_qty)
+                enriched["tp1_source"] = "auto_cost_gated"
                 tp1_status = "armed"
                 tp1_skip_reason = ""
 
@@ -786,8 +842,8 @@ def _enrich_trade_plan_exit_provenance(plan: Any) -> Any:
 
 
 def _submit_core_with_exit_provenance(manager: Any, plan: Any) -> Any:
-    """Enrich every initial or rebuilt recovery plan before core submission."""
-    _enrich_trade_plan_exit_provenance(plan)
+    """Carry original entry limits; final TP1 follows canonical sizing."""
+    _enrich_trade_plan_exit_provenance(plan, finalize_tp1=False)
     if isinstance(plan, _core.TradePlan):
         plan.trade_provenance["entry_reprice_guard"] = {
             "entry_price": plan.entry_price,
@@ -1298,8 +1354,15 @@ class RuntimeOrderManager(_core.OrderManager):
             kwargs,
         )
 
-    def submit_trade_plan_result(self, plan: Any) -> Any:
-        _enrich_trade_plan_exit_provenance(plan)
+    def _apply_entry_margin_gate(
+        self, plan: _core.TradePlan, price: float
+    ) -> tuple[_core.TradePlan | None, _core.TradePlanSubmitResult | None]:
+        effective, rejection = super()._apply_entry_margin_gate(plan, price)
+        if effective is None or rejection is not None:
+            return effective, rejection
+        if effective.intent not in {"ENTRY", "SCALE_IN", "REVERSAL"}:
+            return effective, rejection
+        plan = _enrich_trade_plan_exit_provenance(effective, final_entry_price=price)
         provenance = getattr(plan, "trade_provenance", {}) or {}
         tp1_armed = provenance.get("tp1_status") == "armed"
         logger = getattr(self, "_logger", None)
@@ -1324,6 +1387,10 @@ class RuntimeOrderManager(_core.OrderManager):
                     "reason": provenance.get("tp1_skip_reason"),
                 },
             )
+        return plan, None
+
+    def submit_trade_plan_result(self, plan: Any) -> Any:
+        _enrich_trade_plan_exit_provenance(plan, finalize_tp1=False)
         blocked = self._blocked("submit_trade_plan_result", (plan,), {})
         if blocked is not NO_BLOCK:
             return blocked
