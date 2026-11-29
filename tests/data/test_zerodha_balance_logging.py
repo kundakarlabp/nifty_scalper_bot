@@ -31,8 +31,7 @@ def test_balance_refresh_logs_amount_fields(caplog) -> None:
 
     assert out == 100000.0
     assert any(
-        "ZERODHA_BALANCE_REFRESH_SUCCESS" in r.getMessage()
-        for r in caplog.records
+        "ZERODHA_BALANCE_REFRESH_SUCCESS" in r.getMessage() for r in caplog.records
     )
     assert any(
         getattr(r, "event", "") == "ZERODHA_BALANCE_REFRESH_SUCCESS"
@@ -64,8 +63,7 @@ def test_balance_refresh_unchanged_is_debug(monkeypatch, caplog) -> None:
         client.get_available_balance("equity")
 
     assert any(
-        "ZERODHA_BALANCE_REFRESH_UNCHANGED" in r.getMessage()
-        for r in caplog.records
+        "ZERODHA_BALANCE_REFRESH_UNCHANGED" in r.getMessage() for r in caplog.records
     )
 
 
