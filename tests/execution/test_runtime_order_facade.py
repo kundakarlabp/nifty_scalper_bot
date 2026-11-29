@@ -1154,6 +1154,7 @@ def test_open_live_entry_reprices_same_order_within_small_budget(monkeypatch) ->
     }
     manager._get_latest_quote_safe = lambda _symbol: dict(quote)
     manager._extract_quote_diagnostics = lambda payload: dict(payload)
+
     def validate(_plan):
         return order_manager_core.OrderPreflightResult(
             True, details={"quote": dict(quote)}
