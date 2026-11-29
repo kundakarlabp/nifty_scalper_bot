@@ -4,6 +4,7 @@ Runtime role:
 - Low-level Zerodha REST adapter for instruments, quotes, orders, and history.
 - get_order_history preserves exact Kite order transitions for broker audit;
   get_order_status reuses that fetch for the latest authoritative status.
+- Public instrument downloads cannot clear or consume an authenticated re-probe.
 - Provides broker data to owner modules.
 - Must not own live contract selection."""
 
@@ -2798,8 +2799,13 @@ class ZerodhaKiteClient(BaseBrokerClient):
             BrokerError: If the request exhausts retries or encounters a fatal error.
         """
 
-        self._raise_if_authentication_latched()
         url = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+        # Instrument-master downloads are not proof of token validity. Keep
+        # the authenticated re-probe window available for protected endpoints.
+        parts = url.split("?", 1)[0].strip("/").split("/")
+        proves_authentication = not (parts[0] == "instruments" and len(parts) <= 2)
+        if proves_authentication:
+            self._raise_if_authentication_latched()
         label = operation_label or (url.lstrip("/") or "zerodha")
         should_retry, on_retry = self._build_retry_handlers(endpoint=url)
 
@@ -2822,7 +2828,9 @@ class ZerodhaKiteClient(BaseBrokerClient):
 
             if raw_response:
                 if response.is_success:
-                    self._reset_transient_state()
+                    self._reset_transient_state(
+                        authenticated_success=proves_authentication
+                    )
                     return response
                 self._reset_transient_state(authenticated_success=False)
                 self._raise_for_status(response, expect_order_response)
@@ -2863,7 +2871,7 @@ class ZerodhaKiteClient(BaseBrokerClient):
                         if isinstance(payload, Mapping)
                         else "authentication_failed"
                     )
-                self._reset_transient_state()
+                self._reset_transient_state(authenticated_success=proves_authentication)
                 return payload
 
             if response.status_code == 429:
