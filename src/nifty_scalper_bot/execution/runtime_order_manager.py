@@ -434,11 +434,12 @@ def _maybe_reprice_open_entry(
         return False
     if signal_age_limit > 0.0:
         decision_ts = _positive_float(provenance.get("decision_ts"))
-        if (
-            decision_ts is None
-            or not 0.0 <= time.time() - decision_ts <= signal_age_limit
-        ):
+        if decision_ts is None:
             return False
+        signal_age = time.time() - decision_ts
+        if not 0.0 <= signal_age <= signal_age_limit:
+            return False
+    required_qty = _positive_int(getattr(order, "quantity", 0))
     if (
         bid is None
         or ask is None
@@ -449,8 +450,7 @@ def _maybe_reprice_open_entry(
         or age > max_age_ms
         or ask <= current_price
         or (ask - bid) / ask * 100.0 > max_spread_pct
-        or _positive_int(quote.get("ask_qty"))
-        < _positive_int(getattr(order, "quantity", 0))
+        or _positive_int(quote.get("ask_qty")) < required_qty
         or _positive_int(quote.get("bid_qty")) <= 0
         or _positive_int(quote.get("depth_qty")) < min_depth_qty
     ):
@@ -584,7 +584,10 @@ def _maybe_reprice_open_entry(
         if not validation.allowed:
             return False
         validated_quote = validation.details.get("quote")
-        if not isinstance(validated_quote, Mapping) or validated_quote.get("ask") != ask:
+        if (
+            not isinstance(validated_quote, Mapping)
+            or validated_quote.get("ask") != ask
+        ):
             return False
         effective_plan, rejection = manager._apply_entry_margin_gate(plan, new_price)
         if (

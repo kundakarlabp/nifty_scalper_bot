@@ -9749,7 +9749,9 @@ class OrderManager:
                         ),
                         bracket_id=record.get("bracket_id"),
                         basket_version=record.get("basket_version"),
-                        instrument_token=self._coerce_int(record.get("instrument_token")),
+                        instrument_token=self._coerce_int(
+                            record.get("instrument_token")
+                        ),
                         contract_expiry=record.get("contract_expiry"),
                         requested_lots=int(record.get("requested_lots", 0) or 0),
                         resolved_lot_size=int(record.get("resolved_lot_size", 0) or 0),
