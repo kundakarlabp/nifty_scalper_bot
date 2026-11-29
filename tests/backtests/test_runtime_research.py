@@ -277,6 +277,19 @@ def test_exit_research_targets_require_executable_bid() -> None:
     assert result["outcomes"]["target_1.0r"]["net"] == 547.5
 
 
+def test_exit_research_target_cannot_follow_initial_stop_breach() -> None:
+    quotes = [
+        _exit_quote(i, price)
+        for i, price in enumerate((101, 89, 111, 112, 110, 107), 1)
+    ]
+    result = _exit_research().compare_trade(_exit_trade(), quotes)
+    for policy in ("target_0.6r", "target_0.8r", "target_1.0r"):
+        outcome = result["outcomes"][policy]
+        assert outcome["status"] == "MODELED_STOP"
+        assert outcome["at"].endswith("04:03:02+00:00")
+        assert outcome["net"] == -817.5
+
+
 def test_exit_research_tier2_locks_ratchet_only_after_peak() -> None:
     bids = [101, 105, 111, 108, 105, 104]
     quotes = [_exit_quote(i, price) for i, price in enumerate(bids, 1)]
@@ -342,6 +355,40 @@ def test_range_time_stop_comparison_never_uses_quotes_after_actual_exit() -> Non
     assert comparison["outcomes"]["time_stop_20m"]["reason"] == (
         "time_stop_outside_actual_observed_position"
     )
+
+
+def test_exit_research_time_stop_cannot_override_concurrent_protection() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    trade = _exit_trade()
+    trade["exit_filled_at"] = "2026-10-21T04:14:00+00:00"
+    start = datetime(2026, 10, 21, 4, 3, tzinfo=timezone.utc)
+    observed = []
+    for seconds in range(5, 661, 5):
+        quote = _exit_quote(1, 89 if seconds == 600 else 101)
+        quote["available_at"] = (start + timedelta(seconds=seconds)).isoformat()
+        observed.append(quote)
+    result = _exit_research().compare_trade(trade, observed)
+    assert result["coverage_ready"] is True
+    assert result["outcomes"]["time_stop_10m"]["reason"] == (
+        "protective_stop_may_precede_time_stop"
+    )
+
+
+def test_exit_research_compressed_session_keeps_matching_trade(
+    monkeypatch, tmp_path
+) -> None:
+    import json
+
+    research = _exit_research()
+    trade = _exit_trade()
+    trade["trading_date"] = "2026-10-21"
+    trades = tmp_path / "trades.json"
+    trades.write_text(json.dumps([trade, dict(trade, trading_date="2026-10-20")]))
+    monkeypatch.setattr(research, "iter_session", lambda _path: iter(()))
+    report = research.run_exit_comparison(tmp_path / "2026-10-21.jsonl.gz", trades)
+    assert report["trade_count"] == 1
+    assert report["excluded_other_dates"] == 1
 
 
 def test_exit_research_invalid_trade_geometry_or_slippage_fails_closed() -> None:

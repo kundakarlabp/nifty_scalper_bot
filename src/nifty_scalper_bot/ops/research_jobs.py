@@ -2,7 +2,7 @@
 
 Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
-pinned SHADOW-only original-tape audits and production baseline launches
+pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
 run_recorded_replays supports unchanged captured-config and paired exits research.
 Safety: Never import live application entrypoints, send broker orders, invent
@@ -448,10 +448,16 @@ def start_job(
         lock.close()
         return stale
 
-    if launcher == "systemd" and request.get("profile") == "captured_baseline":
+    if launcher == "systemd" and request.get("mode") == "runtime":
         try:
             _require_research_offmarket(
-                datetime.now(IST), request, label="captured_baseline"
+                datetime.now(IST),
+                request,
+                label=(
+                    "captured_baseline"
+                    if request.get("profile") == "captured_baseline"
+                    else "paired_replay"
+                ),
             )
         except ValueError as exc:
             lock.close()
@@ -934,7 +940,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                             env=env,
                             stdout=log,
                             stderr=log,
-                            timeout=min(600, remaining),
+                            timeout=remaining,
                         )
                     except subprocess.TimeoutExpired:
                         report["sessions"].append(

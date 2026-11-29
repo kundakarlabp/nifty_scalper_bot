@@ -4,6 +4,7 @@ Responsibilities:
 - build_daily_log_archiver uses GitHub-owned Supabase monitoring defaults.
 - DailyLogArchiver.archive_once snapshots bounded IST journald sessions.
 - Include source-only startup/recovery evidence in the existing archive summary.
+- Archive bounded runtime replay aggregates without copying private tapes.
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
@@ -20,6 +21,7 @@ import os
 import subprocess
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -123,6 +125,25 @@ class DailyLogArchiver:
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning(
                     "REPLAY_CAPTURE_STORAGE_UNAVAILABLE error_type=%s",
+                    type(exc).__name__,
+                )
+
+        if self._capture_storage_probe_enabled:
+            try:
+                from nifty_scalper_bot.infra.market_research_report import (
+                    runtime_research_log_lines,
+                )
+                from nifty_scalper_bot.ops.research_jobs import read_status
+
+                status = read_status(Path(__file__).resolve().parents[3])
+                if isinstance(status, Mapping):
+                    replay_lines = runtime_research_log_lines(status)
+                    if replay_lines:
+                        prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
+                        text += "\n" + "\n".join(prefix + line for line in replay_lines)
+            except Exception as exc:  # noqa: BLE001 - archive must survive
+                LOGGER.warning(
+                    "RESEARCH_RUNTIME_STATUS_UNAVAILABLE error_type=%s",
                     type(exc).__name__,
                 )
 
