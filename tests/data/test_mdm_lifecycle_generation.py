@@ -503,9 +503,7 @@ def test_retired_generation_cannot_publish_or_restore_readiness() -> None:
     mdm._trigger_zombie_ws_restart()
     assert mdm._symbol_subscription_generation[symbol] > generation
     mdm._ingest_normalized_tick(normalized)
-    assert not mdm.classify_live_tick_readiness(symbol, token, max_age_s=60.0)[
-        "ready"
-    ]
+    assert not mdm.classify_live_tick_readiness(symbol, token, max_age_s=60.0)["ready"]
     assert not mdm._store_tick(symbol, normalized)
     _ws_tick(mdm, symbol, token, ltp=11.0)
     assert mdm.classify_live_tick_readiness(symbol, token, max_age_s=60.0)["ready"]
