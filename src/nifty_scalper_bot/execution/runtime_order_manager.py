@@ -610,7 +610,7 @@ def _maybe_reprice_open_entry(
             age + (time.monotonic() - now) * 1000.0 > max_age_ms
             or manager._orders.get(order_id) is not order
             or getattr(order, "trade_provenance", None) is not provenance
-            or getattr(order, "filled_quantity", 0)
+            or _positive_int(getattr(order, "filled_quantity", 0)) > 0
             or getattr(order, "price", None) != current_price
             or order.status in _core.OrderManager.FINAL_STATUSES
             or _positive_int(provenance.get("entry_open_reprice_count")) != count
