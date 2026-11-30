@@ -539,6 +539,13 @@ def test_local_regime_is_logged_without_session_excursion(caplog) -> None:
         )
     records = [r for r in caplog.records if "RANGE_VWAP_LOCAL_REGIME " in r.message]
     assert len(records) == 1
+    record = json.loads(records[0].message.split("RANGE_VWAP_LOCAL_REGIME ", 1)[1])
+    proof = assess_range_vwap_reclaim(
+        data, decision_at=decision_at(), config=RangeVWAPReclaimStrategyConfig()
+    )
+    assert proof["qualified"] is False
+    assert record["session_vwap_setup_qualified"] is False
+    assert record["session_vwap_setup_reason"] == proof["reason"]
 
 
 def test_qualified_excursion_reuses_first_futures_identity_not_option_bar() -> None:
