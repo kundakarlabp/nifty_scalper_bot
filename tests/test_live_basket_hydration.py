@@ -96,3 +96,42 @@ def test_commit_active_dynamic_basket_repairs_stale_selected_pair_after_atm_shif
 
     assert (committed_ce, committed_pe) == (new_ce, new_pe)
     assert ctx.active_trading_universe["atm_strike"] == 24300
+
+
+def test_committed_basket_keeps_only_current_broker_cache_lot_evidence() -> None:
+    old_ce = "NFO:NIFTY26AUG24250CE"
+    old_pe = "NFO:NIFTY26AUG24250PE"
+    new_ce = "NFO:NIFTY26AUG24300CE"
+    new_pe = "NFO:NIFTY26AUG24300PE"
+    lots = {old_ce: 65, old_pe: 65, new_ce: 75, new_pe: 75}
+    received = []
+    ctx = SimpleNamespace(
+        active_trading_universe={},
+        selected_ce=None,
+        selected_pe=None,
+        strategy_runner=None,
+        instrument_manager=SimpleNamespace(get_lot_size=lots.get),
+        data_hub=SimpleNamespace(set_active_contract_basket=received.append),
+    )
+
+    def commit(ce, pe, strike):
+        basket = {
+            "futures_symbol": "NFO:NIFTY26AUGFUT",
+            "option_symbols": [ce, pe],
+            "selected_ce": ce,
+            "selected_pe": pe,
+            "atm_strike": strike,
+        }
+        _base_commit_active_dynamic_basket(
+            ctx,
+            basket=basket,
+            option_symbols=basket["option_symbols"],
+            symbols=basket["option_symbols"],
+            atm_strike=strike,
+        )
+        return received[-1]["metadata"]["option_lot_size_by_symbol"]
+
+    assert commit(old_ce, old_pe, 24250) == {old_ce: 65, old_pe: 65}
+    assert received[-1]["metadata"]["source"] == "instrument_manager"
+    lots.pop(new_pe)
+    assert commit(new_ce, new_pe, 24300) == {new_ce: 75}
