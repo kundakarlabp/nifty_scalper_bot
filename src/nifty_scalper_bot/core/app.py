@@ -13,6 +13,7 @@ Runtime role:
 - Requires both selected sides for evaluation, but recognizes independently
   verified, affordable near-ATM basket candidates for execution readiness.
 - Wires the canonical completed-spot regime path, with aligned futures volume.
+- Commits broker-cache lot metadata with each current basket for research evidence.
 
 Position in the pipeline (authoritative runtime path):
     THIS FILE (app.py)
@@ -10861,6 +10862,29 @@ def _commit_active_dynamic_basket(
         if _val is not None:
             committed[_token_key] = _val
     committed = normalize_active_basket_schema(committed)
+    # The startup basket lacks metadata and dynamic commits previously dropped
+    # the InstrumentManager metadata. Resolve lots from the same broker cache
+    # as execution, for only the options in this committed generation.
+    incoming_metadata = basket.get("metadata")
+    metadata = dict(incoming_metadata) if isinstance(incoming_metadata, Mapping) else {}
+    metadata.pop("option_lot_size_by_symbol", None)
+    lot_reader = getattr(getattr(ctx, "instrument_manager", None), "get_lot_size", None)
+    lots: dict[str, int] = {}
+    if callable(lot_reader):
+        for symbol in cast(Sequence[str], committed["option_symbols"]):
+            try:
+                lot = lot_reader(symbol)
+            except Exception:  # noqa: BLE001 - research metadata is non-gating
+                continue
+            if type(lot) is int and 0 < lot < 10000:
+                lots[symbol] = lot
+    if lots:
+        metadata["source"] = "instrument_manager"
+        metadata["option_lot_size_by_symbol"] = lots
+    if metadata:
+        committed["metadata"] = metadata
+    else:
+        committed.pop("metadata", None)
     ctx.active_trading_universe = committed
     if not committed.get("context_only") or not getattr(
         ctx, "active_contract_basket", None
