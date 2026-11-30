@@ -315,6 +315,7 @@ def run_runtime_session(
         "EXECUTION_MODE": "LIVE_SIMULATION",
         "ENABLE_LIVE": "false",
         "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
         "ALLOW_REAL_BROKER": "false",
         "ALLOW_NETWORK": "false",
         "BROKER_SIMULATION": "true",
@@ -373,6 +374,13 @@ def run_runtime_session(
         from nifty_scalper_bot.config.settings import get_settings
         from nifty_scalper_bot.strategies.runner import StrategyRunnerConfig
         from nifty_scalper_bot.utils.serialization import to_json_safe
+
+        # A cold settings import normalizes LIVE_SIMULATION to SHADOW. Restore
+        # the isolated worker contract before constructing cached settings or
+        # production owners; the no-network guards and simulated adapters stay
+        # mandatory. Never enable real broker order aliases.
+        os.environ.update(overrides)
+        get_settings.cache_clear()
 
         stack.enter_context(
             patch.object(app, "ZerodhaKiteClient", lambda *a, **k: broker)
@@ -509,8 +517,11 @@ def run_runtime_session(
 
                 # Let production queued callbacks run before advancing the clock.
                 async def drain_evaluations() -> None:
+                    # Yield once to queued callbacks, but do not impose a
+                    # millisecond timer on every one of hundreds of thousands
+                    # of recorded ticks when there is no pending evaluation.
+                    await asyncio.sleep(0)
                     for _ in range(500):
-                        await asyncio.sleep(0.001)
                         runner = ctx.strategy_runner
                         with runner._eval_gate_lock:
                             pending = bool(
@@ -520,6 +531,7 @@ def run_runtime_session(
                             )
                         if not pending:
                             return
+                        await asyncio.sleep(0.001)
                     raise RuntimeError("replay_evaluation_drain_timeout")
 
                 loop.run_until_complete(drain_evaluations())
@@ -529,6 +541,12 @@ def run_runtime_session(
                 max_drawdown = max(max_drawdown, equity_peak - equity)
             if archive_fingerprint(path) != archive_sha:
                 raise ValueError("replay_archive_changed_during_execution")
+            profile = ctx.strategy_manager.get_strategy_mode_profile()
+            if (
+                profile.get("raw_mode") != "LIVE_SIMULATION"
+                or profile.get("live_effective") is not True
+            ):
+                raise RuntimeError("replay_strategy_mode_mismatch")
             orders = broker.get_orders()
             report = {
                 "scope": "production_composition_recorded_feed_replay",
@@ -557,9 +575,7 @@ def run_runtime_session(
                 "orders": to_json_safe(orders),
                 "modeled_account": broker.account(),
                 "max_equity_drawdown": max_drawdown,
-                "strategy_mode_profile": (
-                    ctx.strategy_manager.get_strategy_mode_profile()
-                ),
+                "strategy_mode_profile": profile,
                 "positions": to_json_safe(broker.get_positions()),
                 "runner_status": to_json_safe(ctx.strategy_runner.get_status()),
                 "limitations": [
