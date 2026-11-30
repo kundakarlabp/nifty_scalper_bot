@@ -270,6 +270,8 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
     assert report["adaptive_policy_source"] == "unrecorded_default"
     assert report["adaptive_profit_lock_enabled"] is False
     assert report["events_processed"] == 9
+    assert 2 <= report["regime_refresh_count"] <= 4
+    assert report["regime_diagnostics"]["raw"]["regime"] is not None
     assert all(count >= 1 for count in report["candle_counts"].values())
     assert report["runtime_owners"]["strategy_runner"] == "StrategyRunner"
     assert report["live_equivalent"] is False

@@ -2,7 +2,8 @@
 
 Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
-and captured versus explicitly overridden adaptive-policy provenance.
+and captured versus explicitly overridden adaptive-policy provenance. Drive regime
+refresh from recorded time and authoritative underlying candle completions.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
@@ -488,9 +489,16 @@ def run_runtime_session(
 
             loop.run_until_complete(attach_loop())
             equity_peak = max_drawdown = 0.0
+            regime_refresh_minute: int | None = None
+            regime_completed: dict[str, Any] = {}
+            regime_refresh_count = 0
             for event in chain((first_event,), events):
                 frozen.move_to(event["available_at"])
                 payload = event["payload"]
+                observed_minute = (
+                    int(datetime.fromisoformat(event["available_at"]).timestamp()) // 60
+                )
+                refresh_regime = observed_minute != regime_refresh_minute
                 if event["kind"] == "snapshot":
                     if payload.get("initial_positions") and event is first_event:
                         raise ValueError("replay_initial_positions_unsupported")
@@ -525,6 +533,16 @@ def run_runtime_session(
                             symbol, ctx.strategy_runner.on_datahub_tick
                         )
 
+                    regime_completed.clear()
+                    # Hydrated history must be visible to the regime gate before
+                    # the runner can evaluate the recorded universe.
+                    loop.run_until_complete(
+                        ctx.market_regime_manager.refresh_from_indicators()
+                    )
+                    regime_refresh_minute = observed_minute
+                    regime_refresh_count += 1
+                    refresh_regime = False
+
                     async def start_runner() -> None:
                         ctx.strategy_runner.start()
 
@@ -540,6 +558,29 @@ def run_runtime_session(
                     # Archive boundary is the normalized, delivered observation.
                     tick["_volume_delta_normalized"] = True
                     ctx.market_data_manager._process_queued_tick(tick)
+                    mdm = ctx.market_data_manager
+                    canonical_symbol = mdm._canonical_symbol(symbol)
+                    spot = mdm._canonical_symbol(
+                        ctx.market_regime_manager._indicator_symbol
+                    )
+                    future = mdm.get_active_futures_symbol()
+                    if canonical_symbol in {spot, future}:
+                        completed = mdm.get_candle_engine(
+                            canonical_symbol
+                        ).latest_finalized_minute()
+                        if completed is not None and completed != regime_completed.get(
+                            canonical_symbol
+                        ):
+                            regime_completed[canonical_symbol] = completed
+                            refresh_regime = True
+                    if refresh_regime:
+                        # Use replay time, never a wall-clock background timer.
+                        # The owner still validates freshness and completed evidence.
+                        loop.run_until_complete(
+                            ctx.market_regime_manager.refresh_from_indicators()
+                        )
+                        regime_refresh_minute = observed_minute
+                        regime_refresh_count += 1
                     broker.paper.process_quote(symbol)
                     broker.publish_updates()
 
@@ -583,6 +624,10 @@ def run_runtime_session(
                 "events_processed": event_count,
                 "snapshots_processed": snapshot_count,
                 "run_epochs_processed": 1,
+                "regime_refresh_count": regime_refresh_count,
+                "regime_diagnostics": to_json_safe(
+                    ctx.market_regime_manager.build_diagnostics()
+                ),
                 "candle_counts": {
                     symbol: len(ctx.market_data_manager.get_ohlc_bars(symbol))
                     for symbol in (snapshot["basket"].get("all_symbols") or [])
