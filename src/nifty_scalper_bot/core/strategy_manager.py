@@ -2823,6 +2823,18 @@ class StrategyManager(_BaseStrategyManager):
                     raw.adjustments.get("shadow_transition_candidate")
                     if isinstance(raw, RegimeSnapshot) else None
                 ),
+                "regime_shadow_transition_v2": (
+                    raw.adjustments.get("shadow_transition_candidate_v2")
+                    if isinstance(raw, RegimeSnapshot) else None
+                ),
+                "regime_shadow_broader_side": (
+                    raw.adjustments.get("shadow_broader_trend_side")
+                    if isinstance(raw, RegimeSnapshot) else None
+                ),
+                "regime_shadow_bar_timestamp": (
+                    raw.adjustments.get("completed_bar_timestamp")
+                    if isinstance(raw, RegimeSnapshot) and "shadow_transition_candidate_v2" in raw.adjustments else None
+                ),
             }
             # Retain only broker-owned lot metadata so the archived full-lot
             # bid/ask tape can label this observation later. No quote or risk
@@ -3244,6 +3256,17 @@ class StrategyManager(_BaseStrategyManager):
             raw_regime_snapshot.adjustments.get("shadow_transition_candidate")
             if isinstance(raw_regime_snapshot, RegimeSnapshot) else None
         )
+        for context_key, adjustment_key in (
+            ("regime_shadow_transition_v2", "shadow_transition_candidate_v2"),
+            ("regime_shadow_broader_side", "shadow_broader_trend_side"),
+            ("regime_shadow_bar_timestamp", "completed_bar_timestamp"),
+        ):
+            indicators[context_key] = (
+                raw_regime_snapshot.adjustments.get(adjustment_key)
+                if isinstance(raw_regime_snapshot, RegimeSnapshot)
+                and "shadow_transition_candidate_v2" in raw_regime_snapshot.adjustments
+                else None
+            )
         indicators.setdefault("decision_at", datetime.now(timezone.utc).isoformat())
         indicators.setdefault("ltp", current_price)
         indicators.setdefault("price", current_price)
