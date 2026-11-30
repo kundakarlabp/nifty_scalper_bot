@@ -368,10 +368,14 @@ def test_cheaper_adjacent_replacement_is_reassessed_not_premium_vetoed(
     assert blocked is None
 
 
-def test_candidate_capacity_log_distinguishes_cash_from_risk_block() -> None:
+def test_candidate_capacity_log_distinguishes_cash_from_risk_block(monkeypatch) -> None:
+    monkeypatch.setenv("STOP_LIMIT_BUFFER_PCT", "5.0")
     runner = object.__new__(StrategyRunner)
     runner._logger = _Logger()
     runner._order_manager = _order_manager(balance=15_000.0)
+    risk = runner._order_manager._risk_manager
+    risk.settings.per_trade_risk_pct = 5.0
+    risk._switches.max_day_loss = 739.1
     runner._data_hub = SimpleNamespace(
         get_available_balance=lambda force=False: 15_000.0
     )
@@ -383,23 +387,28 @@ def test_candidate_capacity_log_distinguishes_cash_from_risk_block() -> None:
     )
     candidate = SimpleNamespace(
         symbol="NFO:NIFTY2691523500PE",
-        entry_price=114.00,
-        stop_loss=110.00,
+        entry_price=107.30,
+        stop_loss=100.80,
     )
 
-    selected, _ = runner._select_capital_eligible_candidate(
+    selected, decisions = runner._select_capital_eligible_candidate(
         ranked_candidates=[candidate],
         candidate_snapshots=[
-            {"symbol": candidate.symbol, "bid": 113.90, "ask": 114.00}
+            {"symbol": candidate.symbol, "bid": 107.20, "ask": 107.30}
         ],
         is_live_mode=True,
         trace_id="risk-log",
         preferred_symbol=candidate.symbol,
-        preferred_entry_price=114.00,
-        preferred_stop_loss=110.00,
+        preferred_entry_price=107.30,
+        preferred_stop_loss=100.80,
     )
 
     assert selected is None
+    decision = decisions[candidate.symbol]
+    assert decision["cash_affordable"] is True
+    assert decision["plan_cost_inclusive_risk"] < 739.1
+    assert decision["plan_stop_limit_cost_inclusive_risk"] > 739.1
+    assert decision["plan_risk_shortfall"] > 0.0
     capacity_call = next(
         args
         for args, _kwargs in runner._logger.info_calls
@@ -411,6 +420,12 @@ def test_candidate_capacity_log_distinguishes_cash_from_risk_block() -> None:
     assert "plan_cost_inclusive_risk=" in rendered
     assert "effective_risk_budget=" in rendered
     assert "remaining_daily_risk_budget=" in rendered
+    assert (
+        f"plan_stop_limit_cost_inclusive_risk={decision['plan_stop_limit_cost_inclusive_risk']}"
+        in rendered
+    )
+    assert f"plan_risk_shortfall={decision['plan_risk_shortfall']}" in rendered
+    assert "cash_shortfall=0.0" in rendered
 
 
 def test_plan_affordability_matches_final_cost_inclusive_risk_authority() -> None:

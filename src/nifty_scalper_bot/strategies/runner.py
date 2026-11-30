@@ -5105,8 +5105,10 @@ class StrategyRunner:
                 "CANDIDATE_CAPACITY_DECISION symbol=%s affordable=%s "
                 "determinate=%s reason=%s capacity_blocker=%s "
                 "cash_required=%s executable_capacity=%s "
-                "plan_cost_inclusive_risk=%s effective_risk_budget=%s "
-                "remaining_daily_risk_budget=%s trace_id=%s",
+                "plan_cost_inclusive_risk=%s "
+                "plan_stop_limit_cost_inclusive_risk=%s "
+                "effective_risk_budget=%s remaining_daily_risk_budget=%s "
+                "cash_shortfall=%s plan_risk_shortfall=%s trace_id=%s",
                 ranked_symbol,
                 capacity.affordable,
                 capacity.determinate,
@@ -5115,8 +5117,11 @@ class StrategyRunner:
                 capacity.required,
                 capacity.executable_capacity,
                 capacity.plan_cost_inclusive_risk,
+                capacity.plan_stop_limit_cost_inclusive_risk,
                 capacity.effective_one_lot_risk_budget,
                 capacity.remaining_daily_risk_budget,
+                capacity.cash_shortfall,
+                capacity.plan_risk_shortfall,
                 trace_id,
                 extra={
                     "event": "CANDIDATE_CAPACITY_DECISION",
