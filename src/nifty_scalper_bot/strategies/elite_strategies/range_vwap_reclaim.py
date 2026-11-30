@@ -1024,6 +1024,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                                 "regime_transition_pending"
                             ),
                             "session_vwap_setup_qualified": structural.get("qualified"),
+                            "session_vwap_setup_reason": structural.get("reason"),
                             **{
                                 key: structural.get(key)
                                 for key in (
