@@ -103,6 +103,22 @@ def test_replay_epoch_preflight_rejects_changed_settings_but_allows_basket(
         validate_replay_epochs(tmp_path / "changed/2026-10-01.jsonl")
 
 
+def test_adaptive_replay_policy_preserves_explicit_research_ablation(monkeypatch):
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        _resolve_replay_adaptive_policy,
+    )
+
+    captured = {"ADAPTIVE_PROFIT_LOCK_ENABLED": "true"}
+    monkeypatch.delenv("ADAPTIVE_PROFIT_LOCK_ENABLED", raising=False)
+    assert _resolve_replay_adaptive_policy(captured) == ("true", "captured_effective")
+    assert _resolve_replay_adaptive_policy({}) == ("false", "unrecorded_default")
+    monkeypatch.setenv("ADAPTIVE_PROFIT_LOCK_ENABLED", "false")
+    assert _resolve_replay_adaptive_policy(captured) == ("false", "research_override")
+    monkeypatch.setenv("ADAPTIVE_PROFIT_LOCK_ENABLED", "invalid")
+    with pytest.raises(ValueError, match="replay_adaptive_policy_invalid"):
+        _resolve_replay_adaptive_policy(captured)
+
+
 def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
     import json
     import os
@@ -251,6 +267,8 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
     report = json.loads((tmp_path / "run/report.json").read_text())
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
     assert report["strategy_mode_profile"]["live_effective"] is True
+    assert report["adaptive_policy_source"] == "unrecorded_default"
+    assert report["adaptive_profit_lock_enabled"] is False
     assert report["events_processed"] == 9
     assert all(count >= 1 for count in report["candle_counts"].values())
     assert report["runtime_owners"]["strategy_runner"] == "StrategyRunner"

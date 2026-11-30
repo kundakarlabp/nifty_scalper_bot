@@ -1,7 +1,8 @@
 """Purpose: Replay archived observations through production decision owners.
 
 Responsibilities: Restore captured configuration in an isolated worker, feed
-recorded events, drain evaluations and report modeled fills and account metrics.
+recorded events, drain evaluations and report modeled fills, account metrics,
+and captured versus explicitly overridden adaptive-policy provenance.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
@@ -291,6 +292,25 @@ class ArchivedProvider:
         return getattr(self.client, name)
 
 
+def _resolve_replay_adaptive_policy(
+    configuration: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Keep deliberate paired ablations distinct from captured baseline settings."""
+    explicit = os.getenv("ADAPTIVE_PROFIT_LOCK_ENABLED")
+    captured = configuration.get("ADAPTIVE_PROFIT_LOCK_ENABLED")
+    if explicit is not None:
+        value, source = explicit, "research_override"
+    elif captured is not None:
+        value, source = captured, "captured_effective"
+    else:
+        # Older tapes omitted this policy. Retain the offline default but
+        # never describe it as proof of the original broker-live behavior.
+        value, source = "false", "unrecorded_default"
+    if value not in ("true", "false"):
+        raise ValueError("replay_adaptive_policy_invalid")
+    return str(value), source
+
+
 def run_runtime_session(
     path: Path, output: Path, *, slippage_bps: float = 10.0
 ) -> dict[str, Any]:
@@ -310,8 +330,11 @@ def run_runtime_session(
 
     output.mkdir(parents=True, exist_ok=True)
     broker = ArchivedBroker(snapshot)
+    configuration = snapshot.get("configuration", {})
+    adaptive_value, adaptive_source = _resolve_replay_adaptive_policy(configuration)
     overrides = {
-        **snapshot.get("configuration", {}),
+        **configuration,
+        "ADAPTIVE_PROFIT_LOCK_ENABLED": adaptive_value,
         "DATA_DIR": str(output.resolve()),
         "HUB_STORE_PATH": str((output / "hub.db").resolve()),
         "EXECUTION_MODE": "LIVE_SIMULATION",
@@ -576,6 +599,8 @@ def run_runtime_session(
                 },
                 "archive_sha256": archive_sha,
                 "captured_revision": snapshot.get("code_revision"),
+                "adaptive_policy_source": adaptive_source,
+                "adaptive_profit_lock_enabled": adaptive_value == "true",
                 "slippage_bps_per_side": slippage_bps,
                 "orders": to_json_safe(orders),
                 "modeled_account": broker.account(),

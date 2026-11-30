@@ -52,6 +52,10 @@ def test_capture_environment_excludes_credentials(monkeypatch):
     monkeypatch.setenv("ORB_TARGET_RR", "1.8")
     monkeypatch.setenv("BROKER_API_KEY", "SECRET")
     monkeypatch.setenv("RISK_API_SECRET", "SECRET")
+    monkeypatch.setenv("ADAPTIVE_PROFIT_LOCK_ENABLED", "true")
+    monkeypatch.setenv("ADAPTIVE_PROFIT_MIN_POINTS", "3")
+    assert capture_environment()["ADAPTIVE_PROFIT_LOCK_ENABLED"] == "true"
+    assert capture_environment()["ADAPTIVE_PROFIT_MIN_POINTS"] == "3"
     assert capture_environment()["ORB_TARGET_RR"] == "1.8"
     assert "SECRET" not in json.dumps(capture_environment())
 

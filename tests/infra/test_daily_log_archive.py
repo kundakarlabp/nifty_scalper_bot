@@ -282,3 +282,38 @@ def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> Non
     assert row["stress"][0]["net_delta"] == 150.0
     assert row["stress"][0]["entry_parity"] is True
     assert row["promotion_eligible"] is False
+
+    # Captured baseline results use a different summary shape than paired runs.
+    baseline = {
+        "id": "baseline-test",
+        "mode": "runtime",
+        "runtime_replay": {
+            "sessions": [
+                {
+                    "date": "2026-11-30",
+                    "run_id": "a" * 32,
+                    "profile": "captured_baseline",
+                    "state": "completed",
+                    "slippage_stress": [
+                        {
+                            "slippage_bps_per_side": 25,
+                            "adaptive_policy_source": "unrecorded_default",
+                            "adaptive_profit_lock_enabled": False,
+                            "after_cost_modeled_equity_pnl": -53.0,
+                            "modeled_fees": 53.0,
+                            "exchange_stop_execution_proven": False,
+                            "private_path": "/private/SECRET",
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    _, line = market_research_report.runtime_research_log_lines(baseline)
+    assert "SECRET" not in line
+    replay = json.loads(line.split(" ", 1)[1])
+    assert replay["run_id"] == "a" * 32
+    stress = replay["slippage_stress"][0]
+    assert stress["after_cost_modeled_equity_pnl"] == -53.0
+    assert stress["adaptive_policy_source"] == "unrecorded_default"
+    assert replay["promotion_eligible"] is False
