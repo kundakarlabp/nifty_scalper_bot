@@ -227,6 +227,42 @@ def test_exchange_holiday_keeps_logs_without_replay_research(monkeypatch) -> Non
     assert calls[0]["log_text"] == "holiday journal"
 
 
+def test_finalized_archive_refreshes_new_worker_result_without_tape_rescan(
+    monkeypatch,
+) -> None:
+    from nifty_scalper_bot.infra import market_research_report
+    from nifty_scalper_bot.ops import research_jobs
+
+    status = {"id": "late-replay", "mode": "runtime", "state": "running"}
+    monkeypatch.setattr(research_jobs, "read_status", lambda _root: status)
+    monkeypatch.setattr(
+        market_research_report, "capture_storage_status", lambda _day: {}
+    )
+    calls, reads, research_calls = [], [], []
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda *args: reads.append(args) or "journal",
+        research_runner=lambda day, text: research_calls.append(day)
+        or {"status": "unavailable", "blocker": "missing_tape"},
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
+    )
+    archiver._capture_storage_probe_enabled = True
+    assert archiver.archive_once(datetime(2026, 11, 30, 16, 0, tzinfo=IST))["finalized"]
+    assert not archiver.archive_once(datetime(2026, 11, 30, 17, 0, tzinfo=IST))[
+        "archived"
+    ]
+    status["state"] = "completed"
+    status["runtime_replay_completed"] = True
+    assert archiver.archive_once(datetime(2026, 12, 1, 1, 0, tzinfo=IST))["finalized"]
+    assert len(calls) == 2
+    assert len(reads) == len(research_calls) == 1
+    assert calls[1]["trading_date"] == calls[0]["trading_date"]
+    assert calls[1]["last_log_at"] == calls[0]["last_log_at"]
+    assert calls[1]["build_sha"] == calls[0]["build_sha"]
+    assert calls[1]["log_text"].count("RESEARCH_RUNTIME_STATUS ") == 1
+    assert '"state":"completed"' in calls[1]["log_text"]
+
+
 def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> None:
     import json
 
