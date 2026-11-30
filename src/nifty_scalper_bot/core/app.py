@@ -10866,13 +10866,9 @@ def _commit_active_dynamic_basket(
     # the InstrumentManager metadata. Resolve lots from the same broker cache
     # as execution, for only the options in this committed generation.
     incoming_metadata = basket.get("metadata")
-    metadata = (
-        dict(incoming_metadata) if isinstance(incoming_metadata, Mapping) else {}
-    )
+    metadata = dict(incoming_metadata) if isinstance(incoming_metadata, Mapping) else {}
     metadata.pop("option_lot_size_by_symbol", None)
-    lot_reader = getattr(
-        getattr(ctx, "instrument_manager", None), "get_lot_size", None
-    )
+    lot_reader = getattr(getattr(ctx, "instrument_manager", None), "get_lot_size", None)
     lots: dict[str, int] = {}
     if callable(lot_reader):
         for symbol in cast(Sequence[str], committed["option_symbols"]):
