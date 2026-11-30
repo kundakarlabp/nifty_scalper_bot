@@ -307,8 +307,7 @@ def test_preopen_startup_evidence_is_cached_and_excluded_from_research() -> None
         log_reader=lambda _start, _end: "session journal",
         startup_log_reader=read_startup,
         research_runner=research,
-        transport=lambda _url, payload, _timeout: calls.append(payload)
-        or {"ok": True},
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
     )
     archiver.archive_once(datetime(2026, 10, 23, 9, 20, tzinfo=IST))
     archiver.archive_once(datetime(2026, 10, 23, 16, 0, tzinfo=IST))
