@@ -55,6 +55,15 @@ def test_same_day_restart_replays_as_two_isolated_epochs(tmp_path):
     assert archive_fingerprint(path) == before
 
 
+def test_partition_replaces_stale_shards_without_duplicate_ticks(tmp_path):
+    path = _record_two_runs(tmp_path)
+    destination = tmp_path / "epochs"
+    first = partition_replay_runs(path, destination)
+    second = partition_replay_runs(path, destination)
+    assert first == second
+    assert all(validate_replay_epochs(epoch)[0] == 2 for _, epoch in second)
+
+
 def test_compressed_two_run_session_preserves_epoch_partition(tmp_path):
     from nifty_scalper_bot.storage.replay_compaction import (
         compact_completed_session,
