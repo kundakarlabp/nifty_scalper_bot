@@ -5,6 +5,7 @@ minutes, pre-confirmation volatility pressure and live-quote target proximity;
 has_ist_session_anchor verifies UTC/IST session-open
 identity for bounded local recovery. Frozen ATR/sigma and session-anchored
 bands are compared without look-ahead, before later quote admission.
+Shared price-path metrics retain the prior-window and flat-path policies.
 assess_option_cost_risk accepts spot-referenced delta and observed spot/futures
 basis and emits conservative option IV/theta/time-stop and early-exit scenarios.
 RangeVWAPReclaimStrategy records first-seen futures excursions, shadow local

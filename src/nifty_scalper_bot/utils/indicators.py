@@ -11,7 +11,8 @@ compute_macd(bars) -> tuple[float, float, float] | None  (macd, signal, hist)
 compute_atr(bars, period) -> float | None
 compute_vwap(bars) -> float | None
 price_path_metrics(closes) -> displacement, travelled distance, efficiency
-The structural primitive is pure and uncached; flat paths have undefined efficiency.
+Safety: The structural primitive is pure and uncached; flat paths have
+undefined efficiency. Callers own verified price history and window selection.
 """
 
 from __future__ import annotations
