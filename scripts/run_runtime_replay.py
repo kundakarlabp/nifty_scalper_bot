@@ -367,19 +367,46 @@ def main() -> int:
             return 1
         return 0 if report["state"] == "MODELED_COMPARISON_ONLY" else 1
 
-    from nifty_scalper_bot.backtesting.runtime_research import run_runtime_session
-
-    # On-demand OFFLINE quality telemetry. Does not alter live execution,
-    # strategy behavior or broker calls. Preflight IO errors are handled by
-    # the same outer failure/report boundary as the existing replay worker.
+    # Include import and preflight failures in the offline reporting boundary.
+    # No live execution, strategy behavior or broker calls are altered.
     try:
+        from nifty_scalper_bot.backtesting.runtime_research import run_runtime_session
+
         write_capture_preflight(args.session, args.output)
         run_runtime_session(args.session, args.output, slippage_bps=args.slippage_bps)
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.
         code = str(exc)
-        if not code.startswith("replay_") or len(code) > 100 or " " in code:
-            code = "replay_runtime_failed"
+        if not (
+            code.startswith("replay_")
+            and len(code) <= 100
+            and code.replace("_", "").isalnum()
+        ):
+            # Fixed exception categories expose actionable failures without
+            # exporting exception text, file paths, or captured account data.
+            code = {
+                "AttributeError": "replay_runtime_attribute_error",
+                "ImportError": "replay_runtime_import_error",
+                "ModuleNotFoundError": "replay_runtime_import_error",
+                "TypeError": "replay_runtime_type_error",
+                "ValueError": "replay_runtime_value_error",
+                "ValidationError": "replay_runtime_validation_error",
+                "KeyError": "replay_runtime_key_error",
+                "ConfigurationError": "replay_runtime_configuration_error",
+                "RuntimeError": "replay_runtime_error",
+            }.get(type(exc).__name__, "replay_runtime_failed")
+        # Source location only: no exception message, locals, file paths, or
+        # archived payloads. Keep the last repository frame for cold-start CI.
+        frame = exc.__traceback__
+        location = None
+        while frame is not None:
+            source = Path(frame.tb_frame.f_code.co_filename)
+            if source.is_relative_to(ROOT):
+                location = {
+                    "module": str(source.relative_to(ROOT)),
+                    "line": frame.tb_lineno,
+                }
+            frame = frame.tb_next
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "failure.json").write_text(
             json.dumps(
@@ -387,6 +414,7 @@ def main() -> int:
                     "state": "failed",
                     "error_code": code,
                     "error_type": type(exc).__name__,
+                    "source_location": location,
                     "live_equivalent": False,
                 }
             )
