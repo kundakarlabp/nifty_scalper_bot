@@ -677,3 +677,42 @@ def test_paired_run_does_not_expose_untrusted_worker_failure_text(
     assert report["state"] == "BLOCKED"
     assert report["blocker"] == "paired_replay_worker_failed"
     assert "worker_error_code" not in report
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (TypeError("private captured payload"), "replay_runtime_type_error"),
+        (KeyError("private captured field"), "replay_runtime_key_error"),
+        (ValueError("replay_session_incomplete"), "replay_session_incomplete"),
+        (ValueError("replay_secret=private"), "replay_runtime_value_error"),
+    ],
+)
+def test_runtime_worker_classifies_failure_without_payload(
+    monkeypatch, tmp_path, exc, expected
+):
+    runtime = import_module("nifty_scalper_bot.backtesting.runtime_research")
+
+    def fail(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(runtime, "run_runtime_session", fail)
+    monkeypatch.setattr(worker, "write_capture_preflight", lambda *_: {})
+    output = tmp_path / "out"
+    monkeypatch.setattr(
+        worker.sys,
+        "argv",
+        [
+            "run_runtime_replay.py",
+            "--session",
+            str(tmp_path / "archive.jsonl"),
+            "--output",
+            str(output),
+        ],
+    )
+    assert worker.main() == 1
+    failure = json.loads((output / "failure.json").read_text())
+    assert failure["error_code"] == expected
+    assert failure["live_equivalent"] is False
+    assert "private" not in json.dumps(failure)
+    assert not (output / "report.json").exists()
