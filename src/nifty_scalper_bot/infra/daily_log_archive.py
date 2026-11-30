@@ -3,7 +3,8 @@
 Responsibilities:
 - build_daily_log_archiver uses GitHub-owned Supabase monitoring defaults.
 - DailyLogArchiver.archive_once snapshots bounded IST journald sessions.
-- Include source-only startup/recovery evidence in the existing archive summary.
+- Include bounded pre-open startup and release evidence without changing the
+  trading-session research window or inferring continuous readiness.
 - Archive bounded runtime replay aggregates without copying private tapes.
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
@@ -38,7 +40,30 @@ from nifty_scalper_bot.utils.market_hours import is_exchange_holiday
 
 LOGGER = get_logger(__name__)
 _IST = ZoneInfo("Asia/Kolkata")
+_PREOPEN = time(8, 45)
 _OPEN = time(9, 15)
+# Only fixed operational markers and bounded nonsecret fields leave the host.
+_PREOPEN_EVENT = re.compile(
+    r"STARTUP_PHASE phase=[a-z_]{1,64}"
+    r"|STARTUP_WS_START_DONE"
+    r"|RECONCILE_COMPLETE"
+    r"|STARTUP_MODE_TRANSITION from=[A-Z_]{1,32} to=[A-Z_]{1,32}"
+    r"|LIVE_VALIDATION_CHECKLIST "
+    r"live_mode=(?:True|False) market_open=(?:True|False) "
+    r"evaluation_ready=(?:True|False) execution_ready=(?:True|False) "
+    r"broker_auth_ok=(?:True|False) broker_balance_ok=(?:True|False) "
+    r"emergency_clear=(?:True|False) risk_green=(?:True|False) "
+    r"live_orders_armed=(?:True|False)"
+    r"|AUTO mode transition restart request rejected; will retry on next watchdog tick"
+    r"|verified unloaded QUIET process; safe control-plane handoff"
+    r"|Routine automatic engine restart coalesced after recent healthy release"
+    r"|Recovery blocked: do not restart an unverified checkout"
+    r"|Automatic recovery deferred: broker exposure/order state not proven safe"
+    r"|Automatic release deferred: broker exposure, armed engine, or unavailable safety proof"
+    r"|RELEASE_RESTART_PROVENANCE stage=(?:requested|verified_healthy|rolled_back) "
+    r"previous_sha=[0-9a-f]{7,12} candidate_sha=[0-9a-f]{7,12} "
+    r"auto=(?:true|false) force_restart=(?:true|false)"
+)
 _CLOSE = time(15, 30)
 _RESEARCH_SETTLE = timedelta(minutes=3)
 DEFAULT_ARCHIVE_URL = DEFAULT_SUPABASE_ARCHIVE_URL
@@ -74,12 +99,18 @@ class DailyLogArchiver:
         transport: Transport | None = None,
         log_reader: Callable[[datetime, datetime], str] | None = None,
         research_runner: Callable[[date, str], Mapping[str, Any]] | None = None,
+        startup_log_reader: Callable[[datetime, datetime], str] | None = None,
     ) -> None:
         self._endpoint_url = str(endpoint_url).strip()
         self._service_name = str(service_name).strip() or "niftybot"
         self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._transport = transport or _post_json
         self._log_reader = log_reader or self._read_journal
+        self._startup_log_reader = startup_log_reader or (
+            self._read_startup_journal if log_reader is None else None
+        )
+        self._startup_evidence_date: date | None = None
+        self._startup_evidence = ""
         self._capture_storage_probe_enabled = log_reader is None
         # The real host enables post-close research; injected log readers in
         # isolated tests require an explicitly provided research runner.
@@ -189,6 +220,23 @@ class DailyLogArchiver:
             if lines_for_archive:
                 prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
                 text += "\n" + "\n".join(prefix + line for line in lines_for_archive)
+        # Keep the pre-open diagnostics out of the market-only research input.
+        # The completed pre-open window needs reading only once per process/day.
+        preopen = datetime.combine(session_date, _PREOPEN, tzinfo=_IST)
+        if (
+            self._startup_log_reader is not None
+            and self._startup_evidence_date != session_date
+        ):
+            try:
+                self._startup_evidence = self._startup_log_reader(preopen, start)
+                self._startup_evidence_date = session_date
+            except Exception as exc:  # noqa: BLE001 - archive must survive
+                LOGGER.warning(
+                    "PREOPEN_STARTUP_EVIDENCE_UNAVAILABLE error_type=%s",
+                    type(exc).__name__,
+                )
+        if self._startup_evidence_date == session_date and self._startup_evidence:
+            text = self._startup_evidence + "\n" + text
         lines = text.splitlines()
         payload = {
             "trading_date": session_date.isoformat(),
@@ -199,7 +247,12 @@ class DailyLogArchiver:
             "byte_count": len(text.encode("utf-8")),
             "log_text": text,
             "startup_audit": audit_session_startups(text),
-            "first_log_at": start.astimezone(timezone.utc).isoformat(),
+            "first_log_at": (
+                preopen
+                if self._startup_evidence_date == session_date
+                and self._startup_evidence
+                else start
+            ).astimezone(timezone.utc).isoformat(),
             "last_log_at": end.astimezone(timezone.utc).isoformat(),
             "finalized": settled and not retry_research,
         }
@@ -215,6 +268,52 @@ class DailyLogArchiver:
             "line_count": len(lines),
             "finalized": bool(payload["finalized"]),
         }
+
+    def _read_startup_journal(self, start: datetime, end: datetime) -> str:
+        result = subprocess.run(
+            [
+                "journalctl",
+                "-u",
+                self._service_name,
+                "-u",
+                "niftybot-autodeploy.service",
+                "--since",
+                start.isoformat(),
+                "--until",
+                end.isoformat(),
+                "--grep",
+                _PREOPEN_EVENT.pattern,
+                "--no-pager",
+                "-n",
+                "400",
+                "-o",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("pre-open journal read failed")
+        lines: list[str] = []
+        for raw in result.stdout.splitlines():
+            try:
+                row = json.loads(raw)
+                message = row["MESSAGE"]
+                instant = datetime.fromtimestamp(
+                    int(row["__REALTIME_TIMESTAMP"]) / 1_000_000, tz=_IST
+                )
+                if not isinstance(message, str) or not start <= instant < end:
+                    continue
+                event = _PREOPEN_EVENT.search(message)
+                if event:
+                    lines.append(
+                        f"[{instant.strftime('%Y-%m-%d %H:%M:%S')} IST] {event.group()}"
+                    )
+            except (ValueError, TypeError, KeyError, OverflowError, OSError):
+                continue
+        return "\n".join(lines)
 
     def _read_journal(self, start: datetime, end: datetime) -> str:
         result = subprocess.run(

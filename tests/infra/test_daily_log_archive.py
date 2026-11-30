@@ -282,3 +282,91 @@ def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> Non
     assert row["stress"][0]["net_delta"] == 150.0
     assert row["stress"][0]["entry_parity"] is True
     assert row["promotion_eligible"] is False
+
+
+def test_preopen_startup_evidence_is_cached_and_excluded_from_research() -> None:
+    calls = []
+    preopen_reads = []
+    research_inputs = []
+    preopen = (
+        "[2026-10-23 08:56:00 IST] STARTUP_PHASE phase=create_context\n"
+        "[2026-10-23 08:56:30 IST] STARTUP_MODE_TRANSITION "
+        "from=DATA_WARMUP to=LIVE_READY"
+    )
+
+    def read_startup(start, end):
+        preopen_reads.append((start, end))
+        return preopen
+
+    def research(_day, journal):
+        research_inputs.append(journal)
+        return {"status": "unavailable", "blocker": "test"}
+
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda _start, _end: "session journal",
+        startup_log_reader=read_startup,
+        research_runner=research,
+        transport=lambda _url, payload, _timeout: calls.append(payload)
+        or {"ok": True},
+    )
+    archiver.archive_once(datetime(2026, 10, 23, 9, 20, tzinfo=IST))
+    archiver.archive_once(datetime(2026, 10, 23, 16, 0, tzinfo=IST))
+    assert preopen_reads == [
+        (
+            datetime(2026, 10, 23, 8, 45, tzinfo=IST),
+            datetime(2026, 10, 23, 9, 15, tzinfo=IST),
+        )
+    ]
+    assert research_inputs == ["session journal"]
+    assert calls[0]["log_text"] == preopen + "\nsession journal"
+    assert calls[1]["startup_audit"]["first_startup_at_ist"] == "08:56:00"
+    assert calls[1]["startup_audit"]["max_startup_to_ready_seconds"] == 30
+    assert calls[1]["first_log_at"] == "2026-10-23T03:15:00+00:00"
+
+
+def test_preopen_journal_reads_only_allowlisted_timestamped_events(monkeypatch) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.infra import daily_log_archive
+
+    start = datetime(2026, 10, 23, 8, 45, tzinfo=IST)
+    end = datetime(2026, 10, 23, 9, 15, tzinfo=IST)
+
+    def row(instant, message):
+        return json.dumps(
+            {
+                "MESSAGE": message,
+                "__REALTIME_TIMESTAMP": str(int(instant.timestamp() * 1_000_000)),
+            }
+        )
+
+    stdout = "\n".join(
+        [
+            row(start, "STARTUP_PHASE phase=create_context secret=DO_NOT_EXPORT"),
+            row(start, "unrelated broker credentials DO_NOT_EXPORT"),
+            row(
+                start,
+                "RELEASE_RESTART_PROVENANCE stage=requested previous_sha=abcdef123456 "
+                "candidate_sha=123456abcdef auto=true force_restart=false",
+            ),
+            row(end, "STARTUP_PHASE phase=create_context"),
+            "not json",
+        ]
+    )
+
+    def run(args, **_kwargs):
+        assert "niftybot-autodeploy.service" in args
+        assert "--grep" in args
+        return SimpleNamespace(returncode=0, stdout=stdout)
+
+    monkeypatch.setattr(daily_log_archive.subprocess, "run", run)
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive", log_reader=lambda *_args: ""
+    )
+    result = archiver._read_startup_journal(start, end)
+    assert result.count("STARTUP_PHASE") == 1
+    assert "RELEASE_RESTART_PROVENANCE stage=requested" in result
+    assert "DO_NOT_EXPORT" not in result
+    assert "09:15:00" not in result
