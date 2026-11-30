@@ -368,9 +368,9 @@ def run_runtime_session(
                 side_effect=RuntimeError("replay_network_forbidden"),
             )
         )
-        frozen = stack.enter_context(
-            freeze_time(first_event["available_at"], real_asyncio=True)
-        )
+        # Import the production composition before freezing datetime. Cold
+        # FastAPI/Pydantic route registration must see real types; the socket
+        # guards and isolated environment are already in force.
         # Production import order installs runtime hardening and prevents config cycles.
         import nifty_scalper_bot.core.app as app
         from nifty_scalper_bot.config.settings import get_settings
@@ -383,6 +383,9 @@ def run_runtime_session(
         # mandatory. Never enable real broker order aliases.
         os.environ.update(overrides)
         get_settings.cache_clear()
+        frozen = stack.enter_context(
+            freeze_time(first_event["available_at"], real_asyncio=True)
+        )
 
         stack.enter_context(
             patch.object(app, "ZerodhaKiteClient", lambda *a, **k: broker)
