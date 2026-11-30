@@ -3,7 +3,8 @@
 Accept finite, nonnegative completed-minute volume without arbitrary option
 ceilings; MDM owns exchange cumulative-to-interval conversion and its trust
 checks. Invalid numeric data remains non-executable or zero volume, never a
-fabricated positive trade.
+fabricated positive trade. Reject explicitly synthetic or unfinished rows
+before their provenance can be erased by normalization.
 """
 
 from __future__ import annotations
@@ -13,10 +14,22 @@ import math
 from typing import Any, Mapping
 
 
+def is_observed_completed_row(row: Mapping[str, Any]) -> bool:
+    """Reject explicit non-observed or unfinished history; allow broker OHLCV."""
+    return (
+        row.get("is_complete") is not False
+        and not row.get("is_provisional")
+        and not row.get("provisional")
+        and not row.get("synthetic")
+    )
+
+
 def normalize_history_row(symbol: str, row: Any, source: str = "historical") -> dict[str, Any] | None:
     """Normalize one OHLCV row. Args: symbol,row,source. Returns: canonical bar/None. Raises: none."""
     try:
         if isinstance(row, Mapping):
+            if not is_observed_completed_row(row):
+                return None
             ts = row.get("timestamp") or row.get("date") or row.get("time")
             open_ = row.get("open")
             high = row.get("high")

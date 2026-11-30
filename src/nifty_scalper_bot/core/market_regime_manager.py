@@ -5,6 +5,8 @@ in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and aligned futures volume.
 Diagnostics preserve bar-open/evaluation epochs and multi-horizon research evidence.
+One refresh loop coalesces observed underlying-close requests with periodic fallback.
+Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Raw EVENT and
@@ -57,6 +59,9 @@ class RegimeDecision:
     decided_at: float
     regime: str | None = None
     confidence: float | None = None
+    execution_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
+    raw_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
+    stable_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -98,6 +103,12 @@ class MarketRegimeManager:
         init=False, repr=False, default_factory=dict
     )
     _indicator_lock: asyncio.Lock = field(init=False, repr=False)
+    _refresh_requested: asyncio.Event = field(
+        init=False, default_factory=asyncio.Event, repr=False
+    )
+    _refresh_loop: asyncio.AbstractEventLoop | None = field(
+        init=False, default=None, repr=False
+    )
     _indicator_update_interval: float = field(init=False, repr=False, default=0.0)
     _indicator_symbol: str = field(init=False, repr=False, default="NIFTY")
     _last_indicator_refresh: float = field(init=False, repr=False, default=0.0)
@@ -199,6 +210,7 @@ class MarketRegimeManager:
 
             try:
                 loop = asyncio.get_running_loop()
+                self._refresh_loop = loop
                 loop.create_task(self._run_indicator_refresh_loop())
                 logger.info("✅ MarketRegimeManager: Refresh loop started via start().")
             except Exception as exc:
@@ -208,6 +220,29 @@ class MarketRegimeManager:
                     f"❌ Failed to start regime refresh loop: {exc}", exc_info=True
                 )
                 raise
+
+    def request_refresh(self, symbol: str) -> None:
+        """Wake the single refresh loop for a spot or active-future close."""
+        loop = self._refresh_loop
+        if loop is None or not loop.is_running():
+            return
+        if symbol != self._indicator_symbol:
+            future = canonical_nifty_future_symbol(symbol)
+            active = getattr(self.datahub, "get_active_futures_symbol", None)
+            if future is None or not callable(active):
+                return
+            try:
+                if canonical_nifty_future_symbol(active()) != future:
+                    return
+            except Exception:
+                # Periodic refresh remains available if basket lookup fails.
+                return
+        # The event coalesces multiple requests; no per-bar task is created.
+        try:
+            loop.call_soon_threadsafe(self._refresh_requested.set)
+        except RuntimeError:
+            # The event loop may have closed during shutdown.
+            return
 
     # ------------------------------------------------------------------
     def build_diagnostics(self) -> dict[str, object]:
@@ -1004,10 +1039,20 @@ class MarketRegimeManager:
 
         while True:
             try:
-                await asyncio.sleep(self._indicator_update_interval)
+                try:
+                    await asyncio.wait_for(
+                        self._refresh_requested.wait(),
+                        timeout=self._indicator_update_interval,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                self._refresh_requested.clear()
                 await self.refresh_from_indicators()
 
             except asyncio.CancelledError:
+                with self._lock:
+                    self._refresh_task_started = False
+                    self._refresh_loop = None
                 break
             except Exception as exc:
                 logger.error(f"❌ Regime refresh failed: {exc}", exc_info=True)
@@ -1021,7 +1066,23 @@ class MarketRegimeManager:
         expected_regime: object | None = None,
         expected_completed_bar_timestamp: object | None = None,
     ) -> bool:
-        """Gate current evidence; optionally revalidate the entry observation."""
+        """Compatibility boolean gate; the decision owner is evaluate_trade."""
+        return self.evaluate_trade(
+            context=context,
+            record_decision=record_decision,
+            expected_regime=expected_regime,
+            expected_completed_bar_timestamp=expected_completed_bar_timestamp,
+        ).allowed
+
+    def evaluate_trade(
+        self,
+        *,
+        context: Mapping[str, object] | None = None,
+        record_decision: bool = True,
+        expected_regime: object | None = None,
+        expected_completed_bar_timestamp: object | None = None,
+    ) -> RegimeDecision:
+        """Evaluate one captured set of regime evidence, with associated reasons."""
         logger.debug(
             "Entered MarketRegimeManager.can_trade",
             extra={"event": "regime_manager_can_trade"},
@@ -1048,6 +1109,9 @@ class MarketRegimeManager:
                     decided_at=time.time(),
                     regime=getattr(snapshot, "regime", None),
                     confidence=getattr(snapshot, "confidence", None),
+                    execution_snapshot=snapshot,
+                    raw_snapshot=raw_snapshot,
+                    stable_snapshot=stable_snapshot,
                 )
                 self._record_decision(decision, record_decision)
                 self._emit_decision_log(
@@ -1056,7 +1120,7 @@ class MarketRegimeManager:
                     reasons=bypass_reasons,
                     snapshot=snapshot,
                 )
-                return True
+                return decision
             reasons: list[str] = []
             allowed = True
             now = time.time()
@@ -1089,7 +1153,6 @@ class MarketRegimeManager:
                         regime="unknown",
                         confidence=0.5,  # Conservative confidence
                     )
-                    self._stats["bypass"] = self._stats.get("bypass", 0) + 1
                     self._record_decision(decision, record_decision)
                     self._emit_decision_log(
                         allowed=True,
@@ -1097,7 +1160,7 @@ class MarketRegimeManager:
                         reasons=("regime_unavailable_bypassed",),
                         snapshot=None,
                     )
-                    return True
+                    return decision
                 else:
                     # Original behavior: block trading
                     allowed = False
@@ -1270,6 +1333,9 @@ class MarketRegimeManager:
                 decided_at=now,
                 regime=getattr(snapshot, "regime", None),
                 confidence=getattr(snapshot, "confidence", None),
+                execution_snapshot=snapshot,
+                raw_snapshot=raw_snapshot,
+                stable_snapshot=stable_snapshot,
             )
             self._record_decision(decision, record_decision)
             self._emit_decision_log(
@@ -1278,7 +1344,7 @@ class MarketRegimeManager:
                 reasons=decision.reasons,
                 snapshot=snapshot,
             )
-            return allowed
+            return decision
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "Failure in MarketRegimeManager.can_trade: %s",
@@ -1306,8 +1372,13 @@ class MarketRegimeManager:
                     reasons=failure_reasons,
                     snapshot=None,
                 )
-                return False
-            return True
+                return decision
+            return RegimeDecision(
+                allowed=True,
+                reasons=("regime_legacy_fail_open",),
+                bypassed=True,
+                decided_at=time.time(),
+            )
 
     def _record_decision(self, decision: RegimeDecision, record: bool) -> None:
         """Persist decision and update last reasons when *record* is true."""

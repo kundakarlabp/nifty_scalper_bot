@@ -9,7 +9,7 @@ Runtime role:
 - Must not select contracts or call broker instruments.
 - Raw regime safety denials block option signals even in adaptive mode;
   adaptive weighting is applied only after the canonical regime gate passes.
-  Preserve completed-bar identity and broader context through final admission.
+  Preserve one gate decision's raw/stable evidence through final admission.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
   decisions for trace-matched runner attribution without changing admission.
@@ -65,7 +65,7 @@ from nifty_scalper_bot.core.adaptive_calibration import (
     WalkForwardOptimizer,
 )
 from nifty_scalper_bot.core.market_regime import RegimeSnapshot
-from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
+from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager, RegimeDecision
 from nifty_scalper_bot.core.option_volume_diagnostics import describe_option_volume_evidence
 from nifty_scalper_bot.core.research_observability import (
     record_strategy_rejection_sample,
@@ -2790,6 +2790,7 @@ class StrategyManager(_BaseStrategyManager):
         self, symbol: str, regime_manager: t.Any, *,
         blocked_reason: str = "canonical_regime_gate_block",
         regime_gate_allowed: bool | None = False,
+        gate_decision: RegimeDecision | None = None,
     ) -> None:
         """Record selected-contract observations without running a live strategy."""
         if classify_symbol_role(symbol) != "tradable_option" or self._data_hub is None:
@@ -2805,9 +2806,12 @@ class StrategyManager(_BaseStrategyManager):
             future = canonical_nifty_future_symbol(selection.futures_symbol)
             if future is None:
                 return
-            stable = regime_manager.get_latest_snapshot() if regime_manager is not None else None
-            raw_getter = getattr(regime_manager, "get_raw_snapshot", None)
-            raw = raw_getter() if callable(raw_getter) else None
+            if gate_decision is not None:
+                stable, raw = gate_decision.stable_snapshot, gate_decision.raw_snapshot
+            else:
+                stable = regime_manager.get_latest_snapshot() if regime_manager is not None else None
+                raw_getter = getattr(regime_manager, "get_raw_snapshot", None)
+                raw = raw_getter() if callable(raw_getter) else None
             stable_name = getattr(stable, "regime", None)
             raw_name = getattr(raw, "regime", None)
             context = {
@@ -3113,6 +3117,7 @@ class StrategyManager(_BaseStrategyManager):
 
         regime_manager = self._regime_manager
         regime_snapshot: RegimeSnapshot | None = None
+        gate_decision: RegimeDecision | None = None
         adjustments: dict[str, t.Any] = {}
         regime_scale = 1.0
         regime_allowed: bool | None = None
@@ -3120,12 +3125,19 @@ class StrategyManager(_BaseStrategyManager):
         if regime_manager is not None:
             gate_context = {"component": "strategy_manager", "symbol": symbol}
             try:
-                allowed = regime_manager.can_trade(context=gate_context)
-                reasons = tuple(regime_manager.get_filter_reasons())
+                if isinstance(regime_manager, MarketRegimeManager):
+                    gate_decision = regime_manager.evaluate_trade(context=gate_context)
+                    allowed = gate_decision.allowed
+                    reasons = gate_decision.reasons
+                    regime_snapshot = gate_decision.execution_snapshot
+                else:
+                    # Compatibility for non-production regime providers.
+                    allowed = regime_manager.can_trade(context=gate_context)
+                    reasons = tuple(regime_manager.get_filter_reasons())
+                    execution_snapshot = getattr(regime_manager, "get_execution_snapshot", None)
+                    regime_snapshot = execution_snapshot() if callable(execution_snapshot) else regime_manager.get_latest_snapshot()
                 regime_allowed = bool(allowed)
                 regime_reasons = tuple(reasons)
-                execution_snapshot = getattr(regime_manager, "get_execution_snapshot", None)
-                regime_snapshot = execution_snapshot() if callable(execution_snapshot) else regime_manager.get_latest_snapshot()
                 self._log_regime_gate_decision(
                     symbol=symbol,
                     allowed=allowed,
@@ -3142,7 +3154,7 @@ class StrategyManager(_BaseStrategyManager):
                         "regime_gate_block",
                         {"gate_reasons": reasons, "gate": "regime_manager"},
                     )
-                    self._observe_denied_range_research(symbol, regime_manager)
+                    self._observe_denied_range_research(symbol, regime_manager, gate_decision=gate_decision)
                     _emit_no_signal("regime_gate_block", {"gate_reasons": reasons})
                     no_signal_reasons.append("regime_gate_block")
                     self._record_no_signal_decision(
@@ -3190,7 +3202,10 @@ class StrategyManager(_BaseStrategyManager):
         )
         stable_regime_name = regime_name
         raw_regime_snapshot = None
-        if regime_manager is not None:
+        if gate_decision is not None:
+            stable_regime_name = getattr(gate_decision.stable_snapshot, "regime", None)
+            raw_regime_snapshot = gate_decision.raw_snapshot
+        elif regime_manager is not None:
             stable_regime_name = getattr(regime_manager.get_latest_snapshot(), "regime", None)
             raw_getter = getattr(regime_manager, "get_raw_snapshot", None)
             if callable(raw_getter):
@@ -4010,6 +4025,7 @@ class StrategyManager(_BaseStrategyManager):
                     self._observe_denied_range_research(
                         symbol, regime_manager, blocked_reason=reason,
                         regime_gate_allowed=regime_allowed,
+                        gate_decision=gate_decision,
                     )
                 continue
             if strategy_name in {"VWAPPro", "OrderFlow"} and not symbol_is_option:

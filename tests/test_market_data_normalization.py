@@ -34,6 +34,28 @@ def test_normalize_history_row_invalid() -> None:
     assert normalize_history_row('NSE:NIFTY', {'open': 1}) is None
 
 
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"synthetic": True},
+        {"is_complete": False},
+        {"is_provisional": True},
+        {"provisional": True},
+    ],
+)
+def test_unobserved_history_is_not_normalized_as_completed(flags):
+    row = {
+        "timestamp": datetime(2026, 11, 30, 4, 0, tzinfo=timezone.utc),
+        "open": 100,
+        "high": 110,
+        "low": 90,
+        "close": 105,
+        "volume": 0,
+        **flags,
+    }
+    assert normalize_history_row("NSE:NIFTY", row) is None
+
+
 @pytest.mark.parametrize("field", ["open", "high", "low", "close"])
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
 def test_historical_bar_rejects_nonfinite_prices(field, value) -> None:
