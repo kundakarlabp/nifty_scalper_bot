@@ -664,9 +664,7 @@ def partition_replay_runs(path: Path, destination: Path) -> list[tuple[str, Path
             handles = {}
             for run_id, shard in shards.items():
                 shard.parent.mkdir(parents=True, exist_ok=True)
-                handles[run_id] = stack.enter_context(
-                    shard.open("w", encoding="utf-8")
-                )
+                handles[run_id] = stack.enter_context(shard.open("w", encoding="utf-8"))
             for event in iter_session(path):
                 handles[event["run_id"]].write(
                     json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n"

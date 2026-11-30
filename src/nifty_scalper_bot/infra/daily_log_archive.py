@@ -234,14 +234,11 @@ class DailyLogArchiver:
             if lines_for_archive:
                 prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
                 text += "\n" + "\n".join(prefix + line for line in lines_for_archive)
-        lines = text.splitlines()
         payload = {
             "trading_date": session_date.isoformat(),
             "captured_at": current.astimezone(timezone.utc).isoformat(),
             "source": "lightsail-journald",
             "build_sha": resolve_build_sha(),
-            "line_count": len(lines),
-            "byte_count": len(text.encode("utf-8")),
             "log_text": text,
             "startup_audit": audit_session_startups(text),
             "first_log_at": start.astimezone(timezone.utc).isoformat(),
