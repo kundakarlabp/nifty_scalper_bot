@@ -253,7 +253,9 @@ class DailyLogArchiver:
                 if self._startup_evidence_date == session_date
                 and self._startup_evidence
                 else start
-            ).astimezone(timezone.utc).isoformat(),
+            )
+            .astimezone(timezone.utc)
+            .isoformat(),
             "last_log_at": end.astimezone(timezone.utc).isoformat(),
             "finalized": settled and not retry_research,
         }
