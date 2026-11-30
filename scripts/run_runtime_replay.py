@@ -379,7 +379,19 @@ def main() -> int:
         # Only stable locally-owned codes are surfaced, never upstream payloads.
         code = str(exc)
         if not code.startswith("replay_") or len(code) > 100 or " " in code:
-            code = "replay_runtime_failed"
+            # Fixed exception categories expose actionable failures without
+            # exporting exception text, file paths, or captured account data.
+            code = {
+                "AttributeError": "replay_runtime_attribute_error",
+                "ImportError": "replay_runtime_import_error",
+                "ModuleNotFoundError": "replay_runtime_import_error",
+                "TypeError": "replay_runtime_type_error",
+                "ValueError": "replay_runtime_value_error",
+                "ValidationError": "replay_runtime_validation_error",
+                "KeyError": "replay_runtime_key_error",
+                "ConfigurationError": "replay_runtime_configuration_error",
+                "RuntimeError": "replay_runtime_error",
+            }.get(type(exc).__name__, "replay_runtime_failed")
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "failure.json").write_text(
             json.dumps(
