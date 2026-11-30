@@ -10,6 +10,8 @@ compute_ema(bars, period) -> float | None
 compute_macd(bars) -> tuple[float, float, float] | None  (macd, signal, hist)
 compute_atr(bars, period) -> float | None
 compute_vwap(bars) -> float | None
+price_path_metrics(closes) -> displacement, travelled distance, efficiency
+The structural primitive is pure and uncached; flat paths have undefined efficiency.
 """
 
 from __future__ import annotations
@@ -48,6 +50,15 @@ def _from_cache(key: str) -> tuple[bool, Any]:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def price_path_metrics(closes: Sequence[float]) -> tuple[float, float, float | None]:
+    """Compute signed displacement and unsigned efficiency of verified prices."""
+    if len(closes) < 2:
+        return 0.0, 0.0, None
+    displacement = closes[-1] - closes[0]
+    travel = sum(abs(right - left) for left, right in zip(closes, closes[1:]))
+    return displacement, travel, abs(displacement) / travel if travel > 0 else None
 
 
 def _closes(bars: Sequence[dict[str, Any]]) -> list[float]:
@@ -343,4 +354,5 @@ __all__ = [
     "compute_macd",
     "compute_atr",
     "compute_vwap",
+    "price_path_metrics",
 ]

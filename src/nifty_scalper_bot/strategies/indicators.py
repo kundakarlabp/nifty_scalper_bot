@@ -29,6 +29,7 @@ from nifty_scalper_bot.data.normalizers import is_observed_completed_row
 from nifty_scalper_bot.strategies.runtime_context_contract import (
     normalise_live_direction_context,
 )
+from nifty_scalper_bot.utils.indicators import price_path_metrics
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 
 PriceInput = float | Mapping[str, float] | Sequence[float]
@@ -820,8 +821,7 @@ class IndicatorEngine:
             features["atr_bps"] = atr / closes[-1] * 10000.0
             if len(closes) >= 30 and atr > 0:
                 local = closes[-30:]
-                move = local[-1] - local[0]
-                travel = sum(abs(b - a) for a, b in zip(local, local[1:]))
+                move, _, efficiency = price_path_metrics(local)
                 # The midpoint of the observed window is descriptive, not
                 # a historic entry level or a retrospectively executable signal.
                 center = sum(local) / len(local)
@@ -830,8 +830,8 @@ class IndicatorEngine:
                     sum(a != b for a, b in zip(signs, signs[1:]))
                 )
                 features["local_30bar_displacement_atr"] = move / atr
-                if travel > 0:
-                    features["local_30bar_directional_efficiency"] = abs(move) / travel
+                if efficiency is not None:
+                    features["local_30bar_directional_efficiency"] = efficiency
         if len(closes) >= 21:
             features["ema_fast"] = self._calculate_ema(closes, 9)
             features["ema_slow"] = self._calculate_ema(closes, 21)
@@ -839,15 +839,12 @@ class IndicatorEngine:
             features["adx"] = self._calculate_adx(highs, lows, closes, 14)
         if len(closes) >= 60:
             broad = closes[-60:]
-            displacement = broad[-1] - broad[0]
-            travel = sum(abs(b - a) for a, b in zip(broad, broad[1:]))
+            displacement, _, efficiency = price_path_metrics(broad)
             features["broader_60bar_displacement_bps"] = displacement / broad[0] * 10000
             if atr > 0:
                 features["broader_60bar_displacement_atr"] = displacement / atr
-            if travel > 0:
-                features["broader_60bar_directional_efficiency"] = (
-                    abs(displacement) / travel
-                )
+            if efficiency is not None:
+                features["broader_60bar_directional_efficiency"] = efficiency
         # An index has no directly traded volume. Only a traded futures
         # contract can supply the corroborating volume ratio.
         if (

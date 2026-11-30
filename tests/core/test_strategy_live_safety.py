@@ -567,6 +567,8 @@ def test_fresh_flat_range_is_neutral_not_spot_futures_transition(monkeypatch) ->
     assert probe.last_indicators is not None
     assert probe.last_indicators["underlying_direction_state"] == "NEUTRAL"
     assert probe.last_indicators["range_neutral_context_verified"] is True
+    assert probe.last_indicators["underlying_data_fresh"] is True
+    assert probe.last_indicators["underlying_direction_available"] is False
     assert probe.last_indicators.get("underlying_direction_bias") is None
 
     manager._latest_context_snapshots["futures_context"][
@@ -576,6 +578,9 @@ def test_fresh_flat_range_is_neutral_not_spot_futures_transition(monkeypatch) ->
     assert probe.last_indicators["underlying_direction_state"] == "UNAVAILABLE"
     assert probe.last_indicators.get("range_neutral_context_verified") is not True
     assert probe.last_indicators["context_fresh"] is False
+    assert probe.last_indicators["underlying_data_fresh"] is True
+    assert probe.last_indicators["underlying_direction_available"] is False
+    assert probe.last_indicators.get("direction_confidence") is None
     assert (
         probe.last_indicators["direction_resolution_reason"]
         == "fresh_underlying_direction_unresolved"

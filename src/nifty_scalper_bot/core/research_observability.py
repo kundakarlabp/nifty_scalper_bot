@@ -50,6 +50,9 @@ _REJECTION_CONTEXT_KEYS = (
     "direction_bias",
     "underlying_direction_bias",
     "underlying_direction_confidence",
+    "underlying_data_fresh",
+    "underlying_direction_available",
+    "direction_resolution_reason",
     "context_age_seconds",
     "regime",  # Effective execution regime.
     "regime_stable",
