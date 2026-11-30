@@ -498,6 +498,59 @@ def test_completed_regime_inputs_exclude_provisional_and_unverified_volume(
     assert engine.get_completed_regime_inputs("NSE:NIFTY", now=now) == {}
 
 
+def test_indicator_history_does_not_promote_synthetic_or_incomplete_rows():
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.strategies.indicators import IndicatorEngine
+
+    engine = IndicatorEngine()
+    symbol = "NSE:NIFTY"
+    start = datetime(2026, 11, 30, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+    rows = [
+        {
+            "timestamp": start + timedelta(minutes=i),
+            "open": 25000.0,
+            "high": 25001.0,
+            "low": 24999.0,
+            "close": 25000.0,
+            "volume": 0,
+        }
+        for i in range(8)
+    ]
+    rows[5]["synthetic"] = True
+    rows[6]["is_provisional"] = True
+    rows[7]["is_complete"] = False
+    for row in rows:
+        engine.ingest_bar(symbol, row)
+    assert len(engine.get_history(symbol, field="bars")) == 5
+    assert engine.replace_history(symbol, rows) == 5
+    engine.update_price(
+        symbol, rows[5], volume=0, timestamp=rows[5]["timestamp"]
+    )
+    assert len(engine.get_history(symbol, field="bars")) == 5
+
+
+def test_underlying_close_requests_coalesce_without_option_refresh():
+    import asyncio
+
+    async def exercise():
+        manager = MarketRegimeManager(
+            MarketRegimeDetector(),
+            regime_settings={"symbol": "NSE:NIFTY"},
+        )
+        manager._refresh_loop = asyncio.get_running_loop()
+        manager.request_refresh("NFO:NIFTY26DEC25000CE")
+        await asyncio.sleep(0)
+        assert not manager._refresh_requested.is_set()
+        manager.request_refresh("NSE:NIFTY")
+        manager.request_refresh("NSE:NIFTY")
+        await asyncio.sleep(0)
+        assert manager._refresh_requested.is_set()
+
+    asyncio.run(exercise())
+
+
 def test_fresh_intrabar_shock_latches_until_completed_observation(monkeypatch) -> None:
     from types import SimpleNamespace
 

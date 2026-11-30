@@ -5,6 +5,7 @@ calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
 contract is owned here rather than duplicated in strategy or regime callers.
 The completed-regime snapshot uses one contiguous, verified session history
 and publishes causal 30/60-bar structural features for transition research.
+Completed history ingestion rejects explicitly synthetic or unfinished rows.
 Session VWAP slope uses the same validated as-of session anchors as VWAP.
 
 Safety: missing or insufficient underlying bar history must never be turned
@@ -24,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from nifty_scalper_bot.data.normalizers import is_observed_completed_row
 from nifty_scalper_bot.strategies.runtime_context_contract import (
     normalise_live_direction_context,
 )
@@ -170,6 +172,8 @@ class PriceHistory:
         timestamp:
             Timestamp of the bar. Naive timestamps are assumed to be in UTC.
         """
+        if isinstance(price, Mapping) and price.get("synthetic"):
+            return
         open_price, high_price, low_price, close_price = self._normalize_price(price)
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=timezone.utc)
@@ -424,6 +428,8 @@ class IndicatorEngine:
         """Ingest normalized/live bar. Args: symbol, bar. Returns: None. Raises: Exception."""
         try:
             if isinstance(bar, Mapping):
+                if not is_observed_completed_row(bar):
+                    return
                 ts_value = bar.get("timestamp") or bar.get("start")
                 open_price = float(bar["open"])
                 high_price = float(bar["high"])
@@ -431,6 +437,12 @@ class IndicatorEngine:
                 close_price = float(bar["close"])
                 volume = int(bar.get("volume", 0) or 0)
             else:
+                if (
+                    getattr(bar, "synthetic", False)
+                    or getattr(bar, "is_complete", True) is False
+                    or getattr(bar, "is_provisional", False)
+                ):
+                    return
                 ts_value = getattr(bar, "timestamp", None) or getattr(
                     bar, "start", None
                 )
@@ -495,7 +507,7 @@ class IndicatorEngine:
         try:
             normalized_rows: dict[datetime, dict[str, Any]] = {}
             for row in bars or ():
-                if not isinstance(row, Mapping):
+                if not isinstance(row, Mapping) or not is_observed_completed_row(row):
                     continue
                 ts_value = (
                     row.get("timestamp")
@@ -743,7 +755,7 @@ class IndicatorEngine:
             for row in self.get_history(symbol, count=400, field="bars"):
                 if (
                     row.get("is_complete") is not True
-                    or row.get("is_provisional") is True
+                    or not is_observed_completed_row(row)
                 ):
                     continue
                 raw_stamp = row.get("timestamp")
@@ -1704,6 +1716,8 @@ class IndicatorEngine:
         if hydrate is None:
             return False
         for bar in hydrate(symbol, min_bars):
+            if not is_observed_completed_row(bar):
+                continue
             try:
                 self.update_price(
                     symbol,

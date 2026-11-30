@@ -37,6 +37,8 @@ Runtime role:
 - Rechecks the canonical regime gate immediately before live entry submission.
 - Gap repair imports complete, valid observed cached bars only; never invents
   OHLCV fields. Canonical catch-up expands the bounded tail after interruptions.
+- Completed observed underlying closes request the manager's coalesced refresh;
+  synthetic or explicitly unfinished history cannot advance runner readiness.
 
 Position in the pipeline:
     data/data_hub.py / data/market_data_manager.py -> THIS FILE (runner.py)
@@ -132,7 +134,7 @@ from nifty_scalper_bot.data.market_data_manager import (
     MarketDataManager,
     _should_skip_live_nifty_candle,
 )
-from nifty_scalper_bot.data.normalizers import normalize_history_row
+from nifty_scalper_bot.data.normalizers import is_observed_completed_row, normalize_history_row
 from nifty_scalper_bot.strategies.order_flow_evidence import TemporalOfiAccumulator
 from nifty_scalper_bot.data.pipeline import (
     MarketDataPipeline,
@@ -6357,6 +6359,8 @@ class StrategyRunner:
     def _ingest_historical_bar_unlocked(self, data: dict[str, Any]) -> None:
         """Ingest one historical candle into runner state. Args: data. Returns: None. Raises: None."""
         try:
+            if not is_observed_completed_row(data):
+                return
             # 1. Extract + normalise timestamp
             ts = data["timestamp"]
 
@@ -7431,6 +7435,9 @@ class StrategyRunner:
         ):
             return
 
+        if bar.synthetic:
+            return
+
         # 1. Monotonicity Check (Prevent out-of-order processing)
         last_ts = self._last_bar_ts.get(symbol)
 
@@ -7483,12 +7490,10 @@ class StrategyRunner:
                 # FIX S12-3: was float(bar.close) — scalar input causes _normalize_price
                 # to use close for ALL of open/high/low/close, destroying ATR/EMA accuracy.
                 # Pass bar.as_mapping() so the full OHLC is stored correctly.
-                synthetic_gap_fill = bool(getattr(bar, "synthetic", False))
-                indicator_volume = 0 if synthetic_gap_fill else bar.volume
                 self._indicator_engine.update_price(
                     symbol,
                     bar.as_mapping(),
-                    volume=indicator_volume,
+                    volume=bar.volume,
                     timestamp=bar.timestamp,
                     is_complete=True,
                     is_provisional=False,
@@ -7515,15 +7520,13 @@ class StrategyRunner:
                 ):
                     self._bracket_manager.update_market_stats(symbol, atr=atr_value)
 
-            # [FIX] Force Regime Refresh: Ensure Detector sees the new bar immediately
-            if hasattr(self, "_strategy_manager"):
-                regime_mgr = getattr(self._strategy_manager, "regime_manager", None)
-                if regime_mgr and hasattr(regime_mgr, "refresh_from_indicators"):
-                    # Use the captured main loop to run the async refresh safely from this thread
-                    if self._main_loop and self._main_loop.is_running():
-                        asyncio.run_coroutine_threadsafe(
-                            regime_mgr.refresh_from_indicators(), self._main_loop
-                        )
+            # The manager owns refresh scheduling. Never queue one coroutine
+            # for each option or historical candle.
+            if not is_backfill:
+                regime_mgr = getattr(getattr(self, "_strategy_manager", None), "_regime_manager", None)
+                request_refresh = getattr(regime_mgr, "request_refresh", None)
+                if callable(request_refresh):
+                    request_refresh(symbol)
 
             # 5. EXECUTION: Trigger Strategies
             # CRITICAL: Do NOT run strategies during backfill

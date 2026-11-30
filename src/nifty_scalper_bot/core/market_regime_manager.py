@@ -5,6 +5,7 @@ in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and aligned futures volume.
 Diagnostics preserve bar-open/evaluation epochs and multi-horizon research evidence.
+One refresh loop coalesces observed underlying-close requests with periodic fallback.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Raw EVENT and
@@ -98,6 +99,12 @@ class MarketRegimeManager:
         init=False, repr=False, default_factory=dict
     )
     _indicator_lock: asyncio.Lock = field(init=False, repr=False)
+    _refresh_requested: asyncio.Event = field(
+        init=False, default_factory=asyncio.Event, repr=False
+    )
+    _refresh_loop: asyncio.AbstractEventLoop | None = field(
+        init=False, default=None, repr=False
+    )
     _indicator_update_interval: float = field(init=False, repr=False, default=0.0)
     _indicator_symbol: str = field(init=False, repr=False, default="NIFTY")
     _last_indicator_refresh: float = field(init=False, repr=False, default=0.0)
@@ -199,6 +206,7 @@ class MarketRegimeManager:
 
             try:
                 loop = asyncio.get_running_loop()
+                self._refresh_loop = loop
                 loop.create_task(self._run_indicator_refresh_loop())
                 logger.info("✅ MarketRegimeManager: Refresh loop started via start().")
             except Exception as exc:
@@ -208,6 +216,27 @@ class MarketRegimeManager:
                     f"❌ Failed to start regime refresh loop: {exc}", exc_info=True
                 )
                 raise
+
+    def request_refresh(self, symbol: str) -> None:
+        """Wake the single refresh loop for a spot or active-future close."""
+        loop = self._refresh_loop
+        if loop is None or not loop.is_running():
+            return
+        if symbol != self._indicator_symbol:
+            future = canonical_nifty_future_symbol(symbol)
+            active = getattr(self.datahub, "get_active_futures_symbol", None)
+            if (
+                future is None
+                or not callable(active)
+                or canonical_nifty_future_symbol(active()) != future
+            ):
+                return
+        # The event coalesces multiple requests; no per-bar task is created.
+        try:
+            loop.call_soon_threadsafe(self._refresh_requested.set)
+        except RuntimeError:
+            # The event loop may have closed during shutdown.
+            return
 
     # ------------------------------------------------------------------
     def build_diagnostics(self) -> dict[str, object]:
@@ -1004,10 +1033,20 @@ class MarketRegimeManager:
 
         while True:
             try:
-                await asyncio.sleep(self._indicator_update_interval)
+                try:
+                    await asyncio.wait_for(
+                        self._refresh_requested.wait(),
+                        timeout=self._indicator_update_interval,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                self._refresh_requested.clear()
                 await self.refresh_from_indicators()
 
             except asyncio.CancelledError:
+                with self._lock:
+                    self._refresh_task_started = False
+                    self._refresh_loop = None
                 break
             except Exception as exc:
                 logger.error(f"❌ Regime refresh failed: {exc}", exc_info=True)
