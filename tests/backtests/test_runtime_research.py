@@ -691,6 +691,32 @@ def test_paired_run_reports_sanitized_child_failure_without_false_success(
     assert report["failed_scenario"] == {"policy": "baseline", "slippage_bps": 10}
 
 
+def test_runtime_worker_reports_sanitized_exception_category(monkeypatch, tmp_path):
+    from nifty_scalper_bot.backtesting import runtime_research
+
+    def fail(*_args, **_kwargs):
+        raise AttributeError("private snapshot detail")
+
+    monkeypatch.setattr(worker, "write_capture_preflight", lambda *_: {})
+    monkeypatch.setattr(runtime_research, "run_runtime_session", fail)
+    monkeypatch.setattr(
+        worker.sys,
+        "argv",
+        [
+            "run_runtime_replay.py",
+            "--session",
+            str(tmp_path / "archive.jsonl"),
+            "--output",
+            str(tmp_path / "run"),
+        ],
+    )
+    assert worker.main() == 1
+    failure = json.loads((tmp_path / "run/failure.json").read_text())
+    assert failure["error_code"] == "replay_runtime_attribute_error"
+    assert failure["live_equivalent"] is False
+    assert "private snapshot detail" not in json.dumps(failure)
+
+
 def test_paired_run_does_not_expose_untrusted_worker_failure_text(
     monkeypatch, tmp_path
 ):
