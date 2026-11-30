@@ -136,7 +136,7 @@ def test_rest_reply_rejected_after_ws_race_cannot_replace_mid_or_age(
         },
     )
 
-    mdm.refresh_quote_now(SYMBOL)
+    assert mdm.refresh_quote_now(SYMBOL) == quote_before
 
     assert mdm.get_latest_tick(SYMBOL) == quote_before
     assert mdm._last_mid[SYMBOL] == mid_before
@@ -288,3 +288,36 @@ def test_receipt_only_ws_event_cannot_confirm_current_generation() -> None:
     mdm._ingest_normalized_tick(valid)
 
     assert mdm.time_since_last_live_ws_tick(SYMBOL) is not None
+
+
+def test_pull_quote_returns_retained_ws_after_rest_rejection(monkeypatch) -> None:
+    mdm = _manager()
+    now = time.time()
+    mdm._tick_cache[SYMBOL].update(
+        timestamp=now,
+        received_at=now,
+        timestamp_quality="exchange",
+        depth={
+            "buy": [{"price": 99.95, "quantity": 65}],
+            "sell": [{"price": 100.05, "quantity": 65}],
+        },
+    )
+    mdm._latest_ticks[SYMBOL] = dict(mdm._tick_cache[SYMBOL])
+    before = mdm.get_latest_tick(SYMBOL)
+    stamp = mdm._last_quote_ts_ms[SYMBOL]
+    monkeypatch.setattr(mdm, "_candidate_quote_keys", lambda _symbol: [SYMBOL])
+    monkeypatch.setattr(mdm, "_broker_quote_any", lambda _symbol: {"last_price": 99.0})
+    monkeypatch.setattr(
+        mdm,
+        "_normalize_tick",
+        lambda *_args: {
+            "symbol": SYMBOL,
+            "ltp": 99.0,
+            "timestamp": now - 100,
+            "source": "rest",
+        },
+    )
+    assert mdm.pull_quote(SYMBOL) == before
+    assert mdm._last_quote_ts_ms[SYMBOL] == stamp
+    monkeypatch.setattr(mdm, "_normalize_tick", lambda *_args: None)
+    assert mdm.pull_quote(SYMBOL) == before

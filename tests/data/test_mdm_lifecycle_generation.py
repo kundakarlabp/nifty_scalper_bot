@@ -482,3 +482,54 @@ def test_unexpected_option_token_still_fails_closed() -> None:
 
     assert mdm.get_latest_tick(symbol) == before
     assert mdm._mismatched_generation_tick_counts[symbol] == before_mismatches + 1
+
+
+def test_retired_generation_cannot_publish_or_restore_readiness() -> None:
+    mdm = MarketDataManager(kite=None, websocket=_FakeWebSocket())
+    symbol = "NFO:NIFTY26JUN24000CE"
+    token = 24000
+    _subscribe(mdm, symbol, token)
+    generation = mdm._symbol_subscription_generation[symbol]
+    raw = {
+        "symbol": symbol,
+        "instrument_token": token,
+        "ltp": 10.0,
+        "timestamp": time.time(),
+        "_mdm_subscription_generation": generation,
+    }
+    normalized = mdm.normalize_live_tick(raw)
+    assert normalized is not None
+    assert normalized["_mdm_subscription_generation"] == generation
+    mdm._trigger_zombie_ws_restart()
+    assert mdm._symbol_subscription_generation[symbol] > generation
+    mdm._ingest_normalized_tick(normalized)
+    assert not mdm.classify_live_tick_readiness(symbol, token, max_age_s=60.0)["ready"]
+    assert not mdm._store_tick(symbol, normalized)
+    _ws_tick(mdm, symbol, token, ltp=11.0)
+    assert mdm.classify_live_tick_readiness(symbol, token, max_age_s=60.0)["ready"]
+
+
+def test_verified_event_can_replace_newer_synthetic_cache_time() -> None:
+    mdm = MarketDataManager(kite=None, websocket=_FakeWebSocket())
+    symbol = "NFO:NIFTY26JUN24000CE"
+    now = time.time()
+    synthetic = {
+        "timestamp": now,
+        "received_at": now,
+        "source": "ws",
+        "timestamp_quality": "synthetic",
+        "source_timestamp_valid": False,
+    }
+    verified = {
+        "timestamp": now - 0.1,
+        "received_at": now,
+        "source": "ws",
+        "source_timestamp_valid": True,
+        "depth": {"buy": [{"price": 10.0}], "sell": [{"price": 10.1}]},
+    }
+    assert mdm._should_replace_cached_tick(symbol, synthetic, verified, now_wall=now)
+    assert not mdm._should_replace_cached_tick(
+        symbol, verified, synthetic, now_wall=now
+    )
+    older = {**verified, "timestamp": now - 0.2}
+    assert not mdm._should_replace_cached_tick(symbol, verified, older, now_wall=now)

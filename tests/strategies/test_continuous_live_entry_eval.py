@@ -341,3 +341,46 @@ def test_schedule_exception_does_not_leave_drain_falsely_scheduled(monkeypatch):
     )
     assert selected_ce in runner_obj._pending_entry_eval_symbols
     assert runner_obj._entry_eval_drain_scheduled is False
+
+
+def test_intrabar_volume_uses_resolved_interval_not_second_delta(monkeypatch):
+    runner_obj, _sm, _risk, _orders, symbol = _selected_option_runner(monkeypatch)
+    monkeypatch.setenv("RUNNER_INTRABAR_VOLUME_DELTA_MIN", "100")
+    monkeypatch.setenv("RUNNER_INTRABAR_EVAL_SELECTED_SECONDS", "10")
+    now = time.time()
+    runner_obj._last_same_bar_eval_ts_by_symbol[symbol] = now
+    runner_obj._last_eval_price_by_symbol[symbol] = 112.0
+    runner_obj._last_same_bar_eval_block_detail_by_symbol[symbol] = {
+        "spread_now": 0.2,
+        "tick_ts": 1000.0,
+        "volume_now": 200.0,
+    }
+    tick = {"bid": 111.9, "ask": 112.1, "ts": 1000.0, "volume": 150}
+    assert (
+        StrategyRunner._same_bar_eval_reason(
+            runner_obj,
+            symbol=symbol,
+            price=112.0,
+            tick=tick,
+            candle_count=100,
+            now_ts=now,
+            volume_delta=150,
+        )
+        == "same_bar_market_update_eval"
+    )
+    runner_obj._last_same_bar_eval_block_detail_by_symbol[symbol] = {
+        "spread_now": 0.2,
+        "tick_ts": 1000.0,
+    }
+    assert (
+        StrategyRunner._same_bar_eval_reason(
+            runner_obj,
+            symbol=symbol,
+            price=112.0,
+            tick=tick,
+            candle_count=100,
+            now_ts=now,
+            volume_delta=0,
+        )
+        is None
+    )
