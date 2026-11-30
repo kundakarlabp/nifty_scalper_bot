@@ -7039,8 +7039,17 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         )
         from nifty_scalper_bot.utils.serialization import to_json_safe
 
+        configuration = capture_environment()
+        if bracket_manager is not None:
+            from nifty_scalper_bot.execution.market_aware_profit_extension import (
+                adaptive_profit_lock_enabled,
+            )
+
+            configuration["ADAPTIVE_PROFIT_LOCK_ENABLED"] = (
+                "true" if adaptive_profit_lock_enabled(bracket_manager) else "false"
+            )
         return {
-            "configuration": capture_environment(),
+            "configuration": configuration,
             "effective_settings": capture_settings(settings),
             "runner_config": to_json_safe(strategy_runner._config),
             "app_risk": config.risk.model_dump(mode="json"),

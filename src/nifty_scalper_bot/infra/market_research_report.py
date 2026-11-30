@@ -1330,7 +1330,16 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             continue
         row = fields(
             session,
-            ("date", "state", "comparison_state", "error_code", "worker_error_code"),
+            (
+                "date",
+                "run_id",
+                "profile",
+                "state",
+                "comparison_state",
+                "error_code",
+                "worker_error_code",
+                "failed_stress_bps",
+            ),
         )
         row.update(id=header.get("id"), session_index=index, promotion_eligible=False)
         stress = session.get("stress")
@@ -1355,6 +1364,27 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     ),
                 )
                 for item in stress[:5]
+                if isinstance(item, Mapping)
+            ]
+        baseline_stress = session.get("slippage_stress")
+        if isinstance(baseline_stress, list):
+            row["slippage_stress"] = [
+                fields(
+                    item,
+                    (
+                        "slippage_bps_per_side",
+                        "captured_revision",
+                        "adaptive_policy_source",
+                        "adaptive_profit_lock_enabled",
+                        "order_count",
+                        "open_position_count",
+                        "after_cost_modeled_equity_pnl",
+                        "modeled_fees",
+                        "max_equity_drawdown",
+                        "exchange_stop_execution_proven",
+                    ),
+                )
+                for item in baseline_stress[:5]
                 if isinstance(item, Mapping)
             ]
         lines.append(

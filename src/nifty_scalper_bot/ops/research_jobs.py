@@ -797,6 +797,10 @@ def _run_captured_baseline_stress(
                 "slippage_bps_per_side": bps,
                 "archive_sha256": source_sha,
                 "captured_revision": scenario.get("captured_revision"),
+                "adaptive_policy_source": scenario.get("adaptive_policy_source"),
+                "adaptive_profit_lock_enabled": scenario.get(
+                    "adaptive_profit_lock_enabled"
+                ),
                 "order_count": len(orders),
                 "open_position_count": len(positions),
                 "after_cost_modeled_equity_pnl": account.get("net_equity_pnl"),
