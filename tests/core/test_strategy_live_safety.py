@@ -575,6 +575,12 @@ def test_fresh_flat_range_is_neutral_not_spot_futures_transition(monkeypatch) ->
     manager.generate_signal("NFO:NIFTY2662324050CE", 100.0)
     assert probe.last_indicators["underlying_direction_state"] == "UNAVAILABLE"
     assert probe.last_indicators.get("range_neutral_context_verified") is not True
+    assert probe.last_indicators["context_fresh"] is False
+    assert (
+        probe.last_indicators["direction_resolution_reason"]
+        == "fresh_underlying_direction_unresolved"
+    )
+    assert probe.last_indicators.get("underlying_direction_bias") is None
 
 
 def test_live_strategy_manager_invokes_strategy_when_canonical_freshness_gate_passes(

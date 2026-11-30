@@ -590,7 +590,12 @@ class VWAPProStrategy(EliteStrategy):
             # recent snapshots unusable (e.g., stale source tick/provenance).
             # Never override that negative verdict with a small numeric age.
             if indicators.get("context_fresh") is False:
-                self._no_vote("underlying_context_stale")
+                self._no_vote(
+                    "underlying_direction_unavailable"
+                    if indicators.get("direction_resolution_reason")
+                    == "fresh_underlying_direction_unresolved"
+                    else "underlying_context_stale"
+                )
                 return None
             atr_safe = max(atr, current_price * 0.01, 1.0)
             distance_points = abs(current_price - vwap)

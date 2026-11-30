@@ -3828,7 +3828,13 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["context_fresh"] = False
                 indicators["underlying_direction_state"] = UnderlyingDirectionState.UNAVAILABLE.value
                 indicators["direction_transition"] = False
-                indicators["direction_resolution_reason"] = resolution.reason
+                # Fresh source data without conclusive direction is not stale.
+                # Preserve the existing unavailable state and admission veto.
+                indicators["direction_resolution_reason"] = (
+                    "fresh_underlying_direction_unresolved"
+                    if spot_fresh or fut_fresh
+                    else resolution.reason
+                )
                 indicators["direction_context_source"] = "unresolved"
                 direction_context_source = "unresolved"
 
