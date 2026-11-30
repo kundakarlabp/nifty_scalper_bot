@@ -525,10 +525,25 @@ def test_indicator_history_does_not_promote_synthetic_or_incomplete_rows():
         engine.ingest_bar(symbol, row)
     assert len(engine.get_history(symbol, field="bars")) == 5
     assert engine.replace_history(symbol, rows) == 5
-    engine.update_price(
-        symbol, rows[5], volume=0, timestamp=rows[5]["timestamp"]
-    )
+    engine.update_price(symbol, rows[5], volume=0, timestamp=rows[5]["timestamp"])
     assert len(engine.get_history(symbol, field="bars")) == 5
+
+
+def test_gate_decision_retains_evidence_after_next_snapshot():
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=1)
+    trend = RegimeSnapshot("NIFTY", "trend", 0.8, "trend", time.time())
+    manager.ingest_snapshot(trend)
+    decision = manager.evaluate_trade()
+    manager.ingest_snapshot(
+        RegimeSnapshot("NIFTY", "event", 0.99, "shock", time.time())
+    )
+    assert decision.allowed
+    assert decision.execution_snapshot is trend
+    assert decision.raw_snapshot is trend
+    assert decision.stable_snapshot is trend
+    assert manager.can_trade() is False
+    assert "regime_block_event" in manager.get_filter_reasons()
 
 
 def test_underlying_close_requests_coalesce_without_option_refresh():

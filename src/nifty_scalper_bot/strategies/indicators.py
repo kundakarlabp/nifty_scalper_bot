@@ -753,9 +753,8 @@ class IndicatorEngine:
         observed: dict[datetime, tuple[float, float, float, float, float]] = {}
         try:
             for row in self.get_history(symbol, count=400, field="bars"):
-                if (
-                    row.get("is_complete") is not True
-                    or not is_observed_completed_row(row)
+                if row.get("is_complete") is not True or not is_observed_completed_row(
+                    row
                 ):
                     continue
                 raw_stamp = row.get("timestamp")
