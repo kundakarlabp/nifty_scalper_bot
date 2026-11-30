@@ -5,6 +5,7 @@ minutes, pre-confirmation volatility pressure and live-quote target proximity;
 has_ist_session_anchor verifies UTC/IST session-open
 identity for bounded local recovery. Frozen ATR/sigma and session-anchored
 bands are compared without look-ahead, before later quote admission.
+Shared price-path metrics retain the prior-window and flat-path policies.
 assess_option_cost_risk accepts spot-referenced delta and observed spot/futures
 basis and emits conservative option IV/theta/time-stop and early-exit scenarios.
 RangeVWAPReclaimStrategy records first-seen futures excursions, shadow local
@@ -57,6 +58,7 @@ from nifty_scalper_bot.strategies.elite_strategies.base_elite import (
 from nifty_scalper_bot.strategies.elite_strategies.config_models import (
     RangeVWAPReclaimStrategyConfig,
 )
+from nifty_scalper_bot.utils.indicators import price_path_metrics
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 
 LOGGER = get_logger(__name__)
@@ -276,8 +278,8 @@ def assess_range_vwap_reclaim(
     band = max(config.band_atr_multiple * atr, config.band_sigma_multiple * sigma)
     slope_bps = abs(session_vwap - session_vwap_5m_ago) / session_vwap * 10000 / 5
     closes = [float(row["close"]) for row in history[-25:]]
-    travel = sum(abs(b - a) for a, b in zip(closes, closes[1:]))
-    efficiency = abs(closes[-1] - closes[0]) / travel if travel > 0 else 1.0
+    _, travel, ratio = price_path_metrics(closes)
+    efficiency = ratio if ratio is not None else 1.0
     width = (
         max(float(r["high"]) for r in history[-30:])
         - min(float(r["low"]) for r in history[-30:])
@@ -292,12 +294,8 @@ def assess_range_vwap_reclaim(
     # Descriptive transition diagnostics use ONLY completed futures bars
     # before the reclaim candle. No untested volatility threshold gates LIVE.
     recent_closes = [float(row["close"]) for row in history[-6:]]
-    recent_travel = sum(abs(b - a) for a, b in zip(recent_closes, recent_closes[1:]))
-    recent_efficiency = (
-        abs(recent_closes[-1] - recent_closes[0]) / recent_travel
-        if recent_travel > 0
-        else 1.0
-    )
+    _, _, recent_ratio = price_path_metrics(recent_closes)
+    recent_efficiency = recent_ratio if recent_ratio is not None else 1.0
     recent_tr_ratio = statistics.mean(true_ranges[-5:]) / atr
     # Shadow comparator only: full-session dispersion, not a replacement
     # for the frozen 20-bar ATR/sigma entry band.
@@ -324,9 +322,7 @@ def assess_range_vwap_reclaim(
     # Confirm local structure across two adjacent completed windows. The
     # overlapping windows establish persistence, not independent samples.
     previous_closes = [float(row["close"]) for row in history[-26:-1]]
-    previous_travel = sum(
-        abs(b - a) for a, b in zip(previous_closes, previous_closes[1:])
-    )
+    _, _, previous_efficiency = price_path_metrics(previous_closes)
     previous_atr = statistics.mean(true_ranges[-15:-1])
     previous_center = _weighted_center(history[-21:-1])
     previous_center_5m_ago = _weighted_center(history[-26:-6])
@@ -338,9 +334,8 @@ def assess_range_vwap_reclaim(
         local_range_candidate
         and len(previous_range) == 30
         and previous_atr > 0
-        and previous_travel > 0
-        and abs(previous_closes[-1] - previous_closes[0]) / previous_travel
-        <= config.max_directional_efficiency
+        and previous_efficiency is not None
+        and previous_efficiency <= config.max_directional_efficiency
         and 1.5 <= previous_width / previous_atr <= config.max_range_width_atr
         and previous_center is not None
         and previous_center_5m_ago is not None
@@ -393,14 +388,10 @@ def assess_range_vwap_reclaim(
     if local_breakout:
         local_score = 0.0
     broader_closes = [float(row["close"]) for row in history[-60:]]
-    broader_travel = sum(abs(b - a) for a, b in zip(broader_closes, broader_closes[1:]))
-    broader_move = (
-        broader_closes[-1] - broader_closes[0] if len(broader_closes) == 60 else None
-    )
-    broader_efficiency = (
-        abs(broader_move) / broader_travel
-        if broader_move is not None and broader_travel > 0
-        else None
+    broader_move, _, broader_efficiency = (
+        price_path_metrics(broader_closes)
+        if len(broader_closes) == 60
+        else (None, 0.0, None)
     )
     broader_trend_side = None
     if (
@@ -992,6 +983,14 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         ) == normalize_symbol(symbol)
         if future is None or not selected:
             return
+        shadow_context = {
+            "shadow_transition_candidate": indicators.get("regime_shadow_transition"),
+            "shadow_transition_candidate_v2": indicators.get(
+                "regime_shadow_transition_v2"
+            ),
+            "shadow_broader_trend_side": indicators.get("regime_shadow_broader_side"),
+            "shadow_spot_bar_timestamp": indicators.get("regime_shadow_bar_timestamp"),
+        }
         # Observe local structure independently of session-VWAP excursions.
         # The existing research dedup map also owns one record per future/bar.
         bar_stamp = str(structural.get("bar_timestamp") or "")
@@ -1014,18 +1013,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                             "bar_timestamp": bar_stamp,
                             "regime": str(indicators.get("regime") or "UNKNOWN"),
                             "regime_raw": indicators.get("regime_raw"),
-                            "shadow_transition_candidate": indicators.get(
-                                "regime_shadow_transition"
-                            ),
-                            "shadow_transition_candidate_v2": indicators.get(
-                                "regime_shadow_transition_v2"
-                            ),
-                            "shadow_broader_trend_side": indicators.get(
-                                "regime_shadow_broader_side"
-                            ),
-                            "shadow_spot_bar_timestamp": indicators.get(
-                                "regime_shadow_bar_timestamp"
-                            ),
+                            **shadow_context,
                             "regime_gate_allowed": indicators.get(
                                 "regime_gate_allowed"
                             ),
@@ -1102,18 +1090,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                             "regime_gate_allowed": indicators.get(
                                 "regime_gate_allowed"
                             ),
-                            "shadow_transition_candidate": indicators.get(
-                                "regime_shadow_transition"
-                            ),
-                            "shadow_transition_candidate_v2": indicators.get(
-                                "regime_shadow_transition_v2"
-                            ),
-                            "shadow_broader_trend_side": indicators.get(
-                                "regime_shadow_broader_side"
-                            ),
-                            "shadow_spot_bar_timestamp": indicators.get(
-                                "regime_shadow_bar_timestamp"
-                            ),
+                            **shadow_context,
                             "structural_reason": "rolling_vwap_reclaim_shadow_only",
                             "structural_qualified": False,
                             "local_range_state": "RANGE",
@@ -1172,18 +1149,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 "regime": str(indicators.get("regime") or "UNKNOWN"),
                 "regime_raw": indicators.get("regime_raw"),
                 "regime_gate_allowed": indicators.get("regime_gate_allowed"),
-                "shadow_transition_candidate": indicators.get(
-                    "regime_shadow_transition"
-                ),
-                "shadow_transition_candidate_v2": indicators.get(
-                    "regime_shadow_transition_v2"
-                ),
-                "shadow_broader_trend_side": indicators.get(
-                    "regime_shadow_broader_side"
-                ),
-                "shadow_spot_bar_timestamp": indicators.get(
-                    "regime_shadow_bar_timestamp"
-                ),
+                **shadow_context,
                 "local_range_candidate": structural.get("local_range_candidate"),
                 "local_range_state": structural.get("local_range_state"),
                 "local_range_evidence_fraction": structural.get(

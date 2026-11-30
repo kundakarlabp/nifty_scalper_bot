@@ -490,6 +490,8 @@ def run_runtime_session(
             loop.run_until_complete(attach_loop())
             equity_peak = max_drawdown = 0.0
             regime_refresh_minute: int | None = None
+            mdm = ctx.market_data_manager
+            regime_symbols: set[str] = set()
             regime_completed: dict[str, Any] = {}
             regime_refresh_count = 0
             for event in chain((first_event,), events):
@@ -533,7 +535,20 @@ def run_runtime_session(
                             symbol, ctx.strategy_runner.on_datahub_tick
                         )
 
-                    regime_completed.clear()
+                    regime_symbols = {
+                        mdm._canonical_symbol(
+                            ctx.market_regime_manager._indicator_symbol
+                        )
+                    }
+                    future = mdm.get_active_nifty_future_symbol_cached()
+                    if future:
+                        regime_symbols.add(mdm._canonical_symbol(future))
+                    regime_completed = {
+                        underlying: mdm.get_candle_engine(
+                            underlying
+                        ).latest_finalized_minute()
+                        for underlying in regime_symbols
+                    }
                     # Hydrated history must be visible to the regime gate before
                     # the runner can evaluate the recorded universe.
                     loop.run_until_complete(
@@ -558,13 +573,8 @@ def run_runtime_session(
                     # Archive boundary is the normalized, delivered observation.
                     tick["_volume_delta_normalized"] = True
                     ctx.market_data_manager._process_queued_tick(tick)
-                    mdm = ctx.market_data_manager
                     canonical_symbol = mdm._canonical_symbol(symbol)
-                    spot = mdm._canonical_symbol(
-                        ctx.market_regime_manager._indicator_symbol
-                    )
-                    future = mdm.get_active_futures_symbol()
-                    if canonical_symbol in {spot, future}:
+                    if canonical_symbol in regime_symbols:
                         completed = mdm.get_candle_engine(
                             canonical_symbol
                         ).latest_finalized_minute()
