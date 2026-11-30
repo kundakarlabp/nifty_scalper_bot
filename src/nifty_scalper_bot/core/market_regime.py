@@ -6,7 +6,7 @@ with completed-bar evidence identity and broad context when supplied by the
 canonical manager. Canonical ADX is 0–100; legacy trend_score ratios are explicit.
 Independent price-volatility hazard cannot be hidden by a directional score.
 Volume corroborates activity but cannot establish a price-volatility hazard.
-Intermediate ADX structural candidates are exposed separately for research;
+Intermediate ADX local and multi-horizon candidates are exposed for research;
 completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
@@ -518,6 +518,28 @@ class MarketRegimeDetector:
             )
             adx = self._normalise_adx(trend_score)
             candidate = None
+            broader_candidate = None
+            broad_efficiency = self._extract_float(
+                indicators, ("broader_60bar_directional_efficiency",)
+            )
+            broad_displacement = self._extract_float(
+                indicators, ("broader_60bar_displacement_atr",)
+            )
+            broader_side = None
+            # Exploratory structural prior, matching the existing range
+            # research's 0.35 efficiency and 1.5 ATR broad-trend boundaries.
+            # This is separate from the local regime and grants no entry permission.
+            if (
+                verified_bars is not None
+                and verified_bars >= 60
+                and evidence_at is not None
+                and evidence_at > 0
+                and broad_efficiency is not None
+                and 0.35 < broad_efficiency <= 1
+                and broad_displacement is not None
+                and abs(broad_displacement) >= 1.5
+            ):
+                broader_side = "CE" if broad_displacement > 0 else "PE"
             if (
                 regime == "unknown"
                 and verified_bars is not None
@@ -543,7 +565,25 @@ class MarketRegimeDetector:
                     and (ema_fast - ema_slow) * displacement > 0
                 ):
                     candidate = "TREND"
+                broader_candidate = candidate
+                # V2 retains the original local candidates, adding only a
+                # distinct research hypothesis for aligned broader/local trends.
+                # A local range remains RANGE even inside a broader trend.
+                if (
+                    candidate is None
+                    and broader_side is not None
+                    and broad_displacement is not None
+                    and efficiency >= 0.35
+                    and abs(displacement) >= 1.0
+                    and displacement * broad_displacement > 0
+                    and ema_fast is not None
+                    and ema_slow is not None
+                    and (ema_fast - ema_slow) * displacement > 0
+                ):
+                    broader_candidate = "TREND"
             adjustments["shadow_transition_candidate"] = candidate
+            adjustments["shadow_transition_candidate_v2"] = broader_candidate
+            adjustments["shadow_broader_trend_side"] = broader_side
             # Evaluation time is not the identity of the underlying evidence.
             for key in (
                 "completed_bar_timestamp",
@@ -551,6 +591,7 @@ class MarketRegimeDetector:
                 "volume_ratio",
                 "atr_bps",
                 "broader_60bar_displacement_bps",
+                "broader_60bar_displacement_atr",
                 "broader_60bar_directional_efficiency",
                 "local_30bar_directional_efficiency",
                 "local_30bar_displacement_atr",

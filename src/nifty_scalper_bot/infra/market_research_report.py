@@ -280,6 +280,9 @@ def _local_regime_minutes(
     rows = [unique[key] for key in sorted(unique, key=lambda key: key[1])]
     state_counts: dict[str, int] = defaultdict(int)
     shadow_transition_counts: dict[str, int] = defaultdict(int)
+    aligned_shadow_pairs: dict[str, int] = defaultdict(int)
+    aligned_broader_local: dict[str, int] = defaultdict(int)
+    shadow_alignment_unavailable = 0
     unknown_local_range = 0
     denied_observations = 0
     confirmed_in_trend = 0
@@ -300,6 +303,33 @@ def _local_regime_minutes(
         candidate = row.get("shadow_transition_candidate")
         if candidate in ("TREND", "RANGE"):
             shadow_transition_counts[str(candidate)] += 1
+        # Compare spot and futures only on the same completed minute.
+        # Missing or misaligned evidence is not a negative candidate.
+        spot_stamp = row.get("shadow_spot_bar_timestamp")
+        futures_stamp = datetime.fromisoformat(str(row["bar_timestamp"])).timestamp()
+        aligned = (
+            isinstance(spot_stamp, (int, float))
+            and not isinstance(spot_stamp, bool)
+            and math.isfinite(spot_stamp)
+            and spot_stamp == futures_stamp
+            and "shadow_transition_candidate_v2" in row
+        )
+        if aligned:
+            candidate_v2 = row.get("shadow_transition_candidate_v2")
+            if str(row.get("regime_raw") or "").upper() == "UNKNOWN":
+                original = candidate if candidate in ("TREND", "RANGE") else "NONE"
+                variant = candidate_v2 if candidate_v2 in ("TREND", "RANGE") else "NONE"
+                aligned_shadow_pairs[f"{original}->{variant}"] += 1
+            broader_side = row.get("shadow_broader_trend_side")
+            broad_label = broader_side if broader_side in ("CE", "PE") else "UNPROVEN"
+            local_label = (
+                state
+                if state in ("RANGE", "BREAKOUT", "EMERGING_RANGE", "UNPROVEN")
+                else "UNPROVEN"
+            )
+            aligned_broader_local[f"{broad_label}:{local_label}"] += 1
+        else:
+            shadow_alignment_unavailable += 1
         denied_observations += int(row.get("regime_gate_allowed") is False)
         if state == "RANGE" and row.get("regime_gate_allowed") is False:
             blocked_range_minutes += 1
@@ -326,6 +356,9 @@ def _local_regime_minutes(
         "observed_minutes": len(rows),
         "state_counts": dict(state_counts),
         "shadow_transition_counts": dict(shadow_transition_counts),
+        "aligned_shadow_unknown_candidate_pairs": dict(aligned_shadow_pairs),
+        "aligned_spot_broader_futures_local_counts": dict(aligned_broader_local),
+        "shadow_alignment_unavailable_minutes": shadow_alignment_unavailable,
         "canonical_denied_observed_minutes": denied_observations,
         "blocked_local_range_minutes": blocked_range_minutes,
         "blocked_local_range_reclaim_minutes": blocked_range_reclaims,

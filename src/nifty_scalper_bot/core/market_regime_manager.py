@@ -4,7 +4,7 @@ Responsibilities: refresh timestamped underlying indicators and completed
 in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and aligned futures volume.
-Diagnostics preserve bar-open and evaluation epochs for independent age audits.
+Diagnostics preserve bar-open/evaluation epochs and multi-horizon research evidence.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Raw EVENT and
@@ -911,7 +911,10 @@ class MarketRegimeManager:
                     "completed_history_bars=%s volume_available=%s confidence=%.3f "
                     "stable_regime=%s adx_value=%s history_momentum=%s "
                     "shadow_transition_candidate=%s completed_bar_timestamp=%s "
-                    "evaluation_timestamp=%s"
+                    "evaluation_timestamp=%s shadow_transition_candidate_v2=%s "
+                    "shadow_broader_trend_side=%s local_efficiency=%s "
+                    "local_displacement_atr=%s local_center_crossings=%s "
+                    "broader_efficiency=%s broader_displacement_atr=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -932,6 +935,13 @@ class MarketRegimeManager:
                 snapshot.adjustments.get("shadow_transition_candidate"),
                 completed_bar_timestamp or None,
                 snapshot.updated_at,
+                snapshot.adjustments.get("shadow_transition_candidate_v2"),
+                snapshot.adjustments.get("shadow_broader_trend_side"),
+                snapshot.adjustments.get("local_30bar_directional_efficiency"),
+                snapshot.adjustments.get("local_30bar_displacement_atr"),
+                snapshot.adjustments.get("local_30bar_center_crossings"),
+                snapshot.adjustments.get("broader_60bar_directional_efficiency"),
+                snapshot.adjustments.get("broader_60bar_displacement_atr"),
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
@@ -944,6 +954,15 @@ class MarketRegimeManager:
                     "stable_regime": getattr(stable_snapshot, "regime", None),
                     "adx_value": data.get("adx"),
                     "history_momentum": history_momentum,
+                    "shadow_transition_candidate": snapshot.adjustments.get(
+                        "shadow_transition_candidate"
+                    ),
+                    "shadow_transition_candidate_v2": snapshot.adjustments.get(
+                        "shadow_transition_candidate_v2"
+                    ),
+                    "shadow_broader_trend_side": snapshot.adjustments.get(
+                        "shadow_broader_trend_side"
+                    ),
                     "completed_bar_timestamp": completed_bar_timestamp or None,
                     "evaluation_timestamp": snapshot.updated_at,
                 },

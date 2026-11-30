@@ -358,6 +358,11 @@ def canonicalize_range_excursions(
                 "regime_raw": first.get("regime_raw"),
                 "regime_gate_allowed": first.get("regime_gate_allowed"),
                 "shadow_transition_candidate": first.get("shadow_transition_candidate"),
+                "shadow_transition_candidate_v2": first.get(
+                    "shadow_transition_candidate_v2"
+                ),
+                "shadow_broader_trend_side": first.get("shadow_broader_trend_side"),
+                "shadow_spot_bar_timestamp": first.get("shadow_spot_bar_timestamp"),
                 "local_range_candidate": first.get("local_range_candidate"),
                 "local_range_state": first.get("local_range_state"),
                 "local_range_evidence_fraction": first.get(

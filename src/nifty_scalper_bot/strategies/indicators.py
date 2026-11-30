@@ -4,7 +4,7 @@ Responsibility: store canonical symbol-scoped OHLCV history in PriceHistory and
 calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
 contract is owned here rather than duplicated in strategy or regime callers.
 The completed-regime snapshot uses one contiguous, verified session history
-and publishes causal 30-bar structural features for transition research.
+and publishes causal 30/60-bar structural features for transition research.
 Session VWAP slope uses the same validated as-of session anchors as VWAP.
 
 Safety: missing or insufficient underlying bar history must never be turned
@@ -831,6 +831,8 @@ class IndicatorEngine:
             displacement = broad[-1] - broad[0]
             travel = sum(abs(b - a) for a, b in zip(broad, broad[1:]))
             features["broader_60bar_displacement_bps"] = displacement / broad[0] * 10000
+            if atr > 0:
+                features["broader_60bar_displacement_atr"] = displacement / atr
             if travel > 0:
                 features["broader_60bar_directional_efficiency"] = (
                     abs(displacement) / travel

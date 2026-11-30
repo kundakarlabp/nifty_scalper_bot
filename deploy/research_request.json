@@ -1,6 +1,7 @@
 {
-  "id": "research-20261130-replay-repair-01",
-  "days": 8,
+  "id": "research-20261130-captured-baseline-1d-01",
+  "days": 1,
   "mode": "runtime",
-  "profile": "paired_adaptive"
+  "session_date": "2026-11-30",
+  "profile": "captured_baseline"
 }
