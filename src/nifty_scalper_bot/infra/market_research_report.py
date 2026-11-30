@@ -318,9 +318,7 @@ def _local_regime_minutes(
             candidate_v2 = row.get("shadow_transition_candidate_v2")
             if str(row.get("regime_raw") or "").upper() == "UNKNOWN":
                 baseline = candidate if candidate in ("TREND", "RANGE") else "NONE"
-                variant = (
-                    candidate_v2 if candidate_v2 in ("TREND", "RANGE") else "NONE"
-                )
+                variant = candidate_v2 if candidate_v2 in ("TREND", "RANGE") else "NONE"
                 aligned_shadow_pairs[f"{baseline}->{variant}"] += 1
             broader_side = row.get("shadow_broader_trend_side")
             broad_label = broader_side if broader_side in ("CE", "PE") else "UNPROVEN"
