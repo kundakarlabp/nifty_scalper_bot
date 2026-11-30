@@ -306,11 +306,12 @@ def _local_regime_minutes(
         # Compare spot and futures only on the same completed minute.
         # Missing or misaligned evidence is not a negative candidate.
         spot_stamp = row.get("shadow_spot_bar_timestamp")
+        futures_stamp = datetime.fromisoformat(str(row["bar_timestamp"])).timestamp()
         aligned = (
             isinstance(spot_stamp, (int, float))
             and not isinstance(spot_stamp, bool)
             and math.isfinite(spot_stamp)
-            and spot_stamp == datetime.fromisoformat(str(row["bar_timestamp"])).timestamp()
+            and spot_stamp == futures_stamp
             and "shadow_transition_candidate_v2" in row
         )
         if aligned:
