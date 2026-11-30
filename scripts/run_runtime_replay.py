@@ -367,18 +367,21 @@ def main() -> int:
             return 1
         return 0 if report["state"] == "MODELED_COMPARISON_ONLY" else 1
 
-    from nifty_scalper_bot.backtesting.runtime_research import run_runtime_session
-
-    # On-demand OFFLINE quality telemetry. Does not alter live execution,
-    # strategy behavior or broker calls. Preflight IO errors are handled by
-    # the same outer failure/report boundary as the existing replay worker.
+    # Include import and preflight failures in the offline reporting boundary.
+    # No live execution, strategy behavior or broker calls are altered.
     try:
+        from nifty_scalper_bot.backtesting.runtime_research import run_runtime_session
+
         write_capture_preflight(args.session, args.output)
         run_runtime_session(args.session, args.output, slippage_bps=args.slippage_bps)
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.
         code = str(exc)
-        if not code.startswith("replay_") or len(code) > 100 or " " in code:
+        if not (
+            code.startswith("replay_")
+            and len(code) <= 100
+            and code.replace("_", "").isalnum()
+        ):
             # Fixed exception categories expose actionable failures without
             # exporting exception text, file paths, or captured account data.
             code = {

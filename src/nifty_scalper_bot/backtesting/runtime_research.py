@@ -1,8 +1,10 @@
-"""Offline production-composition replay of archived live observations.
+"""Purpose: Replay archived observations through production decision owners.
 
-Uses initialize_components and real decision/risk/order/bracket owners. Only
-external broker/stream adapters are substituted. This is modeled execution,
-not evidence of exchange fills or a reproduction of uncaptured decision state.
+Responsibilities: Restore captured configuration in an isolated worker, feed
+recorded events, drain evaluations and report modeled fills and account metrics.
+Boundaries: Substitute external broker/stream adapters, not trading owners.
+Safety: Require the simulation strategy profile and prohibit real network and
+broker access; modeled execution cannot establish exchange-fill profitability.
 """
 
 from __future__ import annotations

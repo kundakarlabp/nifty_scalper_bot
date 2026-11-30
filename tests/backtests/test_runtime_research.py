@@ -691,11 +691,21 @@ def test_paired_run_reports_sanitized_child_failure_without_false_success(
     assert report["failed_scenario"] == {"policy": "baseline", "slippage_bps": 10}
 
 
-def test_runtime_worker_reports_sanitized_exception_category(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (AttributeError("private snapshot detail"), "replay_runtime_attribute_error"),
+        (ValueError("replay_secret=private"), "replay_runtime_value_error"),
+        (ValueError("replay_session_incomplete"), "replay_session_incomplete"),
+    ],
+)
+def test_runtime_worker_reports_sanitized_exception_category(
+    monkeypatch, tmp_path, exc, expected
+):
     from nifty_scalper_bot.backtesting import runtime_research
 
     def fail(*_args, **_kwargs):
-        raise AttributeError("private snapshot detail")
+        raise exc
 
     monkeypatch.setattr(worker, "write_capture_preflight", lambda *_: {})
     monkeypatch.setattr(runtime_research, "run_runtime_session", fail)
@@ -712,9 +722,9 @@ def test_runtime_worker_reports_sanitized_exception_category(monkeypatch, tmp_pa
     )
     assert worker.main() == 1
     failure = json.loads((tmp_path / "run/failure.json").read_text())
-    assert failure["error_code"] == "replay_runtime_attribute_error"
+    assert failure["error_code"] == expected
     assert failure["live_equivalent"] is False
-    assert "private snapshot detail" not in json.dumps(failure)
+    assert "private" not in json.dumps(failure)
 
 
 def test_paired_run_does_not_expose_untrusted_worker_failure_text(
