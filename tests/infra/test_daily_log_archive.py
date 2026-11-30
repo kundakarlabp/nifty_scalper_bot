@@ -370,3 +370,23 @@ def test_preopen_journal_reads_only_allowlisted_timestamped_events(monkeypatch) 
     assert "RELEASE_RESTART_PROVENANCE stage=requested" in result
     assert "DO_NOT_EXPORT" not in result
     assert "09:15:00" not in result
+
+
+def test_preopen_journal_distinguishes_empty_result_from_failure(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.infra import daily_log_archive
+
+    start = datetime(2026, 10, 23, 8, 45, tzinfo=IST)
+    end = datetime(2026, 10, 23, 9, 15, tzinfo=IST)
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive", log_reader=lambda *_args: ""
+    )
+    result = SimpleNamespace(returncode=1, stdout="", stderr="")
+    monkeypatch.setattr(
+        daily_log_archive.subprocess, "run", lambda *_args, **_kwargs: result
+    )
+    assert archiver._read_startup_journal(start, end) == ""
+    result.stderr = "permission denied"
+    with pytest.raises(RuntimeError, match="pre-open journal read failed"):
+        archiver._read_startup_journal(start, end)

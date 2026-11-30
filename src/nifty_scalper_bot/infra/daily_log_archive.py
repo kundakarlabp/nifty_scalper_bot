@@ -59,7 +59,8 @@ _PREOPEN_EVENT = re.compile(
     r"|Routine automatic engine restart coalesced after recent healthy release"
     r"|Recovery blocked: do not restart an unverified checkout"
     r"|Automatic recovery deferred: broker exposure/order state not proven safe"
-    r"|Automatic release deferred: broker exposure, armed engine, or unavailable safety proof"
+    r"|Automatic release deferred: broker exposure, armed engine, "
+    r"or unavailable safety proof"
     r"|RELEASE_RESTART_PROVENANCE stage=(?:requested|verified_healthy|rolled_back) "
     r"previous_sha=[0-9a-f]{7,12} candidate_sha=[0-9a-f]{7,12} "
     r"auto=(?:true|false) force_restart=(?:true|false)"
@@ -294,6 +295,13 @@ class DailyLogArchiver:
             timeout=30,
             check=False,
         )
+        # journalctl --grep returns 1 for an empty result, without an error.
+        if (
+            result.returncode == 1
+            and not result.stdout.strip()
+            and not result.stderr.strip()
+        ):
+            return ""
         if result.returncode != 0:
             raise RuntimeError("pre-open journal read failed")
         lines: list[str] = []
