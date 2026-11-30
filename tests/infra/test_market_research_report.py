@@ -669,6 +669,43 @@ def test_local_regime_clock_reference_is_prior_only_and_deduplicated(tmp_path) -
     assert summary["blocked_local_range_session_setup_minutes"] == 0
     assert summary["unknown_with_confirmed_local_range_minutes"] == 1
     assert summary["shadow_transition_counts"] == {"RANGE": 1}
+    assert summary["aligned_shadow_unknown_candidate_pairs"] == {}
+    assert summary["shadow_alignment_unavailable_minutes"] == 1
+    aligned = dict(
+        denied,
+        shadow_transition_candidate_v2="RANGE",
+        shadow_broader_trend_side="CE",
+        shadow_spot_bar_timestamp=stamp.timestamp(),
+    )
+    variant_stamp = stamp + timedelta(minutes=1)
+    variant = dict(
+        aligned,
+        decision_at=(DECISION + timedelta(minutes=1)).isoformat(),
+        bar_timestamp=variant_stamp.isoformat(),
+        shadow_spot_bar_timestamp=variant_stamp.timestamp(),
+        shadow_transition_candidate=None,
+        shadow_transition_candidate_v2="TREND",
+        local_range_state="BREAKOUT",
+    )
+    misaligned = dict(
+        variant,
+        decision_at=(DECISION + timedelta(minutes=2)).isoformat(),
+        bar_timestamp=(stamp + timedelta(minutes=2)).isoformat(),
+    )
+    _, compared = _local_regime_minutes(
+        [aligned, aligned, variant, misaligned],
+        session_date=day,
+        report_directory=tmp_path,
+    )
+    assert compared["aligned_shadow_unknown_candidate_pairs"] == {
+        "RANGE->RANGE": 1,
+        "NONE->TREND": 1,
+    }
+    assert compared["aligned_spot_broader_futures_local_counts"] == {
+        "CE:RANGE": 1,
+        "CE:BREAKOUT": 1,
+    }
+    assert compared["shadow_alignment_unavailable_minutes"] == 1
     assert summary["clock_matched_calibration_status"] == (
         "reference_available_research_only"
     )
