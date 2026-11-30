@@ -10,6 +10,7 @@ Runtime role:
 - Raw regime safety denials block option signals even in adaptive mode;
   adaptive weighting is applied only after the canonical regime gate passes.
   Preserve one gate decision's raw/stable evidence through final admission.
+  Share shadow metadata extraction across allowed and denied contexts.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
   decisions for trace-matched runner attribution without changing admission.
@@ -28,6 +29,8 @@ Direction-authority invariant:
   direction observations reject non-finite source confidence and age;
   the same bounded freshness rule is used before arbitrating spot/futures.
 - Direction, freshness age and source are one atomic observation.
+  Expose source freshness independently of executable directional availability;
+  discard option-local confidence aliases before reconstructing underlying proof.
 - Fresh spot/futures disagreement fails closed; source order never breaks ties.
 - The final option combiner gate independently revalidates direction alignment.
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
@@ -2786,6 +2789,17 @@ class StrategyManager(_BaseStrategyManager):
         required.update({"symbol","ltp","price","close","open","high","low","vwap","exchange_vwap","atr","volume","avg_volume","direction_bias","underlying_direction_bias","underlying_direction_confidence","context_age_seconds","futures_volume_ratio","futures_vwap","futures_vwap_slope","ema_fast","ema_slow","ema_50","ema_slope","vwap_slope","bos_confirmed","choch_confirmed","retest_confirmed","premium_reclaim","bullish_reversal","liquidity_sweep_confirmed","liquidity_sweep_confirmed_bear","prior_swing_low","prior_swing_high","spread_pct","bid","ask","selected_ce","selected_pe","is_selected_option","strike_distance_from_atm","data_age_seconds","stale_data_used"})
         return required
 
+    @staticmethod
+    def _regime_shadow_context(raw: RegimeSnapshot | None) -> dict[str, t.Any]:
+        adjustments = raw.adjustments if isinstance(raw, RegimeSnapshot) else {}
+        has_v2 = "shadow_transition_candidate_v2" in adjustments
+        return {
+            "regime_shadow_transition": adjustments.get("shadow_transition_candidate"),
+            "regime_shadow_transition_v2": adjustments.get("shadow_transition_candidate_v2"),
+            "regime_shadow_broader_side": adjustments.get("shadow_broader_trend_side") if has_v2 else None,
+            "regime_shadow_bar_timestamp": adjustments.get("completed_bar_timestamp") if has_v2 else None,
+        }
+
     def _observe_denied_range_research(
         self, symbol: str, regime_manager: t.Any, *,
         blocked_reason: str = "canonical_regime_gate_block",
@@ -2823,22 +2837,7 @@ class StrategyManager(_BaseStrategyManager):
                 "regime_raw": raw_name,
                 "regime_gate_allowed": regime_gate_allowed,
                 "regime_transition_pending": normalize_regime(raw_name) is not normalize_regime(stable_name),
-                "regime_shadow_transition": (
-                    raw.adjustments.get("shadow_transition_candidate")
-                    if isinstance(raw, RegimeSnapshot) else None
-                ),
-                "regime_shadow_transition_v2": (
-                    raw.adjustments.get("shadow_transition_candidate_v2")
-                    if isinstance(raw, RegimeSnapshot) else None
-                ),
-                "regime_shadow_broader_side": (
-                    raw.adjustments.get("shadow_broader_trend_side")
-                    if isinstance(raw, RegimeSnapshot) else None
-                ),
-                "regime_shadow_bar_timestamp": (
-                    raw.adjustments.get("completed_bar_timestamp")
-                    if isinstance(raw, RegimeSnapshot) and "shadow_transition_candidate_v2" in raw.adjustments else None
-                ),
+                **self._regime_shadow_context(raw),
             }
             # Retain only broker-owned lot metadata so the archived full-lot
             # bid/ask tape can label this observation later. No quote or risk
@@ -3267,21 +3266,7 @@ class StrategyManager(_BaseStrategyManager):
         indicators["regime_transition_pending"] = regime_transition_pending
         indicators["regime_gate_allowed"] = regime_allowed
         indicators["regime_evidence_status"] = regime_decision_action
-        indicators["regime_shadow_transition"] = (
-            raw_regime_snapshot.adjustments.get("shadow_transition_candidate")
-            if isinstance(raw_regime_snapshot, RegimeSnapshot) else None
-        )
-        for context_key, adjustment_key in (
-            ("regime_shadow_transition_v2", "shadow_transition_candidate_v2"),
-            ("regime_shadow_broader_side", "shadow_broader_trend_side"),
-            ("regime_shadow_bar_timestamp", "completed_bar_timestamp"),
-        ):
-            indicators[context_key] = (
-                raw_regime_snapshot.adjustments.get(adjustment_key)
-                if isinstance(raw_regime_snapshot, RegimeSnapshot)
-                and "shadow_transition_candidate_v2" in raw_regime_snapshot.adjustments
-                else None
-            )
+        indicators.update(self._regime_shadow_context(raw_regime_snapshot))
         indicators.setdefault("decision_at", datetime.now(timezone.utc).isoformat())
         indicators.setdefault("ltp", current_price)
         indicators.setdefault("price", current_price)
@@ -3653,6 +3638,7 @@ class StrategyManager(_BaseStrategyManager):
             indicators.pop("direction_bias", None)
             indicators.pop("underlying_direction_bias", None)
             indicators.pop("underlying_direction_confidence", None)
+            indicators.pop("direction_confidence", None)
             indicators.pop("context_age_seconds", None)
             indicators.pop("context_fresh", None)
             indicators.pop("direction_context_source", None)
@@ -3777,6 +3763,7 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["direction_bias"] = observation.bias
                 indicators["underlying_direction_bias"] = observation.bias
                 indicators["underlying_direction_confidence"] = observation.confidence
+                indicators["direction_confidence"] = observation.confidence
                 indicators["direction_score_kind"] = "evidence_corroboration_not_probability"
                 indicators["context_age_seconds"] = observation.age_seconds
                 indicators["context_fresh"] = True
@@ -3853,6 +3840,10 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["direction_context_source"] = "unresolved"
                 direction_context_source = "unresolved"
 
+            # Data freshness does not imply an executable CE/PE direction.
+            # Keep the legacy context_fresh admission contract unchanged.
+            indicators["underlying_data_fresh"] = bool(spot_fresh or fut_fresh)
+            indicators["underlying_direction_available"] = context_resolved
             if not context_available:
                 log_throttled(
                     log,

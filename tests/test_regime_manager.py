@@ -498,6 +498,14 @@ def test_completed_regime_inputs_exclude_provisional_and_unverified_volume(
     assert engine.get_completed_regime_inputs("NSE:NIFTY", now=now) == {}
 
 
+def test_shared_price_path_keeps_flat_and_directional_evidence_distinct():
+    from nifty_scalper_bot.utils.indicators import price_path_metrics
+
+    assert price_path_metrics([100.0, 102.0, 101.0]) == (1.0, 3.0, 1 / 3)
+    assert price_path_metrics([102.0, 100.0]) == (-2.0, 2.0, 1.0)
+    assert price_path_metrics([100.0, 100.0]) == (0.0, 0.0, None)
+
+
 def test_indicator_history_does_not_promote_synthetic_or_incomplete_rows():
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
