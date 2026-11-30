@@ -1102,6 +1102,18 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                             "regime_gate_allowed": indicators.get(
                                 "regime_gate_allowed"
                             ),
+                            "shadow_transition_candidate": indicators.get(
+                                "regime_shadow_transition"
+                            ),
+                            "shadow_transition_candidate_v2": indicators.get(
+                                "regime_shadow_transition_v2"
+                            ),
+                            "shadow_broader_trend_side": indicators.get(
+                                "regime_shadow_broader_side"
+                            ),
+                            "shadow_spot_bar_timestamp": indicators.get(
+                                "regime_shadow_bar_timestamp"
+                            ),
                             "structural_reason": "rolling_vwap_reclaim_shadow_only",
                             "structural_qualified": False,
                             "local_range_state": "RANGE",
