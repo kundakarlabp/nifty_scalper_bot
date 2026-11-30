@@ -395,6 +395,18 @@ def main() -> int:
                 "ConfigurationError": "replay_runtime_configuration_error",
                 "RuntimeError": "replay_runtime_error",
             }.get(type(exc).__name__, "replay_runtime_failed")
+        # Source location only: no exception message, locals, file paths, or
+        # archived payloads. Keep the last repository frame for cold-start CI.
+        frame = exc.__traceback__
+        location = None
+        while frame is not None:
+            source = Path(frame.tb_frame.f_code.co_filename)
+            if source.is_relative_to(ROOT):
+                location = {
+                    "module": str(source.relative_to(ROOT)),
+                    "line": frame.tb_lineno,
+                }
+            frame = frame.tb_next
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "failure.json").write_text(
             json.dumps(
@@ -402,6 +414,7 @@ def main() -> int:
                     "state": "failed",
                     "error_code": code,
                     "error_type": type(exc).__name__,
+                    "source_location": location,
                     "live_equivalent": False,
                 }
             )

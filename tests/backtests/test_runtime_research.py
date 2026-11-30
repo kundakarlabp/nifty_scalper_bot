@@ -725,6 +725,9 @@ def test_runtime_worker_reports_sanitized_exception_category(
     assert failure["error_code"] == expected
     assert failure["live_equivalent"] is False
     assert "private" not in json.dumps(failure)
+    assert failure["source_location"]["module"] == (
+        "tests/backtests/test_runtime_research.py"
+    )
 
 
 def test_paired_run_does_not_expose_untrusted_worker_failure_text(
