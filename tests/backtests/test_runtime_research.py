@@ -103,17 +103,18 @@ def test_replay_epoch_preflight_rejects_changed_settings_but_allows_basket(
         validate_replay_epochs(tmp_path / "changed/2026-10-01.jsonl")
 
 
-def test_recorded_feed_bootstraps_real_production_owners(tmp_path, monkeypatch):
+def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
     import json
+    import os
+    import subprocess
+    import sys
     from datetime import datetime, timedelta
 
     import nifty_scalper_bot.core.app as app
-    from nifty_scalper_bot.backtesting.runtime_research import run_runtime_session
     from nifty_scalper_bot.config.settings import get_settings
     from nifty_scalper_bot.storage.replay_archive import ReplayArchive, capture_settings
     from nifty_scalper_bot.utils.serialization import to_json_safe
 
-    monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "true")
     settings = get_settings()
     now = datetime.fromisoformat("2026-10-01T10:00:00+05:30")
     ce = "NFO:NIFTY26O0125000CE"
@@ -211,9 +212,45 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path, monkeypatch):
             later,
         )
     archive.close()
-    report = run_runtime_session(
-        tmp_path / "archive/2026-10-01.jsonl", tmp_path / "run"
+    # Test a cold CLI process, not a pre-imported application in pytest.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in {"PATH", "LANG", "LC_ALL", "TZ", "VIRTUAL_ENV"}
+    }
+    env.update(
+        REPLAY_ISOLATED_PROCESS="true",
+        EXECUTION_MODE="LIVE_SIMULATION",
+        ENABLE_LIVE="false",
+        ENABLE_LIVE_TRADING="false",
+        ALLOW_REAL_BROKER="false",
+        ALLOW_NETWORK="false",
+        BROKER_API_KEY="offline_replay",
+        BROKER_API_SECRET="offline_replay",
+        BROKER_ACCESS_TOKEN="offline_replay",
     )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(worker.ROOT / "scripts/run_runtime_replay.py"),
+            "--session",
+            str(tmp_path / "archive/2026-10-01.jsonl"),
+            "--output",
+            str(tmp_path / "run"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    failure = tmp_path / "run/failure.json"
+    assert result.returncode == 0, (
+        failure.read_text() if failure.exists() else result.returncode
+    )
+    report = json.loads((tmp_path / "run/report.json").read_text())
+    assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
+    assert report["strategy_mode_profile"]["live_effective"] is True
     assert report["events_processed"] == 9
     assert all(count >= 1 for count in report["candle_counts"].values())
     assert report["runtime_owners"]["strategy_runner"] == "StrategyRunner"
