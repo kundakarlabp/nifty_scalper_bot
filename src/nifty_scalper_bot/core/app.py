@@ -5872,8 +5872,9 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
     # instrument happens to appear first in a polling configuration.
     regime_symbol = "NSE:NIFTY"
 
+    structural_selection = coalesce_bool("REGIME_STRUCTURAL_V2_ENABLED", default=True)
     market_regime_detector = MarketRegimeDetector(
-        structural_selection=coalesce_bool("REGIME_STRUCTURAL_V2_ENABLED", default=True)
+        structural_selection=structural_selection
     )
     market_regime_manager = MarketRegimeManager(
         market_regime_detector,
@@ -7043,6 +7044,9 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         from nifty_scalper_bot.utils.serialization import to_json_safe
 
         configuration = capture_environment()
+        configuration["REGIME_STRUCTURAL_V2_ENABLED"] = (
+            "true" if structural_selection else "false"
+        )
         if bracket_manager is not None:
             from nifty_scalper_bot.execution.market_aware_profit_extension import (
                 adaptive_profit_lock_enabled,

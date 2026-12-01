@@ -4,7 +4,8 @@ Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
-Pin baseline or structural-regime selection independently of the live default.
+Resolve captured regime selection or explicit baseline/V2 ablations in
+run_runtime_session; label unrecorded policy provenance.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
@@ -313,6 +314,25 @@ def _resolve_replay_adaptive_policy(
     return str(value), source
 
 
+def _resolve_replay_regime_policy(
+    configuration: Mapping[str, Any], requested: str
+) -> tuple[str, str]:
+    """Preserve explicit ablations and label missing historical policy evidence."""
+    if requested in {"baseline", "structural_v2"}:
+        return requested, "research_override"
+    if requested != "captured":
+        raise ValueError("replay_regime_profile_invalid")
+    value = configuration.get("REGIME_STRUCTURAL_V2_ENABLED")
+    if value is None:
+        return "baseline", "unrecorded_default"
+    normalized = str(value).strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return "structural_v2", "captured_effective"
+    if normalized in {"false", "0", "no", "off"}:
+        return "baseline", "captured_effective"
+    raise ValueError("replay_regime_profile_invalid")
+
+
 def run_runtime_session(
     path: Path,
     output: Path,
@@ -325,7 +345,7 @@ def run_runtime_session(
         raise ValueError("replay_requires_isolated_process")
     if not math.isfinite(slippage_bps) or not 0 <= slippage_bps <= 100:
         raise ValueError("replay_slippage_invalid")
-    if regime_profile not in {"baseline", "structural_v2"}:
+    if regime_profile not in {"baseline", "structural_v2", "captured"}:
         raise ValueError("replay_regime_profile_invalid")
     # Validate archive integrity and process-epoch consistency before creating
     # any production owner. A valid JSONL file is not necessarily a faithful
@@ -339,6 +359,9 @@ def run_runtime_session(
     output.mkdir(parents=True, exist_ok=True)
     broker = ArchivedBroker(snapshot)
     configuration = snapshot.get("configuration", {})
+    effective_regime, regime_source = _resolve_replay_regime_policy(
+        configuration, regime_profile
+    )
     adaptive_value, adaptive_source = _resolve_replay_adaptive_policy(configuration)
     overrides = {
         **configuration,
@@ -422,7 +445,7 @@ def run_runtime_session(
                 app,
                 "MarketRegimeDetector",
                 lambda **_kwargs: detector(
-                    structural_research=regime_profile == "structural_v2"
+                    structural_research=effective_regime == "structural_v2"
                 ),
             )
         )
@@ -654,7 +677,9 @@ def run_runtime_session(
                 "snapshots_processed": snapshot_count,
                 "run_epochs_processed": 1,
                 "regime_refresh_count": regime_refresh_count,
-                "regime_profile": regime_profile,
+                "regime_profile": effective_regime,
+                "requested_regime_profile": regime_profile,
+                "regime_profile_source": regime_source,
                 "regime_diagnostics": to_json_safe(
                     ctx.market_regime_manager.build_diagnostics()
                 ),

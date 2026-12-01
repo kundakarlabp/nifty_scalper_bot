@@ -94,9 +94,13 @@ not an assertion of validated alpha. Set `REGIME_STRUCTURAL_V2_ENABLED=false`
 in the existing operator configuration for a baseline rollback at the next
 broker-safe release/restart; no order permission is controlled by this flag.
 
-Recorded runtime replay deliberately pins `--regime-profile baseline` (default)
-or `--regime-profile structural_v2` regardless of the production setting.
-Both use the same isolated owners; the report records which profile was used.
+Recorded runtime replay deliberately pins `--regime-profile baseline` (CLI default)
+or `--regime-profile structural_v2` for explicit classifier ablations. The existing
+host captured-baseline and paired-adaptive jobs use `--regime-profile captured`,
+which selects the archived effective regime policy for both exit arms. Older tapes
+without a recorded policy retain a labelled `unrecorded_default` baseline, not a
+claim of original configuration fidelity. Both use the same isolated owners;
+the report records the requested profile, effective profile and provenance.
 
 ## Automatic read-only quote-fidelity preflight
 

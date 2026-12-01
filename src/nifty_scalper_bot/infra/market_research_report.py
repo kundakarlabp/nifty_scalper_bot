@@ -1364,6 +1364,8 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 "error_code",
                 "worker_error_code",
                 "failed_stress_bps",
+                "timeout_scope",
+                "timeout_seconds",
             ),
         )
         row.update(id=header.get("id"), session_index=index, promotion_eligible=False)
@@ -1378,6 +1380,8 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                         "baseline_entry_count",
                         "adaptive_entry_count",
                         "entry_parity",
+                        "regime_profile",
+                        "regime_profile_source",
                         "baseline_net",
                         "adaptive_net",
                         "net_delta",
@@ -1399,6 +1403,8 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     (
                         "slippage_bps_per_side",
                         "captured_revision",
+                        "regime_profile",
+                        "regime_profile_source",
                         "adaptive_policy_source",
                         "adaptive_profit_lock_enabled",
                         "order_count",
