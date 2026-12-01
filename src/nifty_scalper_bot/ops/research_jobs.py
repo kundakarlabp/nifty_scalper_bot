@@ -1011,9 +1011,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         if report["budget_exhausted"]:
             break
         cursor += timedelta(days=1)
-    if any(
-        row.get("timeout_scope") == "job_budget" for row in report["sessions"]
-    ):
+    if any(row.get("timeout_scope") == "job_budget" for row in report["sessions"]):
         report["budget_exhausted"] = True
     completed = sum(row["state"] == "completed" for row in report["sessions"])
     failed = sum(row["state"] == "failed" for row in report["sessions"])

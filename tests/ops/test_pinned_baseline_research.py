@@ -2,7 +2,6 @@
 
 import json
 import subprocess
-import time
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -251,7 +250,11 @@ def test_baseline_timeout_retains_failed_stress_and_budget(
         "nifty_scalper_bot.storage.replay_archive.archive_fingerprint",
         lambda _: "source-sha",
     )
-    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    from nifty_scalper_bot.ops import research_jobs
+
+    monkeypatch.setattr(
+        research_jobs, "time", SimpleNamespace(monotonic=lambda: 100.0)
+    )
 
     def timed_out(command, **kwargs):
         assert kwargs["timeout"] == timeout
@@ -269,7 +272,7 @@ def test_baseline_timeout_retains_failed_stress_and_budget(
     assert report["timeout_seconds"] == timeout
     assert report["promotion_eligible"] is False
     _, line = runtime_research_log_lines(
-        {"id": "test", "runtime_replay": {"sessions": [report]}}
+        {"id": "test", "mode": "runtime", "runtime_replay": {"sessions": [report]}}
     )
     row = json.loads(line.split(" ", 1)[1])
     assert row["failed_stress_bps"] == 10
