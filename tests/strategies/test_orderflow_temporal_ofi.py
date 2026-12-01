@@ -344,6 +344,52 @@ def test_recent_opposing_live_ofi_cannot_instantly_confirm_smc_context(
     assert recovered.metadata["context_alignment_block_reason"] is None
 
 
+def test_duplicate_adverse_book_does_not_restart_reversal_holdoff(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS", "15")
+    monkeypatch.setenv("ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED", "false")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=105.0, sell=100.0, ofi_value=-0.5, supports=False)
+    first = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert first is not None
+    assert first.metadata["effective_context_conflict"] is True
+
+    clock[0] = 101.0
+    duplicate = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert duplicate is not None
+    assert duplicate.metadata["effective_context_conflict"] is True
+
+    clock[0] = 115.1
+    indicators["quote_update_version"] = 4
+    indicators["ofi_1s_normalized"] = 0.5
+    indicators["ofi_3s_normalized"] = 0.5
+    recovered = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert recovered is not None
+    assert recovered.metadata["ofi_reversal_holdoff_active"] is False
+    assert recovered.metadata["effective_context_alignment"] is True
+
+    # A distinct later adverse book still starts the full holdoff.
+    clock[0] = 116.0
+    indicators["quote_update_version"] = 5
+    indicators["ofi_1s_normalized"] = -0.5
+    indicators["ofi_3s_normalized"] = -0.5
+    adverse = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert adverse is not None
+    assert adverse.metadata["effective_context_conflict"] is True
+    clock[0] = 117.0
+    indicators["quote_update_version"] = 6
+    indicators["ofi_1s_normalized"] = 0.5
+    indicators["ofi_3s_normalized"] = 0.5
+    held = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert held is not None
+    assert held.metadata["ofi_reversal_holdoff_active"] is True
+    assert held.metadata["effective_context_alignment"] is False
+
+
 def test_ofi_reversal_holdoff_does_not_modify_nonlive_confirmation(
     monkeypatch,
 ) -> None:
