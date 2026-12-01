@@ -18,8 +18,9 @@ strong opposing 60-bar context requires local confirmation and the existing
 stronger same-quote option flow and first-barrier after-cost payoff requirements.
 An independently armed nested-range pilot requires matching spot/futures broad
 context, confirmed local RANGE and the same existing session-VWAP contract.
-It owns regime confirmation and live setup de-duplication; the manager,
-runner and broker still own execution and protective orders.
+Aligned ordinary RANGE reuses the manager's completed-bar confirmation;
+nested ranges retain independent local confirmation. This strategy owns setup
+de-duplication; the manager, runner and broker own execution and protection.
 Entry lifecycle: notify_entry_accepted and notify_entry_rejected use existing
 StrategyManager callbacks; exact setup/consumption state is restored and
 write-verified through PositionManager's same-day risk circuit before LIVE
