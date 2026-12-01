@@ -8,6 +8,7 @@ Key responsibilities:
     - Enforce release freshness before binding the production port.
     - Load the trading stack only when the operating policy requires it.
     - Keep admin and operating-mode controls reachable while the engine is quiet.
+    - Continue broker-free archive finalization and replay compaction in QUIET.
 
 Operational constraints:
     - Trading code must not be imported in QUIET/off-hours AUTO mode.
@@ -39,27 +40,34 @@ if _ENGINE_EXPECTED:
     # Import trading code only when the configured operating profile requires it.
     from nifty_scalper_bot.main import app  # noqa: E402
 else:
-    # Quiet mode still publishes a small health heartbeat to Supabase; the
-    # trading engine remains unloaded and no broker endpoints are invoked.
+    # Quiet mode owns the same broker-free maintenance as ACTIVE. This lets
+    # archive retries and overnight compaction run after the engine unloads.
     import asyncio
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager, suppress
 
     from nifty_scalper_bot.admin_dashboard import router as admin_router
     from nifty_scalper_bot.infra.scheduled_tasks import (
+        start_daily_log_archive_task,
+        start_replay_compaction_task,
         start_runtime_heartbeat_task,
     )
 
     @asynccontextmanager
     async def quiet_lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        heartbeat_task = start_runtime_heartbeat_task()
+        tasks = (
+            start_runtime_heartbeat_task(),
+            start_daily_log_archive_task(),
+            start_replay_compaction_task(),
+        )
         try:
             yield
         finally:
-            if heartbeat_task is not None and not heartbeat_task.done():
-                heartbeat_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await heartbeat_task
+            for task in tasks:
+                if task is not None and not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
 
     app = FastAPI(title="Nifty Scalper Quiet Control", lifespan=quiet_lifespan)
     app.include_router(admin_router)
