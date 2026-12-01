@@ -119,6 +119,33 @@ def test_adaptive_replay_policy_preserves_explicit_research_ablation(monkeypatch
         _resolve_replay_adaptive_policy(captured)
 
 
+def test_replay_regime_policy_preserves_captured_and_explicit_profiles() -> None:
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        _resolve_replay_regime_policy,
+    )
+
+    captured = {"REGIME_STRUCTURAL_V2_ENABLED": "true"}
+    assert _resolve_replay_regime_policy(captured, "captured") == (
+        "structural_v2",
+        "captured_effective",
+    )
+    assert _resolve_replay_regime_policy(captured, "baseline") == (
+        "baseline",
+        "research_override",
+    )
+    assert _resolve_replay_regime_policy({}, "captured") == (
+        "baseline",
+        "unrecorded_default",
+    )
+    assert _resolve_replay_regime_policy(
+        {"REGIME_STRUCTURAL_V2_ENABLED": "false"}, "captured"
+    ) == ("baseline", "captured_effective")
+    with pytest.raises(ValueError, match="replay_regime_profile_invalid"):
+        _resolve_replay_regime_policy(
+            {"REGIME_STRUCTURAL_V2_ENABLED": "invalid"}, "captured"
+        )
+
+
 def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
     import json
     import os
@@ -268,6 +295,7 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
     assert report["strategy_mode_profile"]["live_effective"] is True
     assert report["regime_profile"] == "baseline"
+    assert report["regime_profile_source"] == "research_override"
     assert report["adaptive_policy_source"] == "unrecorded_default"
     assert report["adaptive_profit_lock_enabled"] is False
     assert report["events_processed"] == 9
@@ -464,6 +492,8 @@ def _paired_report(*, net=200.0, price=102.0, symbol="NFO:NIFTY26OCT23100CE"):
         "events_processed": 12,
         "snapshots_processed": 1,
         "captured_revision": "run_sha",
+        "regime_profile": "structural_v2",
+        "regime_profile_source": "captured_effective",
         "positions": [],
         "orders": [
             {
@@ -654,7 +684,13 @@ def test_paired_run_uses_sanitized_isolated_offline_workers(monkeypatch, tmp_pat
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(worker.subprocess, "run", fake_run)
-    report = worker.run_paired_replays(session, tmp_path / "out", stress_bps=(10, 25))
+    report = worker.run_paired_replays(
+        session, tmp_path / "out", stress_bps=(10, 25), regime_profile="captured"
+    )
+    assert all(
+        command[command.index("--regime-profile") + 1] == "captured"
+        for _, command in calls
+    )
     assert report["state"] == "MODELED_COMPARISON_ONLY"
     assert [x[0]["ADAPTIVE_PROFIT_LOCK_ENABLED"] for x in calls] == [
         "false",

@@ -121,6 +121,8 @@ def compare_paired_reports(
         "events_processed",
         "snapshots_processed",
         "captured_revision",
+        "regime_profile",
+        "regime_profile_source",
     )
     if (
         not expected_sha
@@ -165,6 +167,8 @@ def compare_paired_reports(
         return result
     result.update(
         state="MODELED_PAIRED_COMPARISON",
+        regime_profile=baseline.get("regime_profile"),
+        regime_profile_source=baseline.get("regime_profile_source"),
         baseline_net=round(bn, 2),
         adaptive_net=round(an, 2),
         net_delta=round(an - bn, 2),
@@ -183,6 +187,7 @@ def run_paired_replays(
     *,
     stress_bps: tuple[float, ...] = (10.0, 25.0, 50.0),
     budget_seconds: float = 1500.0,
+    regime_profile: str = "baseline",
 ) -> dict[str, object]:
     """Run two isolated production-composition workers per slippage scenario."""
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
@@ -195,6 +200,8 @@ def run_paired_replays(
         raise ValueError("paired_replay_invalid_stress")
     if not math.isfinite(budget_seconds) or not 1 <= budget_seconds <= 1500:
         raise ValueError("paired_replay_invalid_budget")
+    if regime_profile not in {"baseline", "structural_v2", "captured"}:
+        raise ValueError("paired_replay_invalid_regime_profile")
     deadline = time.monotonic() + budget_seconds
     output.mkdir(parents=True, exist_ok=True)
     fidelity = write_capture_preflight(session, output)
@@ -204,6 +211,7 @@ def run_paired_replays(
         "state": "BLOCKED",
         "promotion_eligible": False,
         "live_settings_modified": False,
+        "requested_regime_profile": regime_profile,
         "stress": [],
         "limitations": [
             "Modeled fills are not Zerodha order confirmations",
@@ -261,6 +269,8 @@ def run_paired_replays(
                 str(destination.resolve()),
                 "--slippage-bps",
                 str(bps),
+                "--regime-profile",
+                regime_profile,
             ]
             try:
                 process = subprocess.run(
@@ -352,21 +362,22 @@ def main() -> int:
     parser.add_argument("--compare-adaptive", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
-        "--regime-profile", choices=("baseline", "structural_v2"), default="baseline"
+        "--regime-profile",
+        choices=("baseline", "structural_v2", "captured"),
+        default="baseline",
     )
     parser.add_argument(
         "--stress-bps", type=float, nargs="+", default=[10.0, 25.0, 50.0]
     )
     args = parser.parse_args()
     if args.compare_adaptive:
-        if args.regime_profile != "baseline":
-            parser.error("compare-adaptive requires the baseline regime profile")
         try:
             report = run_paired_replays(
                 args.session,
                 args.output,
                 stress_bps=tuple(args.stress_bps),
                 budget_seconds=args.budget_seconds,
+                regime_profile=args.regime_profile,
             )
         except (ValueError, OSError) as exc:
             args.output.mkdir(parents=True, exist_ok=True)
