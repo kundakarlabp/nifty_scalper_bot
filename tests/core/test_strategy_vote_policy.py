@@ -353,7 +353,7 @@ def test_regime_dispatch_preserves_structural_strategy_ownership() -> None:
     assert strategy_regime_eligible("OrderFlow", "RANGE")
 
 
-def test_orb_range_transition_live_default_and_independent_rollback(monkeypatch) -> None:
+def test_orb_range_live_default_and_rollback(monkeypatch) -> None:
     from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 
     monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
