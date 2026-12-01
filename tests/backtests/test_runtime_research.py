@@ -774,3 +774,41 @@ def test_paired_run_does_not_expose_untrusted_worker_failure_text(
     assert report["state"] == "BLOCKED"
     assert report["blocker"] == "paired_replay_worker_failed"
     assert "worker_error_code" not in report
+
+
+def test_paired_budget_includes_preflight(monkeypatch, tmp_path):
+    session = tmp_path / "2026-10-21.jsonl"
+    session.write_text("immutable archive")
+    monkeypatch.setattr(archive, "archive_fingerprint", lambda _path: "verified_sha")
+    monkeypatch.setattr(
+        worker, "write_capture_preflight", lambda *_: _paired_fidelity()
+    )
+    clock = iter((100.0, 110.0))
+    monkeypatch.setattr(worker.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(
+        worker.subprocess,
+        "run",
+        lambda *_a, **_k: pytest.fail("must not run after budget expires"),
+    )
+    report = worker.run_paired_replays(session, tmp_path / "out", budget_seconds=5.0)
+    assert report["state"] == "BLOCKED"
+    assert report["blocker"] == "paired_replay_budget_exhausted"
+    assert report["failed_scenario"] == {"policy": "baseline", "slippage_bps": 10}
+
+
+def test_paired_timeout_identifies_policy_and_stress(monkeypatch, tmp_path):
+    session = tmp_path / "2026-10-21.jsonl"
+    session.write_text("immutable archive")
+    monkeypatch.setattr(archive, "archive_fingerprint", lambda _path: "verified_sha")
+    monkeypatch.setattr(
+        worker, "write_capture_preflight", lambda *_: _paired_fidelity()
+    )
+
+    def timeout_worker(command, **kwargs):
+        raise worker.subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(worker.subprocess, "run", timeout_worker)
+    report = worker.run_paired_replays(session, tmp_path / "out", stress_bps=(25,))
+    assert report["state"] == "BLOCKED"
+    assert report["blocker"] == "paired_replay_worker_timeout"
+    assert report["failed_scenario"] == {"policy": "baseline", "slippage_bps": 25}
