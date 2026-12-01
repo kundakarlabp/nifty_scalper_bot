@@ -715,6 +715,8 @@ def _run_captured_baseline_stress(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             result["error_code"] = "replay_runtime_budget_exhausted"
+            result["failed_stress_bps"] = bps
+            result["timeout_scope"] = "job_budget"
             break
         directory = output / f"captured-baseline-{bps}bps"
         directory.mkdir(parents=True, exist_ok=True)
@@ -728,6 +730,7 @@ def _run_captured_baseline_stress(
             "--slippage-bps",
             str(bps),
         ]
+        timeout = min(600, remaining)
         # No --compare-adaptive and no ADAPTIVE_PROFIT_LOCK_ENABLED override:
         # the original archived configuration selects the live policy.
         try:
@@ -738,14 +741,20 @@ def _run_captured_baseline_stress(
                     env=env,
                     stdout=log,
                     stderr=log,
-                    timeout=min(600, remaining),
+                    timeout=timeout,
                     check=False,
                 )
         except subprocess.TimeoutExpired:
             result["error_code"] = "replay_timeout"
+            result["failed_stress_bps"] = bps
+            result["timeout_seconds"] = round(timeout, 3)
+            result["timeout_scope"] = (
+                "job_budget" if remaining <= 600 else "scenario_budget"
+            )
             break
         except OSError:
             result["error_code"] = "replay_worker_unavailable"
+            result["failed_stress_bps"] = bps
             break
         try:
             scenario = json.loads(
@@ -795,6 +804,7 @@ def _run_captured_baseline_stress(
             or not isinstance(positions, list)
         ):
             result["error_code"] = "replay_baseline_report_invalid"
+            result["failed_stress_bps"] = bps
             break
         result["slippage_stress"].append(
             {
@@ -1001,6 +1011,10 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         if report["budget_exhausted"]:
             break
         cursor += timedelta(days=1)
+    if any(
+        row.get("timeout_scope") == "job_budget" for row in report["sessions"]
+    ):
+        report["budget_exhausted"] = True
     completed = sum(row["state"] == "completed" for row in report["sessions"])
     failed = sum(row["state"] == "failed" for row in report["sessions"])
     report["completed_sessions"] = completed

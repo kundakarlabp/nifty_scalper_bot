@@ -1364,6 +1364,8 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 "error_code",
                 "worker_error_code",
                 "failed_stress_bps",
+                "timeout_scope",
+                "timeout_seconds",
             ),
         )
         row.update(id=header.get("id"), session_index=index, promotion_eligible=False)

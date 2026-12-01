@@ -1,6 +1,8 @@
 """Date-pinned captured baseline research stays isolated and fails closed."""
 
 import json
+import subprocess
+import time
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -227,3 +229,49 @@ def test_production_baseline_defers_without_consuming_request(
         assert result["state"] == "queued"
         assert len(calls) == 1
         assert status.is_file()
+
+
+@pytest.mark.parametrize(
+    ("remaining", "scope", "timeout"),
+    (
+        (900, "scenario_budget", 600),
+        (120, "job_budget", 120),
+    ),
+)
+def test_baseline_timeout_retains_failed_stress_and_budget(
+    tmp_path: Path, monkeypatch, remaining, scope, timeout
+):
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    tape = tmp_path / "session.jsonl"
+    tape.write_text("fixture")
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_archive.archive_fingerprint",
+        lambda _: "source-sha",
+    )
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+
+    def timed_out(command, **kwargs):
+        assert kwargs["timeout"] == timeout
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.ops.research_jobs.subprocess.run", timed_out
+    )
+    report = _run_captured_baseline_stress(
+        tmp_path, tape, tmp_path / "output", {}, Path("python"), 100 + remaining
+    )
+    assert report["state"] == "failed"
+    assert report["failed_stress_bps"] == 10
+    assert report["timeout_scope"] == scope
+    assert report["timeout_seconds"] == timeout
+    assert report["promotion_eligible"] is False
+    _, line = runtime_research_log_lines(
+        {"id": "test", "runtime_replay": {"sessions": [report]}}
+    )
+    row = json.loads(line.split(" ", 1)[1])
+    assert row["failed_stress_bps"] == 10
+    assert row["timeout_scope"] == scope
+    assert row["timeout_seconds"] == timeout
