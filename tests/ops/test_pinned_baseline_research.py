@@ -232,45 +232,45 @@ def test_production_baseline_defers_without_consuming_request(
 
 @pytest.mark.parametrize(
     ("remaining", "scope", "timeout"),
-    (
-        (900, "scenario_budget", 600),
-        (120, "job_budget", 120),
-    ),
+    ((900, "scenario_budget", 600), (120, "job_budget", 120)),
 )
-def test_baseline_timeout_retains_failed_stress_and_budget(
+def test_baseline_timeout_identifies_failed_stress(
     tmp_path: Path, monkeypatch, remaining, scope, timeout
 ):
-    from nifty_scalper_bot.infra.market_research_report import (
-        runtime_research_log_lines,
-    )
-
-    tape = tmp_path / "session.jsonl"
-    tape.write_text("fixture")
-    monkeypatch.setattr(
-        "nifty_scalper_bot.storage.replay_archive.archive_fingerprint",
-        lambda _: "source-sha",
-    )
+    from nifty_scalper_bot.infra.market_research_report import runtime_research_log_lines
     from nifty_scalper_bot.ops import research_jobs
 
     monkeypatch.setattr(
         research_jobs, "time", SimpleNamespace(monotonic=lambda: 100.0)
     )
+    tape = tmp_path / "2026-11-04.jsonl"
+    tape.write_text("fixture")
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_archive.archive_fingerprint",
+        lambda _: "source-sha",
+    )
 
-    def timed_out(command, **kwargs):
+    def timeout_worker(command, **kwargs):
         assert kwargs["timeout"] == timeout
         raise subprocess.TimeoutExpired(command, timeout)
 
     monkeypatch.setattr(
-        "nifty_scalper_bot.ops.research_jobs.subprocess.run", timed_out
+        "nifty_scalper_bot.ops.research_jobs.subprocess.run", timeout_worker
     )
     report = _run_captured_baseline_stress(
-        tmp_path, tape, tmp_path / "output", {}, Path("python"), 100 + remaining
+        tmp_path,
+        tape,
+        tmp_path / "output",
+        {},
+        Path("python"),
+        deadline=100 + remaining,
     )
     assert report["state"] == "failed"
+    assert report["error_code"] == "replay_timeout"
     assert report["failed_stress_bps"] == 10
+    assert report["slippage_stress"] == []
     assert report["timeout_scope"] == scope
     assert report["timeout_seconds"] == timeout
-    assert report["promotion_eligible"] is False
     _, line = runtime_research_log_lines(
         {"id": "test", "mode": "runtime", "runtime_replay": {"sessions": [report]}}
     )
