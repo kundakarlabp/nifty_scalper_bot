@@ -30,6 +30,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 _COMPONENT_WORKER_BUDGET_SECONDS = 3600
 _RUNTIME_REPLAY_BUDGET_SECONDS = 1500
+_RUNTIME_REPLAY_REPORT_GRACE_SECONDS = 30
 _WORKER_WAIT_GRACE_SECONDS = 300
 _WORKER_TERMINATION_GRACE_SECONDS = 10
 _SYSTEMD_RESEARCH_UNIT = "niftybot-research-worker.service"
@@ -715,6 +716,7 @@ def _run_captured_baseline_stress(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             result["error_code"] = "replay_runtime_budget_exhausted"
+            result["failed_stress_bps"] = bps
             break
         directory = output / f"captured-baseline-{bps}bps"
         directory.mkdir(parents=True, exist_ok=True)
@@ -743,9 +745,11 @@ def _run_captured_baseline_stress(
                 )
         except subprocess.TimeoutExpired:
             result["error_code"] = "replay_timeout"
+            result["failed_stress_bps"] = bps
             break
         except OSError:
             result["error_code"] = "replay_worker_unavailable"
+            result["failed_stress_bps"] = bps
             break
         try:
             scenario = json.loads(
@@ -795,6 +799,7 @@ def _run_captured_baseline_stress(
             or not isinstance(positions, list)
         ):
             result["error_code"] = "replay_baseline_report_invalid"
+            result["failed_stress_bps"] = bps
             break
         result["slippage_stress"].append(
             {
@@ -928,6 +933,12 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         {"date": day, "run_id": run_id, **baseline}
                     )
                     continue
+                remaining = deadline - time.monotonic()
+                if remaining <= _RUNTIME_REPLAY_REPORT_GRACE_SECONDS + 1:
+                    report["budget_exhausted"] = True
+                    report["deferred_from"] = day
+                    report["deferred_epoch"] = epoch_index
+                    break
                 with (run_directory / "worker.log").open("w") as log:
                     try:
                         result = subprocess.run(
@@ -939,6 +950,8 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                 "--output",
                                 str(run_directory.resolve()),
                                 "--compare-adaptive",
+                                "--budget-seconds",
+                                str(remaining - _RUNTIME_REPLAY_REPORT_GRACE_SECONDS),
                                 "--stress-bps",
                                 "10",
                                 "25",
@@ -965,6 +978,8 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                             try:
                                 payload = json.loads(evidence.read_text())
                             except (OSError, ValueError):
+                                payload = {}
+                            if not isinstance(payload, dict):
                                 payload = {}
                             success = (
                                 result.returncode == 0
