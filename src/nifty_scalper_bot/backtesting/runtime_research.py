@@ -4,7 +4,8 @@ Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
-Pin baseline or structural-regime selection independently of the live default.
+Resolve captured regime selection or explicit baseline/V2 ablations in
+run_runtime_session; label unrecorded policy provenance.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.

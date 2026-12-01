@@ -3,7 +3,8 @@
 
 Responsibilities: Preflight recorded quote/depth integrity and compare matched
 adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
-Allow explicit structural-regime replay through the same isolated decision owners.
+run_paired_replays shares one captured or explicitly selected classifier policy
+across both isolated exit arms.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
 Safety: Reject unresolved orders, incomplete evidence and divergent entries;
