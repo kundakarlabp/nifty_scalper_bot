@@ -204,9 +204,7 @@ def test_sampled_regime_denials_separate_causal_shadow_candidates() -> None:
             }
         )
     observations, strata = _sampled_markouts(records, {})
-    first_horizon = [
-        row for row in observations if row["horizon_seconds"] == 60
-    ]
+    first_horizon = [row for row in observations if row["horizon_seconds"] == 60]
     assert [row["regime_shadow_candidate"] for row in first_horizon] == [
         "TREND",
         "NONE",

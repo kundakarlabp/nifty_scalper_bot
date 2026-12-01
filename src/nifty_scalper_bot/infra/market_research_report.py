@@ -512,9 +512,9 @@ def _sampled_markouts(
         contract: [item[0] for item in books] for contract, books in quotes.items()
     }
     outcomes: list[dict[str, Any]] = []
-    groups: dict[tuple[str, str, int, str, str, str, str], list[dict[str, Any]]] = (
-        defaultdict(list)
-    )
+    groups: dict[
+        tuple[str, str, int, str, str, str, str], list[dict[str, Any]]
+    ] = defaultdict(list)
     for (strategy, contract, minute), row in sorted(samples.items()):
         try:
             instant = datetime.fromisoformat(str(row["decision_at"]))
@@ -630,9 +630,16 @@ def _sampled_markouts(
                 "independent_structural_setup": False,
             }
             outcomes.append(result)
-            groups[
-                (strategy, reason, horizon, regime, raw_regime, gate_state, shadow_label)
-            ].append(result)
+            group = (
+                strategy,
+                reason,
+                horizon,
+                regime,
+                raw_regime,
+                gate_state,
+                shadow_label,
+            )
+            groups[group].append(result)
 
     strata: list[dict[str, Any]] = []
     for key, items in sorted(groups.items()):
