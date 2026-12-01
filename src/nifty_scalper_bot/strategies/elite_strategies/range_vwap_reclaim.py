@@ -1588,9 +1588,24 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             self._regime_bars.pop(confirmation_key, None)
             self._no_vote("range_local_trend_structure_unconfirmed")
             return None
-        regime_confirmed = bool(
+        # For ordinary RANGE, reuse the canonical completed-bar proof when
+        # spot and futures evidence align. Nested ranges in a broader TREND
+        # still require their own consecutive local structural observations.
+        canonical_count = _value(indicators.get("regime_confirmed_completed_bars"))
+        canonical_range_confirmed = bool(
+            not local_in_trend
+            and aligned_spot
+            and indicators.get("regime_gate_allowed") is True
+            and indicators.get("regime_transition_pending") is False
+            and normalize_regime(indicators.get("regime_stable")) is MarketRegime.RANGE
+            and normalize_regime(indicators.get("regime_raw")) is MarketRegime.RANGE
+            and canonical_count is not None
+            and canonical_count >= max(1, int(self._cfg.min_regime_completed_bars))
+        )
+        local_confirmed = bool(
             timestamp and self._regime_bar_confirmed(confirmation_key, timestamp)
         )
+        regime_confirmed = canonical_range_confirmed or local_confirmed
         # A local breakout invalidates this entry, not the independent
         # canonical RANGE observation. A later completed reclaim may qualify.
         if structural.get("local_range_breakout") is True:
