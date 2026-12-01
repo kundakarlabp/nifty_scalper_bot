@@ -60,3 +60,49 @@ def test_no_market_clock_restriction_and_force_preserves_safety_gates() -> None:
     assert 'record_release_restart verified_healthy "$BEFORE" "$AFTER"' in script
     assert 'record_release_restart rolled_back "$AFTER" "$BEFORE"' in script
     assert subprocess.run(["bash", "-n", str(RELEASE)], check=False).returncode == 0
+
+
+def test_queued_quiet_wake_is_not_delayed_by_release_cooldown(tmp_path: Path) -> None:
+    script = RELEASE.read_text(encoding="utf-8")
+    start = script.rindex(
+        'if [ "$FORCE_RESTART" != true ]',
+        0,
+        script.index("write_status deferred_release_cooldown"),
+    )
+    end = script.index("\n  fi", start) + len("\n  fi")
+    condition = script[start:end]
+    marker = tmp_path / "restart_pending"
+    for pending, quiet, expected in (
+        (False, True, "coalesced"),
+        (True, False, "coalesced"),
+        (True, True, "continue"),
+    ):
+        if pending:
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
+        commands = (
+            "recent_successful_release() { return 0; }\n"
+            "service_healthy_confirmed() { return 0; }\n"
+            'quiet_control_plane_unloaded() { return "$QUIET_RC"; }\n'
+            "write_status() { :; }\n"
+            "log() { :; }\n"
+            "poll_research_request() { echo coalesced; }\n"
+            + condition
+            + "\necho continue\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", commands],
+            env={
+                **os.environ,
+                "BEFORE": "old",
+                "AFTER": "new",
+                "FORCE_RESTART": "false",
+                "RESTART_PENDING_FILE": str(marker),
+                "QUIET_RC": "0" if quiet else "1",
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert result.stdout.strip() == expected

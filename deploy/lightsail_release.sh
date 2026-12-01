@@ -757,10 +757,12 @@ if [ "$AUTO_MODE" = true ]; then
   AFTER="$(git rev-parse origin/main)"
   # Preserve merge-anytime and the no-market-clock release contract.
   # Consolidate rapid automatic releases only after the last verified restart;
+  # A queued wake of a verified unloaded QUIET process is not a routine release.
   # --force still follows all downstream CI, broker-flat and rollback gates.
   if [ "$FORCE_RESTART" != true ] \
     && { [ "$BEFORE" != "$AFTER" ] || [ -f "$RESTART_PENDING_FILE" ]; } \
     && recent_successful_release \
+    && { [ ! -f "$RESTART_PENDING_FILE" ] || ! quiet_control_plane_unloaded; } \
     && service_healthy_confirmed "$BEFORE"; then
     write_status deferred_release_cooldown "healthy engine ${BEFORE:0:7}; candidate ${AFTER:0:7} queued until automatic restart cooldown ends"
     log "Routine automatic engine restart coalesced after recent healthy release"
