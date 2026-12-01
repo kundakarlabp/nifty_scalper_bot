@@ -237,7 +237,9 @@ def test_production_baseline_defers_without_consuming_request(
 def test_baseline_timeout_identifies_failed_stress(
     tmp_path: Path, monkeypatch, remaining, scope, timeout
 ):
-    from nifty_scalper_bot.infra.market_research_report import runtime_research_log_lines
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
     from nifty_scalper_bot.ops import research_jobs
 
     monkeypatch.setattr(
