@@ -59,6 +59,8 @@ _REJECTION_CONTEXT_KEYS = (
     "regime_raw",
     "regime_gate_allowed",
     "regime_evidence_status",
+    "regime_shadow_transition_v2",
+    "regime_shadow_bar_timestamp",
     "futures_price",
     "futures_vwap",
     "futures_vwap_slope",
