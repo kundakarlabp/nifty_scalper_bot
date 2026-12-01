@@ -242,9 +242,7 @@ def test_baseline_timeout_identifies_failed_stress(
     )
     from nifty_scalper_bot.ops import research_jobs
 
-    monkeypatch.setattr(
-        research_jobs, "time", SimpleNamespace(monotonic=lambda: 100.0)
-    )
+    monkeypatch.setattr(research_jobs, "time", SimpleNamespace(monotonic=lambda: 100.0))
     tape = tmp_path / "2026-11-04.jsonl"
     tape.write_text("fixture")
     monkeypatch.setattr(
