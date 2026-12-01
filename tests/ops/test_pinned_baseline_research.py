@@ -230,7 +230,19 @@ def test_production_baseline_defers_without_consuming_request(
         assert status.is_file()
 
 
-def test_baseline_timeout_identifies_failed_stress(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    ("remaining", "scope", "timeout"),
+    ((900, "scenario_budget", 600), (120, "job_budget", 120)),
+)
+def test_baseline_timeout_identifies_failed_stress(
+    tmp_path: Path, monkeypatch, remaining, scope, timeout
+):
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+    from nifty_scalper_bot.ops import research_jobs
+
+    monkeypatch.setattr(research_jobs, "time", SimpleNamespace(monotonic=lambda: 100.0))
     tape = tmp_path / "2026-11-04.jsonl"
     tape.write_text("fixture")
     monkeypatch.setattr(
@@ -239,7 +251,8 @@ def test_baseline_timeout_identifies_failed_stress(tmp_path: Path, monkeypatch):
     )
 
     def timeout_worker(command, **kwargs):
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        assert kwargs["timeout"] == timeout
+        raise subprocess.TimeoutExpired(command, timeout)
 
     monkeypatch.setattr(
         "nifty_scalper_bot.ops.research_jobs.subprocess.run", timeout_worker
@@ -250,9 +263,18 @@ def test_baseline_timeout_identifies_failed_stress(tmp_path: Path, monkeypatch):
         tmp_path / "output",
         {},
         Path("python"),
-        deadline=__import__("time").monotonic() + 1000,
+        deadline=100 + remaining,
     )
     assert report["state"] == "failed"
     assert report["error_code"] == "replay_timeout"
     assert report["failed_stress_bps"] == 10
     assert report["slippage_stress"] == []
+    assert report["timeout_scope"] == scope
+    assert report["timeout_seconds"] == timeout
+    _, line = runtime_research_log_lines(
+        {"id": "test", "mode": "runtime", "runtime_replay": {"sessions": [report]}}
+    )
+    row = json.loads(line.split(" ", 1)[1])
+    assert row["failed_stress_bps"] == 10
+    assert row["timeout_scope"] == scope
+    assert row["timeout_seconds"] == timeout
