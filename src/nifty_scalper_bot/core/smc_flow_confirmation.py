@@ -1,6 +1,7 @@
 """Sequential independent book evidence for a structurally valid SMC setup.
 
-Research opt-in; OrderFlow remains context-only, never an entry trigger.
+OrderFlow remains context-only, never an entry trigger. Preserve the first
+qualified observation across successive fresh supportive quote versions.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ class SustainedSMCFlow:
     """Require two distinct fresh, non-adverse temporal OFI observations."""
 
     def __init__(self) -> None:
-        # Tuple: first observation time, quote version, consumed proof.
+        # Tuple: first observation time, latest quote version, consumed proof.
         # Proof is once per setup identity, not once per quote update.
         self._prior: OrderedDict[str, tuple[float, int, bool]] = OrderedDict()
 
@@ -80,12 +81,20 @@ class SustainedSMCFlow:
             self._prior.move_to_end(key)
             return False
         version = eligible[0]
-        confirmed = bool(
-            prior is not None
-            and version > prior[1]
-            and 4.0 <= monotonic_now - prior[0] <= 12.0
-        )
-        self._prior[key] = (monotonic_now, version, confirmed)
+        if prior is not None and version <= prior[1]:
+            # Duplicate evaluations are not new book evidence. An older
+            # version cannot refresh or complete the persistence interval.
+            if version < prior[1]:
+                self._prior.pop(key, None)
+            return False
+        first_at = monotonic_now
+        confirmed = False
+        if prior is not None:
+            elapsed = monotonic_now - prior[0]
+            if 0.0 <= elapsed <= 12.0:
+                first_at = prior[0]
+                confirmed = elapsed >= 4.0
+        self._prior[key] = (first_at, version, confirmed)
         self._prior.move_to_end(key)
         while len(self._prior) > 512:
             self._prior.popitem(last=False)
