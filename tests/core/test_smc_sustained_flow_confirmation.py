@@ -50,6 +50,34 @@ def test_short_interval_cannot_satisfy_persistence():
     assert not observe(tracker, 20, mono=101.0)
 
 
+def test_rapid_distinct_support_does_not_restart_persistence():
+    tracker = SustainedSMCFlow()
+    assert not observe(tracker, 10)
+    assert not observe(tracker, 20, mono=101.0)
+    assert not observe(tracker, 30, mono=102.0)
+    assert not observe(tracker, 40, mono=103.0)
+    assert not observe(tracker, 40, mono=104.0)
+    assert observe(tracker, 50, mono=104.1)
+    assert not observe(tracker, 60, mono=109.0)
+
+
+def test_duplicate_does_not_extend_or_rearm_expired_window():
+    tracker = SustainedSMCFlow()
+    assert not observe(tracker, 10)
+    assert not observe(tracker, 10, mono=111.0)
+    assert not observe(tracker, 20, mono=113.0)
+    assert observe(tracker, 30, mono=117.0)
+
+
+def test_out_of_order_version_breaks_unconsumed_persistence():
+    tracker = SustainedSMCFlow()
+    assert not observe(tracker, 10)
+    assert not observe(tracker, 20, mono=102.0)
+    assert not observe(tracker, 15, mono=103.0)
+    assert not observe(tracker, 30, mono=104.0)
+    assert observe(tracker, 40, mono=108.0)
+
+
 def test_expired_confirmation_gap():
     tracker = SustainedSMCFlow()
     assert not observe(tracker, 10)
