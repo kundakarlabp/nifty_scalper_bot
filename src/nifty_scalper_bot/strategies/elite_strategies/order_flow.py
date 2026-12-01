@@ -2,8 +2,8 @@
 
 Responsibility: derive same-contract microstructure confirmation and conflict
 metadata from prepared quotes, while the canonical underlying direction and
-broker-safe entry/risk checks retain authority. Preserve legacy SHADOW holdoff
-contract and publish separate temporal reversal evidence for range research.
+broker-safe entry/risk checks retain authority. Anchor reversal holdoff to
+distinct adverse book observations; retain SHADOW research evidence.
 Observability: _should_log_context_evidence emits one per-symbol evidence
 snapshot every five minutes, or a material state change at most once per
 minute. Numeric tick, OFI and depth churn do not cause additional INFO logs.
@@ -159,7 +159,7 @@ class OrderFlowStrategy(EliteStrategy):
         # Only one owner tracks whether a live tick-only confirmation persists.
         # Temporal OFI already measures persistence upstream.
         self._last_live_depth_support: dict[str, tuple[int, float]] = {}
-        self._last_live_adverse_ofi: dict[str, float] = {}
+        self._last_live_adverse_ofi: dict[str, tuple[object | None, float]] = {}
         # Observability only; never reused as signal or execution evidence.
         self._context_log_state: dict[str, tuple[tuple[Any, ...], float]] = {}
 
@@ -454,13 +454,22 @@ class OrderFlowStrategy(EliteStrategy):
             )
             if holdoff_evaluated:
                 now = time.monotonic()
+                last_adverse = self._last_live_adverse_ofi.get(symbol)
                 if ofi_directional and ofi_conflicts_side:
-                    self._last_live_adverse_ofi[symbol] = now
+                    version = quote_readiness.quote_update_version
+                    # Reevaluating one adverse book still vetoes the current
+                    # entry, but cannot manufacture a new reversal observation.
+                    # Without a verified identity, retain the conservative timer.
+                    if (
+                        version is None
+                        or last_adverse is None
+                        or last_adverse[0] != version
+                    ):
+                        self._last_live_adverse_ofi[symbol] = (version, now)
                 else:
-                    last_adverse = self._last_live_adverse_ofi.get(symbol)
                     research_holdoff_active = bool(
                         last_adverse is not None
-                        and 0.0 <= now - last_adverse < ofi_reversal_holdoff_seconds
+                        and 0.0 <= now - last_adverse[1] < ofi_reversal_holdoff_seconds
                     )
                     # Preserve published non-live OrderFlow alignment.
                     # Research independently observes recent opposing flow.
