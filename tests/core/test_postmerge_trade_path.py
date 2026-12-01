@@ -552,6 +552,56 @@ def test_adverse_orderflow_preserves_smc_trigger_stage_without_entry(
     assert metadata["reason"] == "fresh_opposing_context"
 
 
+def test_adverse_manager_veto_resets_unconsumed_smc_flow(monkeypatch) -> None:
+    from nifty_scalper_bot.core.smc_flow_confirmation import SustainedSMCFlow
+
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("SMC_SUSTAINED_FLOW_CONFIRMATION_ENABLED", "true")
+    manager = _manager()
+    tracker = SustainedSMCFlow()
+    manager._smc_sustained_flow_tracker = tracker
+    smc = _signal_evidence("SMC")
+    setup_id = "smcv2:adverse:persistence"
+    smc[0].metadata["setup_id"] = setup_id
+    flow = _signal_evidence("OrderFlow", role="context")
+    flow[1].metadata.update(
+        {
+            "context_alignment_source": "temporal_ofi",
+            "ofi_ready": True,
+            "ofi_sustained_confirmation": True,
+            "ofi_3s_complete": True,
+            "ofi_reversal_holdoff_active": False,
+            "quote_update_version": 10,
+            "ofi_update_count_3s": 5,
+            "ofi_3s_span_seconds": 2.5,
+        }
+    )
+    first_at = time.monotonic() - 5.0
+    assert not tracker.observe(
+        setup_id=setup_id,
+        symbol=_CE,
+        side="CE",
+        votes=[flow],
+        monotonic_now=first_at,
+    )
+    adverse = _signal_evidence("OrderFlow", role="context", aligned_context=False)
+    assert (
+        manager._combine_strategy_votes(
+            symbol=_CE, signals=[smc, adverse], indicators=_live_indicators()
+        )
+        is None
+    )
+    flow[1].metadata["quote_update_version"] = 20
+    flow[1].metadata["vote_timestamp"] = time.time()
+    assert not tracker.observe(
+        setup_id=setup_id,
+        symbol=_CE,
+        side="CE",
+        votes=[flow],
+        monotonic_now=first_at + 6.0,
+    )
+
+
 def test_opposite_trigger_sides_fail_closed(monkeypatch) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     manager = _manager()

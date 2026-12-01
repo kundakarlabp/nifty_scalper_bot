@@ -5003,6 +5003,15 @@ class StrategyManager(_BaseStrategyManager):
             if str(evidence.strategy or "").strip().upper() == "SMC"
         ]
 
+        smc_setup_ids = {
+            str(
+                (signal.metadata or {}).get("setup_id")
+                or (evidence.metadata or {}).get("setup_id")
+                or ""
+            )
+            for signal, evidence in smc_trigger_votes
+        }
+
         def _observe_smc_confirmation_wait(reason: str) -> None:
             # Keep the already-qualified trigger's lifecycle stage. A move
             # back to CONFIRMING would be ignored by the monotonic registry.
@@ -5039,8 +5048,19 @@ class StrategyManager(_BaseStrategyManager):
             )
         ]
         if conflicting_context:
-            # Preserve the SMC trigger lifecycle even when adverse fresh OFI
-            # vetoes admission. This is attribution only, not a new entry.
+            # Reset unconsumed persistence even on this early veto. A later
+            # supportive book cannot bridge an observed adverse context.
+            tracker = getattr(self, "_smc_sustained_flow_tracker", None)
+            if tracker is not None:
+                for setup_id in smc_setup_ids - {""}:
+                    tracker.observe(
+                        setup_id=setup_id,
+                        symbol=symbol_norm,
+                        side=side,
+                        votes=(),
+                        monotonic_now=time.monotonic(),
+                    )
+            # Preserve the SMC trigger lifecycle while withholding entry.
             _observe_smc_confirmation_wait("fresh_opposing_context")
             _record_no_signal(
                 "context_conflict",
@@ -5093,15 +5113,6 @@ class StrategyManager(_BaseStrategyManager):
             and not independent_trigger_confirmation
             and not capacity_retry_requires_consensus
         ):
-            smc_setup_ids = {
-                str(
-                    (signal.metadata or {}).get("setup_id")
-                    or (evidence.metadata or {}).get("setup_id")
-                    or ""
-                )
-                for signal, evidence in trigger_votes
-                if str(evidence.strategy or "").strip().upper() == "SMC"
-            }
             if len(smc_setup_ids) == 1 and next(iter(smc_setup_ids)):
                 tracker = getattr(self, "_smc_sustained_flow_tracker", None)
                 if tracker is None:

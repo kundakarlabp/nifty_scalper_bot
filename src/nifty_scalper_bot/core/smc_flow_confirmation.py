@@ -1,7 +1,8 @@
 """Sequential independent book evidence for a structurally valid SMC setup.
 
-OrderFlow remains context-only, never an entry trigger. Preserve the first
-qualified observation across successive fresh supportive quote versions.
+Responsibility: preserve the first qualified observation across successive
+fresh supportive quote versions.
+Safety: OrderFlow remains context-only, never an entry trigger.
 """
 
 from __future__ import annotations
