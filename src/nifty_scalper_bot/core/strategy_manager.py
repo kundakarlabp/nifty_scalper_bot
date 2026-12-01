@@ -14,6 +14,8 @@ Runtime role:
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
   decisions for trace-matched runner attribution without changing admission.
+  Preserve per-strategy rejection evidence through the combiner and sample
+  pre-invocation regime/direction denials through the same bounded no-vote path.
 - get_regime_hard_block_count exposes the existing cumulative option-evaluation
   safety vetoes for accurate, read-only runner interval summaries.
 - can_evaluate_verified_reversal exposes an opt-in evaluation-only capability;
@@ -1481,9 +1483,11 @@ class StrategyManager(_BaseStrategyManager):
             )
 
     def _record_strategy_no_vote_observability(
-        self, strategy_name: str, reason: str
+        self, strategy_name: str, reason: str, *,
+        symbol: str | None = None,
+        indicators: t.Mapping[str, t.Any] | None = None,
     ) -> None:
-        """Count one strategy-owned no-vote reason for operator diagnostics."""
+        """Count one no-vote and sample available decision-time context."""
         key = str(strategy_name or "unknown")
         reason_key = str(reason or "none")
         with self._signal_observability_lock:
@@ -1491,6 +1495,14 @@ class StrategyManager(_BaseStrategyManager):
             bucket[reason_key] = bucket.get(reason_key, 0) + 1
             total_bucket = self._strategy_no_vote_counts_total.setdefault(key, {})
             total_bucket[reason_key] = total_bucket.get(reason_key, 0) + 1
+        if symbol is not None and indicators is not None:
+            try:
+                record_strategy_rejection_sample(
+                    self, strategy=key, symbol=symbol,
+                    reason=reason_key, indicators=indicators,
+                )
+            except Exception:  # noqa: BLE001
+                pass  # Research recording is never an entry gate.
 
     def get_signal_observability_snapshot(
         self, *, reset_window: bool = False
@@ -4009,7 +4021,10 @@ class StrategyManager(_BaseStrategyManager):
                 )
                 strategy_reasons[strategy_name] = reason
                 no_vote_reason_counts[reason] = no_vote_reason_counts.get(reason, 0) + 1
-                self._record_strategy_no_vote_observability(strategy_name, reason)
+                self._record_strategy_no_vote_observability(
+                    strategy_name, reason, symbol=symbol if symbol_is_option else None,
+                    indicators=indicators,
+                )
                 if strategy_name == "RangeVWAPReclaim" and symbol_is_option:
                     # Use the same atomic selected-basket research boundary as
                     # the canonical denial, not an option indicator's cached identity.
@@ -4198,17 +4213,12 @@ class StrategyManager(_BaseStrategyManager):
             if base_signal is None:
                 empty.append(strategy.name)
                 reason = str(getattr(strategy, "last_no_vote_reason", "none") or "none")
-                self._record_strategy_no_vote_observability(strategy_name, reason)
+                self._record_strategy_no_vote_observability(
+                    strategy_name, reason, symbol=symbol if symbol_is_option else None,
+                    indicators=indicators,
+                )
                 no_vote_reason_counts[reason] = no_vote_reason_counts.get(reason, 0) + 1
                 strategy_reasons[strategy.name] = reason
-                if symbol_is_option and strategy_name in {"SMC", "VWAPPro", "ORBPro"}:
-                    try:
-                        record_strategy_rejection_sample(
-                            self, strategy=strategy_name, symbol=symbol,
-                            reason=reason, indicators=indicators,
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass  # Research recording is never an entry gate.
                 # Quote freshness does not prove that this option candle traded.
                 # A bounded, per-symbol sample distinguishes an absent volume
                 # field from a genuine zero without relaxing this no-vote gate.
@@ -4540,6 +4550,7 @@ class StrategyManager(_BaseStrategyManager):
             signals=signal_votes,
             indicators=indicators,
             no_vote_reason_counts=no_vote_reason_counts,
+            strategy_reasons=strategy_reasons,
         )
         if combined is None or not bool(getattr(combined, "metadata", {}).get("is_approved")):
             decision = self.get_last_no_signal_decision(symbol)
@@ -4801,6 +4812,7 @@ class StrategyManager(_BaseStrategyManager):
         signals: list[tuple[Signal, StrategyEvidence]],
         indicators: t.Mapping[str, t.Any],
         no_vote_reason_counts: t.Mapping[str, int] | None = None,
+        strategy_reasons: t.Mapping[str, str] | None = None,
     ) -> Signal | None:
         """Approve only structurally valid, direction-aligned entry evidence."""
         symbol_norm = str(symbol or "").strip().upper()
@@ -4825,7 +4837,7 @@ class StrategyManager(_BaseStrategyManager):
                 reason=reason_text,
                 blocked_at=blocked_at,
                 no_vote_reason_counts=dict(no_vote_reason_counts or {}),
-                strategy_reasons={},
+                strategy_reasons=dict(strategy_reasons or {}),
                 direction_bias=str(indicator_map.get("direction_bias") or "").upper()
                 or None,
                 underlying_direction_bias=str(
