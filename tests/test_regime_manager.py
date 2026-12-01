@@ -562,6 +562,7 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
 
     # The aligned bar becomes unavailable; a later futures bar cannot stand in.
     rows[-2]["volume"] = 0.0
+    now += timedelta(seconds=1)
     await manager.refresh_from_indicators()
     snapshot = manager.get_raw_snapshot()
     assert snapshot is not None
