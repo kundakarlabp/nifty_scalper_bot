@@ -207,6 +207,9 @@ async def test_verified_completed_session_history_feeds_range_momentum(
     assert extra["evaluation_timestamp"] == raw.updated_at
     assert f"completed_bar_timestamp={bar_timestamp}" in message
     assert f"evaluation_timestamp={raw.updated_at}" in message
+    assert "shadow_transition_candidate_v2=None" in message
+    assert "broader_displacement_atr=None" in message
+    assert extra["shadow_transition_candidate_v2"] is None
 
 
 @pytest.mark.asyncio
@@ -471,6 +474,7 @@ def test_completed_regime_inputs_exclude_provisional_and_unverified_volume(
     baseline = engine.get_completed_regime_inputs("NSE:NIFTY", now=now)
     assert baseline["verified_completed_bars"] == 65
     assert baseline["broader_60bar_directional_efficiency"] == 1
+    assert baseline["broader_60bar_displacement_atr"] == pytest.approx(73.75 / 4)
     assert baseline["adx"] == 100.0
     assert MarketRegimeDetector().evaluate("NSE:NIFTY", baseline).regime == "trend"
     assert "volume_spike_ratio" not in baseline
@@ -492,6 +496,82 @@ def test_completed_regime_inputs_exclude_provisional_and_unverified_volume(
     rows.append(missing)
     rows.append(dict(rows[-1], close=rows[-1]["close"] + 0.5))
     assert engine.get_completed_regime_inputs("NSE:NIFTY", now=now) == {}
+
+
+def test_shared_price_path_keeps_flat_and_directional_evidence_distinct():
+    from nifty_scalper_bot.utils.indicators import price_path_metrics
+
+    assert price_path_metrics([100.0, 102.0, 101.0]) == (1.0, 3.0, 1 / 3)
+    assert price_path_metrics([102.0, 100.0]) == (-2.0, 2.0, 1.0)
+    assert price_path_metrics([100.0, 100.0]) == (0.0, 0.0, None)
+
+
+def test_indicator_history_does_not_promote_synthetic_or_incomplete_rows():
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.strategies.indicators import IndicatorEngine
+
+    engine = IndicatorEngine()
+    symbol = "NSE:NIFTY"
+    start = datetime(2026, 11, 30, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+    rows = [
+        {
+            "timestamp": start + timedelta(minutes=i),
+            "open": 25000.0,
+            "high": 25001.0,
+            "low": 24999.0,
+            "close": 25000.0,
+            "volume": 0,
+        }
+        for i in range(8)
+    ]
+    rows[5]["synthetic"] = True
+    rows[6]["is_provisional"] = True
+    rows[7]["is_complete"] = False
+    for row in rows:
+        engine.ingest_bar(symbol, row)
+    assert len(engine.get_history(symbol, field="bars")) == 5
+    assert engine.replace_history(symbol, rows) == 5
+    engine.update_price(symbol, rows[5], volume=0, timestamp=rows[5]["timestamp"])
+    assert len(engine.get_history(symbol, field="bars")) == 5
+
+
+def test_gate_decision_retains_evidence_after_next_snapshot():
+    detector = MarketRegimeDetector()
+    manager = MarketRegimeManager(detector, transition_confirmations=1)
+    trend = RegimeSnapshot("NIFTY", "trend", 0.8, "trend", time.time())
+    manager.ingest_snapshot(trend)
+    decision = manager.evaluate_trade()
+    manager.ingest_snapshot(
+        RegimeSnapshot("NIFTY", "event", 0.99, "shock", time.time())
+    )
+    assert decision.allowed
+    assert decision.execution_snapshot is trend
+    assert decision.raw_snapshot is trend
+    assert decision.stable_snapshot is trend
+    assert manager.can_trade() is False
+    assert "regime_block_event" in manager.get_filter_reasons()
+
+
+def test_underlying_close_requests_coalesce_without_option_refresh():
+    import asyncio
+
+    async def exercise():
+        manager = MarketRegimeManager(
+            MarketRegimeDetector(),
+            regime_settings={"symbol": "NSE:NIFTY"},
+        )
+        manager._refresh_loop = asyncio.get_running_loop()
+        manager.request_refresh("NFO:NIFTY26DEC25000CE")
+        await asyncio.sleep(0)
+        assert not manager._refresh_requested.is_set()
+        manager.request_refresh("NSE:NIFTY")
+        manager.request_refresh("NSE:NIFTY")
+        await asyncio.sleep(0)
+        assert manager._refresh_requested.is_set()
+
+    asyncio.run(exercise())
 
 
 def test_fresh_intrabar_shock_latches_until_completed_observation(monkeypatch) -> None:

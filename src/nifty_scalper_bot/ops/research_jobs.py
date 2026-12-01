@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -658,11 +659,14 @@ def partition_replay_runs(path: Path, destination: Path) -> list[tuple[str, Path
         for index, run_id in enumerate(run_ids, 1)
     }
     try:
-        for event in iter_session(path):
-            shard = shards[event["run_id"]]
-            shard.parent.mkdir(parents=True, exist_ok=True)
-            with shard.open("a", encoding="utf-8") as handle:
-                handle.write(
+        # At most 16 verified epochs; buffer each shard once, not once per tick.
+        with ExitStack() as stack:
+            handles = {}
+            for run_id, shard in shards.items():
+                shard.parent.mkdir(parents=True, exist_ok=True)
+                handles[run_id] = stack.enter_context(shard.open("w", encoding="utf-8"))
+            for event in iter_session(path):
+                handles[event["run_id"]].write(
                     json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n"
                 )
 
@@ -797,6 +801,10 @@ def _run_captured_baseline_stress(
                 "slippage_bps_per_side": bps,
                 "archive_sha256": source_sha,
                 "captured_revision": scenario.get("captured_revision"),
+                "adaptive_policy_source": scenario.get("adaptive_policy_source"),
+                "adaptive_profit_lock_enabled": scenario.get(
+                    "adaptive_profit_lock_enabled"
+                ),
                 "order_count": len(orders),
                 "open_position_count": len(positions),
                 "after_cost_modeled_equity_pnl": account.get("net_equity_pnl"),

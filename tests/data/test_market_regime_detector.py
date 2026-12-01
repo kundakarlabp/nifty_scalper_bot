@@ -1,3 +1,5 @@
+import pytest
+
 from nifty_scalper_bot.data.market_regime import MarketRegimeDetector, RegimeParameters
 
 
@@ -248,6 +250,200 @@ def test_intermediate_adx_structural_candidates_do_not_authorize_live_regime() -
     directional["verified_completed_bars"] = 10
     result = detector.evaluate("NIFTY", directional)
     assert result.adjustments["shadow_transition_candidate"] is None
+
+
+def test_multihorizon_adx_candidate_preserves_live_and_local_range() -> None:
+    detector = MarketRegimeDetector()
+    inputs = {
+        "adx": 20.0,
+        "atr": 6.0,
+        "price": 25000.0,
+        "price_series": [24998.0, 25000.0],
+        "ema_fast": 25005.0,
+        "ema_slow": 25000.0,
+        "completed_bar_timestamp": 60.0,
+        "verified_completed_bars": 60.0,
+        "local_30bar_directional_efficiency": 0.45,
+        "local_30bar_displacement_atr": 1.3,
+        "local_30bar_center_crossings": 2.0,
+        "broader_60bar_directional_efficiency": 0.5,
+        "broader_60bar_displacement_atr": 3.0,
+    }
+    result = detector.evaluate("NIFTY", inputs)
+    assert result.regime == "unknown"
+    assert result.adjustments["shadow_transition_candidate"] is None
+    assert result.adjustments["shadow_transition_candidate_v2"] == "TREND"
+    assert result.adjustments["shadow_broader_trend_side"] == "CE"
+
+    bear = dict(
+        inputs,
+        ema_fast=24995.0,
+        local_30bar_displacement_atr=-1.3,
+        broader_60bar_displacement_atr=-3.0,
+    )
+    result = detector.evaluate("NIFTY", bear)
+    assert result.regime == "unknown"
+    assert result.adjustments["shadow_transition_candidate_v2"] == "TREND"
+    assert result.adjustments["shadow_broader_trend_side"] == "PE"
+
+    for overrides in (
+        {"verified_completed_bars": 59.0},
+        {"completed_bar_timestamp": 0.0},
+        {"broader_60bar_displacement_atr": -3.0},
+        {"broader_60bar_directional_efficiency": 1.1},
+    ):
+        result = detector.evaluate("NIFTY", dict(inputs, **overrides))
+        assert result.regime == "unknown"
+        assert result.adjustments["shadow_transition_candidate_v2"] is None
+
+    local_range = dict(
+        inputs,
+        local_30bar_directional_efficiency=0.2,
+        local_30bar_displacement_atr=0.5,
+        local_30bar_center_crossings=4.0,
+    )
+    result = detector.evaluate("NIFTY", local_range)
+    assert result.regime == "unknown"
+    assert result.adjustments["shadow_transition_candidate_v2"] == "RANGE"
+    assert result.adjustments["shadow_broader_trend_side"] == "CE"
+
+    shock = detector.evaluate("NIFTY", dict(inputs, atr=40.0))
+    assert shock.regime == "event"
+    assert shock.adjustments["shadow_transition_candidate_v2"] is None
+
+
+def test_directional_volatile_candidate_preserves_canonical_hazard() -> None:
+    detector = MarketRegimeDetector()
+    inputs = {
+        "adx": 20.0,
+        "atr": 26.0,
+        "price": 25000.0,
+        "price_series": [24990.0, 25000.0],
+        "ema_fast": 25005.0,
+        "ema_slow": 25000.0,
+        "completed_bar_timestamp": 60.0,
+        "verified_completed_bars": 35.0,
+        "local_30bar_directional_efficiency": 0.7,
+        "local_30bar_displacement_atr": 2.5,
+        "local_30bar_center_crossings": 2.0,
+    }
+    result = detector.evaluate("NIFTY", inputs)
+    assert result.regime == "volatile"
+    assert result.adjustments["volatility_risk_confidence"] > 0
+    assert result.adjustments["shadow_transition_candidate"] is None
+    assert result.adjustments["shadow_transition_candidate_v2"] == "TREND"
+
+    bear = dict(inputs, ema_fast=24995.0, local_30bar_displacement_atr=-2.5)
+    assert (
+        detector.evaluate("NIFTY", bear).adjustments["shadow_transition_candidate_v2"]
+        == "TREND"
+    )
+    for overrides in (
+        {"verified_completed_bars": 29.0},
+        {"completed_bar_timestamp": 0.0},
+        {"adx": 10.0},
+        {"local_30bar_directional_efficiency": 0.2},
+        {"local_30bar_displacement_atr": -2.5},
+        {"atr": 40.0},
+    ):
+        snapshot = detector.evaluate("NIFTY", dict(inputs, **overrides))
+        assert snapshot.adjustments["shadow_transition_candidate_v2"] is None
+
+
+@pytest.mark.parametrize("production", [False, True])
+def test_structural_selection_uses_canonical_router_and_preserves_risk(
+    monkeypatch, production
+) -> None:
+    import time
+
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+    from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
+
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    with pytest.raises(ValueError, match="requires_isolation"):
+        MarketRegimeDetector(structural_research=True)
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+    }.items():
+        monkeypatch.setenv(key, value)
+    if production:
+        monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+        detector = MarketRegimeDetector(structural_selection=True)
+    else:
+        detector = MarketRegimeDetector(structural_research=True)
+    manager = MarketRegimeManager(
+        detector,
+        transition_confirmations=2,
+        regime_settings={"symbol": "NIFTY", "require_completed_evidence": True},
+    )
+    stamp = int(time.time() // 60) * 60 - 120
+    inputs = {
+        "adx": 20.0,
+        "atr": 6.0,
+        "price": 25000.0,
+        "price_series": [24998.0, 25000.0],
+        "ema_fast": 25005.0,
+        "ema_slow": 25000.0,
+        "completed_bar_timestamp": float(stamp),
+        "verified_completed_bars": 35.0,
+        "local_30bar_directional_efficiency": 0.7,
+        "local_30bar_displacement_atr": 2.5,
+        "local_30bar_center_crossings": 2.0,
+    }
+    baseline = MarketRegimeDetector().evaluate("NIFTY", inputs)
+    assert baseline.regime == "unknown"
+    first = detector.evaluate("NIFTY", inputs)
+    assert first.regime == "trend"
+    assert first.adjustments["structural_selection_policy"] == (
+        "production_v2" if production else "structural_v2"
+    )
+    assert first.reason == (
+        "structural_live_v2" if production else "structural_research_v2"
+    )
+    assert first.adjustments["research_baseline_regime"] == "unknown"
+    assert manager.get_current_regime() != "trend"
+    detector.evaluate("NIFTY", inputs)
+    assert manager.get_current_regime() != "trend"
+    inputs["completed_bar_timestamp"] = float(stamp + 60)
+    second = detector.evaluate("NIFTY", inputs)
+    assert manager.get_current_regime() == "trend"
+    assert strategy_regime_eligible("VWAPPro", second.regime)
+    assert not strategy_regime_eligible("RangeVWAPReclaim", second.regime)
+
+    volatile_inputs = dict(inputs, atr=26.0)
+    volatile = MarketRegimeDetector().evaluate("NIFTY", volatile_inputs)
+    promoted = detector.evaluate("NIFTY", volatile_inputs)
+    assert volatile.regime == "volatile"
+    assert promoted.regime == "trend"
+    assert promoted.adjustments["volatility_risk_confidence"] >= volatile.confidence
+    assert (
+        promoted.adjustments["sizing_multiplier"]
+        <= volatile.adjustments["sizing_multiplier"]
+    )
+    manager.block_thresholds["volatile"] = 0.70
+    assert not manager.can_trade()
+    assert "regime_block_independent_volatile" in manager.get_filter_reasons()
+
+    stale = detector.evaluate(
+        "NIFTY", dict(inputs, completed_bar_timestamp=float(stamp - 180))
+    )
+    assert stale.regime == "unknown"
+    assert detector.evaluate("NIFTY", dict(inputs, atr=40.0)).regime == "event"
+
+    range_inputs = dict(
+        inputs,
+        local_30bar_directional_efficiency=0.2,
+        local_30bar_displacement_atr=0.5,
+        local_30bar_center_crossings=3.0,
+    )
+    selected_range = detector.evaluate("NIFTY", range_inputs)
+    assert selected_range.regime == "range"
+    assert strategy_regime_eligible("RangeVWAPReclaim", selected_range.regime)
+    assert not strategy_regime_eligible("VWAPPro", selected_range.regime)
+    assert MarketRegimeDetector().evaluate("NIFTY", range_inputs).regime == "unknown"
 
 
 def test_volume_spike_alone_cannot_establish_price_volatility() -> None:

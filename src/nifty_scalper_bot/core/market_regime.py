@@ -6,7 +6,9 @@ with completed-bar evidence identity and broad context when supplied by the
 canonical manager. Canonical ADX is 0–100; legacy trend_score ratios are explicit.
 Independent price-volatility hazard cannot be hidden by a directional score.
 Volume corroborates activity but cannot establish a price-volatility hazard.
-Intermediate ADX structural candidates are exposed separately for research;
+Intermediate ADX and directional-volatility multi-horizon structural candidates
+can select the canonical regime under the production v2 policy or an isolated
+replay comparison, preserving independent volatility protection;
 completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
@@ -17,6 +19,7 @@ mean reversion, and caller-owned entry/risk guards remain authoritative.
 from __future__ import annotations
 
 import math
+import os
 import queue
 import threading
 import time
@@ -132,12 +135,16 @@ class MarketRegimeDetector:
         parameters: RegimeParameters | None = None,
         *,
         history_limit: int = 200,
+        structural_research: bool = False,
+        structural_selection: bool = False,
     ) -> None:
         """Initialise the detector with optional parameter overrides.
 
         Args:
             parameters: Optional custom threshold configuration.
             history_limit: Maximum number of snapshots retained in history.
+            structural_research: Select v2 only in an isolated broker-free replay.
+            structural_selection: Enable the production v2 classification policy.
 
         Returns:
             None.
@@ -146,6 +153,20 @@ class MarketRegimeDetector:
             None.
         """
 
+        if structural_research and (
+            os.getenv("REPLAY_ISOLATED_PROCESS") != "true"
+            or os.getenv("EXECUTION_MODE") != "LIVE_SIMULATION"
+            or os.getenv("ALLOW_REAL_BROKER") != "false"
+            or os.getenv("ALLOW_NETWORK") != "false"
+        ):
+            raise ValueError("replay_structural_regime_requires_isolation")
+        if structural_research and structural_selection:
+            raise ValueError("conflicting_structural_regime_profiles")
+        self._structural_policy = (
+            "structural_v2"
+            if structural_research
+            else "production_v2" if structural_selection else "baseline"
+        )
         self._logger = LOGGER
         self._params = parameters or RegimeParameters()
         self._history: Deque[RegimeSnapshot] = deque(maxlen=max(10, history_limit))
@@ -505,8 +526,8 @@ class MarketRegimeDetector:
                 if price is not None and params.atr_reference_index_level > 0
                 else params.atr_event_threshold
             )
-            # Candidate classification does not change live admission. Use
-            # only independently verified completed 30-bar structure.
+            # Derive the structural candidate from completed 30-bar evidence.
+            # Admission remains the canonical manager's responsibility.
             efficiency = self._extract_float(
                 indicators, ("local_30bar_directional_efficiency",)
             )
@@ -518,22 +539,61 @@ class MarketRegimeDetector:
             )
             adx = self._normalise_adx(trend_score)
             candidate = None
+            broader_candidate = None
+            broad_efficiency = self._extract_float(
+                indicators, ("broader_60bar_directional_efficiency",)
+            )
+            broad_displacement = self._extract_float(
+                indicators, ("broader_60bar_displacement_atr",)
+            )
+            broader_side = None
+            # Exploratory structural prior, matching the existing range
+            # research's 0.35 efficiency and 1.5 ATR broad-trend boundaries.
+            # This is separate from the local regime and grants no entry permission.
             if (
-                regime == "unknown"
+                verified_bars is not None
+                and verified_bars >= 60
+                and evidence_at is not None
+                and evidence_at > 0
+                and broad_efficiency is not None
+                and 0.35 < broad_efficiency <= 1
+                and broad_displacement is not None
+                and abs(broad_displacement) >= 1.5
+            ):
+                broader_side = "CE" if broad_displacement > 0 else "PE"
+            # Preserve the v1 intermediate-ADX diagnostic. V2 additionally
+            # separates directional structure from the VOLATILE risk overlay.
+            if (
+                regime in {"unknown", "volatile"}
                 and verified_bars is not None
                 and verified_bars >= 30
                 and evidence_at is not None
                 and evidence_at > 0
                 and adx is not None
-                and params.adx_chop_threshold < adx < params.adx_trend_threshold
                 and effective_atr is not None
-                and effective_atr < params.atr_volatile_threshold
+                and (
+                    (
+                        regime == "unknown"
+                        and params.adx_chop_threshold < adx < params.adx_trend_threshold
+                        and effective_atr < params.atr_volatile_threshold
+                    )
+                    or (
+                        regime == "volatile"
+                        and adx > params.adx_chop_threshold
+                        and 0 < effective_atr < params.atr_event_threshold
+                    )
+                )
                 and efficiency is not None
                 and 0 <= efficiency <= 1
                 and displacement is not None
                 and crossings is not None
             ):
-                if efficiency <= 0.25 and abs(displacement) <= 1.5 and crossings >= 3:
+                if (
+                    regime == "unknown"
+                    and efficiency <= 0.25
+                    and abs(displacement) <= 1.5
+                    and crossings >= 3
+                ):
                     candidate = "RANGE"
                 elif (
                     efficiency >= 0.60
@@ -543,7 +603,64 @@ class MarketRegimeDetector:
                     and (ema_fast - ema_slow) * displacement > 0
                 ):
                     candidate = "TREND"
+                broader_candidate = candidate
+                if regime == "volatile":
+                    candidate = None
+                # V2 retains the original local candidates, adding only a
+                # distinct research hypothesis for aligned broader/local trends.
+                # A local range remains RANGE even inside a broader trend.
+                if (
+                    broader_candidate is None
+                    and broader_side is not None
+                    and broad_displacement is not None
+                    and efficiency >= 0.35
+                    and abs(displacement) >= 1.0
+                    and displacement * broad_displacement > 0
+                    and ema_fast is not None
+                    and ema_slow is not None
+                    and (ema_fast - ema_slow) * displacement > 0
+                ):
+                    broader_candidate = "TREND"
             adjustments["shadow_transition_candidate"] = candidate
+            adjustments["shadow_transition_candidate_v2"] = broader_candidate
+            adjustments["shadow_broader_trend_side"] = broader_side
+            adjustments["structural_selection_policy"] = self._structural_policy
+            # The manager still requires adjacent completed observations
+            # and rechecks the independent risk veto before any entry.
+            if (
+                self._structural_policy != "baseline"
+                and broader_candidate in {"TREND", "RANGE"}
+                and evidence_at is not None
+                and evidence_at % 60 == 0
+                and 60 <= time.time() - evidence_at <= 180
+            ):
+                baseline_regime = regime
+                baseline_confidence = confidence
+                baseline_size = cast(float, adjustments["sizing_multiplier"])
+                baseline_blocks = cast(list[str], adjustments["blocklist"])
+                if baseline_regime == "volatile":
+                    # Preserve even a low configured raw-volatility veto.
+                    volatility_risk = max(volatility_risk, baseline_confidence)
+                regime = broader_candidate.lower()
+                # One unit of structural evidence on the existing score scale;
+                # this is a rule confidence, not a calibrated probability.
+                confidence = max(confidence, 0.72 if regime == "trend" else 0.63)
+                reason = (
+                    "structural_live_v2"
+                    if self._structural_policy == "production_v2"
+                    else "structural_research_v2"
+                )
+                selected = self._build_adjustments(regime)
+                selected["sizing_multiplier"] = min(
+                    baseline_size, cast(float, selected["sizing_multiplier"])
+                )
+                selected["blocklist"] = sorted(
+                    set(baseline_blocks) | set(cast(list[str], selected["blocklist"]))
+                )
+                adjustments.update(selected)
+                adjustments["volatility_risk_confidence"] = volatility_risk
+                adjustments["research_baseline_regime"] = baseline_regime
+                adjustments["research_baseline_confidence"] = baseline_confidence
             # Evaluation time is not the identity of the underlying evidence.
             for key in (
                 "completed_bar_timestamp",
@@ -551,6 +668,7 @@ class MarketRegimeDetector:
                 "volume_ratio",
                 "atr_bps",
                 "broader_60bar_displacement_bps",
+                "broader_60bar_displacement_atr",
                 "broader_60bar_directional_efficiency",
                 "local_30bar_directional_efficiency",
                 "local_30bar_displacement_atr",

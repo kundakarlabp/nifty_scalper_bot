@@ -4,7 +4,8 @@ Responsibility: store canonical symbol-scoped OHLCV history in PriceHistory and
 calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
 contract is owned here rather than duplicated in strategy or regime callers.
 The completed-regime snapshot uses one contiguous, verified session history
-and publishes causal 30-bar structural features for transition research.
+and publishes causal 30/60-bar structural features for transition research.
+Completed history ingestion rejects explicitly synthetic or unfinished rows.
 Session VWAP slope uses the same validated as-of session anchors as VWAP.
 
 Safety: missing or insufficient underlying bar history must never be turned
@@ -24,9 +25,11 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from nifty_scalper_bot.data.normalizers import is_observed_completed_row
 from nifty_scalper_bot.strategies.runtime_context_contract import (
     normalise_live_direction_context,
 )
+from nifty_scalper_bot.utils.indicators import price_path_metrics
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 
 PriceInput = float | Mapping[str, float] | Sequence[float]
@@ -170,6 +173,8 @@ class PriceHistory:
         timestamp:
             Timestamp of the bar. Naive timestamps are assumed to be in UTC.
         """
+        if isinstance(price, Mapping) and price.get("synthetic"):
+            return
         open_price, high_price, low_price, close_price = self._normalize_price(price)
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=timezone.utc)
@@ -424,6 +429,8 @@ class IndicatorEngine:
         """Ingest normalized/live bar. Args: symbol, bar. Returns: None. Raises: Exception."""
         try:
             if isinstance(bar, Mapping):
+                if not is_observed_completed_row(bar):
+                    return
                 ts_value = bar.get("timestamp") or bar.get("start")
                 open_price = float(bar["open"])
                 high_price = float(bar["high"])
@@ -431,6 +438,12 @@ class IndicatorEngine:
                 close_price = float(bar["close"])
                 volume = int(bar.get("volume", 0) or 0)
             else:
+                if (
+                    getattr(bar, "synthetic", False)
+                    or getattr(bar, "is_complete", True) is False
+                    or getattr(bar, "is_provisional", False)
+                ):
+                    return
                 ts_value = getattr(bar, "timestamp", None) or getattr(
                     bar, "start", None
                 )
@@ -495,7 +508,7 @@ class IndicatorEngine:
         try:
             normalized_rows: dict[datetime, dict[str, Any]] = {}
             for row in bars or ():
-                if not isinstance(row, Mapping):
+                if not isinstance(row, Mapping) or not is_observed_completed_row(row):
                     continue
                 ts_value = (
                     row.get("timestamp")
@@ -741,9 +754,8 @@ class IndicatorEngine:
         observed: dict[datetime, tuple[float, float, float, float, float]] = {}
         try:
             for row in self.get_history(symbol, count=400, field="bars"):
-                if (
-                    row.get("is_complete") is not True
-                    or row.get("is_provisional") is True
+                if row.get("is_complete") is not True or not is_observed_completed_row(
+                    row
                 ):
                     continue
                 raw_stamp = row.get("timestamp")
@@ -809,8 +821,7 @@ class IndicatorEngine:
             features["atr_bps"] = atr / closes[-1] * 10000.0
             if len(closes) >= 30 and atr > 0:
                 local = closes[-30:]
-                move = local[-1] - local[0]
-                travel = sum(abs(b - a) for a, b in zip(local, local[1:]))
+                move, _, efficiency = price_path_metrics(local)
                 # The midpoint of the observed window is descriptive, not
                 # a historic entry level or a retrospectively executable signal.
                 center = sum(local) / len(local)
@@ -819,8 +830,8 @@ class IndicatorEngine:
                     sum(a != b for a, b in zip(signs, signs[1:]))
                 )
                 features["local_30bar_displacement_atr"] = move / atr
-                if travel > 0:
-                    features["local_30bar_directional_efficiency"] = abs(move) / travel
+                if efficiency is not None:
+                    features["local_30bar_directional_efficiency"] = efficiency
         if len(closes) >= 21:
             features["ema_fast"] = self._calculate_ema(closes, 9)
             features["ema_slow"] = self._calculate_ema(closes, 21)
@@ -828,13 +839,12 @@ class IndicatorEngine:
             features["adx"] = self._calculate_adx(highs, lows, closes, 14)
         if len(closes) >= 60:
             broad = closes[-60:]
-            displacement = broad[-1] - broad[0]
-            travel = sum(abs(b - a) for a, b in zip(broad, broad[1:]))
+            displacement, _, efficiency = price_path_metrics(broad)
             features["broader_60bar_displacement_bps"] = displacement / broad[0] * 10000
-            if travel > 0:
-                features["broader_60bar_directional_efficiency"] = (
-                    abs(displacement) / travel
-                )
+            if atr > 0:
+                features["broader_60bar_displacement_atr"] = displacement / atr
+            if efficiency is not None:
+                features["broader_60bar_directional_efficiency"] = efficiency
         # An index has no directly traded volume. Only a traded futures
         # contract can supply the corroborating volume ratio.
         if (
@@ -1702,6 +1712,8 @@ class IndicatorEngine:
         if hydrate is None:
             return False
         for bar in hydrate(symbol, min_bars):
+            if not is_observed_completed_row(bar):
+                continue
             try:
                 self.update_price(
                     symbol,

@@ -117,14 +117,20 @@ regimes. Volume corroborates directional evidence, never establishes TREND alone
 Completed ATR in basis points and 60-bar spot displacement/efficiency are carried
 through the existing regime context alongside the futures-local assessment.
 
-The additional `ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE` pilot defaults to false. It
+The additional `ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE` pilot defaults to true
+under the existing explicit RangeVWAP LIVE authorization. Set it to false
+for rollback. It
 also requires the existing live RangeVWAP opt-in, raw/stable TREND agreement,
 canonical gate permission, two confirmed local observations, aligned spot and
 futures broad context, same-side local reclaim and all existing session-VWAP,
 quote, flow, affordability and broker gates. The minimum 1.75 net R:R (or the
 existing stronger configured threshold) survives final order repricing; the
-773-rupee ceiling is unchanged. Do not arm this new route without cost-aware
-chronological evidence. Existing clock-matched prior-session ATR research is
+773-rupee ceiling is unchanged. The owner-authorized live trial is not proof
+of positive expectancy. ORB may also evaluate a confirmed RANGE in LIVE
+(`ORB_LIVE_ALLOW_RANGE_TRANSITION=false` rolls back); it still requires an
+actual completed futures breakout, directional alignment, volume, slope and
+all existing setup, quote and risk gates. The canonical manager may veto
+either route. Existing clock-matched prior-session ATR research is
 not a calibrated live threshold; hard volatility thresholds remain binding.
 
 Independent volatility-hazard confidence is gated even when the directional

@@ -172,6 +172,8 @@ def test_orb_invalid_structural_setup_is_quarantined_from_live_manager(
     result = manager._combine_strategy_votes(
         symbol="NFO:NIFTY26AUG24550CE",
         signals=[_invalid_orb_trigger()],
+        no_vote_reason_counts={"strategy_regime_ineligible": 1},
+        strategy_reasons={"VWAPPro": "strategy_regime_ineligible"},
         indicators={
             "direction_bias": "CE",
             "underlying_direction_bias": "CE",
@@ -190,6 +192,33 @@ def test_orb_invalid_structural_setup_is_quarantined_from_live_manager(
     decision = manager._last_no_signal_decision_by_symbol["NFO:NIFTY26AUG24550CE"]
     assert decision.reason == "no_setup_valid_trigger"
     assert decision.blocked_at == "strategy_structural_contract"
+    assert decision.strategy_reasons == {"VWAPPro": "strategy_regime_ineligible"}
+    assert decision.no_vote_reason_counts == {"strategy_regime_ineligible": 1}
+
+
+def test_pre_invocation_denial_uses_bounded_no_vote_sampler(monkeypatch) -> None:
+    manager = StrategyManager([], None, None)
+    sampler = MagicMock()
+    monkeypatch.setattr(
+        "nifty_scalper_bot.core.strategy_manager.record_strategy_rejection_sample",
+        sampler,
+    )
+    symbol = "NFO:NIFTY26AUG24550CE"
+    context = {"regime": "volatile", "regime_raw": "volatile"}
+    manager._record_strategy_no_vote_observability(
+        "VWAPPro", "strategy_regime_ineligible", symbol=symbol, indicators=context
+    )
+    sampler.assert_called_once_with(
+        manager,
+        strategy="VWAPPro",
+        symbol=symbol,
+        reason="strategy_regime_ineligible",
+        indicators=context,
+    )
+    snapshot = manager.get_signal_observability_snapshot()
+    assert snapshot["no_vote_reason_counts_by_strategy_total"] == {
+        "VWAPPro": {"strategy_regime_ineligible": 1}
+    }
 
 
 def test_cpu_summary_counts_dynamic_active_options_when_whitelist_is_empty() -> None:

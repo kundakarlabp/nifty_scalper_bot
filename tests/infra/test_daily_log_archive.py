@@ -227,6 +227,42 @@ def test_exchange_holiday_keeps_logs_without_replay_research(monkeypatch) -> Non
     assert calls[0]["log_text"] == "holiday journal"
 
 
+def test_finalized_archive_refreshes_new_worker_result_without_tape_rescan(
+    monkeypatch,
+) -> None:
+    from nifty_scalper_bot.infra import market_research_report
+    from nifty_scalper_bot.ops import research_jobs
+
+    status = {"id": "late-replay", "mode": "runtime", "state": "running"}
+    monkeypatch.setattr(research_jobs, "read_status", lambda _root: status)
+    monkeypatch.setattr(
+        market_research_report, "capture_storage_status", lambda _day: {}
+    )
+    calls, reads, research_calls = [], [], []
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda *args: reads.append(args) or "journal",
+        research_runner=lambda day, text: research_calls.append(day)
+        or {"status": "unavailable", "blocker": "missing_tape"},
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
+    )
+    archiver._capture_storage_probe_enabled = True
+    assert archiver.archive_once(datetime(2026, 11, 30, 16, 0, tzinfo=IST))["finalized"]
+    assert not archiver.archive_once(datetime(2026, 11, 30, 17, 0, tzinfo=IST))[
+        "archived"
+    ]
+    status["state"] = "completed"
+    status["runtime_replay_completed"] = True
+    assert archiver.archive_once(datetime(2026, 12, 1, 1, 0, tzinfo=IST))["finalized"]
+    assert len(calls) == 2
+    assert len(reads) == len(research_calls) == 1
+    assert calls[1]["trading_date"] == calls[0]["trading_date"]
+    assert calls[1]["last_log_at"] == calls[0]["last_log_at"]
+    assert calls[1]["build_sha"] == calls[0]["build_sha"]
+    assert calls[1]["log_text"].count("RESEARCH_RUNTIME_STATUS ") == 1
+    assert '"state":"completed"' in calls[1]["log_text"]
+
+
 def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> None:
     import json
 
@@ -282,6 +318,41 @@ def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> Non
     assert row["stress"][0]["net_delta"] == 150.0
     assert row["stress"][0]["entry_parity"] is True
     assert row["promotion_eligible"] is False
+
+    # Captured baseline results use a different summary shape than paired runs.
+    baseline = {
+        "id": "baseline-test",
+        "mode": "runtime",
+        "runtime_replay": {
+            "sessions": [
+                {
+                    "date": "2026-11-30",
+                    "run_id": "a" * 32,
+                    "profile": "captured_baseline",
+                    "state": "completed",
+                    "slippage_stress": [
+                        {
+                            "slippage_bps_per_side": 25,
+                            "adaptive_policy_source": "unrecorded_default",
+                            "adaptive_profit_lock_enabled": False,
+                            "after_cost_modeled_equity_pnl": -53.0,
+                            "modeled_fees": 53.0,
+                            "exchange_stop_execution_proven": False,
+                            "private_path": "/private/SECRET",
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    _, line = market_research_report.runtime_research_log_lines(baseline)
+    assert "SECRET" not in line
+    replay = json.loads(line.split(" ", 1)[1])
+    assert replay["run_id"] == "a" * 32
+    stress = replay["slippage_stress"][0]
+    assert stress["after_cost_modeled_equity_pnl"] == -53.0
+    assert stress["adaptive_policy_source"] == "unrecorded_default"
+    assert replay["promotion_eligible"] is False
 
 
 def test_preopen_startup_evidence_is_cached_and_excluded_from_research() -> None:

@@ -5,7 +5,8 @@ Responsibilities:
 - DailyLogArchiver.archive_once snapshots bounded IST journald sessions.
 - Include bounded pre-open startup and release evidence without changing the
   trading-session research window or inferring continuous readiness.
-- Archive bounded runtime replay aggregates without copying private tapes.
+- Archive bounded runtime replay aggregates without copying private tapes;
+  update a finalized archive only when its sanitized runtime results change.
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
@@ -124,10 +125,71 @@ class DailyLogArchiver:
         self._research_runner = research_runner
         self._finalized_session_date: date | None = None
         self._research_retry_date: date | None = None
+        self._finalized_payload: dict[str, Any] | None = None
+        self._finalized_runtime_lines: tuple[str, ...] = ()
+
+    def _runtime_lines(self) -> tuple[str, ...]:
+        """Read bounded worker status independently of session tape analysis."""
+        if not self._capture_storage_probe_enabled:
+            return ()
+        try:
+            from nifty_scalper_bot.infra.market_research_report import (
+                runtime_research_log_lines,
+            )
+            from nifty_scalper_bot.ops.research_jobs import read_status
+
+            status = read_status(Path(__file__).resolve().parents[3])
+            if isinstance(status, Mapping):
+                return tuple(runtime_research_log_lines(status))
+        except Exception as exc:  # noqa: BLE001 - archive must survive
+            LOGGER.warning(
+                "RESEARCH_RUNTIME_STATUS_UNAVAILABLE error_type=%s",
+                type(exc).__name__,
+            )
+        return ()
+
+    def _send_archive(
+        self,
+        payload: dict[str, Any],
+        current: datetime,
+        replay_lines: tuple[str, ...],
+    ) -> dict[str, Any]:
+        """Append only bounded runtime telemetry, preserving the frozen journal."""
+        text = str(payload["log_text"])
+        if replay_lines:
+            prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
+            text += "\n" + "\n".join(prefix + line for line in replay_lines)
+        updated = dict(
+            payload,
+            captured_at=current.astimezone(timezone.utc).isoformat(),
+            log_text=text,
+            line_count=len(text.splitlines()),
+            byte_count=len(text.encode("utf-8")),
+        )
+        response = self._transport(self._endpoint_url, updated, self._timeout_seconds)
+        if response.get("ok") is not True:
+            raise RuntimeError(f"daily log archive rejected: {response}")
+        return {
+            "archived": True,
+            "line_count": updated["line_count"],
+            "finalized": bool(updated["finalized"]),
+        }
+
+    def _refresh_finalized_runtime(self, current: datetime) -> dict[str, Any]:
+        """Do not reread journald or rescan the tape for a new worker result."""
+        if self._finalized_payload is not None:
+            lines = self._runtime_lines()
+            if lines and lines != self._finalized_runtime_lines:
+                result = self._send_archive(self._finalized_payload, current, lines)
+                self._finalized_runtime_lines = lines
+                return result
+        return {"archived": False, "reason": "already_finalized"}
 
     def archive_once(self, now: datetime | None = None) -> dict[str, Any]:
         current = (now or datetime.now(timezone.utc)).astimezone(_IST)
         if current.weekday() >= 5 or current.time() < _OPEN:
+            if self._finalized_payload is not None:
+                return self._refresh_finalized_runtime(current)
             return {"archived": False, "reason": "outside_session"}
 
         session_date = current.date()
@@ -135,7 +197,7 @@ class DailyLogArchiver:
         close = datetime.combine(session_date, _CLOSE, tzinfo=_IST)
         settled = current >= close + _RESEARCH_SETTLE
         if settled and self._finalized_session_date == session_date:
-            return {"archived": False, "reason": "already_finalized"}
+            return self._refresh_finalized_runtime(current)
         end = min(current, close)
         text = self._log_reader(start, end)
         if not text.strip():
@@ -160,24 +222,7 @@ class DailyLogArchiver:
                     type(exc).__name__,
                 )
 
-        if self._capture_storage_probe_enabled:
-            try:
-                from nifty_scalper_bot.infra.market_research_report import (
-                    runtime_research_log_lines,
-                )
-                from nifty_scalper_bot.ops.research_jobs import read_status
-
-                status = read_status(Path(__file__).resolve().parents[3])
-                if isinstance(status, Mapping):
-                    replay_lines = runtime_research_log_lines(status)
-                    if replay_lines:
-                        prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
-                        text += "\n" + "\n".join(prefix + line for line in replay_lines)
-            except Exception as exc:  # noqa: BLE001 - archive must survive
-                LOGGER.warning(
-                    "RESEARCH_RUNTIME_STATUS_UNAVAILABLE error_type=%s",
-                    type(exc).__name__,
-                )
+        replay_lines = self._runtime_lines()
 
         # Keep replay and integrity sidecars out of the remote payload.
         # Run only after the final options session and writer settle window;
@@ -238,14 +283,11 @@ class DailyLogArchiver:
                 )
         if self._startup_evidence_date == session_date and self._startup_evidence:
             text = self._startup_evidence + "\n" + text
-        lines = text.splitlines()
         payload = {
             "trading_date": session_date.isoformat(),
             "captured_at": current.astimezone(timezone.utc).isoformat(),
             "source": "lightsail-journald",
             "build_sha": resolve_build_sha(),
-            "line_count": len(lines),
-            "byte_count": len(text.encode("utf-8")),
             "log_text": text,
             "startup_audit": audit_session_startups(text),
             "first_log_at": (
@@ -259,18 +301,17 @@ class DailyLogArchiver:
             "last_log_at": end.astimezone(timezone.utc).isoformat(),
             "finalized": settled and not retry_research,
         }
-        response = self._transport(self._endpoint_url, payload, self._timeout_seconds)
-        if response.get("ok") is not True:
-            raise RuntimeError(f"daily log archive rejected: {response}")
+        result = self._send_archive(payload, current, replay_lines)
         if retry_research:
             self._research_retry_date = session_date
         if payload["finalized"]:
             self._finalized_session_date = session_date
-        return {
-            "archived": True,
-            "line_count": len(lines),
-            "finalized": bool(payload["finalized"]),
-        }
+            if self._capture_storage_probe_enabled:
+                # One frozen session payload only. The next finalized day
+                # replaces it; worker status itself remains bounded.
+                self._finalized_payload = payload
+                self._finalized_runtime_lines = replay_lines
+        return result
 
     def _read_startup_journal(self, start: datetime, end: datetime) -> str:
         result = subprocess.run(

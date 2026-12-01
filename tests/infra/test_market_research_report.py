@@ -181,6 +181,44 @@ def test_parity_summary_preserves_lagged_common_minute_evidence() -> None:
     assert summary["latest_aligned_positive_matches"] == 1
 
 
+def test_sampled_regime_denials_separate_causal_shadow_candidates() -> None:
+    records = []
+    for index, (candidate, age) in enumerate(
+        (("TREND", 60), (None, 60), ("TREND", 240), ("TREND", -60))
+    ):
+        instant = DECISION + timedelta(minutes=index)
+        records.append(
+            {
+                "strategy": "VWAPPro",
+                "symbol": CONTRACT,
+                "decision_at": instant.isoformat(),
+                "evaluation_minute": instant.isoformat(),
+                "reason": "strategy_regime_ineligible",
+                "context": {
+                    "regime": "volatile",
+                    "regime_raw": "volatile",
+                    "regime_gate_allowed": True,
+                    "regime_shadow_transition_v2": candidate,
+                    "regime_shadow_bar_timestamp": instant.timestamp() - age,
+                },
+            }
+        )
+    observations, strata = _sampled_markouts(records, {})
+    first_horizon = [row for row in observations if row["horizon_seconds"] == 60]
+    assert [row["regime_shadow_candidate"] for row in first_horizon] == [
+        "TREND",
+        "NONE",
+        "UNAVAILABLE",
+        "UNAVAILABLE",
+    ]
+    groups = {
+        row["regime_shadow_candidate"]: row["sampled_minutes"]
+        for row in strata
+        if row["horizon_seconds"] == 60
+    }
+    assert groups == {"TREND": 1, "NONE": 1, "UNAVAILABLE": 2}
+
+
 def test_dense_replay_path_yields_five_cost_adjusted_horizons() -> None:
     import math
 
@@ -669,6 +707,43 @@ def test_local_regime_clock_reference_is_prior_only_and_deduplicated(tmp_path) -
     assert summary["blocked_local_range_session_setup_minutes"] == 0
     assert summary["unknown_with_confirmed_local_range_minutes"] == 1
     assert summary["shadow_transition_counts"] == {"RANGE": 1}
+    assert summary["aligned_shadow_unknown_candidate_pairs"] == {}
+    assert summary["shadow_alignment_unavailable_minutes"] == 1
+    aligned = dict(
+        denied,
+        shadow_transition_candidate_v2="RANGE",
+        shadow_broader_trend_side="CE",
+        shadow_spot_bar_timestamp=stamp.timestamp(),
+    )
+    variant_stamp = stamp + timedelta(minutes=1)
+    variant = dict(
+        aligned,
+        decision_at=(DECISION + timedelta(minutes=1)).isoformat(),
+        bar_timestamp=variant_stamp.isoformat(),
+        shadow_spot_bar_timestamp=variant_stamp.timestamp(),
+        shadow_transition_candidate=None,
+        shadow_transition_candidate_v2="TREND",
+        local_range_state="BREAKOUT",
+    )
+    misaligned = dict(
+        variant,
+        decision_at=(DECISION + timedelta(minutes=2)).isoformat(),
+        bar_timestamp=(stamp + timedelta(minutes=2)).isoformat(),
+    )
+    _, compared = _local_regime_minutes(
+        [aligned, aligned, variant, misaligned],
+        session_date=day,
+        report_directory=tmp_path,
+    )
+    assert compared["aligned_shadow_unknown_candidate_pairs"] == {
+        "RANGE->RANGE": 1,
+        "NONE->TREND": 1,
+    }
+    assert compared["aligned_spot_broader_futures_local_counts"] == {
+        "CE:RANGE": 1,
+        "CE:BREAKOUT": 1,
+    }
+    assert compared["shadow_alignment_unavailable_minutes"] == 1
     assert summary["clock_matched_calibration_status"] == (
         "reference_available_research_only"
     )

@@ -1,7 +1,10 @@
 """Purpose: Replay archived observations through production decision owners.
 
 Responsibilities: Restore captured configuration in an isolated worker, feed
-recorded events, drain evaluations and report modeled fills and account metrics.
+recorded events, drain evaluations and report modeled fills, account metrics,
+and captured versus explicitly overridden adaptive-policy provenance. Drive regime
+refresh from recorded time and authoritative underlying candle completions.
+Pin baseline or structural-regime selection independently of the live default.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
@@ -291,14 +294,39 @@ class ArchivedProvider:
         return getattr(self.client, name)
 
 
+def _resolve_replay_adaptive_policy(
+    configuration: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Keep deliberate paired ablations distinct from captured baseline settings."""
+    explicit = os.getenv("ADAPTIVE_PROFIT_LOCK_ENABLED")
+    captured = configuration.get("ADAPTIVE_PROFIT_LOCK_ENABLED")
+    if explicit is not None:
+        value, source = explicit, "research_override"
+    elif captured is not None:
+        value, source = captured, "captured_effective"
+    else:
+        # Older tapes omitted this policy. Retain the offline default but
+        # never describe it as proof of the original broker-live behavior.
+        value, source = "false", "unrecorded_default"
+    if value not in ("true", "false"):
+        raise ValueError("replay_adaptive_policy_invalid")
+    return str(value), source
+
+
 def run_runtime_session(
-    path: Path, output: Path, *, slippage_bps: float = 10.0
+    path: Path,
+    output: Path,
+    *,
+    slippage_bps: float = 10.0,
+    regime_profile: str = "baseline",
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
         raise ValueError("replay_requires_isolated_process")
     if not math.isfinite(slippage_bps) or not 0 <= slippage_bps <= 100:
         raise ValueError("replay_slippage_invalid")
+    if regime_profile not in {"baseline", "structural_v2"}:
+        raise ValueError("replay_regime_profile_invalid")
     # Validate archive integrity and process-epoch consistency before creating
     # any production owner. A valid JSONL file is not necessarily a faithful
     # single-run market-state replay.
@@ -310,8 +338,11 @@ def run_runtime_session(
 
     output.mkdir(parents=True, exist_ok=True)
     broker = ArchivedBroker(snapshot)
+    configuration = snapshot.get("configuration", {})
+    adaptive_value, adaptive_source = _resolve_replay_adaptive_policy(configuration)
     overrides = {
-        **snapshot.get("configuration", {}),
+        **configuration,
+        "ADAPTIVE_PROFIT_LOCK_ENABLED": adaptive_value,
         "DATA_DIR": str(output.resolve()),
         "HUB_STORE_PATH": str((output / "hub.db").resolve()),
         "EXECUTION_MODE": "LIVE_SIMULATION",
@@ -383,6 +414,18 @@ def run_runtime_session(
         # mandatory. Never enable real broker order aliases.
         os.environ.update(overrides)
         get_settings.cache_clear()
+        # Pin both replay arms explicitly: the production composition now
+        # defaults to v2, but historical baseline comparisons must not drift.
+        detector = app.MarketRegimeDetector
+        stack.enter_context(
+            patch.object(
+                app,
+                "MarketRegimeDetector",
+                lambda **_kwargs: detector(
+                    structural_research=regime_profile == "structural_v2"
+                ),
+            )
+        )
         frozen = stack.enter_context(
             freeze_time(first_event["available_at"], real_asyncio=True)
         )
@@ -465,9 +508,18 @@ def run_runtime_session(
 
             loop.run_until_complete(attach_loop())
             equity_peak = max_drawdown = 0.0
+            regime_refresh_minute: int | None = None
+            mdm = ctx.market_data_manager
+            regime_symbols: set[str] = set()
+            regime_completed: dict[str, Any] = {}
+            regime_refresh_count = 0
             for event in chain((first_event,), events):
                 frozen.move_to(event["available_at"])
                 payload = event["payload"]
+                observed_minute = (
+                    int(datetime.fromisoformat(event["available_at"]).timestamp()) // 60
+                )
+                refresh_regime = observed_minute != regime_refresh_minute
                 if event["kind"] == "snapshot":
                     if payload.get("initial_positions") and event is first_event:
                         raise ValueError("replay_initial_positions_unsupported")
@@ -502,6 +554,29 @@ def run_runtime_session(
                             symbol, ctx.strategy_runner.on_datahub_tick
                         )
 
+                    regime_symbols = {
+                        mdm._canonical_symbol(
+                            ctx.market_regime_manager._indicator_symbol
+                        )
+                    }
+                    future = mdm.get_active_nifty_future_symbol_cached()
+                    if future:
+                        regime_symbols.add(mdm._canonical_symbol(future))
+                    regime_completed = {
+                        underlying: mdm.get_candle_engine(
+                            underlying
+                        ).latest_finalized_minute()
+                        for underlying in regime_symbols
+                    }
+                    # Hydrated history must be visible to the regime gate before
+                    # the runner can evaluate the recorded universe.
+                    loop.run_until_complete(
+                        ctx.market_regime_manager.refresh_from_indicators()
+                    )
+                    regime_refresh_minute = observed_minute
+                    regime_refresh_count += 1
+                    refresh_regime = False
+
                     async def start_runner() -> None:
                         ctx.strategy_runner.start()
 
@@ -517,6 +592,24 @@ def run_runtime_session(
                     # Archive boundary is the normalized, delivered observation.
                     tick["_volume_delta_normalized"] = True
                     ctx.market_data_manager._process_queued_tick(tick)
+                    canonical_symbol = mdm._canonical_symbol(symbol)
+                    if canonical_symbol in regime_symbols:
+                        completed = mdm.get_candle_engine(
+                            canonical_symbol
+                        ).latest_finalized_minute()
+                        if completed is not None and completed != regime_completed.get(
+                            canonical_symbol
+                        ):
+                            regime_completed[canonical_symbol] = completed
+                            refresh_regime = True
+                    if refresh_regime:
+                        # Use replay time, never a wall-clock background timer.
+                        # The owner still validates freshness and completed evidence.
+                        loop.run_until_complete(
+                            ctx.market_regime_manager.refresh_from_indicators()
+                        )
+                        regime_refresh_minute = observed_minute
+                        regime_refresh_count += 1
                     broker.paper.process_quote(symbol)
                     broker.publish_updates()
 
@@ -560,6 +653,11 @@ def run_runtime_session(
                 "events_processed": event_count,
                 "snapshots_processed": snapshot_count,
                 "run_epochs_processed": 1,
+                "regime_refresh_count": regime_refresh_count,
+                "regime_profile": regime_profile,
+                "regime_diagnostics": to_json_safe(
+                    ctx.market_regime_manager.build_diagnostics()
+                ),
                 "candle_counts": {
                     symbol: len(ctx.market_data_manager.get_ohlc_bars(symbol))
                     for symbol in (snapshot["basket"].get("all_symbols") or [])
@@ -576,6 +674,8 @@ def run_runtime_session(
                 },
                 "archive_sha256": archive_sha,
                 "captured_revision": snapshot.get("code_revision"),
+                "adaptive_policy_source": adaptive_source,
+                "adaptive_profit_lock_enabled": adaptive_value == "true",
                 "slippage_bps_per_side": slippage_bps,
                 "orders": to_json_safe(orders),
                 "modeled_account": broker.account(),

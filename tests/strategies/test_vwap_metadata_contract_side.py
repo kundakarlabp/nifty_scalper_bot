@@ -620,6 +620,13 @@ def test_vwap_has_no_unreachable_early_trend_pullback_branch():
         ({"stale_data_used": True}, "stale_or_invalid_data"),
         ({"data_age_seconds": 46.0}, "stale_or_invalid_data"),
         ({"context_fresh": False}, "underlying_context_stale"),
+        (
+            {
+                "context_fresh": False,
+                "direction_resolution_reason": "fresh_underlying_direction_unresolved",
+            },
+            "underlying_direction_unavailable",
+        ),
     ],
 )
 def test_live_vwap_never_arms_thesis_from_stale_inputs(monkeypatch, updates, reason):

@@ -48,6 +48,7 @@ _PREFIXES = (
     "LIQUIDITY_",
     "OPTION_",
     "ATR_",
+    "ADAPTIVE_PROFIT_",
     "MIN_",
     "MAX_",
     "CONFIDENCE_",

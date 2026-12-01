@@ -2,6 +2,7 @@
 
 Responsibilities: Bind enabled configurations to authoritative trigger/context
 roles and opt-in research extensions without proliferating parallel builders.
+Report effective guarded regime routes in the production strategy profile.
 Safety: RangeVWAPReclaim needs explicit LIVE pilot authorization to trigger.
 """
 
@@ -17,6 +18,8 @@ from nifty_scalper_bot.config.entry_policy import resolve_entry_policy
 from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_strategy_role,
     range_vwap_live_enabled,
+    range_vwap_local_trend_enabled,
+    strategy_regime_eligible,
 )
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteStrategy
 from nifty_scalper_bot.strategies.elite_strategies.bb_squeeze import BBSqueezeStrategy
@@ -239,6 +242,8 @@ def build_production_strategy_profile(
             "setup": "strategy_owned_boolean_contract",
             "confirmation": "independent_trigger_or_fresh_context",
             "execution": "hard_quote_and_post_cost_economics",
+            "nested_range_in_trend": range_vwap_local_trend_enabled(),
+            "orb_range_transition": strategy_regime_eligible("ORBPro", "RANGE"),
         },
         "strategy_configs": _strategy_config_snapshots(strategies),
         "decision_environment": _material_policy_environment(),
