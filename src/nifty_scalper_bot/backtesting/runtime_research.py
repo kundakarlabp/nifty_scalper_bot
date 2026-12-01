@@ -4,6 +4,7 @@ Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
+Compare explicit structural-regime selection through the same production owners.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
@@ -313,13 +314,19 @@ def _resolve_replay_adaptive_policy(
 
 
 def run_runtime_session(
-    path: Path, output: Path, *, slippage_bps: float = 10.0
+    path: Path,
+    output: Path,
+    *,
+    slippage_bps: float = 10.0,
+    regime_profile: str = "baseline",
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
         raise ValueError("replay_requires_isolated_process")
     if not math.isfinite(slippage_bps) or not 0 <= slippage_bps <= 100:
         raise ValueError("replay_slippage_invalid")
+    if regime_profile not in {"baseline", "structural_v2"}:
+        raise ValueError("replay_regime_profile_invalid")
     # Validate archive integrity and process-epoch consistency before creating
     # any production owner. A valid JSONL file is not necessarily a faithful
     # single-run market-state replay.
@@ -407,6 +414,15 @@ def run_runtime_session(
         # mandatory. Never enable real broker order aliases.
         os.environ.update(overrides)
         get_settings.cache_clear()
+        if regime_profile == "structural_v2":
+            detector = app.MarketRegimeDetector
+            stack.enter_context(
+                patch.object(
+                    app,
+                    "MarketRegimeDetector",
+                    lambda: detector(structural_research=True),
+                )
+            )
         frozen = stack.enter_context(
             freeze_time(first_event["available_at"], real_asyncio=True)
         )
@@ -635,6 +651,7 @@ def run_runtime_session(
                 "snapshots_processed": snapshot_count,
                 "run_epochs_processed": 1,
                 "regime_refresh_count": regime_refresh_count,
+                "regime_profile": regime_profile,
                 "regime_diagnostics": to_json_safe(
                     ctx.market_regime_manager.build_diagnostics()
                 ),

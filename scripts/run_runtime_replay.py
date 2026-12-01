@@ -3,6 +3,7 @@
 
 Responsibilities: Preflight recorded quote/depth integrity and compare matched
 adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
+Allow explicit structural-regime replay through the same isolated decision owners.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Safety: Reject unresolved orders, incomplete evidence and divergent entries;
 never load broker credentials or claim modeled improvement is live profitability.
@@ -340,10 +341,15 @@ def main() -> int:
     parser.add_argument("--slippage-bps", type=float, default=10.0)
     parser.add_argument("--compare-adaptive", action="store_true")
     parser.add_argument(
+        "--regime-profile", choices=("baseline", "structural_v2"), default="baseline"
+    )
+    parser.add_argument(
         "--stress-bps", type=float, nargs="+", default=[10.0, 25.0, 50.0]
     )
     args = parser.parse_args()
     if args.compare_adaptive:
+        if args.regime_profile != "baseline":
+            parser.error("compare-adaptive requires the baseline regime profile")
         try:
             report = run_paired_replays(
                 args.session, args.output, stress_bps=tuple(args.stress_bps)
@@ -373,7 +379,12 @@ def main() -> int:
         from nifty_scalper_bot.backtesting.runtime_research import run_runtime_session
 
         write_capture_preflight(args.session, args.output)
-        run_runtime_session(args.session, args.output, slippage_bps=args.slippage_bps)
+        run_runtime_session(
+            args.session,
+            args.output,
+            slippage_bps=args.slippage_bps,
+            regime_profile=args.regime_profile,
+        )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.
         code = str(exc)

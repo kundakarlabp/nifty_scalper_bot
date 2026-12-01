@@ -267,6 +267,7 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
     report = json.loads((tmp_path / "run/report.json").read_text())
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
     assert report["strategy_mode_profile"]["live_effective"] is True
+    assert report["regime_profile"] == "baseline"
     assert report["adaptive_policy_source"] == "unrecorded_default"
     assert report["adaptive_profit_lock_enabled"] is False
     assert report["events_processed"] == 9
