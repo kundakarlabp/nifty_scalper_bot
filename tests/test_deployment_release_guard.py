@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import os
+import runpy
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 
 def test_docker_image_embeds_and_runs_verified_release() -> None:
@@ -25,6 +28,50 @@ def test_release_verification_precedes_trading_app_import() -> None:
     watchdog_at = source.index("start_release_watchdog_thread(_RELEASE)")
     assert enforce_at < watchdog_at < import_at
     assert '@app.get("/releasez")' in source
+
+
+def test_quiet_mode_runs_and_cancels_off_market_maintenance(monkeypatch) -> None:
+    from nifty_scalper_bot import operating_control
+    from nifty_scalper_bot.core import release_guard
+    from nifty_scalper_bot.infra import scheduled_tasks
+
+    monkeypatch.setattr(
+        release_guard,
+        "enforce_release_freshness",
+        lambda: SimpleNamespace(as_dict=lambda: {}, fresh=True, strict=True),
+    )
+    monkeypatch.setattr(release_guard, "start_release_watchdog_thread", lambda _: None)
+    monkeypatch.setattr(operating_control, "engine_should_run", lambda: False)
+    monkeypatch.setattr(operating_control, "start_transition_watchdog", lambda _: None)
+    tasks = {}
+
+    def start(name):
+        tasks[name] = asyncio.get_running_loop().create_future()
+        return tasks[name]
+
+    for name in (
+        "start_runtime_heartbeat_task",
+        "start_daily_log_archive_task",
+        "start_replay_compaction_task",
+    ):
+        monkeypatch.setattr(scheduled_tasks, name, lambda name=name: start(name))
+
+    module = runpy.run_path("src/nifty_scalper_bot/deployment_main.py")
+    app = module["app"]
+
+    async def verify():
+        async with app.router.lifespan_context(app):
+            assert app.state.engine_expected is False
+            assert module["quiet_livez"]()["bot_loaded"] is False
+            assert set(tasks) == {
+                "start_runtime_heartbeat_task",
+                "start_daily_log_archive_task",
+                "start_replay_compaction_task",
+            }
+            assert all(not task.done() for task in tasks.values())
+        assert all(task.cancelled() for task in tasks.values())
+
+    asyncio.run(verify())
 
 
 def test_railway_activates_only_release_verified_instance() -> None:
