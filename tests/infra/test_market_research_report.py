@@ -181,6 +181,44 @@ def test_parity_summary_preserves_lagged_common_minute_evidence() -> None:
     assert summary["latest_aligned_positive_matches"] == 1
 
 
+def test_sampled_regime_denials_separate_causal_shadow_candidates() -> None:
+    records = []
+    for index, (candidate, age) in enumerate(
+        (("TREND", 60), (None, 60), ("TREND", 240), ("TREND", -60))
+    ):
+        instant = DECISION + timedelta(minutes=index)
+        records.append(
+            {
+                "strategy": "VWAPPro",
+                "symbol": CONTRACT,
+                "decision_at": instant.isoformat(),
+                "evaluation_minute": instant.isoformat(),
+                "reason": "strategy_regime_ineligible",
+                "context": {
+                    "regime": "volatile",
+                    "regime_raw": "volatile",
+                    "regime_gate_allowed": True,
+                    "regime_shadow_transition_v2": candidate,
+                    "regime_shadow_bar_timestamp": instant.timestamp() - age,
+                },
+            }
+        )
+    observations, strata = _sampled_markouts(records, {})
+    first_horizon = [row for row in observations if row["horizon_seconds"] == 60]
+    assert [row["regime_shadow_candidate"] for row in first_horizon] == [
+        "TREND",
+        "NONE",
+        "UNAVAILABLE",
+        "UNAVAILABLE",
+    ]
+    groups = {
+        row["regime_shadow_candidate"]: row["sampled_minutes"]
+        for row in strata
+        if row["horizon_seconds"] == 60
+    }
+    assert groups == {"TREND": 1, "NONE": 1, "UNAVAILABLE": 2}
+
+
 def test_dense_replay_path_yields_five_cost_adjusted_horizons() -> None:
     import math
 

@@ -310,6 +310,44 @@ def test_multihorizon_adx_candidate_preserves_live_and_local_range() -> None:
     assert shock.adjustments["shadow_transition_candidate_v2"] is None
 
 
+def test_directional_volatile_candidate_preserves_canonical_hazard() -> None:
+    detector = MarketRegimeDetector()
+    inputs = {
+        "adx": 20.0,
+        "atr": 26.0,
+        "price": 25000.0,
+        "price_series": [24990.0, 25000.0],
+        "ema_fast": 25005.0,
+        "ema_slow": 25000.0,
+        "completed_bar_timestamp": 60.0,
+        "verified_completed_bars": 35.0,
+        "local_30bar_directional_efficiency": 0.7,
+        "local_30bar_displacement_atr": 2.5,
+        "local_30bar_center_crossings": 2.0,
+    }
+    result = detector.evaluate("NIFTY", inputs)
+    assert result.regime == "volatile"
+    assert result.adjustments["volatility_risk_confidence"] > 0
+    assert result.adjustments["shadow_transition_candidate"] is None
+    assert result.adjustments["shadow_transition_candidate_v2"] == "TREND"
+
+    bear = dict(inputs, ema_fast=24995.0, local_30bar_displacement_atr=-2.5)
+    assert (
+        detector.evaluate("NIFTY", bear).adjustments["shadow_transition_candidate_v2"]
+        == "TREND"
+    )
+    for overrides in (
+        {"verified_completed_bars": 29.0},
+        {"completed_bar_timestamp": 0.0},
+        {"adx": 10.0},
+        {"local_30bar_directional_efficiency": 0.2},
+        {"local_30bar_displacement_atr": -2.5},
+        {"atr": 40.0},
+    ):
+        snapshot = detector.evaluate("NIFTY", dict(inputs, **overrides))
+        assert snapshot.adjustments["shadow_transition_candidate_v2"] is None
+
+
 def test_volume_spike_alone_cannot_establish_price_volatility() -> None:
     detector = MarketRegimeDetector()
     for volume in (2.0, 5.0, 100.0):

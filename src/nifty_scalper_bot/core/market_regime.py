@@ -6,7 +6,8 @@ with completed-bar evidence identity and broad context when supplied by the
 canonical manager. Canonical ADX is 0–100; legacy trend_score ratios are explicit.
 Independent price-volatility hazard cannot be hidden by a directional score.
 Volume corroborates activity but cannot establish a price-volatility hazard.
-Intermediate ADX local and multi-horizon candidates are exposed for research;
+Intermediate ADX and directional-volatility multi-horizon research candidates
+are exposed without altering canonical regime or independent hazard;
 completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
@@ -540,22 +541,40 @@ class MarketRegimeDetector:
                 and abs(broad_displacement) >= 1.5
             ):
                 broader_side = "CE" if broad_displacement > 0 else "PE"
+            # Preserve the v1 intermediate-ADX baseline. V2 additionally
+            # tests directional structure during VOLATILE without promoting
+            # it to TREND or relaxing the independent volatility hazard.
             if (
-                regime == "unknown"
+                regime in {"unknown", "volatile"}
                 and verified_bars is not None
                 and verified_bars >= 30
                 and evidence_at is not None
                 and evidence_at > 0
                 and adx is not None
-                and params.adx_chop_threshold < adx < params.adx_trend_threshold
                 and effective_atr is not None
-                and effective_atr < params.atr_volatile_threshold
+                and (
+                    (
+                        regime == "unknown"
+                        and params.adx_chop_threshold < adx < params.adx_trend_threshold
+                        and effective_atr < params.atr_volatile_threshold
+                    )
+                    or (
+                        regime == "volatile"
+                        and adx > params.adx_chop_threshold
+                        and 0 < effective_atr < params.atr_event_threshold
+                    )
+                )
                 and efficiency is not None
                 and 0 <= efficiency <= 1
                 and displacement is not None
                 and crossings is not None
             ):
-                if efficiency <= 0.25 and abs(displacement) <= 1.5 and crossings >= 3:
+                if (
+                    regime == "unknown"
+                    and efficiency <= 0.25
+                    and abs(displacement) <= 1.5
+                    and crossings >= 3
+                ):
                     candidate = "RANGE"
                 elif (
                     efficiency >= 0.60
@@ -566,11 +585,13 @@ class MarketRegimeDetector:
                 ):
                     candidate = "TREND"
                 broader_candidate = candidate
+                if regime == "volatile":
+                    candidate = None
                 # V2 retains the original local candidates, adding only a
                 # distinct research hypothesis for aligned broader/local trends.
                 # A local range remains RANGE even inside a broader trend.
                 if (
-                    candidate is None
+                    broader_candidate is None
                     and broader_side is not None
                     and broad_displacement is not None
                     and efficiency >= 0.35

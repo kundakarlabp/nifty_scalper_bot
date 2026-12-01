@@ -5,7 +5,8 @@ first-observed RangeVWAP futures excursions with 5/10/15-minute futures and
 full-lot option bid outcomes stressed at the same default slippage as live,
 with frozen local/session target touch and prior-session clock-matched ATR
 research, while preserving the existing structural decisions,
-regime-stratified minute-sampled rejections, cost/MAE labels and option volume
+regime and causal shadow-candidate-stratified minute-sampled rejections,
+cost/MAE labels and option volume
 parity evidence. Range admission cohorts distinguish observed markouts from
 risk-verified outcomes and are mirrored in bounded archive telemetry.
 Independent rolling-VWAP reclaims are separate from session-VWAP excursions.
@@ -511,7 +512,7 @@ def _sampled_markouts(
         contract: [item[0] for item in books] for contract, books in quotes.items()
     }
     outcomes: list[dict[str, Any]] = []
-    groups: dict[tuple[str, str, int, str, str, str], list[dict[str, Any]]] = (
+    groups: dict[tuple[str, str, int, str, str, str, str], list[dict[str, Any]]] = (
         defaultdict(list)
     )
     for (strategy, contract, minute), row in sorted(samples.items()):
@@ -550,6 +551,22 @@ def _sampled_markouts(
                 if gate is True
                 else "blocked" if gate is False else "unrecorded"
             )
+            shadow_stamp = context.get("regime_shadow_bar_timestamp")
+            shadow_candidate = context.get("regime_shadow_transition_v2")
+            # The same completed-bar freshness window as the canonical gate.
+            # Legacy samples and future/stale evidence are not negative labels.
+            shadow_label = "UNAVAILABLE"
+            if (
+                isinstance(shadow_stamp, (int, float))
+                and not isinstance(shadow_stamp, bool)
+                and math.isfinite(shadow_stamp)
+                and shadow_stamp % 60 == 0
+                and 60 <= decision_ts - shadow_stamp <= 180
+            ):
+                if shadow_candidate in ("TREND", "RANGE"):
+                    shadow_label = str(shadow_candidate)
+                elif shadow_candidate is None:
+                    shadow_label = "NONE"
             recorded_lot_size = context.get("lot_size")
             verified_lot_size = (
                 isinstance(recorded_lot_size, int)
@@ -608,18 +625,25 @@ def _sampled_markouts(
                 "regime": regime,
                 "regime_raw": raw_regime,
                 "regime_gate_state": gate_state,
+                "regime_shadow_candidate": shadow_label,
                 "sampling": "first_no_vote_per_contract_strategy_utc_minute",
                 "independent_structural_setup": False,
             }
             outcomes.append(result)
-            groups[(strategy, reason, horizon, regime, raw_regime, gate_state)].append(
-                result
+            group = (
+                strategy,
+                reason,
+                horizon,
+                regime,
+                raw_regime,
+                gate_state,
+                shadow_label,
             )
+            groups[group].append(result)
 
     strata: list[dict[str, Any]] = []
-    for (strategy, reason, horizon, regime, raw_regime, gate_state), items in sorted(
-        groups.items()
-    ):
+    for key, items in sorted(groups.items()):
+        strategy, reason, horizon, regime, raw_regime, gate_state, shadow_label = key
         labelled = [
             float(item["markout"]["gross_spread_adjusted_markout_pct"])
             for item in items
@@ -638,6 +662,7 @@ def _sampled_markouts(
                 "regime": regime,
                 "regime_raw": raw_regime,
                 "regime_gate_state": gate_state,
+                "regime_shadow_candidate": shadow_label,
                 "horizon_seconds": horizon,
                 "sampled_minutes": len(items),
                 "labelled": len(labelled),
