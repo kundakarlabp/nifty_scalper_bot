@@ -83,6 +83,21 @@ opportunities. Only exact-contract decisions with validated ask-to-bid paths
 may enter structural outcome comparisons. Multi-day out-of-sample promotion
 remains disabled.
 
+## Structural v2 live policy and replay controls
+
+The production composition selects the structural v2 classifier by default.
+It uses completed-bar structure for intermediate ADX and directional volatility
+through the existing regime manager and strategy taxonomy, preserving the
+independent volatility/event veto, confirmed transitions, sizing limits and
+all strategy, broker and order gates. This is an authorized live trial,
+not an assertion of validated alpha. Set `REGIME_STRUCTURAL_V2_ENABLED=false`
+in the existing operator configuration for a baseline rollback at the next
+broker-safe release/restart; no order permission is controlled by this flag.
+
+Recorded runtime replay deliberately pins `--regime-profile baseline` (default)
+or `--regime-profile structural_v2` regardless of the production setting.
+Both use the same isolated owners; the report records which profile was used.
+
 ## Automatic read-only quote-fidelity preflight
 
 Every invocation of `scripts/run_runtime_replay.py` now writes
