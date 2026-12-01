@@ -856,14 +856,15 @@ def test_recorded_replay_budget_exhaustion_is_partial_not_completed(
         "nifty_scalper_bot.ops.research_jobs.partition_replay_runs",
         lambda path, destination: [("0123456789abcdef0123456789abcdef", path)],
     )
-    clock = iter([0.0, 1.0, 2.0, 1501.0])
+    clock = iter([0.0, 1.0, 2.0, 3.0, 1501.0])
     monkeypatch.setattr(
         "nifty_scalper_bot.ops.research_jobs.time.monotonic",
         lambda: next(clock),
     )
 
     def replay(command, **kwargs):
-        assert kwargs["timeout"] == 1498.0
+        assert kwargs["timeout"] == 1497.0
+        assert float(command[command.index("--budget-seconds") + 1]) == 1467.0
         output = Path(command[command.index("--output") + 1])
         (output / "paired-comparison.json").write_text(
             json.dumps({"state": "MODELED_COMPARISON_ONLY", "stress": []}),
