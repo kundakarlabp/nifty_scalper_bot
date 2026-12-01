@@ -512,9 +512,9 @@ def _sampled_markouts(
         contract: [item[0] for item in books] for contract, books in quotes.items()
     }
     outcomes: list[dict[str, Any]] = []
-    groups: dict[
-        tuple[str, str, int, str, str, str, str], list[dict[str, Any]]
-    ] = defaultdict(list)
+    groups: dict[tuple[str, str, int, str, str, str, str], list[dict[str, Any]]] = (
+        defaultdict(list)
+    )
     for (strategy, contract, minute), row in sorted(samples.items()):
         try:
             instant = datetime.fromisoformat(str(row["decision_at"]))
