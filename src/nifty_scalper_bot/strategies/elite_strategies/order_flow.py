@@ -469,9 +469,7 @@ class OrderFlowStrategy(EliteStrategy):
                 else:
                     research_holdoff_active = bool(
                         last_adverse is not None
-                        and 0.0
-                        <= now - last_adverse[1]
-                        < ofi_reversal_holdoff_seconds
+                        and 0.0 <= now - last_adverse[1] < ofi_reversal_holdoff_seconds
                     )
                     # Preserve published non-live OrderFlow alignment.
                     # Research independently observes recent opposing flow.
