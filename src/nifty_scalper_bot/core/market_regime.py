@@ -6,10 +6,9 @@ with completed-bar evidence identity and broad context when supplied by the
 canonical manager. Canonical ADX is 0–100; legacy trend_score ratios are explicit.
 Independent price-volatility hazard cannot be hidden by a directional score.
 Volume corroborates activity but cannot establish a price-volatility hazard.
-Intermediate ADX and directional-volatility multi-horizon research candidates
-are exposed without altering live admission. An explicit isolated replay profile
-can select the structural candidate through the existing regime manager while
-preserving independent volatility protection;
+Intermediate ADX and directional-volatility multi-horizon structural candidates
+can select the canonical regime under the production v2 policy or an isolated
+replay comparison, preserving independent volatility protection;
 completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
@@ -137,6 +136,7 @@ class MarketRegimeDetector:
         *,
         history_limit: int = 200,
         structural_research: bool = False,
+        structural_selection: bool = False,
     ) -> None:
         """Initialise the detector with optional parameter overrides.
 
@@ -144,6 +144,7 @@ class MarketRegimeDetector:
             parameters: Optional custom threshold configuration.
             history_limit: Maximum number of snapshots retained in history.
             structural_research: Select v2 only in an isolated broker-free replay.
+            structural_selection: Enable the production v2 classification policy.
 
         Returns:
             None.
@@ -159,7 +160,13 @@ class MarketRegimeDetector:
             or os.getenv("ALLOW_NETWORK") != "false"
         ):
             raise ValueError("replay_structural_regime_requires_isolation")
-        self._structural_research = structural_research
+        if structural_research and structural_selection:
+            raise ValueError("conflicting_structural_regime_profiles")
+        self._structural_policy = (
+            "structural_v2"
+            if structural_research
+            else "production_v2" if structural_selection else "baseline"
+        )
         self._logger = LOGGER
         self._params = parameters or RegimeParameters()
         self._history: Deque[RegimeSnapshot] = deque(maxlen=max(10, history_limit))
@@ -519,8 +526,8 @@ class MarketRegimeDetector:
                 if price is not None and params.atr_reference_index_level > 0
                 else params.atr_event_threshold
             )
-            # Candidate classification does not change live admission. Use
-            # only independently verified completed 30-bar structure.
+            # Derive the structural candidate from completed 30-bar evidence.
+            # Admission remains the canonical manager's responsibility.
             efficiency = self._extract_float(
                 indicators, ("local_30bar_directional_efficiency",)
             )
@@ -554,9 +561,8 @@ class MarketRegimeDetector:
                 and abs(broad_displacement) >= 1.5
             ):
                 broader_side = "CE" if broad_displacement > 0 else "PE"
-            # Preserve the v1 intermediate-ADX baseline. V2 additionally
-            # tests directional structure during VOLATILE without promoting
-            # it to TREND or relaxing the independent volatility hazard.
+            # Preserve the v1 intermediate-ADX diagnostic. V2 additionally
+            # separates directional structure from the VOLATILE risk overlay.
             if (
                 regime in {"unknown", "volatile"}
                 and verified_bars is not None
@@ -618,11 +624,11 @@ class MarketRegimeDetector:
             adjustments["shadow_transition_candidate"] = candidate
             adjustments["shadow_transition_candidate_v2"] = broader_candidate
             adjustments["shadow_broader_trend_side"] = broader_side
-            # Use the actual canonical selector in the isolated comparison,
-            # not a separate mock router. The same manager still requires
-            # adjacent completed observations and rechecks the risk veto.
+            adjustments["structural_selection_policy"] = self._structural_policy
+            # The manager still requires adjacent completed observations
+            # and rechecks the independent risk veto before any entry.
             if (
-                self._structural_research
+                self._structural_policy != "baseline"
                 and broader_candidate in {"TREND", "RANGE"}
                 and evidence_at is not None
                 and evidence_at % 60 == 0
@@ -639,7 +645,11 @@ class MarketRegimeDetector:
                 # One unit of structural evidence on the existing score scale;
                 # this is a rule confidence, not a calibrated probability.
                 confidence = max(confidence, 0.72 if regime == "trend" else 0.63)
-                reason = "structural_research_v2"
+                reason = (
+                    "structural_live_v2"
+                    if self._structural_policy == "production_v2"
+                    else "structural_research_v2"
+                )
                 selected = self._build_adjustments(regime)
                 selected["sizing_multiplier"] = min(
                     baseline_size, cast(float, selected["sizing_multiplier"])

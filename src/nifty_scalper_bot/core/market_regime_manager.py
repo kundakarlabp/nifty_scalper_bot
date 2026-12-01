@@ -4,7 +4,8 @@ Responsibilities: refresh timestamped underlying indicators and completed
 in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and aligned futures volume.
-Diagnostics preserve bar-open/evaluation epochs and multi-horizon research evidence.
+Diagnostics preserve bar-open/evaluation epochs, structural selection policy
+and multi-horizon evidence.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 
@@ -949,7 +950,8 @@ class MarketRegimeManager:
                     "evaluation_timestamp=%s shadow_transition_candidate_v2=%s "
                     "shadow_broader_trend_side=%s local_efficiency=%s "
                     "local_displacement_atr=%s local_center_crossings=%s "
-                    "broader_efficiency=%s broader_displacement_atr=%s"
+                    "broader_efficiency=%s broader_displacement_atr=%s "
+                    "structural_selection_policy=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -977,12 +979,16 @@ class MarketRegimeManager:
                 snapshot.adjustments.get("local_30bar_center_crossings"),
                 snapshot.adjustments.get("broader_60bar_directional_efficiency"),
                 snapshot.adjustments.get("broader_60bar_displacement_atr"),
+                snapshot.adjustments.get("structural_selection_policy"),
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
                     "symbol": self._indicator_symbol,
                     "regime": snapshot.regime,
                     "regime_reason": snapshot.reason,
+                    "structural_selection_policy": snapshot.adjustments.get(
+                        "structural_selection_policy"
+                    ),
                     "verified_completed_history_bars": data.get(
                         "verified_completed_bars", len(price_series)
                     ),

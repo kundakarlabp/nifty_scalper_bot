@@ -4,7 +4,7 @@ Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
-Compare explicit structural-regime selection through the same production owners.
+Pin baseline or structural-regime selection independently of the live default.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
@@ -414,15 +414,18 @@ def run_runtime_session(
         # mandatory. Never enable real broker order aliases.
         os.environ.update(overrides)
         get_settings.cache_clear()
-        if regime_profile == "structural_v2":
-            detector = app.MarketRegimeDetector
-            stack.enter_context(
-                patch.object(
-                    app,
-                    "MarketRegimeDetector",
-                    lambda: detector(structural_research=True),
-                )
+        # Pin both replay arms explicitly: the production composition now
+        # defaults to v2, but historical baseline comparisons must not drift.
+        detector = app.MarketRegimeDetector
+        stack.enter_context(
+            patch.object(
+                app,
+                "MarketRegimeDetector",
+                lambda **_kwargs: detector(
+                    structural_research=regime_profile == "structural_v2"
+                ),
             )
+        )
         frozen = stack.enter_context(
             freeze_time(first_event["available_at"], real_asyncio=True)
         )

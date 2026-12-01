@@ -1,3 +1,5 @@
+import pytest
+
 from nifty_scalper_bot.data.market_regime import MarketRegimeDetector, RegimeParameters
 
 
@@ -348,12 +350,11 @@ def test_directional_volatile_candidate_preserves_canonical_hazard() -> None:
         assert snapshot.adjustments["shadow_transition_candidate_v2"] is None
 
 
-def test_structural_research_uses_canonical_router_without_live_authority(
-    monkeypatch,
+@pytest.mark.parametrize("production", [False, True])
+def test_structural_selection_uses_canonical_router_and_preserves_risk(
+    monkeypatch, production
 ) -> None:
     import time
-
-    import pytest
 
     from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
     from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
@@ -368,7 +369,11 @@ def test_structural_research_uses_canonical_router_without_live_authority(
         "ALLOW_NETWORK": "false",
     }.items():
         monkeypatch.setenv(key, value)
-    detector = MarketRegimeDetector(structural_research=True)
+    if production:
+        monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+        detector = MarketRegimeDetector(structural_selection=True)
+    else:
+        detector = MarketRegimeDetector(structural_research=True)
     manager = MarketRegimeManager(
         detector,
         transition_confirmations=2,
@@ -392,6 +397,12 @@ def test_structural_research_uses_canonical_router_without_live_authority(
     assert baseline.regime == "unknown"
     first = detector.evaluate("NIFTY", inputs)
     assert first.regime == "trend"
+    assert first.adjustments["structural_selection_policy"] == (
+        "production_v2" if production else "structural_v2"
+    )
+    assert first.reason == (
+        "structural_live_v2" if production else "structural_research_v2"
+    )
     assert first.adjustments["research_baseline_regime"] == "unknown"
     assert manager.get_current_regime() != "trend"
     detector.evaluate("NIFTY", inputs)
@@ -421,6 +432,18 @@ def test_structural_research_uses_canonical_router_without_live_authority(
     )
     assert stale.regime == "unknown"
     assert detector.evaluate("NIFTY", dict(inputs, atr=40.0)).regime == "event"
+
+    range_inputs = dict(
+        inputs,
+        local_30bar_directional_efficiency=0.2,
+        local_30bar_displacement_atr=0.5,
+        local_30bar_center_crossings=3.0,
+    )
+    selected_range = detector.evaluate("NIFTY", range_inputs)
+    assert selected_range.regime == "range"
+    assert strategy_regime_eligible("RangeVWAPReclaim", selected_range.regime)
+    assert not strategy_regime_eligible("VWAPPro", selected_range.regime)
+    assert MarketRegimeDetector().evaluate("NIFTY", range_inputs).regime == "unknown"
 
 
 def test_volume_spike_alone_cannot_establish_price_volatility() -> None:

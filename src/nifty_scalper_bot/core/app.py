@@ -12,7 +12,8 @@ Runtime role:
   readiness as genuine selected-option history becomes sufficient or regresses.
 - Requires both selected sides for evaluation, but recognizes independently
   verified, affordable near-ATM basket candidates for execution readiness.
-- Wires the canonical completed-spot regime path, with aligned futures volume.
+- Wires the canonical completed-spot structural v2 regime policy by default,
+  with aligned futures volume and an explicit baseline rollback switch.
 - Commits broker-cache lot metadata with each current basket for research evidence.
 
 Position in the pipeline (authoritative runtime path):
@@ -5871,7 +5872,9 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
     # instrument happens to appear first in a polling configuration.
     regime_symbol = "NSE:NIFTY"
 
-    market_regime_detector = MarketRegimeDetector()
+    market_regime_detector = MarketRegimeDetector(
+        structural_selection=coalesce_bool("REGIME_STRUCTURAL_V2_ENABLED", default=True)
+    )
     market_regime_manager = MarketRegimeManager(
         market_regime_detector,
         datahub=data_hub,
