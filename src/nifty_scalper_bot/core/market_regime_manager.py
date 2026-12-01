@@ -1202,6 +1202,12 @@ class MarketRegimeManager:
                     else:
                         allowed = False
                         reasons.append("regime_stale")
+                raw_regime = normalize_regime(raw_snapshot.regime)
+                # UNKNOWN has no calibrated regime score. Attribute the
+                # classification failure first, preserving confidence checks.
+                if raw_regime is MarketRegime.UNKNOWN:
+                    allowed = False
+                    reasons.append("regime_unknown")
                 confidence = float(raw_snapshot.confidence)
                 if not math.isfinite(confidence) or not 0 <= confidence <= 1:
                     allowed = False
@@ -1209,7 +1215,6 @@ class MarketRegimeManager:
                 elif confidence < self.min_confidence:
                     allowed = False
                     reasons.append("confidence_below_floor")
-                raw_regime = normalize_regime(raw_snapshot.regime)
                 if strict:
                     evidence_at = raw_snapshot.adjustments.get(
                         "completed_bar_timestamp"
@@ -1246,10 +1251,7 @@ class MarketRegimeManager:
                 ):
                     allowed = False
                     reasons.append("regime_changed_before_entry")
-                if raw_regime is MarketRegime.UNKNOWN:
-                    allowed = False
-                    reasons.append("regime_unknown")
-                elif raw_regime is MarketRegime.LOW_ACTIVITY:
+                if raw_regime is MarketRegime.LOW_ACTIVITY:
                     allowed = False
                     reasons.append("regime_low_activity")
                 # Stable hysteresis is not authority to accept an unsafe

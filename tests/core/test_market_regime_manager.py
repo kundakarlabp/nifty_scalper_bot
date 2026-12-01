@@ -236,8 +236,9 @@ def test_unknown_observation_does_not_validate_retained_trend() -> None:
     assert manager.get_latest_snapshot().regime == "trend"
     assert manager.get_raw_snapshot().regime == "unknown"
     assert manager.can_trade() is False
-    assert "regime_unknown" in manager.get_filter_reasons()
-    assert "confidence_below_floor" in manager.get_filter_reasons()
+    reasons = manager.get_filter_reasons()
+    assert reasons[0] == "regime_unknown"
+    assert "confidence_below_floor" in reasons
     diagnostic = manager.build_diagnostics()
     assert diagnostic["current"]["regime"] == "trend"
     assert diagnostic["raw"]["regime"] == "unknown"
