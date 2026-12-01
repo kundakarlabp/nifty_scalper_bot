@@ -786,10 +786,10 @@ class ORBProStrategy(EliteStrategy):
         regime = normalize_regime(indicators.get("regime"))
         # A breakout can begin in a confirmed RANGE. Use the same routing
         # contract as StrategyManager; no exception to the canonical risk gate.
-        if (
-            regime in {MarketRegime.RANGE, MarketRegime.LOW_ACTIVITY}
-            and not strategy_regime_eligible("ORBPro", regime)
-        ):
+        if regime in {
+            MarketRegime.RANGE,
+            MarketRegime.LOW_ACTIVITY,
+        } and not strategy_regime_eligible("ORBPro", regime):
             self._no_vote("non_breakout_regime")
             return None
 
