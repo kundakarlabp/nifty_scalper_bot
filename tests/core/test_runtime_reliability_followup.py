@@ -199,8 +199,9 @@ def test_orb_invalid_structural_setup_is_quarantined_from_live_manager(
 def test_pre_invocation_denial_uses_bounded_no_vote_sampler(monkeypatch) -> None:
     manager = StrategyManager([], None, None)
     sampler = MagicMock()
-    monkeypatch.setattr(
-        "nifty_scalper_bot.core.strategy_manager.record_strategy_rejection_sample",
+    monkeypatch.setitem(
+        manager._record_strategy_no_vote_observability.__func__.__globals__,
+        "record_strategy_rejection_sample",
         sampler,
     )
     symbol = "NFO:NIFTY26AUG24550CE"
