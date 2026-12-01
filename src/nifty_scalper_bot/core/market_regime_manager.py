@@ -3,9 +3,9 @@
 Responsibilities: refresh timestamped underlying indicators and completed
 in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
-path uses the indicator owner's completed spot snapshot and aligned futures volume.
-Diagnostics preserve bar-open/evaluation epochs, structural selection policy
-and multi-horizon evidence.
+path uses the indicator owner's completed spot snapshot and futures volume
+anchored to that same bar. Diagnostics preserve volume alignment, bar-open/
+evaluation epochs, structural selection policy and multi-horizon evidence.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 
@@ -63,6 +63,7 @@ class RegimeDecision:
     execution_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
     raw_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
     stable_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
+    confirmed_completed_bars: int = 0
 
 
 @dataclass(slots=True)
@@ -781,27 +782,50 @@ class MarketRegimeManager:
             "close",
         ]
 
+        volume_alignment = "not_required"
         try:
             # 2. Fetch indicators
             if strict:
                 now = datetime.now(ZoneInfo("Asia/Kolkata"))
                 data = getter(self._indicator_symbol, now=now) or {}
+                # Index volume is not traded volume. Resolve futures evidence
+                # as of the spot bar close, even if the futures worker has
+                # already published a newer completed bar.
+                data.pop("volume_spike_ratio", None)
+                spot_bar = data.get("completed_bar_timestamp")
                 active_future = getattr(self.datahub, "get_active_futures_symbol", None)
-                if callable(active_future) and data:
-                    future = canonical_nifty_future_symbol(active_future())
+                volume_alignment = "spot_evidence_unavailable"
+                if (
+                    isinstance(spot_bar, (int, float))
+                    and not isinstance(spot_bar, bool)
+                    and math.isfinite(spot_bar)
+                    and spot_bar % 60 == 0
+                    and 60 <= now.timestamp() - spot_bar <= 180
+                ):
+                    volume_alignment = "future_contract_unavailable"
+                    future = (
+                        canonical_nifty_future_symbol(active_future())
+                        if callable(active_future)
+                        else None
+                    )
                     if future is not None:
-                        future_data = getter(future, now=now) or {}
+                        cutoff = datetime.fromtimestamp(spot_bar + 60, tz=now.tzinfo)
+                        future_data = getter(future, now=cutoff) or {}
                         ratio = future_data.get("volume_spike_ratio")
-                        if (
-                            canonical_nifty_future_symbol(active_future()) == future
-                            and future_data.get("completed_bar_timestamp")
-                            == data.get("completed_bar_timestamp")
-                            and isinstance(ratio, (int, float))
+                        if canonical_nifty_future_symbol(active_future()) != future:
+                            volume_alignment = "future_contract_changed"
+                        elif future_data.get("completed_bar_timestamp") != spot_bar:
+                            volume_alignment = "future_bar_mismatch"
+                        elif (
+                            isinstance(ratio, (int, float))
                             and not isinstance(ratio, bool)
                             and math.isfinite(ratio)
                             and ratio >= 0
                         ):
                             data["volume_spike_ratio"] = ratio
+                            volume_alignment = "aligned"
+                        else:
+                            volume_alignment = "future_volume_unavailable"
                 # Unavailable history is an explicit raw UNKNOWN, not a refresh
                 # of the previous observation or a fabricated feature.
                 data.setdefault("completed_bar_timestamp", 0.0)
@@ -951,7 +975,7 @@ class MarketRegimeManager:
                     "shadow_broader_trend_side=%s local_efficiency=%s "
                     "local_displacement_atr=%s local_center_crossings=%s "
                     "broader_efficiency=%s broader_displacement_atr=%s "
-                    "structural_selection_policy=%s"
+                    "structural_selection_policy=%s volume_alignment=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -980,12 +1004,14 @@ class MarketRegimeManager:
                 snapshot.adjustments.get("broader_60bar_directional_efficiency"),
                 snapshot.adjustments.get("broader_60bar_displacement_atr"),
                 snapshot.adjustments.get("structural_selection_policy"),
+                volume_alignment,
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
                     "symbol": self._indicator_symbol,
                     "regime": snapshot.regime,
                     "regime_reason": snapshot.reason,
+                    "volume_alignment": volume_alignment,
                     "structural_selection_policy": snapshot.adjustments.get(
                         "structural_selection_policy"
                     ),
@@ -1334,6 +1360,18 @@ class MarketRegimeManager:
                 self._stats["pass"] = self._stats.get("pass", 0) + 1
             else:
                 self._stats["block"] = self._stats.get("block", 0) + 1
+            # Only a strict, successful canonical decision proves the configured
+            # number of adjacent directional observations. Research and bypass
+            # decisions must never supply this proof to a strategy.
+            confirmed_completed_bars = 0
+            if (
+                strict
+                and allowed
+                and raw_snapshot is not None
+                and normalize_regime(raw_snapshot.regime)
+                in {MarketRegime.TREND, MarketRegime.RANGE}
+            ):
+                confirmed_completed_bars = self.transition_confirmations
             decision = RegimeDecision(
                 allowed=allowed,
                 reasons=tuple(reasons),
@@ -1344,6 +1382,7 @@ class MarketRegimeManager:
                 execution_snapshot=snapshot,
                 raw_snapshot=raw_snapshot,
                 stable_snapshot=stable_snapshot,
+                confirmed_completed_bars=confirmed_completed_bars,
             )
             self._record_decision(decision, record_decision)
             self._emit_decision_log(
