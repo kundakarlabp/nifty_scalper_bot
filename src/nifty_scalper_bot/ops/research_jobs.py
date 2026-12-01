@@ -951,7 +951,9 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                 str(run_directory.resolve()),
                                 "--compare-adaptive",
                                 "--budget-seconds",
-                                str(remaining - _RUNTIME_REPLAY_REPORT_GRACE_SECONDS),
+                                str(
+                                    remaining - _RUNTIME_REPLAY_REPORT_GRACE_SECONDS
+                                ),
                                 "--stress-bps",
                                 "10",
                                 "25",
