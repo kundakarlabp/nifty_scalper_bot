@@ -84,7 +84,7 @@ def test_queued_quiet_wake_is_not_delayed_by_release_cooldown(tmp_path: Path) ->
         commands = (
             "recent_successful_release() { return 0; }\n"
             "service_healthy_confirmed() { return 0; }\n"
-            "quiet_control_plane_unloaded() { return \"$QUIET_RC\"; }\n"
+            'quiet_control_plane_unloaded() { return "$QUIET_RC"; }\n'
             "write_status() { :; }\n"
             "log() { :; }\n"
             "poll_research_request() { echo coalesced; }\n"
