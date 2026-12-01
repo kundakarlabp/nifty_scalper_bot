@@ -1,7 +1,7 @@
-"""Offline-only ORB regime-transition ablation.
+"""Guarded ORB regime-transition and independent research controls.
 
-These tests must not alter live/paper ORB eligibility. All existing breakout,
-completed-bar, direction, volume and execution-quality gates remain intact.
+Existing completed-bar, direction, volume and execution-quality gates remain
+binding when the live RANGE route is enabled. Research flags stay isolated.
 """
 
 from __future__ import annotations
@@ -62,10 +62,12 @@ def test_range_transition_disabled_by_default(
 
 
 @pytest.mark.parametrize("side,symbol", [("CE", CE), ("PE", PE)])
-def test_shadow_range_transition_needs_actual_futures_breakout(
-    monkeypatch, side: str, symbol: str
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_range_transition_needs_actual_futures_breakout(
+    monkeypatch, side: str, symbol: str, mode: str
 ) -> None:
-    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.delenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", raising=False)
     monkeypatch.setenv("ORB_RESEARCH_ALLOW_RANGE_TRANSITION", "true")
     rows = _breakout_rows(side)
     indicators = _base_indicators(side, rows[-1]["timestamp"])
@@ -81,10 +83,11 @@ def test_shadow_range_transition_needs_actual_futures_breakout(
 
 
 @pytest.mark.parametrize("mode", ["LIVE", "PAPER"])
-def test_experimental_flag_never_changes_live_or_paper_eligibility(
+def test_research_flag_cannot_override_live_rollback_or_paper(
     monkeypatch, mode: str
 ) -> None:
     monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.setenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", "false")
     monkeypatch.setenv("ORB_RESEARCH_ALLOW_RANGE_TRANSITION", "true")
     rows = _breakout_rows("CE")
     indicators = _base_indicators("CE", rows[-1]["timestamp"])
@@ -109,8 +112,10 @@ def test_low_activity_remains_hard_veto_even_during_shadow_ablation(
     assert strategy.last_no_vote_reason == "non_breakout_regime"
 
 
-def test_range_without_breakout_does_not_generate_signal(monkeypatch) -> None:
-    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_range_without_breakout_does_not_generate_signal(monkeypatch, mode) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.delenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", raising=False)
     monkeypatch.setenv("ORB_RESEARCH_ALLOW_RANGE_TRANSITION", "true")
     rows = _opening_rows()
     rows.append(
@@ -131,8 +136,12 @@ def test_range_without_breakout_does_not_generate_signal(monkeypatch) -> None:
     assert strategy.last_no_vote_reason == "no_fresh_underlying_breakout"
 
 
-def test_low_volume_breakout_still_requires_retest_and_structure(monkeypatch) -> None:
-    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_low_volume_breakout_still_requires_retest_and_structure(
+    monkeypatch, mode
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.delenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", raising=False)
     monkeypatch.setenv("ORB_RESEARCH_ALLOW_RANGE_TRANSITION", "true")
     rows = _breakout_rows("CE", volume=900.0)
     indicators = _base_indicators("CE", rows[-1]["timestamp"])

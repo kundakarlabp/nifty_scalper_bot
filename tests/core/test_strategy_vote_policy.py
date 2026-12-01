@@ -353,17 +353,23 @@ def test_regime_dispatch_preserves_structural_strategy_ownership() -> None:
     assert strategy_regime_eligible("OrderFlow", "RANGE")
 
 
-def test_orb_range_transition_remains_shadow_research_only(monkeypatch) -> None:
+def test_orb_range_transition_live_default_and_independent_rollback(monkeypatch) -> None:
     from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 
     monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
     monkeypatch.setenv("ORB_RESEARCH_ALLOW_RANGE_TRANSITION", "true")
     assert strategy_regime_eligible("ORBPro", "RANGE")
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.delenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", raising=False)
+    assert strategy_regime_eligible("ORBPro", "RANGE")
+    assert not strategy_regime_eligible("ORBPro", "LOW_ACTIVITY")
+    monkeypatch.setenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", "false")
+    assert not strategy_regime_eligible("ORBPro", "RANGE")
+    monkeypatch.setenv("EXECUTION_MODE", "PAPER")
     assert not strategy_regime_eligible("ORBPro", "RANGE")
 
 
-def test_nested_range_pilot_requires_opt_in_and_local_proof(monkeypatch) -> None:
+def test_nested_range_pilot_requires_arming_and_local_proof(monkeypatch) -> None:
     from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
@@ -398,7 +404,7 @@ def test_nested_range_pilot_requires_opt_in_and_local_proof(monkeypatch) -> None
     assert not verified_range_vwap_reversal(
         metadata, strategy="RangeVWAPReclaim", side="CE"
     )
-    monkeypatch.setenv("ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE", "true")
+    monkeypatch.delenv("ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE", raising=False)
     assert strategy_regime_eligible("RangeVWAPReclaim", "TREND")
     assert verified_range_vwap_reversal(
         metadata, strategy="RangeVWAPReclaim", side="CE"

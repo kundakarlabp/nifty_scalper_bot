@@ -4,7 +4,8 @@ Responsibilities: Normalize strategy identity; classify RangeVWAPReclaim as a
 trigger only under the explicit LIVE pilot and otherwise as research context.
 strategy_regime_eligible maps structural entry triggers to the canonical market
 regime without replacing strategy-owned setup checks or OrderFlow context.
-A separate explicit opt-in permits evaluating a confirmed local range in TREND.
+Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
+with explicit rollback switches and no change to strategy-owned proofs.
 Safety: Canonical role mapping is authoritative across builder and manager.
 """
 
@@ -105,9 +106,9 @@ def range_vwap_live_enabled() -> bool:
 
 
 def range_vwap_local_trend_enabled() -> bool:
-    """Separate opt-in for the uncalibrated nested-range pilot."""
+    """Guarded nested-range route; existing live pilot authorization is required."""
     return range_vwap_live_enabled() and os.getenv(
-        "ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE", "false"
+        "ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE", "true"
     ).strip().lower() in {"1", "true", "yes", "on"}
 
 
@@ -148,16 +149,14 @@ def strategy_regime_eligible(name: str | None, regime: object) -> bool:
     if key == "range_vwap_reclaim" and state is MarketRegime.TREND:
         return range_vwap_local_trend_enabled()
     if key == "orb_pro" and state is MarketRegime.RANGE:
-        return os.getenv(
-            "EXECUTION_MODE", "SHADOW"
-        ).strip().upper() == "SHADOW" and os.getenv(
+        mode = os.getenv("EXECUTION_MODE", "SHADOW").strip().upper()
+        if mode == "LIVE":
+            return os.getenv(
+                "ORB_LIVE_ALLOW_RANGE_TRANSITION", "true"
+            ).strip().lower() in {"1", "true", "yes", "on"}
+        return mode == "SHADOW" and os.getenv(
             "ORB_RESEARCH_ALLOW_RANGE_TRANSITION", "false"
-        ).strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
+        ).strip().lower() in {"1", "true", "yes", "on"}
     return state in eligible[key] if key in eligible else True
 
 

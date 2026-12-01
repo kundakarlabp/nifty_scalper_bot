@@ -3,6 +3,7 @@
 Responsibilities:
 - Build ORB evidence from completed futures candles and selected option quotes.
 - Track one setup per breakout and admit momentum or a later confirmed retest.
+- Use the canonical taxonomy for guarded live RANGE breakout evaluation.
 - Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
   retest candle without reviving permanently invalid breakouts.
 
@@ -19,6 +20,7 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
+from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import (
     EliteSignal,
     EliteStrategy,
@@ -782,17 +784,11 @@ class ORBProStrategy(EliteStrategy):
             self._no_vote("invalid_option_contract_side")
             return None
         regime = normalize_regime(indicators.get("regime"))
-        # An opening-range breakout can begin in a RANGE regime. Measure that
-        # hypothesis only in offline SHADOW replay; LIVE/PAPER keep the exact
-        # original veto until forward evidence justifies a separate promotion.
-        research_range_transition = (
-            regime is MarketRegime.RANGE
-            and os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "SHADOW"
-            and _env_bool("ORB_RESEARCH_ALLOW_RANGE_TRANSITION", False)
-        )
+        # A breakout can begin in a confirmed RANGE. Use the same routing
+        # contract as StrategyManager; no exception to the canonical risk gate.
         if (
             regime in {MarketRegime.RANGE, MarketRegime.LOW_ACTIVITY}
-            and not research_range_transition
+            and not strategy_regime_eligible("ORBPro", regime)
         ):
             self._no_vote("non_breakout_regime")
             return None
