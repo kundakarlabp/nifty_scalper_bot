@@ -5873,9 +5873,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
     regime_symbol = "NSE:NIFTY"
 
     market_regime_detector = MarketRegimeDetector(
-        structural_selection=coalesce_bool(
-            "REGIME_STRUCTURAL_V2_ENABLED", default=True
-        )
+        structural_selection=coalesce_bool("REGIME_STRUCTURAL_V2_ENABLED", default=True)
     )
     market_regime_manager = MarketRegimeManager(
         market_regime_detector,
