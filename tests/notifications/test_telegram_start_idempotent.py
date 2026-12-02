@@ -6,6 +6,8 @@ data readiness. Async so it executes under the repo conftest hook.
 
 from __future__ import annotations
 
+import pytest
+
 from nifty_scalper_bot.notifications.telegram_controller import TelegramBot, TelegramDeps
 
 
@@ -139,6 +141,9 @@ async def test_start_retries_on_transient_timeout(monkeypatch) -> None:
     bot = TelegramBot(deps)
     app = MagicMock()
     app.initialize = AsyncMock(side_effect=TimedOut("Timed out"))  # fail at init
+    app.running = False
+    app.updater.running = False
+    app.shutdown = AsyncMock()
     app.add_error_handler = MagicMock()
     bot.application = app
     bot._register_handlers = lambda: None  # type: ignore[method-assign]
@@ -190,3 +195,104 @@ async def test_updater_stops_before_telegram_app_shutdown(monkeypatch) -> None:
     bot.application.stop.assert_not_awaited()
     bot.application.shutdown.assert_not_awaited()
     assert bot._started is False
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_start_retry_unwinds_partially_started_application(
+    monkeypatch, cleanup_fails
+) -> None:
+    """A polling timeout must not leave the Application running into retry."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from telegram.error import TimedOut
+
+    from nifty_scalper_bot.notifications import telegram_controller
+
+    bot = TelegramBot(TelegramDeps(token="dummy", chat_id=12345, app_version="test"))
+    events: list[str] = []
+    updater = SimpleNamespace(running=False)
+    app = SimpleNamespace(running=False, updater=updater, handlers={})
+
+    async def start_app() -> None:
+        if app.running:
+            raise RuntimeError("Application is already running")
+        app.running = True
+        events.append("app-start")
+
+    async def start_polling(**_kwargs) -> None:
+        updater.running = True
+        events.append("poll-start")
+        if events.count("poll-start") == 1:
+            raise TimedOut("polling startup timed out")
+
+    async def stop_polling() -> None:
+        assert updater.running and app.running
+        events.append("poll-stop")
+        if cleanup_fails:
+            raise RuntimeError("polling teardown uncertain")
+        updater.running = False
+
+    async def stop_app() -> None:
+        assert not updater.running and app.running
+        app.running = False
+        events.append("app-stop")
+
+    async def shutdown_app() -> None:
+        assert not updater.running and not app.running
+        events.append("app-shutdown")
+
+    updater.start_polling = AsyncMock(side_effect=start_polling)
+    updater.stop = AsyncMock(side_effect=stop_polling)
+    app.initialize = AsyncMock()
+    app.start = AsyncMock(side_effect=start_app)
+    app.stop = AsyncMock(side_effect=stop_app)
+    app.shutdown = AsyncMock(side_effect=shutdown_app)
+    app.bot = SimpleNamespace(delete_webhook=AsyncMock())
+    app.add_error_handler = Mock()
+    bot.application = app
+    monkeypatch.setattr(bot, "_register_handlers", lambda: None)
+    monkeypatch.setattr(bot, "_safe_send", AsyncMock())
+    monkeypatch.setattr(bot, "_ensure_alert_worker", lambda: None)
+    bot._bg_task_started = True
+
+    monkeypatch.setattr(telegram_controller, "claim_polling_owner", lambda **_: True)
+    monkeypatch.setattr(
+        telegram_controller,
+        "release_polling_owner",
+        lambda **_: events.append("release"),
+    )
+    original_create_task = asyncio.create_task
+
+    def record_retry(coro, **kwargs):
+        if kwargs.get("name") == "telegram-start-retry":
+            coro.close()
+            events.append("retry")
+            return Mock()
+        return original_create_task(coro, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_task", record_retry)
+    await bot.start()
+
+    if cleanup_fails:
+        assert events == ["app-start", "poll-start", "poll-stop"]
+        assert app.running and updater.running and bot._running
+        await bot.start()
+        assert events == ["app-start", "poll-start", "poll-stop"]
+        return
+
+    assert events == [
+        "app-start",
+        "poll-start",
+        "poll-stop",
+        "app-stop",
+        "app-shutdown",
+        "release",
+        "retry",
+    ]
+    assert not bot._started and not bot._running
+    await bot.start()
+    assert events[-2:] == ["app-start", "poll-start"]
+    assert app.running and updater.running and bot._started
+    assert bot._start_retry_attempt == 0
