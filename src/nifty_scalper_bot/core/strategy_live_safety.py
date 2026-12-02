@@ -7,6 +7,8 @@ approved signals are idempotent without depending on every strategy to stamp it.
 The approved SMC freshness guard rejects stale or unproven original sweeps
 using the live wall clock; a separate opt-in VWAP continuation freshness guard
 uses that same decision-time safety boundary without a nondeterministic strategy.
+Installation belongs to the completed StrategyManager module, not package
+initialization, so a partial import cannot silently omit the guard.
 """
 
 from __future__ import annotations
@@ -16,16 +18,14 @@ import os
 import time
 from contextlib import suppress
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nifty_scalper_bot.config.defaults import QUOTE_STALE_THRESHOLD_MS
-from nifty_scalper_bot.execution.readiness import (
-    HistoryReadinessPolicy,
-    resolve_max_quote_age_seconds,
-)
-from nifty_scalper_bot.strategies.signal_generator import Signal
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 from nifty_scalper_bot.utils.symbols import normalize_symbol
+
+if TYPE_CHECKING:
+    from nifty_scalper_bot.strategies.signal_generator import Signal
 
 LOG = get_logger(__name__)
 TRUTHY = {"1", "true", "yes", "y", "on", "live"}
@@ -104,6 +104,8 @@ def _canonical_bars_available(manager: Any, symbol: str) -> int:
 
 
 def _required_bars(manager: Any) -> int:
+    from nifty_scalper_bot.execution.readiness import HistoryReadinessPolicy
+
     policy = HistoryReadinessPolicy.from_env()
     raw = getattr(manager, "_required_candles", policy.option_eval_min_bars)
     with suppress(Exception):
@@ -112,6 +114,8 @@ def _required_bars(manager: Any) -> int:
 
 
 def _live_tick_max_age_seconds() -> float:
+    from nifty_scalper_bot.execution.readiness import resolve_max_quote_age_seconds
+
     return resolve_max_quote_age_seconds(
         "HYDRATION_LIVE_TICK_MAX_AGE_SECONDS",
         "HYDRATION_LIVE_TICK_MAX_AGE_MS",
@@ -695,6 +699,8 @@ def _orderflow_selected_option_block(signal: Signal) -> dict[str, Any] | None:
 
 
 def _final_filter(manager: Any, signal: Signal, trace_id: str | None) -> Signal | None:
+    from nifty_scalper_bot.strategies.signal_generator import Signal
+
     filter_fn = getattr(manager, "_filter_signal", None)
     if callable(filter_fn):
         try:
