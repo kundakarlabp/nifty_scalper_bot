@@ -151,6 +151,28 @@ def test_only_verified_range_reversal_may_use_neutral_context(monkeypatch) -> No
     )
     assert countertrend is not None
     assert countertrend.metadata["direction_contract"]["reversal_exemption"] is True
+
+    # A supplementary trigger must neither veto the verified reversal nor
+    # inherit its exception. Test both orderings and both direction paths.
+    for other in ("ORBPro", "SMC"):
+        supplementary = _signal_evidence(other)
+        for votes in (
+            [(signal, evidence), supplementary],
+            [supplementary, (signal, evidence)],
+        ):
+            for context in (neutral, {**_live_indicators("PE"), "regime": "RANGE"}):
+                approved = manager._combine_strategy_votes(
+                    symbol=_CE, signals=votes, indicators=context
+                )
+                assert approved is not None
+                assert approved.metadata["strategy_name"] == "RangeVWAPReclaim"
+                assert approved.metadata["direction_contract"]["reversal_exemption"]
+                assert approved.metadata["excluded_unconfirmed_triggers"] == [other]
+                assert [
+                    item["strategy"]
+                    for item in approved.metadata["qualified_trigger_candidates"]
+                ] == ["RangeVWAPReclaim"]
+
     signal.metadata["range_option_flow_verified"] = False
     evidence.metadata["range_option_flow_verified"] = False
     unverified = manager._combine_strategy_votes(
@@ -159,6 +181,14 @@ def test_only_verified_range_reversal_may_use_neutral_context(monkeypatch) -> No
         indicators={**_live_indicators("PE"), "regime": "RANGE"},
     )
     assert unverified is None
+    assert (
+        manager._combine_strategy_votes(
+            symbol=_CE,
+            signals=[(signal, evidence), _signal_evidence("ORBPro")],
+            indicators={**_live_indicators("PE"), "regime": "RANGE"},
+        )
+        is None
+    )
     signal.metadata["range_option_flow_verified"] = True
     evidence.metadata["range_option_flow_verified"] = True
 
@@ -171,6 +201,28 @@ def test_only_verified_range_reversal_may_use_neutral_context(monkeypatch) -> No
             symbol=_CE, signals=[(signal, evidence)], indicators={**neutral, **changed}
         )
         assert rejected is None
+        assert (
+            manager._combine_strategy_votes(
+                symbol=_CE,
+                signals=[(signal, evidence), _signal_evidence("ORBPro")],
+                indicators={**neutral, **changed},
+            )
+            is None
+        )
+
+    # Real opposing context still vetoes the otherwise valid range reversal.
+    assert (
+        manager._combine_strategy_votes(
+            symbol=_CE,
+            signals=[
+                (signal, evidence),
+                _signal_evidence("ORBPro"),
+                _signal_evidence("OrderFlow", role="context", aligned_context=False),
+            ],
+            indicators=neutral,
+        )
+        is None
+    )
 
     ordinary = _signal_evidence("VWAPPro")
     assert (
