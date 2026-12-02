@@ -243,3 +243,69 @@ def test_rest_history_and_current_partial_never_mark_live() -> None:
     assert runner._candle_versions[symbol] == 0
     assert runner._data_phase[symbol] == "HYDRATION"
     assert len(runner._indicator_engine.bars) == 2
+
+
+def test_failed_indicator_update_keeps_completed_candle_retryable(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner._should_skip_live_nifty_candle",
+        lambda *_: False,
+    )
+    runner = _canonical_live_bar_runner()
+    symbol = "NFO:NIFTY26N1725100CE"
+    minute = datetime(2026, 11, 17, 4, 0, tzinfo=timezone.utc)
+    rows = [
+        _canonical_test_bar(minute + timedelta(minutes=i), "ws_candle")
+        for i in range(2)
+    ]
+    runner._candle_engines = {
+        symbol: SimpleNamespace(get_completed_tail=lambda _limit: rows)
+    }
+    update = runner._indicator_engine.update_bar
+
+    def unavailable(_symbol, _bar):
+        raise RuntimeError("indicator ingestion failed")
+
+    runner._indicator_engine.update_bar = unavailable
+    assert runner._ingest_live_canonical_completed_bars(symbol) is None
+    assert symbol not in runner._last_bar_ts
+    assert not runner._symbol_history.get(symbol)
+    assert runner._candle_versions[symbol] == 0
+
+    runner._indicator_engine.update_bar = update
+    accepted = runner._ingest_live_canonical_completed_bars(symbol)
+    assert accepted is not None
+    assert accepted.timestamp == minute + timedelta(minutes=1)
+    assert runner._indicator_engine.bars == [row["timestamp"] for row in rows]
+    assert runner._candle_versions[symbol] == 2
+    assert runner._ingest_live_canonical_completed_bars(symbol) is None
+
+
+def test_completed_underlying_refresh_precedes_bracket_statistics(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner._should_skip_live_nifty_candle",
+        lambda *_: False,
+    )
+    runner = _canonical_live_bar_runner()
+    symbol = "NSE:NIFTY"
+    runner._candle_versions[symbol] = 0
+    minute = datetime(2026, 11, 17, 4, 0, tzinfo=timezone.utc)
+    observed: list[str] = []
+    runner._strategy_manager = SimpleNamespace(
+        _regime_manager=SimpleNamespace(request_refresh=observed.append)
+    )
+    runner._bracket_manager = SimpleNamespace()
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("ATR unavailable")
+
+    runner._indicator_engine.compute_atr = unavailable
+    runner._ingest_bar(symbol, _bar(minute, 24_000.0))
+    assert runner._last_bar_ts[symbol] == minute
+    assert runner._indicator_engine.bars == [minute]
+    assert observed == [symbol]
+    runner._ingest_bar(symbol, _bar(minute, 24_000.0))
+    assert observed == [symbol]
