@@ -793,10 +793,13 @@ def _execution_items(snap: Mapping[str, Any]) -> dict[str, Any]:
         "open_positions": _compact(_count(snap.get("open_positions"))),
         "bracket_manager_attached": _bool(snap.get("bracket_manager_attached")),
         "unresolved_exit": _value(snap.get("unresolved_exit"), "none"),
-        "emergency_stop": _first_attr(
-            order,
-            ("emergency_stopped", "kill_switch_engaged", "is_kill_switch_engaged"),
-        ) or "WARN: state unavailable",
+        "emergency_stop": _value(
+            _first_attr(
+                order,
+                ("emergency_stopped", "kill_switch_engaged", "is_kill_switch_engaged"),
+            ),
+            "WARN: state unavailable",
+        ),
     }
 
     last_order_rejection = snap.get("last_order_rejection")
