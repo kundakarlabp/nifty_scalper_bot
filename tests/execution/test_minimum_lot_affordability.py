@@ -93,6 +93,22 @@ def test_zero_balance_is_known_and_not_replaced_by_fallback() -> None:
     assert result.balance_source == "data_hub"
 
 
+def test_legacy_balance_reader_failure_keeps_capacity_unknown() -> None:
+    def unavailable():
+        raise RuntimeError("balance unavailable")
+
+    result = evaluate_minimum_lot_affordability(
+        symbol="NFO:NIFTY26AUG25000CE",
+        quote={"ask": 100.0},
+        order_manager=_OrderManager(),
+        data_hub=SimpleNamespace(get_available_balance=unavailable),
+    )
+
+    assert result.determinate is False
+    assert result.affordable is False
+    assert result.reason == "available_balance_unavailable"
+
+
 def test_missing_ask_fails_closed_without_ltp_substitution() -> None:
     result = evaluate_minimum_lot_affordability(
         symbol="NFO:NIFTY26AUG25000CE",
