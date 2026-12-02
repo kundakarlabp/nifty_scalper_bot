@@ -808,7 +808,7 @@ class MarketRegimeManager:
                         if callable(active_future)
                         else None
                     )
-                    if future is not None:
+                    if callable(active_future) and future is not None:
                         cutoff = datetime.fromtimestamp(spot_bar + 60, tz=now.tzinfo)
                         future_data = getter(future, now=cutoff) or {}
                         ratio = future_data.get("volume_spike_ratio")
