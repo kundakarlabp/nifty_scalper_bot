@@ -233,8 +233,15 @@ async def test_stop_settles_running_tick_tasks_without_pending_task_warning() ->
 
 
 @pytest.mark.asyncio
-async def test_async_stop_awaits_tick_tasks_and_clears_references() -> None:
+async def test_async_stop_awaits_tick_tasks_and_clears_references(tmp_path) -> None:
+    from nifty_scalper_bot.storage.replay_archive import ReplayArchive, load_session
+
     mdm = MarketDataManager(broker=None, websocket=None, settings={})
+    archive = ReplayArchive(tmp_path)
+    mdm._replay_archive = archive
+    observed = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)
+    archive.record("snapshot", {}, observed)
+    archive.record("tick", {"symbol": SYMBOL, "ltp": 25000}, observed)
     loop = asyncio.get_running_loop()
     mdm._started = True
     task_exits: list[str] = []
@@ -254,6 +261,12 @@ async def test_async_stop_awaits_tick_tasks_and_clears_references() -> None:
     await mdm.async_stop()
 
     assert sorted(task_exits) == ["consumer", "drain"]
+    assert not archive._thread.is_alive()
+    assert archive.stats()["pending"] == 0
+    assert [row["kind"] for row in load_session(tmp_path / "2026-12-01.jsonl")] == [
+        "snapshot",
+        "tick",
+    ]
     assert drain_task.done()
     assert consumer_task.done()
     assert mdm._tick_drain_task is None
