@@ -62,7 +62,8 @@ def _hash_chat_id(chat_id: int) -> str:
 
 
 _TELEGRAM_MAX_CHARS = 3500
-_TRUNCATION_SUFFIX = "\n…(truncated)"\n
+_TRUNCATION_SUFFIX = "\n…(truncated)"
+
 
 @dataclass(slots=True)
 class TelegramPollingMetrics:
