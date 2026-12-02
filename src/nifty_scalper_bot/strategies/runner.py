@@ -37,8 +37,9 @@ Runtime role:
 - Rechecks the canonical regime gate immediately before live entry submission.
 - Gap repair imports complete, valid observed cached bars only; never invents
   OHLCV fields. Canonical catch-up expands the bounded tail after interruptions.
-- Completed observed underlying closes request the manager's coalesced refresh;
-  synthetic or explicitly unfinished history cannot advance runner readiness.
+- Completed observed underlying closes request the manager's coalesced refresh
+  after successful indicator ingestion, independently of bracket statistics.
+  A failed indicator update cannot advance runner history or live provenance.
 
 Position in the pipeline:
     data/data_hub.py / data/market_data_manager.py -> THIS FILE (runner.py)
@@ -7413,6 +7414,10 @@ class StrategyRunner:
             if self._last_bar_ts.get(symbol) == start:
                 accepted = bar
                 last_known = start
+            elif not _should_skip_live_nifty_candle(symbol, start):
+                # A valid completed row that failed ingestion must remain
+                # retryable; do not advance past it in this catch-up batch.
+                break
         return accepted
 
     def _ingest_bar(
@@ -7463,27 +7468,19 @@ class StrategyRunner:
                 )
             return
 
-        # 2. STATE: Update High-Water Mark
-        history = self._symbol_history.setdefault(symbol, [])
+        # 2. Repair observed gaps before ingesting the new completed minute.
+        history = self._symbol_history.get(symbol, [])
         if not is_backfill and last_ts and history:
             expected_next = last_ts + timedelta(minutes=1)
             if bar.timestamp > expected_next:
                 repaired = self._repair_candle_gap(symbol, history[-1], bar)
-                for synthetic_bar in repaired:
-                    self._ingest_bar(symbol, synthetic_bar, is_backfill=True)
-
-        if not last_ts or bar.timestamp > last_ts:
-            self._last_bar_ts[symbol] = bar.timestamp
-        history.append(bar)
-        if not is_backfill:
-            self._candle_versions[symbol] += 1
-        history_cap = _runner_history_cap()
-        if len(history) > history_cap:
-            del history[:-history_cap]
+                for repaired_bar in repaired:
+                    self._ingest_bar(symbol, repaired_bar, is_backfill=True)
+                    if self._last_bar_ts.get(symbol) != repaired_bar.timestamp:
+                        return
 
         try:
-            # 3. INDICATORS: Feed the Engine
-            # [FIX] Use update_price() instead of update_bar().
+            # 3. INDICATORS: Feed the Engine before committing runner state.
             if hasattr(self._indicator_engine, "update_bar"):
                 self._indicator_engine.update_bar(symbol, bar)
             else:
@@ -7498,6 +7495,25 @@ class StrategyRunner:
                     is_complete=True,
                     is_provisional=False,
                 )
+
+            # Commit the minute only after indicator ingestion succeeds.
+            # The canonical completed row can be retried on a failed update.
+            self._last_bar_ts[symbol] = bar.timestamp
+            history = self._symbol_history.setdefault(symbol, [])
+            history.append(bar)
+            if not is_backfill:
+                self._candle_versions[symbol] += 1
+            history_cap = _runner_history_cap()
+            if len(history) > history_cap:
+                del history[:-history_cap]
+
+            # The manager owns refresh scheduling. Publish observed closes
+            # before unrelated readiness and bracket-statistics work.
+            if not is_backfill:
+                regime_mgr = getattr(getattr(self, "_strategy_manager", None), "_regime_manager", None)
+                request_refresh = getattr(regime_mgr, "request_refresh", None)
+                if callable(request_refresh):
+                    request_refresh(symbol)
 
             self._update_symbol_readiness(symbol)
 
@@ -7519,14 +7535,6 @@ class StrategyRunner:
                     self._bracket_manager, "update_market_stats"
                 ):
                     self._bracket_manager.update_market_stats(symbol, atr=atr_value)
-
-            # The manager owns refresh scheduling. Never queue one coroutine
-            # for each option or historical candle.
-            if not is_backfill:
-                regime_mgr = getattr(getattr(self, "_strategy_manager", None), "_regime_manager", None)
-                request_refresh = getattr(regime_mgr, "request_refresh", None)
-                if callable(request_refresh):
-                    request_refresh(symbol)
 
             # 5. EXECUTION: Trigger Strategies
             # CRITICAL: Do NOT run strategies during backfill
