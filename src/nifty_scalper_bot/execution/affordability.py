@@ -88,9 +88,10 @@ def _available_balance(
     getter = getattr(data_hub, "get_available_balance", None)
     if callable(getter):
         try:
-            raw = getter(force=False)
-        except TypeError:
-            raw = getter()
+            try:
+                raw = getter(force=False)
+            except TypeError:
+                raw = getter()
         except Exception:
             raw = None
         parsed = _finite_float(raw, minimum=0.0)
