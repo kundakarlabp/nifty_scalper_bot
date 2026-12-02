@@ -3277,6 +3277,9 @@ class StrategyManager(_BaseStrategyManager):
         indicators["regime_raw"] = raw_regime_name
         indicators["regime_transition_pending"] = regime_transition_pending
         indicators["regime_gate_allowed"] = regime_allowed
+        indicators["regime_confirmed_completed_bars"] = (
+            gate_decision.confirmed_completed_bars if gate_decision is not None else 0
+        )
         indicators["regime_evidence_status"] = regime_decision_action
         indicators.update(self._regime_shadow_context(raw_regime_snapshot))
         indicators.setdefault("decision_at", datetime.now(timezone.utc).isoformat())

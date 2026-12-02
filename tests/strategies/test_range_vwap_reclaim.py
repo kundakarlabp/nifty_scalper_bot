@@ -1075,6 +1075,27 @@ def test_live_range_pilot_emits_executable_stop_target_only_with_proof(
     assert signal.stop_loss == 94.0
     assert signal.target == 112.0
 
+    # The first strategy evaluation can reuse the manager's two completed
+    # RANGE observations, but only at the exact futures evidence timestamp.
+    fresh = RangeVWAPReclaimStrategy(RangeVWAPReclaimStrategyConfig(), History(bars()))
+    fresh.attach_persistent_guard(PositionManager(str(tmp_path / "fresh.json")))
+    stamp = datetime.fromisoformat(bars()[-1]["timestamp"]).timestamp()
+    context = indicators(
+        regime="RANGE",
+        regime_raw="RANGE",
+        regime_stable="RANGE",
+        regime_gate_allowed=True,
+        regime_transition_pending=False,
+        regime_confirmed_completed_bars=2,
+        _regime_adjustments={"completed_bar_timestamp": stamp - 60},
+    )
+    assert fresh._evaluate_signal(OPTION, context, 100.0) is None
+    assert fresh.last_no_vote_reason == "range_two_completed_regime_bars_required"
+    context["_regime_adjustments"]["completed_bar_timestamp"] = stamp
+    signal = fresh._evaluate_signal(OPTION, context, 100.0)
+    assert signal is not None, fresh.last_no_vote_reason
+    assert signal.metadata["range_option_flow_verified"] is True
+
 
 def test_broader_direction_can_coexist_with_local_range() -> None:
     data = bars()

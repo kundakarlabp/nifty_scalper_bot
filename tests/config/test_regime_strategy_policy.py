@@ -39,6 +39,10 @@ def test_regime_strategy_compatibility_is_structural_and_non_numeric() -> None:
     assert (
         regime_policy.regime_strategy_compatibility("RANGE", "VWAPPro") == "compatible"
     )
+    assert (
+        regime_policy.regime_strategy_compatibility("RANGE", "RangeVWAPReclaim")
+        == "preferred"
+    )
     assert regime_policy.regime_strategy_compatibility("EVENT", "VWAPPro") == "caution"
     assert (
         regime_policy.regime_strategy_compatibility("UNKNOWN", "VWAPPro") == "unknown"

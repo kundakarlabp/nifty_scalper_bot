@@ -417,11 +417,13 @@ def test_live_regime_requires_completed_evidence_and_reconfirms_after_gap(
     clock[0] += 1
     ingest(stamp=first)
     assert not manager.can_trade()
+    assert manager.evaluate_trade().confirmed_completed_bars == 0
     clock[0] += 59
     ingest(stamp=first + 60)
     assert manager.can_trade(
         expected_regime="TREND", expected_completed_bar_timestamp=first + 60
     )
+    assert manager.evaluate_trade().confirmed_completed_bars == 2
     assert not manager.can_trade(
         expected_regime="RANGE", expected_completed_bar_timestamp=first + 60
     )
@@ -496,6 +498,76 @@ def test_completed_regime_inputs_exclude_provisional_and_unverified_volume(
     rows.append(missing)
     rows.append(dict(rows[-1], close=rows[-1]["close"] + 0.5))
     assert engine.get_completed_regime_inputs("NSE:NIFTY", now=now) == {}
+
+
+@pytest.mark.asyncio
+async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
+    monkeypatch,
+) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.core import market_regime_manager as regime_module
+    from nifty_scalper_bot.strategies.indicators import IndicatorEngine
+
+    start = datetime(2026, 11, 27, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+    now = start + timedelta(minutes=65, seconds=20)
+    future = "NFO:NIFTY26NOVFUT"
+    rows = [
+        {
+            "timestamp": start + timedelta(minutes=i),
+            "open": 25000.0,
+            "high": 25002.0,
+            "low": 24998.0,
+            "close": 25000.0,
+            "volume": 1000.0,
+            "is_complete": True,
+            "is_provisional": False,
+        }
+        for i in range(65)
+    ]
+    rows[-2]["volume"] = 2000.0
+    rows[-1]["volume"] = 9000.0
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    class Hub:
+        def get_active_futures_symbol(self):
+            return future
+
+    engine = IndicatorEngine()
+    monkeypatch.setattr(
+        engine,
+        "get_history",
+        lambda symbol, **kwargs: rows if symbol == future else rows[:-1],
+    )
+    monkeypatch.setattr(regime_module, "datetime", FixedDatetime)
+    monkeypatch.setattr(regime_module.time, "time", lambda: now.timestamp())
+    manager = MarketRegimeManager(
+        MarketRegimeDetector(),
+        indicators=engine,
+        datahub=Hub(),
+        regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
+    )
+    await manager.refresh_from_indicators()
+    snapshot = manager.get_raw_snapshot()
+    assert snapshot is not None
+    assert (
+        snapshot.adjustments["completed_bar_timestamp"]
+        == rows[-2]["timestamp"].timestamp()
+    )
+    assert snapshot.adjustments["volume_ratio"] == 2.0
+
+    # The aligned bar becomes unavailable; a later futures bar cannot stand in.
+    rows[-2]["volume"] = 0.0
+    now += timedelta(seconds=1)
+    await manager.refresh_from_indicators()
+    snapshot = manager.get_raw_snapshot()
+    assert snapshot is not None
+    assert snapshot.adjustments.get("volume_ratio") is None
 
 
 def test_shared_price_path_keeps_flat_and_directional_evidence_distinct():
