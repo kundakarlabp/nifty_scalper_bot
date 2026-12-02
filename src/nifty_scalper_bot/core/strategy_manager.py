@@ -37,6 +37,8 @@ Direction-authority invariant:
 - The final option combiner gate independently revalidates direction alignment.
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
   trigger on the same underlying side; opposing context still fails closed.
+- A verified range reversal may stand alone when other same-side triggers
+  cannot satisfy the underlying direction contract.
 - Bounded research parity and sampled no-vote telemetry never authorize entry."""
 
 from __future__ import annotations
@@ -4914,18 +4916,6 @@ class StrategyManager(_BaseStrategyManager):
             )
             return None
         side = next(iter(trigger_sides))
-        # Only this dedicated completed-futures reversal may oppose the older
-        # trend classifier. Require its verified option-flow and cash-risk
-        # evidence; no other strategy inherits an exception.
-        range_reversal_verified = bool(
-            len(trigger_votes) == 1
-            and verified_range_vwap_reversal(
-                dict(trigger_votes[0][0].metadata or {}),
-                strategy=trigger_votes[0][1].strategy,
-                side=side,
-            )
-        )
-
         direction = str(
             indicator_map.get("underlying_direction_bias")
             or indicator_map.get("direction_bias")
@@ -4934,6 +4924,34 @@ class StrategyManager(_BaseStrategyManager):
         direction_state = str(
             indicator_map.get("underlying_direction_state") or ""
         ).upper()
+        excluded_unconfirmed_triggers: list[str] = []
+        # Only this dedicated completed-futures reversal may oppose the older
+        # trend classifier. Other same-side triggers cannot borrow its proof
+        # or veto it merely by being present. Preserve ordinary arbitration
+        # when the underlying direction already supports the candidate.
+        if side != direction and len(trigger_votes) > 1:
+            verified_reversals = [
+                (signal, evidence)
+                for signal, evidence in trigger_votes
+                if verified_range_vwap_reversal(
+                    dict(signal.metadata or {}), strategy=evidence.strategy, side=side
+                )
+            ]
+            if len(verified_reversals) == 1:
+                excluded_unconfirmed_triggers = [
+                    str(evidence.strategy)
+                    for signal, evidence in trigger_votes
+                    if signal is not verified_reversals[0][0]
+                ]
+                trigger_votes = verified_reversals
+        range_reversal_verified = bool(
+            len(trigger_votes) == 1
+            and verified_range_vwap_reversal(
+                dict(trigger_votes[0][0].metadata or {}),
+                strategy=trigger_votes[0][1].strategy,
+                side=side,
+            )
+        )
         neutral_range_reversal = bool(
             range_reversal_verified
             and direction_state == UnderlyingDirectionState.NEUTRAL.value
@@ -5166,7 +5184,6 @@ class StrategyManager(_BaseStrategyManager):
             if smc_orderflow_only
             else None
         )
-        excluded_unconfirmed_triggers: list[str] = []
         if smc_confirmation_block_reason is not None:
             remaining_triggers = [
                 (signal, evidence)
