@@ -878,6 +878,8 @@ def test_regime_confirmation_never_counts_duplicate_or_backward_bar():
     assert strategy._regime_bar_confirmed(FUTURE, t) is False
     assert strategy._regime_bar_confirmed(FUTURE, newer) is True
     assert strategy._regime_bar_confirmed(FUTURE, t) is False
+    assert strategy._regime_bars[FUTURE] == (newer, 2)
+    assert strategy._regime_bar_confirmed(FUTURE, newer) is True
 
 
 def test_same_excursion_requires_real_vwap_reset():
@@ -1406,6 +1408,27 @@ def test_nested_range_requires_aligned_canonical_spot_and_futures(monkeypatch) -
     monkeypatch.setattr(strategy, "_load_persistent_guard", lambda _at: True)
     strategy._evaluate_signal(OPTION, context, 100.0)
     assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
+
+    # One late close must not wipe the previous verified observation.
+    key = f"{FUTURE}:LOCAL_TREND"
+    previous = bars()[-2]["timestamp"]
+    current = bars()[-1]["timestamp"]
+    strategy._regime_bar_confirmed(key, previous)
+    context["_regime_adjustments"] = {
+        "completed_bar_timestamp": datetime.fromisoformat(previous).timestamp(),
+    }
+    assert strategy._evaluate_signal(OPTION, context, 100.0) is None
+    assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
+    assert strategy._regime_bars[key] == (previous, 1)
+
+    # A matching observation without the required broad/local proof does reset.
+    context["_regime_adjustments"]["completed_bar_timestamp"] = (
+        datetime.fromisoformat(current).timestamp()
+    )
+    assert strategy._evaluate_signal(OPTION, context, 100.0) is None
+    assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
+    assert key not in strategy._regime_bars
+
     context["regime_raw"] = "RANGE"
     strategy._evaluate_signal(OPTION, context, 100.0)
     reason = "range_local_trend_canonical_evidence_unconfirmed"
