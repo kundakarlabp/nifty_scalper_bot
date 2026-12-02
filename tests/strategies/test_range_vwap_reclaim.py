@@ -1422,9 +1422,9 @@ def test_nested_range_requires_aligned_canonical_spot_and_futures(monkeypatch) -
     assert strategy._regime_bars[key] == (previous, 1)
 
     # A matching observation without the required broad/local proof does reset.
-    context["_regime_adjustments"]["completed_bar_timestamp"] = (
-        datetime.fromisoformat(current).timestamp()
-    )
+    context["_regime_adjustments"]["completed_bar_timestamp"] = datetime.fromisoformat(
+        current
+    ).timestamp()
     assert strategy._evaluate_signal(OPTION, context, 100.0) is None
     assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
     assert key not in strategy._regime_bars
