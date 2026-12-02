@@ -94,6 +94,7 @@ _READINESS_PRIORITY = [
     "broker_auth_invalid",
     "broker_session_invalid",
     "broker_balance_unavailable",
+    "minimum_lot_one_tick_risk_unaffordable",
     "minimum_lot_unaffordable",
     "execution_capacity_unavailable",
     "position_reconciliation_failed",
