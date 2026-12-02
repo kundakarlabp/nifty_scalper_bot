@@ -369,3 +369,65 @@ def test_command_list_has_no_legacy_duplicates_or_fuzz_names() -> None:
     joined = " ".join(OPERATOR_COMMAND_NAMES)
     assert not re.search(r"\b(statuscheck|diagnostics|panic|emergencystop|go_live)\b", joined)
     assert len(OPERATOR_COMMAND_NAMES) == len(set(OPERATOR_COMMAND_NAMES))
+
+
+@pytest.mark.asyncio
+async def test_missing_chat_configuration_fails_closed() -> None:
+    app = FakeApp()
+    service = SimpleNamespace()
+    register_operator_commands(app, service)  # type: ignore[arg-type]
+    update = DummyUpdate()
+    await _handler(app, "ping").callback(update, DummyContext())  # type: ignore[arg-type]
+    assert update.effective_message.replies == []
+
+
+@pytest.mark.asyncio
+async def test_long_reply_preserves_every_character() -> None:
+    from nifty_scalper_bot.notifications.operator_telegram import safe_reply
+
+    update = DummyUpdate()
+    payload = "market\n" * 1200 + "📈" * 2000
+    await safe_reply(update, payload)  # type: ignore[arg-type]
+    replies = update.effective_message.replies
+    assert len(replies) > 1
+    assert "".join(replies) == payload
+    assert all(len(part.encode("utf-16-le")) // 2 <= 3500 for part in replies)
+
+
+@pytest.mark.asyncio
+async def test_execution_preserves_explicit_false_and_zero() -> None:
+    app = FakeApp()
+    service = SimpleNamespace(
+        chat_id=12345,
+        deps=SimpleNamespace(
+            bot_context=SimpleNamespace(broker_ready=False, live_orders_armed=True),
+            broker_client=SimpleNamespace(is_connected=True),
+            risk_manager=SimpleNamespace(trades_today=0, breaker_tripped=False),
+            position_manager=SimpleNamespace(trades_today=5, open_positions=[]),
+            order_manager=SimpleNamespace(open_positions=["stale"]),
+        ),
+    )
+    register_operator_commands(app, service)  # type: ignore[arg-type]
+    update = DummyUpdate(text="/exec")
+    await _handler(app, "exec").callback(update, DummyContext())  # type: ignore[arg-type]
+    reply = update.effective_message.replies[-1]
+    assert "Execution: BLOCKED" in reply
+    assert "Admission" in reply
+    assert "Exposure and protection" in reply
+    assert "broker_ready: BLOCKED" in reply
+    assert "daily_trades: 0" in reply
+    assert "open_positions: 0" in reply
+    assert "risk_breaker: False" in reply
+
+
+@pytest.mark.asyncio
+async def test_market_and_check_market_share_report() -> None:
+    app = FakeApp()
+    register_operator_commands(app, SimpleNamespace(chat_id=12345))  # type: ignore[arg-type]
+    market = DummyUpdate(text="/market")
+    check = DummyUpdate(text="/check_market")
+    await _handler(app, "market").callback(market, DummyContext())  # type: ignore[arg-type]
+    await _handler(app, "check_market").callback(check, DummyContext())  # type: ignore[arg-type]
+    assert market.effective_message.replies == check.effective_message.replies
+    assert "Call (CE)" in market.effective_message.replies[0]
+    assert "Put (PE)" in market.effective_message.replies[0]
