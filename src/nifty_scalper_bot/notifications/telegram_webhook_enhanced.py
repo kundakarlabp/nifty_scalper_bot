@@ -62,7 +62,7 @@ def _hash_chat_id(chat_id: int) -> str:
 
 
 _TELEGRAM_MAX_CHARS = 3500
-
+_TRUNCATION_SUFFIX = "\n…(truncated)"\n
 
 @dataclass(slots=True)
 class TelegramPollingMetrics:
@@ -78,6 +78,16 @@ class TelegramPollingMetrics:
             "polling_updates": self.polling_updates,
             "polling_errors": self.polling_errors,
         }
+
+
+def _clamp(text: str, *, limit: int = _TELEGRAM_MAX_CHARS) -> str:
+    """Clamp ``text`` to ``limit`` characters with an ellipsis suffix."""
+
+    if len(text) <= limit:
+        return text
+    if limit <= len(_TRUNCATION_SUFFIX):
+        return _TRUNCATION_SUFFIX[:limit]
+    return text[: limit - len(_TRUNCATION_SUFFIX)] + _TRUNCATION_SUFFIX
 
 
 def iter_chunks(text: str, size: int = _TELEGRAM_MAX_CHARS) -> Iterable[str]:

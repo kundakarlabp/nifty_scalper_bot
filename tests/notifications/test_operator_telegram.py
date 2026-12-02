@@ -463,11 +463,16 @@ async def test_position_count_match_is_not_reconciliation_proof() -> None:
     register_operator_commands(app, service)  # type: ignore[arg-type]
     update = DummyUpdate(text="/positions")
     await _handler(app, "positions").callback(update, DummyContext())  # type: ignore[arg-type]
-    assert "COUNT MATCH: verify symbols and quantities" in update.effective_message.replies[-1]
+    assert (
+        "COUNT MATCH: verify symbols and quantities"
+        in update.effective_message.replies[-1]
+    )
 
 
 @pytest.mark.asyncio
-async def test_version_uses_same_build_sha_as_status(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_version_uses_same_build_sha_as_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from nifty_scalper_bot.notifications import operator_telegram
 
     monkeypatch.setattr(operator_telegram, "_resolve_build_sha", lambda: "deployed-sha")
