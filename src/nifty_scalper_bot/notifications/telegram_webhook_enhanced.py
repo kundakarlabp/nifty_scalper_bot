@@ -1,6 +1,9 @@
-"""Webhook-first Telegram integration with rate-limited notifications
-and bounded plain-text replies shared with the operator command registry.
-The standalone fallback supports only liveness/status/help.
+"""Purpose: Deliver rate-limited Telegram notifications and webhook updates.
+
+Responsibilities: Share bounded plain-text reply chunks with the operator
+registry; dispatch updates to the attached PTB application or standalone console.
+Safety: Standalone fallback provides only liveness/status/help; trading control
+and operator authorization belong to the canonical command registry.
 """
 
 from __future__ import annotations
@@ -82,6 +85,8 @@ def iter_chunks(text: str, size: int = _TELEGRAM_MAX_CHARS) -> Iterable[str]:
 
     if size <= 0:
         raise ValueError("size must be positive")
+    if size == 1 and any(ord(char) > 0xFFFF for char in text):
+        raise ValueError("size cannot accommodate supplementary Unicode")
     start = units = 0
     for index, char in enumerate(text):
         width = 2 if ord(char) > 0xFFFF else 1
@@ -91,6 +96,7 @@ def iter_chunks(text: str, size: int = _TELEGRAM_MAX_CHARS) -> Iterable[str]:
             units = 0
         units += width
     yield text[start:]
+
 
 async def safe_reply_text(
     bot: Bot,

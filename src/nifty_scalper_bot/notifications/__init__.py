@@ -36,8 +36,6 @@ def _install_alert_log_hygiene() -> None:
         return
 
 
-
-
 _install_telegram_log_filters()
 _install_alert_log_hygiene()
 

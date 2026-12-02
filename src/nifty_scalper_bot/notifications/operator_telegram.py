@@ -303,6 +303,21 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
 
     risk_snapshot = _safe_call(getattr(risk, "snapshot", None)) if risk is not None else None
     risk_snapshot_dict = _obj_to_dict(risk_snapshot)
+    daily_pnl = next(
+        (
+            risk_snapshot_dict[key]
+            for key in ("daily_realized", "day_pnl", "daily_pnl")
+            if risk_snapshot_dict.get(key) is not None
+        ),
+        None,
+    )
+    if daily_pnl is None:
+        daily_pnl = _first_attr(risk, ("day_pnl", "daily_pnl", "_daily_realized_pnl"))
+    daily_loss_limit = risk_snapshot_dict.get("daily_loss_limit")
+    if daily_loss_limit is None:
+        daily_loss_limit = _first_attr(
+            risk, ("daily_loss_limit", "max_daily_loss", "max_daily_loss_absolute")
+        )
     risk_settings = getattr(risk, "settings", None)
     trades_today = _first_attr(risk, ("trades_today", "daily_trade_count", "trade_count_today"))
     if trades_today is None:
@@ -404,6 +419,8 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
         "strategy_manager": strategy_manager,
         "risk": risk,
         "risk_snapshot": risk_snapshot_dict,
+        "daily_pnl": daily_pnl,
+        "daily_loss_limit": daily_loss_limit,
         "order": order,
         "broker": broker,
         "position_manager": position_manager,
@@ -435,6 +452,7 @@ def _lines(
         lines.append("")
         lines.extend(f"{key}: {_value(value)}" for key, value in remaining.items())
     return "\n".join(lines)
+
 
 def _command_name_from_update(update: Update) -> str:
     text = _message_text(update)
@@ -626,6 +644,7 @@ async def cmd_status(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any)
         ),
     )
 
+
 async def cmd_health(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
     top = snap.get("live_block_reason") or _why_reason(snap) or "none"
@@ -683,6 +702,7 @@ async def cmd_market(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any)
         ),
     )
 
+
 async def cmd_check_core(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
     ctx = _context(service)
@@ -715,7 +735,12 @@ async def cmd_check_execution(update: Update, _: ContextTypes.DEFAULT_TYPE, serv
 async def cmd_exec(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
     blocker = snap.get("current_execution_blocker")
-    if blocker or snap.get("live_orders_armed") is False or snap.get("broker_ready") is False:
+    if (
+        blocker
+        or snap.get("live_orders_armed") is False
+        or snap.get("broker_ready") is False
+        or snap.get("current_risk_breaker") is True
+    ):
         status = "BLOCKED"
     elif snap.get("live_orders_armed") is True and snap.get("broker_ready") is True:
         status = "OK"
@@ -735,18 +760,53 @@ async def cmd_exec(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -
         ),
     )
 
+
 async def cmd_risk(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
-    risk = snap.get("risk")
-    risk_data = dict(snap.get("risk_snapshot") or {})
-    await safe_reply(update, _lines("Risk", {"breaker": snap.get("current_risk_breaker") if snap.get("current_risk_breaker") is not None else "WARN: unavailable", "breaker_reason": snap.get("current_risk_breaker_reason") or "none", "daily_pnl": risk_data.get("day_pnl") or risk_data.get("daily_pnl") or _first_attr(risk, ("day_pnl", "daily_pnl", "_daily_realized_pnl")), "daily_loss_limit": risk_data.get("daily_loss_limit") or _first_attr(risk, ("daily_loss_limit", "max_daily_loss", "max_daily_loss_absolute")), "trades_today": snap.get("daily_trades"), "max_trades_per_day": snap.get("max_trades_per_day"), "last_risk_rejection": snap.get("last_risk_rejection") or "none"}))
+    await safe_reply(
+        update,
+        _lines(
+            "Risk",
+            {
+                "breaker": snap.get("current_risk_breaker"),
+                "breaker_reason": snap.get("current_risk_breaker_reason") or "none",
+                "daily_pnl": snap.get("daily_pnl"),
+                "daily_loss_limit": snap.get("daily_loss_limit"),
+                "trades_today": snap.get("daily_trades"),
+                "max_trades_per_day": snap.get("max_trades_per_day"),
+                "last_risk_rejection": snap.get("last_risk_rejection") or "none",
+            },
+        ),
+    )
 
 
 async def cmd_positions(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
-    broker_positions = _first_attr(snap.get("broker"), ("positions", "get_positions", "get_open_positions"))
+    broker_positions = _first_attr(
+        snap.get("broker"), ("positions", "get_positions", "get_open_positions")
+    )
     local_positions = snap.get("open_positions")
-    await safe_reply(update, _lines("Positions", {"broker_positions": _compact(broker_positions), "broker_position_count": _count(broker_positions), "local_positions": _compact(local_positions), "local_position_count": _count(local_positions), "match_hint": "OK" if _count(broker_positions) == _count(local_positions) else "WARN: verify broker/local quantity"}))
+    broker_count = _count(broker_positions)
+    local_count = _count(local_positions)
+    if not isinstance(broker_count, int) or not isinstance(local_count, int):
+        match_hint = "WARN: position count unavailable"
+    elif broker_count == local_count:
+        match_hint = "COUNT MATCH: verify symbols and quantities via /reconcile"
+    else:
+        match_hint = "WARN: verify broker/local quantity"
+    await safe_reply(
+        update,
+        _lines(
+            "Positions",
+            {
+                "broker_positions": _compact(broker_positions),
+                "broker_position_count": broker_count,
+                "local_positions": _compact(local_positions),
+                "local_position_count": local_count,
+                "match_hint": match_hint,
+            },
+        ),
+    )
 
 
 def _active_bracket_summary(bracket_manager: Any) -> Any:
@@ -796,9 +856,25 @@ async def cmd_doctor(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any)
 
 async def cmd_today(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
-    risk_data = dict(snap.get("risk_snapshot") or {})
     pm = snap.get("position_manager")
-    await safe_reply(update, _lines("Today", {"daily_pnl": risk_data.get("day_pnl") or risk_data.get("daily_pnl") or _first_attr(snap.get("risk"), ("day_pnl", "daily_pnl", "_daily_realized_pnl")), "trades_today": snap.get("daily_trades"), "max_trades_per_day": snap.get("max_trades_per_day"), "open_positions": _count(snap.get("open_positions")), "open_orders": _count(snap.get("open_orders")), "last_trade": _compact(_first_attr(pm, ("last_trade", "last_closed_trade", "latest_trade"))), "last_order_rejection": snap.get("last_order_rejection") or "none", "last_risk_rejection": snap.get("last_risk_rejection") or "none"}))
+    await safe_reply(
+        update,
+        _lines(
+            "Today",
+            {
+                "daily_pnl": snap.get("daily_pnl"),
+                "trades_today": snap.get("daily_trades"),
+                "max_trades_per_day": snap.get("max_trades_per_day"),
+                "open_positions": _count(snap.get("open_positions")),
+                "open_orders": _count(snap.get("open_orders")),
+                "last_trade": _compact(
+                    _first_attr(pm, ("last_trade", "last_closed_trade", "latest_trade"))
+                ),
+                "last_order_rejection": snap.get("last_order_rejection") or "none",
+                "last_risk_rejection": snap.get("last_risk_rejection") or "none",
+            },
+        ),
+    )
 
 
 async def cmd_latency(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
@@ -808,7 +884,28 @@ async def cmd_latency(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any
 
 async def cmd_version(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     deps = getattr(service, "deps", service)
-    await safe_reply(update, _lines("Version", {"app_version": getattr(deps, "app_version", None) or getattr(service, "app_version", None), "git_sha": getattr(deps, "git_sha", None) or getattr(service, "git_sha", None) or "unknown", "build": getattr(deps, "build", None) or getattr(service, "build", None) or "unknown", "mode": getattr(service, "mode", None)}))
+    sha = _resolve_build_sha()
+    if sha == "unknown":
+        sha = (
+            getattr(deps, "git_sha", None)
+            or getattr(service, "git_sha", None)
+            or "unknown"
+        )
+    await safe_reply(
+        update,
+        _lines(
+            "Version",
+            {
+                "app_version": getattr(deps, "app_version", None)
+                or getattr(service, "app_version", None),
+                "git_sha": sha,
+                "build": getattr(deps, "build", None)
+                or getattr(service, "build", None)
+                or "unknown",
+                "mode": getattr(service, "mode", None),
+            },
+        ),
+    )
 
 
 async def cmd_errors(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
@@ -1045,22 +1142,22 @@ OPERATOR_COMMANDS: list[CommandSpec] = [
     CommandSpec("help", "grouped operator command menu", cmd_help, "Core"),
     CommandSpec("ping", "simple bot responsiveness check", cmd_ping, "Core"),
     CommandSpec("status", "compact current runtime status", cmd_status, "Core"),
-    CommandSpec("why", "reason no trade was taken / current trade rejection reason", cmd_why, "Core"),
+    CommandSpec("why", "reason no trade was taken / current trade rejection reason", cmd_why, "Trading decisions"),
     CommandSpec("doctor", "one-shot triage: status, blocker, execution and recent errors", cmd_doctor, "Core"),
     CommandSpec("health", "system health and important alerts", cmd_health, "Diagnostics"),
     CommandSpec("diag", "full diagnostics summary", cmd_diag, "Diagnostics"),
     CommandSpec("check", "subsystem readiness overview", cmd_check, "Diagnostics"),
     CommandSpec("check_connectivity", "broker, websocket, data, Telegram connectivity", cmd_check_connectivity, "Diagnostics"),
-    CommandSpec("check_market", "market data, selected CE/PE, hydration, quote/depth status", cmd_check_market, "Diagnostics"),
-    CommandSpec("check_core", "strategy runner, regime, session, startup/readiness state", cmd_check_core, "Diagnostics"),
-    CommandSpec("check_execution", "live-order arming, risk, positions, open orders, bracket status", cmd_check_execution, "Diagnostics"),
+    CommandSpec("check_market", "market data, selected CE/PE, hydration, quote/depth status", cmd_check_market, "Market"),
+    CommandSpec("check_core", "strategy runner, regime, session, startup/readiness state", cmd_check_core, "Trading decisions"),
+    CommandSpec("check_execution", "live-order arming, risk, positions, open orders, bracket status", cmd_check_execution, "Execution"),
     CommandSpec("market", "operator-grade selected CE/PE quote, depth, age and bar status", cmd_market, "Market"),
     CommandSpec("exec", "execution state, blockers, open orders, positions and bracket protection", cmd_exec, "Execution"),
-    CommandSpec("risk", "daily risk, breaker, trades and latest rejection", cmd_risk, "Execution"),
+    CommandSpec("risk", "daily risk, breaker, trades and latest rejection", cmd_risk, "Risk and performance"),
     CommandSpec("positions", "broker/local position comparison", cmd_positions, "Execution"),
     CommandSpec("bracket", "active virtual bracket, SL/TP/trailing and unresolved-exit state", cmd_bracket, "Execution"),
     CommandSpec("reconcile", "read-only broker/local reconciliation report", cmd_reconcile, "Execution"),
-    CommandSpec("today", "today's P&L/trade count/open exposure summary", cmd_today, "Execution"),
+    CommandSpec("today", "today's P&L/trade count/open exposure summary", cmd_today, "Risk and performance"),
     CommandSpec("latency", "quote, WebSocket, REST and order latency snapshot", cmd_latency, "Diagnostics"),
     CommandSpec("version", "app version, build and git SHA", cmd_version, "Diagnostics"),
     CommandSpec("errors", "recent error log summary", cmd_errors, "Logs"),

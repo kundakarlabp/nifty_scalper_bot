@@ -11,7 +11,9 @@ readiness, risk, exposure and recent history explicitly. `/check_market` and
 reported as successful readiness; false and zero remain valid observations.
 Long plain-text replies are sent in bounded chunks rather than silently lost.
 The standalone webhook fallback remains restricted to read-only liveness,
-status and help; it does not register trading controls.
+status and help; it does not register trading controls. `/version` uses the same
+build SHA resolver as `/status`; `/risk` and `/today` report the canonical realized
+P&L snapshot. Equal position counts alone do not prove broker reconciliation.
 
 ## Daily commands
 

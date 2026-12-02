@@ -431,3 +431,49 @@ async def test_market_and_check_market_share_report() -> None:
     assert market.effective_message.replies == check.effective_message.replies
     assert "Call (CE)" in market.effective_message.replies[0]
     assert "Put (PE)" in market.effective_message.replies[0]
+
+
+@pytest.mark.asyncio
+async def test_risk_and_today_use_canonical_zero_realized_pnl() -> None:
+    app = FakeApp()
+    risk = SimpleNamespace(
+        snapshot=lambda: {"daily_realized": 0.0, "daily_loss_limit": 0.0},
+        day_pnl=99.0,
+        daily_loss_limit=99.0,
+    )
+    service = SimpleNamespace(chat_id=12345, risk_manager=risk)
+    register_operator_commands(app, service)  # type: ignore[arg-type]
+    for command in ("risk", "today"):
+        update = DummyUpdate(text=f"/{command}")
+        await _handler(app, command).callback(update, DummyContext())  # type: ignore[arg-type]
+        reply = update.effective_message.replies[-1]
+        assert "daily_pnl: 0.0" in reply
+        if command == "risk":
+            assert "daily_loss_limit: 0.0" in reply
+
+
+@pytest.mark.asyncio
+async def test_position_count_match_is_not_reconciliation_proof() -> None:
+    app = FakeApp()
+    service = SimpleNamespace(
+        chat_id=12345,
+        broker=SimpleNamespace(positions=[{"symbol": "CE", "qty": 1}]),
+        position_manager=SimpleNamespace(open_positions=[{"symbol": "PE", "qty": 2}]),
+    )
+    register_operator_commands(app, service)  # type: ignore[arg-type]
+    update = DummyUpdate(text="/positions")
+    await _handler(app, "positions").callback(update, DummyContext())  # type: ignore[arg-type]
+    assert "COUNT MATCH: verify symbols and quantities" in update.effective_message.replies[-1]
+
+
+@pytest.mark.asyncio
+async def test_version_uses_same_build_sha_as_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nifty_scalper_bot.notifications import operator_telegram
+
+    monkeypatch.setattr(operator_telegram, "_resolve_build_sha", lambda: "deployed-sha")
+    app = FakeApp()
+    service = SimpleNamespace(chat_id=12345, git_sha="stale-sha")
+    register_operator_commands(app, service)  # type: ignore[arg-type]
+    update = DummyUpdate(text="/version")
+    await _handler(app, "version").callback(update, DummyContext())  # type: ignore[arg-type]
+    assert "git_sha: deployed-sha" in update.effective_message.replies[-1]
