@@ -555,9 +555,10 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
     await manager.refresh_from_indicators()
     snapshot = manager.get_raw_snapshot()
     assert snapshot is not None
-    assert snapshot.adjustments["completed_bar_timestamp"] == rows[-2][
-        "timestamp"
-    ].timestamp()
+    assert (
+        snapshot.adjustments["completed_bar_timestamp"]
+        == rows[-2]["timestamp"].timestamp()
+    )
     assert snapshot.adjustments["volume_ratio"] == 2.0
 
     # The aligned bar becomes unavailable; a later futures bar cannot stand in.
