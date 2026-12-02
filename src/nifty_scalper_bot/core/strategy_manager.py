@@ -39,7 +39,9 @@ Direction-authority invariant:
   trigger on the same underlying side; opposing context still fails closed.
 - A verified range reversal may stand alone when other same-side triggers
   cannot satisfy the underlying direction contract.
-- Bounded research parity and sampled no-vote telemetry never authorize entry."""
+- Bounded research parity and sampled no-vote telemetry never authorize entry.
+- Install the existing live-safety guard only after this module defines its
+  complete manager class, independent of package import order."""
 
 from __future__ import annotations
 
@@ -77,6 +79,7 @@ from nifty_scalper_bot.core.option_volume_diagnostics import describe_option_vol
 from nifty_scalper_bot.core.research_observability import (
     record_strategy_rejection_sample,
 )
+from nifty_scalper_bot.core.strategy_live_safety import apply_patches as _apply_strategy_live_safety
 from nifty_scalper_bot.core.strategy_vote_policy import (
     independent_same_side_confirmation,
     partition_votes,
@@ -5657,3 +5660,8 @@ def _get_cached_quote_for_eval(hub: t.Any, symbol: str) -> t.Mapping[str, t.Any]
             if quote:
                 return t.cast(t.Mapping[str, t.Any], dict(quote))
     return None
+
+
+# Install after the class and its dependencies exist. Do not suppress a failed
+# installation: a partially guarded StrategyManager is unsafe in LIVE mode.
+_apply_strategy_live_safety()
