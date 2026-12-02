@@ -2,7 +2,8 @@
 
 Runtime role:
 - Owns the production Telegram command registry.
-- Reports runtime state through read-only probes.
+- Reports runtime state through grouped read-only probes and bounded plain-text replies.
+- Owns aliases, authorization and execution-report classification without import-time patches.
 - Exposes guarded control commands for pausing/resuming/shadow mode and emergency handling.
 - Never submits entry orders. Destructive controls require confirmation except the kill-switch emergency.
 """
@@ -40,12 +41,19 @@ class CommandSpec:
 
 
 async def safe_reply(update: Update, text: str) -> None:
+    from nifty_scalper_bot.notifications.telegram_webhook_enhanced import iter_chunks
+
     message = getattr(update, "effective_message", None) or getattr(update, "message", None)
     if message is None:
         LOG.warning("TELEGRAM_REPLY_SKIPPED reason=message_missing")
         return
-    await message.reply_text(str(text))
-
+    for chunk in iter_chunks(str(text)):
+        try:
+            await message.reply_text(chunk)
+        except Exception as exc:
+            LOG.warning("TELEGRAM_REPLY_FAILED error_type=%s", type(exc).__name__)
+            raise
+    LOG.info("TELEGRAM_REPLY_SENT command=%s", _command_name_from_update(update))
 
 def _message_text(update: Update) -> str:
     message = getattr(update, "effective_message", None) or getattr(update, "message", None)
@@ -83,7 +91,7 @@ def _expected_chat_id(service: Any) -> int | None:
 async def require_authorized_chat(update: Update, service: Any, *, command: str = "unknown") -> bool:
     received = _chat_id(update)
     expected = _expected_chat_id(service)
-    if expected is None or received == expected:
+    if expected is not None and received == expected:
         LOG.info("TELEGRAM_COMMAND_AUTHORIZED command=%s", command)
         return True
     LOG.warning(
@@ -95,7 +103,7 @@ async def require_authorized_chat(update: Update, service: Any, *, command: str 
 
 
 def _bool(value: Any) -> str:
-    if value is None:
+    if value is None or isinstance(value, str):
         return "WARN"
     return "OK" if bool(value) else "BLOCKED"
 
@@ -296,7 +304,9 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
     risk_snapshot = _safe_call(getattr(risk, "snapshot", None)) if risk is not None else None
     risk_snapshot_dict = _obj_to_dict(risk_snapshot)
     risk_settings = getattr(risk, "settings", None)
-    trades_today = _first_attr(risk, ("trades_today", "daily_trade_count", "trade_count_today")) or _first_attr(position_manager, ("trades_today", "daily_trade_count", "trade_count_today"))
+    trades_today = _first_attr(risk, ("trades_today", "daily_trade_count", "trade_count_today"))
+    if trades_today is None:
+        trades_today = _first_attr(position_manager, ("trades_today", "daily_trade_count", "trade_count_today"))
     max_trades = _first_attr(risk, ("max_trades_per_day", "daily_trade_limit"))
     if max_trades is None and risk_settings is not None:
         max_trades = _first_attr(risk_settings, ("max_trades_per_day", "daily_trade_limit"))
@@ -309,9 +319,13 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
         expiry_theta = expiry_theta_block()
 
     open_orders = _first_attr(order, ("open_orders", "get_open_orders", "pending_orders"))
-    open_positions = _first_attr(position_manager, ("open_positions", "positions", "get_open_positions")) or _first_attr(order, ("open_positions", "positions", "get_open_positions"))
+    open_positions = _first_attr(position_manager, ("open_positions", "positions", "get_open_positions"))
+    if open_positions is None:
+        open_positions = _first_attr(order, ("open_positions", "positions", "get_open_positions"))
     current_execution_blocker = live_block_reason or _first_attr(ctx, ("execution_block_reason",)) or _first_attr(order, ("execution_block_reason", "current_execution_blocker"))
-    current_risk_breaker = _first_attr(risk, ("breaker_tripped", "is_breaker_tripped", "_breaker_tripped")) or risk_snapshot_dict.get("breaker_tripped")
+    current_risk_breaker = _first_attr(risk, ("breaker_tripped", "is_breaker_tripped", "_breaker_tripped"))
+    if current_risk_breaker is None:
+        current_risk_breaker = risk_snapshot_dict.get("breaker_tripped")
     current_risk_breaker_reason = _first_attr(risk, ("breaker_reason", "current_risk_breaker_reason")) or risk_snapshot_dict.get("breaker_reason")
     if not current_risk_breaker:
         current_risk_breaker_reason = None
@@ -334,6 +348,10 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
     if pnl_blocker and not current_execution_blocker:
         current_execution_blocker = str(pnl_blocker)
 
+    broker_ready = _first_attr(ctx, ("broker_ready",))
+    if broker_ready is None:
+        broker_ready = _first_attr(broker, ("is_ready", "ready", "is_connected", "session_valid", "is_session_valid"))
+
     snap: dict[str, Any] = {
         "mode": _first_attr(ctx, ("mode", "trading_mode", "effective_mode")) or getattr(service, "mode", None),
         "effective_mode": _first_attr(ctx, ("effective_mode", "execution_mode")),
@@ -355,7 +373,7 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
         "pnl_reconciliation": pnl_snapshot,
         "selected_ce_exec_ready": _first_attr(ctx, ("selected_ce_exec_ready", "ce_exec_ready")),
         "selected_pe_exec_ready": _first_attr(ctx, ("selected_pe_exec_ready", "pe_exec_ready")),
-        "broker_ready": _first_attr(ctx, ("broker_ready",)) or _first_attr(broker, ("is_ready", "ready", "is_connected", "session_valid", "is_session_valid")),
+        "broker_ready": broker_ready,
         "candidate_rejects": candidate_rejects,
         "last_signal_reason": _first_attr(runner, ("last_signal_reason", "last_signal_reasons", "latest_signal_reason")) or strategy_decision_dict.get("reason") or strategy_decision_dict.get("final_block_reason"),
         "regime_gate": _first_attr(strategy_manager, ("last_regime_gate", "_last_regime_gate")) or _first_attr(_dep(service, "regime_manager", "market_regime"), ("last_gate_reason", "get_filter_reasons")),
@@ -400,9 +418,23 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
     return snap
 
 
-def _lines(title: str, items: Mapping[str, Any]) -> str:
-    return "\n".join([title, *(f"{key}: {_value(value)}" for key, value in items.items())])
-
+def _lines(
+    title: str,
+    items: Mapping[str, Any],
+    *,
+    groups: Mapping[str, Sequence[str]] | None = None,
+) -> str:
+    lines = [title]
+    remaining = dict(items)
+    for heading, keys in (groups or {}).items():
+        lines.extend(("", heading))
+        for key in keys:
+            if key in remaining:
+                lines.append(f"{key}: {_value(remaining.pop(key))}")
+    if remaining:
+        lines.append("")
+        lines.extend(f"{key}: {_value(value)}" for key, value in remaining.items())
+    return "\n".join(lines)
 
 def _command_name_from_update(update: Update) -> str:
     text = _message_text(update)
@@ -428,7 +460,10 @@ def _make_bound_handler(service: Any, func: Handler) -> Callable[[Update, Contex
                 exc,
                 exc_info=True,
             )
-            await safe_reply(update, f"ERROR: {type(exc).__name__}: {exc}")
+            try:
+                await safe_reply(update, f"ERROR: {type(exc).__name__}: {exc}")
+            except Exception:
+                LOG.warning("TELEGRAM_ERROR_REPLY_FAILED command=%s", command)
             return
         LOG.info("TELEGRAM_COMMAND_HANDLER_DONE command=%s", command)
 
@@ -559,8 +594,37 @@ async def cmd_ping(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -
 async def cmd_status(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
     top = snap.get("live_block_reason") or _why_reason(snap) or "none"
-    await safe_reply(update, _lines(f"Status: {'BLOCKED' if top != 'none' else 'OK'}", {"top_blocker": top, "build_sha": _resolve_build_sha(), "mode": snap.get("mode"), "effective_mode": snap.get("effective_mode"), "market": snap.get("market_state"), "selected_ce": snap.get("selected_ce"), "selected_pe": snap.get("selected_pe"), "data_hard_ready": _bool(snap.get("data_hard_ready")), "evaluation_ready": _bool(snap.get("evaluation_ready")), "live_orders_armed": _bool(snap.get("live_orders_armed")), "live_block_reason": snap.get("live_block_reason") or "none"}))
-
+    items = {
+        "top_blocker": top,
+        "build_sha": _resolve_build_sha(),
+        "mode": snap.get("mode"),
+        "effective_mode": snap.get("effective_mode"),
+        "market": snap.get("market_state"),
+        "selected_ce": snap.get("selected_ce"),
+        "selected_pe": snap.get("selected_pe"),
+        "data_hard_ready": _bool(snap.get("data_hard_ready")),
+        "evaluation_ready": _bool(snap.get("evaluation_ready")),
+        "live_orders_armed": _bool(snap.get("live_orders_armed")),
+        "live_block_reason": snap.get("live_block_reason") or "none",
+    }
+    if top != "none" or snap.get("live_orders_armed") is False:
+        status = "BLOCKED"
+    elif all(snap.get(key) is True for key in ("data_hard_ready", "evaluation_ready", "live_orders_armed")):
+        status = "OK"
+    else:
+        status = "WAIT"
+    await safe_reply(
+        update,
+        _lines(
+            f"Status: {status}",
+            items,
+            groups={
+                "Runtime": ("top_blocker", "build_sha", "mode", "effective_mode", "market"),
+                "Contracts": ("selected_ce", "selected_pe"),
+                "Readiness": ("data_hard_ready", "evaluation_ready", "live_orders_armed", "live_block_reason"),
+            },
+        ),
+    )
 
 async def cmd_health(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
@@ -596,15 +660,28 @@ def _market_items(snap: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def cmd_check_market(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
-    await safe_reply(update, _lines("Market", _market_items(_runtime_snapshot(service))))
+    await cmd_market(update, _, service)
 
 
 async def cmd_market(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
     items = _market_items(snap)
     items.update({"data_hard_ready": _bool(snap.get("data_hard_ready")), "evaluation_ready": _bool(snap.get("evaluation_ready"))})
-    await safe_reply(update, _lines("Market: OK" if snap.get("data_hard_ready") and snap.get("evaluation_ready") else "Market: WAIT", items))
-
+    ready = snap.get("data_hard_ready") is True and snap.get("evaluation_ready") is True
+    await safe_reply(
+        update,
+        _lines(
+            "Market: OK" if ready else "Market: WAIT",
+            items,
+            groups={
+                "Underlying": ("spot_price", "futures_symbol"),
+                "Call (CE)": ("selected_ce", "selected_ce_quote", "selected_ce_tick_age", "selected_ce_bars"),
+                "Put (PE)": ("selected_pe", "selected_pe_quote", "selected_pe_tick_age", "selected_pe_bars"),
+                "Readiness": ("data_hard_ready", "evaluation_ready"),
+                "Subscriptions": ("active_basket_symbols", "active_symbol_tokens", "websocket_subscribed_tokens", "mdm_tracked_symbols"),
+            },
+        ),
+    )
 
 async def cmd_check_core(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
@@ -615,18 +692,48 @@ async def cmd_check_core(update: Update, _: ContextTypes.DEFAULT_TYPE, service: 
 
 def _execution_items(snap: Mapping[str, Any]) -> dict[str, Any]:
     order = snap.get("order")
-    return {"live_orders_armed": _bool(snap.get("live_orders_armed")), "live_block_reason": snap.get("live_block_reason") or "none", "execution_block_reason": snap.get("execution_block_reason") or "none", "selected_ce_exec_ready": _bool(snap.get("selected_ce_exec_ready")), "selected_pe_exec_ready": _bool(snap.get("selected_pe_exec_ready")), "broker_ready": _bool(snap.get("broker_ready")), "risk_breaker": snap.get("risk_breaker") if snap.get("risk_breaker") is not None else _component_state("RiskManager", snap.get("risk")), "current_execution_blocker": snap.get("current_execution_blocker") or "none", "current_pnl_reconciliation_blocker": snap.get("current_pnl_reconciliation_blocker") or "none", "current_risk_breaker_reason": snap.get("current_risk_breaker_reason") or "none", "unresolved_terminal_count": snap.get("unresolved_terminal_count") or 0, "oldest_unresolved_terminal_age_s": snap.get("oldest_unresolved_terminal_age_s") or "none", "daily_trades": snap.get("daily_trades"), "max_trades_per_day": snap.get("max_trades_per_day"), "midday_pause": _format_gate(snap.get("midday_pause")), "expiry_theta_gate": _format_gate(snap.get("expiry_theta_gate")), "recent_last_order_rejection": snap.get("last_order_rejection") or "none", "recent_last_risk_rejection": snap.get("last_risk_rejection") or "none", "open_orders": _compact(_count(snap.get("open_orders"))), "open_positions": _compact(_count(snap.get("open_positions"))), "bracket_manager_attached": _bool(snap.get("bracket_manager_attached")), "unresolved_exit": _value(snap.get("unresolved_exit"), "none"), "emergency_stop": _first_attr(order, ("emergency_stopped", "kill_switch_engaged", "is_kill_switch_engaged")) or "WARN: state unavailable"}
+    items = {"live_orders_armed": _bool(snap.get("live_orders_armed")), "live_block_reason": snap.get("live_block_reason") or "none", "execution_block_reason": _value(snap.get("execution_block_reason"), "none"), "selected_ce_exec_ready": _bool(snap.get("selected_ce_exec_ready")), "selected_pe_exec_ready": _bool(snap.get("selected_pe_exec_ready")), "broker_ready": _bool(snap.get("broker_ready")), "risk_breaker": snap.get("risk_breaker") if snap.get("risk_breaker") is not None else _component_state("RiskManager", snap.get("risk")), "current_execution_blocker": snap.get("current_execution_blocker") or "none", "current_pnl_reconciliation_blocker": snap.get("current_pnl_reconciliation_blocker") or "none", "current_risk_breaker_reason": snap.get("current_risk_breaker_reason") or "none", "unresolved_terminal_count": snap.get("unresolved_terminal_count") or 0, "oldest_unresolved_terminal_age_s": snap.get("oldest_unresolved_terminal_age_s") or "none", "daily_trades": snap.get("daily_trades"), "max_trades_per_day": snap.get("max_trades_per_day"), "midday_pause": _format_gate(snap.get("midday_pause")), "expiry_theta_gate": _format_gate(snap.get("expiry_theta_gate")), "recent_last_order_rejection": snap.get("last_order_rejection") or "none", "recent_last_risk_rejection": snap.get("last_risk_rejection") or "none", "open_orders": _compact(_count(snap.get("open_orders"))), "open_positions": _compact(_count(snap.get("open_positions"))), "bracket_manager_attached": _bool(snap.get("bracket_manager_attached")), "unresolved_exit": _value(snap.get("unresolved_exit"), "none"), "emergency_stop": _first_attr(order, ("emergency_stopped", "kill_switch_engaged", "is_kill_switch_engaged")) or "WARN: state unavailable"}
 
+    last_order_rejection = snap.get("last_order_rejection")
+    if last_order_rejection and not any(
+        snap.get(key)
+        for key in (
+            "live_block_reason",
+            "execution_block_reason",
+            "current_execution_blocker",
+            "current_pnl_reconciliation_blocker",
+            "current_risk_breaker_reason",
+        )
+    ):
+        items["stale_last_skip_reason"] = last_order_rejection
+    return items
 
 async def cmd_check_execution(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
-    await safe_reply(update, _lines("Execution", _execution_items(_runtime_snapshot(service))))
+    await cmd_exec(update, _, service)
 
 
 async def cmd_exec(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
-    blocker = snap.get("current_execution_blocker") or "none"
-    await safe_reply(update, _lines("Execution: BLOCKED" if blocker != "none" else "Execution: OK", _execution_items(snap)))
-
+    blocker = snap.get("current_execution_blocker")
+    if blocker or snap.get("live_orders_armed") is False or snap.get("broker_ready") is False:
+        status = "BLOCKED"
+    elif snap.get("live_orders_armed") is True and snap.get("broker_ready") is True:
+        status = "OK"
+    else:
+        status = "WAIT"
+    await safe_reply(
+        update,
+        _lines(
+            f"Execution: {status}",
+            _execution_items(snap),
+            groups={
+                "Admission": ("live_orders_armed", "broker_ready", "selected_ce_exec_ready", "selected_pe_exec_ready", "live_block_reason", "execution_block_reason", "current_execution_blocker", "current_pnl_reconciliation_blocker"),
+                "Risk": ("risk_breaker", "current_risk_breaker_reason", "daily_trades", "max_trades_per_day", "midday_pause", "expiry_theta_gate", "emergency_stop"),
+                "Exposure and protection": ("open_orders", "open_positions", "bracket_manager_attached", "unresolved_exit", "unresolved_terminal_count", "oldest_unresolved_terminal_age_s"),
+                "Recent rejection history": ("recent_last_order_rejection", "recent_last_risk_rejection", "stale_last_skip_reason"),
+            },
+        ),
+    )
 
 async def cmd_risk(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
@@ -972,6 +1079,7 @@ OPERATOR_COMMANDS: list[CommandSpec] = [
     CommandSpec("shadow", "inspect or toggle shadow mode (/shadow [on|off])", cmd_shadow, "Control", "confirmed-control"),
     CommandSpec("emergency", "immediate kill switch / disable live damage path", cmd_emergency, "Control", "emergency"),
     CommandSpec("flatten", "confirmed flatten of bot-owned open positions", cmd_flatten, "Control", "confirmed-destructive"),
+    CommandSpec("flat", "alias for confirmed flatten of bot-owned open positions", cmd_flatten, "Control", "confirmed-destructive"),
     CommandSpec("cancel_pending", "confirmed cancel of pending non-protective/open orders", cmd_cancel_pending, "Control", "confirmed-destructive"),
     CommandSpec("confirm", "confirm a pending sensitive control command", cmd_confirm, "Control", "confirmation"),
 ]
