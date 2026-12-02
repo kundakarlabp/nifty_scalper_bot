@@ -16,7 +16,8 @@ Runtime role:
   drains bounded ordered batches on a dedicated serial worker rather than the
   shared asyncio executor, and exports bounded latency percentiles (worker
   dispatch/await samples are per batch; individual tick samples remain per tick).
-- Restricts replay capture to the exchange session, without gating live quotes.
+- Restricts replay capture to the exchange session, without gating live quotes;
+  async shutdown settles the normalized writer after owned producers stop.
 - Owns native bounded ingress (including pre-loop buffering); legacy hardening
   must not replace it. Buffers before loop attachment without scheduling against
   a fictitious loop. REST fallback cannot count as WebSocket receipt proof.
@@ -2148,6 +2149,11 @@ class MarketDataManager:
             stop_fallback_worker()
         if should_stop:
             self._stop_worker_threads_for_shutdown()
+        # The production lifecycle awaits async_stop rather than stop().
+        # Flush the normalized tape after its tick producers have settled.
+        archive = getattr(self, "_replay_archive", None)
+        if archive is not None:
+            await asyncio.to_thread(archive.close)
 
     def _settle_cancelled_tick_task(
         self, task: asyncio.Task[Any] | None, *, name: str
