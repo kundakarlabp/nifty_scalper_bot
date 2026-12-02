@@ -19,6 +19,7 @@ Owns / does NOT own:
 Safe-edit notes:
 - start() is idempotent and claims a single polling owner; do not add a second
   poller for the same bot token (Telegram allows one getUpdates consumer).
+  A partial startup must stop polling and the PTB application before retry.
 - Authorization compares chat ids as ints on both sides; keep that coercion.
 
 Commands (core):
@@ -674,9 +675,13 @@ class TelegramBot:
             return
         self._started = True
         self._running = True
+        polling_claimed = False
 
         try:
-            if not claim_polling_owner(token=self.deps.token, owner=type(self).__name__):
+            polling_claimed = claim_polling_owner(
+                token=self.deps.token, owner=type(self).__name__
+            )
+            if not polling_claimed:
                 self._started = False
                 self._running = False
                 return
@@ -727,9 +732,30 @@ class TelegramBot:
                 )
                 self._bg_task_started = True
                 log.info("telegram_heartbeat_task_started")
+            self._start_retry_attempt = 0
 
         except Exception as exc:  # noqa: BLE001
-            release_polling_owner(token=self.deps.token, owner=type(self).__name__)
+            if polling_claimed:
+                # A timeout can occur after Application.start(). Re-entering
+                # start() with PTB still running makes the retry fail immediately.
+                try:
+                    updater = self.application.updater
+                    if updater is not None and updater.running:
+                        await updater.stop()
+                    if self.application.running:
+                        await self.application.stop()
+                    await self.application.shutdown()
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    # Retain the claim if teardown is uncertain; a second poller
+                    # must not start, and normal stop() can still attempt cleanup.
+                    log.error(
+                        "TELEGRAM_START_CLEANUP_FAILED startup=%s cleanup=%s",
+                        type(exc).__name__,
+                        type(cleanup_exc).__name__,
+                        extra={"event": "TELEGRAM_START_CLEANUP_FAILED"},
+                    )
+                    return
+                release_polling_owner(token=self.deps.token, owner=type(self).__name__)
             self._started = False
             self._running = False
             text = str(exc).lower()
