@@ -10207,21 +10207,24 @@ async def _recompute_and_push_runtime_readiness(
             and pe_affordability is not None
             and pe_affordability.affordable
         )
-        execution_capacity_ready = bool(ce_capacity_ready or pe_capacity_ready)
     else:
         ce_capacity_ready = ce_market_exec_ready
         pe_capacity_ready = pe_market_exec_ready
-        execution_capacity_ready = True
-    ce_exec_ready = bool(ce_market_exec_ready and ce_capacity_ready)
-    pe_exec_ready = bool(pe_market_exec_ready and pe_capacity_ready)
+    ce_exec_ready = ce_capacity_ready
+    pe_exec_ready = pe_capacity_ready
     execution_ready_by_symbol: dict[str, bool] = {}
     if selected_ce:
         execution_ready_by_symbol[str(selected_ce)] = bool(ce_exec_ready)
     if selected_pe:
         execution_ready_by_symbol[str(selected_pe)] = bool(pe_exec_ready)
-    selected_options_data_exec_ready = bool(
-        ce_market_exec_ready or pe_market_exec_ready
-    )
+    market_ready_symbols = {
+        str(symbol)
+        for symbol, ready in (
+            (selected_ce, ce_market_exec_ready),
+            (selected_pe, pe_market_exec_ready),
+        )
+        if symbol and ready
+    }
     if live_mode and basket_hard_ready:
         # The ATM pair still owns context/evaluation readiness. An alternative
         # may contribute execution capacity only under the existing runner
@@ -10252,31 +10255,29 @@ async def _recompute_and_push_runtime_readiness(
                 and _runner_delivery_ready(symbol)
             ):
                 continue
-            selected_options_data_exec_ready = True
+            market_ready_symbols.add(symbol)
             decision = _minimum_lot_capacity(symbol, status)
             execution_ready_by_symbol[symbol] = bool(
                 decision is not None and decision.determinate and decision.affordable
             )
-        execution_capacity_ready = any(execution_ready_by_symbol.values())
     selected_option_exec_ready = any(execution_ready_by_symbol.values())
-    live_orders_armed = bool(
-        live_mode
-        and market_open
-        and evaluation_ready
-        and context_exec_ready
-        and broker_ready
-        and selected_option_exec_ready
-        and not pipeline_overloaded
-    )
+    execution_capacity_ready = not live_mode or selected_option_exec_ready
     missing = []
     if pipeline_overloaded:
         missing.append("data_pipeline_overloaded")
-    if live_mode and selected_options_data_exec_ready and not execution_capacity_ready:
-        capacity_decisions = list(affordability_by_symbol.values())
-        if capacity_decisions and all(
-            item.get("determinate") for item in capacity_decisions
-        ):
-            missing.append("minimum_lot_unaffordable")
+    if live_mode and market_ready_symbols and not execution_capacity_ready:
+        # Only data-ready candidates can establish a capacity blocker.
+        # An unusable quote on another side must not hide a known cash/risk
+        # shortfall. Keep each canonical affordability reason rather than
+        # labelling every determinate failure as a cash shortage.
+        capacity_decisions = [
+            affordability_by_symbol.get(symbol, {})
+            for symbol in sorted(market_ready_symbols)
+        ]
+        if all(item.get("determinate") for item in capacity_decisions):
+            missing.extend(
+                dict.fromkeys(str(item["reason"]) for item in capacity_decisions)
+            )
         else:
             missing.append("execution_capacity_unavailable")
     if not selected_ce:

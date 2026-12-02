@@ -1,8 +1,8 @@
 """Telegram operator console: single-chat, production-grade commands.
 
 Runtime role:
-- The operator's control and diagnostics surface. Registers command handlers and
-  polls Telegram for operator commands; sends status/decision/alert messages.
+- The operator's transport and lifecycle surface. Registers the canonical
+  operator registry and polls Telegram; sends status/decision/alert messages.
 - Provides read-only diagnostics (status, positions, orders, risk, market data)
   and guarded controls (pause/resume, shadow/paper toggles, ws reconnect).
 
@@ -4373,14 +4373,15 @@ class TelegramBot:
             update: Update, context: ContextTypes.DEFAULT_TYPE
         ) -> None:
             del context
-            message = getattr(update, "message", None)
-            text = getattr(message, "text", None)
-            log.debug("Telegram message received: %s", text)
+            del update
+            log.debug("Telegram non-command text received")
 
-        if not self._message_debug_handler_registered:
-            app.add_handler(MessageHandler(filters.ALL, _debug_message))
-            self._message_debug_handler_registered = True
         register_operator_commands(app, self)
+        if not self._message_debug_handler_registered:
+            app.add_handler(
+                MessageHandler(filters.TEXT & ~filters.COMMAND, _debug_message)
+            )
+            self._message_debug_handler_registered = True
 
     # ------------------
     # Helper pretty print

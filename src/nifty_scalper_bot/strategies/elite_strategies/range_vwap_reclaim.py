@@ -1433,6 +1433,8 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         earlier = _time(previous)
         if current == earlier:
             return bool(n >= required)
+        if earlier is not None and current < earlier:
+            return False
         if earlier is None or current - earlier != timedelta(minutes=1):
             n = 1
         else:
@@ -1586,7 +1588,15 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             and spot_broad_side == structural.get("broader_60bar_trend_side")
             and structural.get("local_range_confirmed") is True
         ):
-            self._regime_bars.pop(confirmation_key, None)
+            # Adjacent spot/futures closes can arrive in either order. Do
+            # not admit the mismatched observation or erase the prior proof.
+            # A real aligned contradiction or a larger gap still resets it.
+            if not (
+                observed_stamp is not None
+                and spot_stamp is not None
+                and abs(observed_stamp.timestamp() - spot_stamp) == 60
+            ):
+                self._regime_bars.pop(confirmation_key, None)
             self._no_vote("range_local_trend_structure_unconfirmed")
             return None
         # For ordinary RANGE, reuse the canonical completed-bar proof when

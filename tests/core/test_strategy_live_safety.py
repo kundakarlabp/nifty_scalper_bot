@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -92,6 +94,26 @@ def _signal(**metadata) -> Signal:
         take_profit=120.0,
         metadata=dict(metadata),
     )
+
+
+def test_live_guard_installed_independent_of_import_order() -> None:
+    for first in (
+        "nifty_scalper_bot.strategies.signal_generator",
+        "nifty_scalper_bot.core.strategy_live_safety",
+    ):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import {first}\n"
+                "from nifty_scalper_bot.core.strategy_manager import StrategyManager\n"
+                "assert StrategyManager._strategy_live_safety_installed\n"
+                "assert StrategyManager.generate_signal is not "
+                "StrategyManager._strategy_live_safety_original_generate_signal",
+            ],
+            check=True,
+            timeout=60,
+        )
 
 
 def test_live_strategy_manager_fails_closed_on_cold_history(monkeypatch) -> None:

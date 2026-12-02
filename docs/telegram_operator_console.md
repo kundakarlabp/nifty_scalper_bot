@@ -2,6 +2,19 @@
 
 This is the production Telegram command surface for the NIFTY scalper bot. The active registry lives in `src/nifty_scalper_bot/notifications/operator_telegram.py`; the older `telegram_commands.py` compatibility hook must not register commands.
 
+## Structured operator output
+
+The registry is the single source for the command menu, including the confirmed
+`/flat` alias. Status, market and execution replies group runtime, contracts,
+readiness, risk, exposure and recent history explicitly. `/check_market` and
+`/check_execution` share the respective primary reports. Missing values are not
+reported as successful readiness; false and zero remain valid observations.
+Long plain-text replies are sent in bounded chunks rather than silently lost.
+The standalone webhook fallback remains restricted to read-only liveness,
+status and help; it does not register trading controls. `/version` uses the same
+build SHA resolver as `/status`; `/risk` and `/today` report the canonical realized
+P&L snapshot. Equal position counts alone do not prove broker reconciliation.
+
 ## Daily commands
 
 | Command | Purpose |
@@ -59,7 +72,7 @@ This is the production Telegram command surface for the NIFTY scalper bot. The a
 - `/flatten`, `/cancel_pending`, `/resume`, and `/shadow off` are confirmed actions.
 - `/pause` stops new entries but must not disable protective exit lifecycle management.
 - The operator console does not place entry orders.
-- Unauthorized chat IDs are rejected before any command handler is executed.
+- Unauthorized chat IDs and missing operator chat configuration are rejected before any command handler is executed.
 
 ## Historical Telegram and alerting incidents
 

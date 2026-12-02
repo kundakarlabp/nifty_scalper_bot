@@ -1,5 +1,9 @@
-"""Webhook-first Telegram integration with rate-limited notifications
-and robust command replies (/ping, /status, /start).
+"""Purpose: Deliver rate-limited Telegram notifications and webhook updates.
+
+Responsibilities: Share bounded plain-text reply chunks with the operator
+registry; dispatch updates to the attached PTB application or standalone console.
+Safety: Standalone fallback provides only liveness/status/help; trading control
+and operator authorization belong to the canonical command registry.
 """
 
 from __future__ import annotations
@@ -88,16 +92,21 @@ def _clamp(text: str, *, limit: int = _TELEGRAM_MAX_CHARS) -> str:
 
 
 def iter_chunks(text: str, size: int = _TELEGRAM_MAX_CHARS) -> Iterable[str]:
-    """Yield ``text`` in chunks no larger than ``size`` characters."""
+    """Split plain text without truncating, using a conservative UTF-16 budget."""
 
     if size <= 0:
         raise ValueError("size must be positive")
-    clamped = _clamp(text, limit=size)
-    if not clamped:
-        yield clamped
-        return
-    for start in range(0, len(clamped), size):
-        yield clamped[start : start + size]
+    if size == 1 and any(ord(char) > 0xFFFF for char in text):
+        raise ValueError("size cannot accommodate supplementary Unicode")
+    start = units = 0
+    for index, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units and units + width > size:
+            yield text[start:index]
+            start = index
+            units = 0
+        units += width
+    yield text[start:]
 
 
 async def safe_reply_text(
@@ -878,7 +887,7 @@ class TelegramWebhookController:
                 )
                 return False
 
-        if user_id is not None and self._user_whitelist:
+        if self._user_whitelist:
             if user_id not in self._user_whitelist:
                 self.logger.info(
                     "telegram_update_rejected",
@@ -914,8 +923,7 @@ class TelegramWebhookController:
                 "event": "command",
                             "chat_id_hash": _hash_chat_id(chat_id),
                 "command": command,
-                # ``args`` is a reserved LogRecord attribute; avoid KeyError
-                "cmd_args": list(args),
+                "argument_count": len(args),
             },
         )
 
@@ -1017,6 +1025,7 @@ class TelegramWebhookController:
                 )
                 return
             attempt += 1
+        self.logger.warning("telegram_reply_failed reason=retry_exhausted")
 
     async def _ping_text(self) -> str:
         return "pong"

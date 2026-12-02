@@ -46,24 +46,6 @@ def _real_live_mode_requested() -> bool:
 
 
 try:
-    from nifty_scalper_bot.core.strategy_live_safety import (
-        apply_patches as _apply_strategy_live_safety,
-    )
-
-    _apply_strategy_live_safety()
-except Exception as exc:  # noqa: BLE001 - non-live tooling imports should remain usable
-    get_logger(__name__).error(
-        "STRATEGY_LIVE_SAFETY_PATCH_FAILED error=%s",
-        exc,
-        extra={
-            "event": "STRATEGY_LIVE_SAFETY_PATCH_FAILED",
-            "error_type": type(exc).__name__,
-        },
-    )
-    if _real_live_mode_requested():
-        raise RuntimeError("strategy_live_safety_patch_failed") from exc
-
-try:
     from nifty_scalper_bot.core.boot_log_safety import (
         apply_filters as _apply_boot_log_rate_controls,
     )

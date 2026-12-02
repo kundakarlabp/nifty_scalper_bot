@@ -129,6 +129,59 @@ async def test_both_selected_contracts_unaffordable_disarm_live_orders(
 
 
 @pytest.mark.asyncio
+async def test_unavailable_opposite_quote_does_not_hide_known_cash_shortfall(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "get_market_state", lambda: app.MarketState.OPEN)
+    ctx, calls = _context({CE: 172.0, PE: 180.0}, 10_000.0)
+    original_snapshot = ctx.market_data_manager.get_symbol_snapshot
+
+    def snapshot(symbol):
+        if symbol == PE:
+            return SimpleNamespace(
+                ltp=100.0,
+                tick_age_s=1.0,
+                bid=None,
+                ask=None,
+                tradable_quote=False,
+                depth_available=False,
+            )
+        return original_snapshot(symbol)
+
+    monkeypatch.setattr(ctx.market_data_manager, "get_symbol_snapshot", snapshot)
+    await app._recompute_and_push_runtime_readiness(ctx, reason="capacity_attribution")
+
+    assert ctx.evaluation_ready is True
+    assert ctx.live_orders_armed is False
+    assert ctx.live_block_reason == "execution_not_armed:minimum_lot_unaffordable"
+    assert "execution_capacity_unavailable" not in ctx.readiness_blockers
+    assert ctx.execution_ready_by_symbol == {CE: False, PE: False}
+    assert calls[-1]["live_orders_armed"] is False
+
+
+@pytest.mark.asyncio
+async def test_one_tick_risk_shortfall_is_not_reported_as_cash_shortfall(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(app, "get_market_state", lambda: app.MarketState.OPEN)
+    ctx, calls = _context({CE: 100.0, PE: 110.0}, 10_000.0)
+    ctx.order_manager._risk_manager = SimpleNamespace(
+        settings=SimpleNamespace(per_trade_risk_pct=0.01),
+    )
+
+    await app._recompute_and_push_runtime_readiness(ctx, reason="risk_capacity")
+
+    assert ctx.execution_capacity_ready is False
+    assert ctx.live_orders_armed is False
+    assert (
+        ctx.live_block_reason
+        == "execution_not_armed:minimum_lot_one_tick_risk_unaffordable"
+    )
+    assert "minimum_lot_unaffordable" not in ctx.readiness_blockers
+    assert calls[-1]["live_orders_armed"] is False
+
+
+@pytest.mark.asyncio
 async def test_one_affordable_side_keeps_global_arming_and_side_gate(
     monkeypatch,
 ) -> None:
