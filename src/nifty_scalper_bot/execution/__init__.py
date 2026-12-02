@@ -43,11 +43,15 @@ def __getattr__(name: str) -> Any:
         from nifty_scalper_bot.execution import order_manager
 
         return getattr(order_manager, name)
-    if name in {
-        "BoundBracketManager",
-        "BracketManager",
-        "CanonicalBracketManager",
-    } or name in _COMPAT_BRACKET_ALIASES:
+    if (
+        name
+        in {
+            "BoundBracketManager",
+            "BracketManager",
+            "CanonicalBracketManager",
+        }
+        or name in _COMPAT_BRACKET_ALIASES
+    ):
         from nifty_scalper_bot.execution import bracket_manager
 
         if name == "BoundBracketManager":
