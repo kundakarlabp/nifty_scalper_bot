@@ -1,5 +1,6 @@
 """Webhook-first Telegram integration with rate-limited notifications
-and robust command replies (/ping, /status, /start).
+and bounded plain-text replies shared with the operator command registry.
+The standalone fallback supports only liveness/status/help.
 """
 
 from __future__ import annotations
@@ -58,7 +59,6 @@ def _hash_chat_id(chat_id: int) -> str:
 
 
 _TELEGRAM_MAX_CHARS = 3500
-_TRUNCATION_SUFFIX = "\n…(truncated)"
 
 
 @dataclass(slots=True)
@@ -77,28 +77,20 @@ class TelegramPollingMetrics:
         }
 
 
-def _clamp(text: str, *, limit: int = _TELEGRAM_MAX_CHARS) -> str:
-    """Clamp ``text`` to ``limit`` characters with an ellipsis suffix."""
-
-    if len(text) <= limit:
-        return text
-    if limit <= len(_TRUNCATION_SUFFIX):
-        return _TRUNCATION_SUFFIX[:limit]
-    return text[: limit - len(_TRUNCATION_SUFFIX)] + _TRUNCATION_SUFFIX
-
-
 def iter_chunks(text: str, size: int = _TELEGRAM_MAX_CHARS) -> Iterable[str]:
-    """Yield ``text`` in chunks no larger than ``size`` characters."""
+    """Split plain text without truncating, using a conservative UTF-16 budget."""
 
     if size <= 0:
         raise ValueError("size must be positive")
-    clamped = _clamp(text, limit=size)
-    if not clamped:
-        yield clamped
-        return
-    for start in range(0, len(clamped), size):
-        yield clamped[start : start + size]
-
+    start = units = 0
+    for index, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units and units + width > size:
+            yield text[start:index]
+            start = index
+            units = 0
+        units += width
+    yield text[start:]
 
 async def safe_reply_text(
     bot: Bot,
@@ -878,7 +870,7 @@ class TelegramWebhookController:
                 )
                 return False
 
-        if user_id is not None and self._user_whitelist:
+        if self._user_whitelist:
             if user_id not in self._user_whitelist:
                 self.logger.info(
                     "telegram_update_rejected",
@@ -914,8 +906,7 @@ class TelegramWebhookController:
                 "event": "command",
                             "chat_id_hash": _hash_chat_id(chat_id),
                 "command": command,
-                # ``args`` is a reserved LogRecord attribute; avoid KeyError
-                "cmd_args": list(args),
+                "argument_count": len(args),
             },
         )
 
@@ -1017,6 +1008,7 @@ class TelegramWebhookController:
                 )
                 return
             attempt += 1
+        self.logger.warning("telegram_reply_failed reason=retry_exhausted")
 
     async def _ping_text(self) -> str:
         return "pong"
