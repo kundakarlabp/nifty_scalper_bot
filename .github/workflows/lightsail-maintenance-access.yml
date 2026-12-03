@@ -1,0 +1,80 @@
+# File purpose: Verify the private Lightsail maintenance access path.
+# Key responsibilities: Use short-lived GitHub OIDC to confirm one host is reachable.
+# Operational constraints: Manual, protected main only. No shell, writes or artifacts.
+name: Lightsail maintenance access check
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: lightsail-maintenance-access
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'kundakarlabp/nifty_scalper_bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: lightsail-maintenance
+    permissions:
+      id-token: write
+    env:
+      AWS_REGION: ap-south-1
+      AWS_PAGER: ""
+      AWS_MAX_ATTEMPTS: "2"
+      LIGHTSAIL_INSTANCE: niftyscalper2
+    steps:
+      - name: Verify maintenance configuration
+        env:
+          ROLE_ARN: ${{ secrets.AWS_LIGHTSAIL_AUDIT_ROLE_ARN }}
+          MANAGED_NODE: ${{ secrets.AWS_NIFTY_SSM_MANAGED_NODE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$ ]]; then
+            echo "::error::Set the dedicated AWS OIDC audit role in the protected environment."
+            exit 1
+          fi
+          if [[ ! "$MANAGED_NODE" =~ ^mi-[0-9a-f]{17}$ ]]; then
+            echo "::error::Set the exact Systems Manager managed-node ID for the Lightsail host."
+            exit 1
+          fi
+      - name: Obtain short-lived read-only AWS access
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
+        with:
+          role-to-assume: ${{ secrets.AWS_LIGHTSAIL_AUDIT_ROLE_ARN }}
+          aws-region: ap-south-1
+          role-duration-seconds: 900
+          mask-aws-account-id: true
+          retry-max-attempts: 2
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["lightsail:GetInstance","ssm:DescribeInstanceInformation"],"Resource":"*","Condition":{"StringEquals":{"aws:RequestedRegion":"ap-south-1"}}}]}
+      - name: Check the exact Lightsail instance and managed node
+        env:
+          MANAGED_NODE: ${{ secrets.AWS_NIFTY_SSM_MANAGED_NODE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! state="$(aws lightsail get-instance --region "$AWS_REGION" \
+            --instance-name "$LIGHTSAIL_INSTANCE" --query 'instance.state.name' --output text 2>/dev/null)"; then
+            echo "::error::The OIDC role could not read the designated Lightsail instance."
+            exit 1
+          fi
+          if [[ "$state" != running ]]; then
+            echo "::error::The designated Lightsail instance is not running."
+            exit 1
+          fi
+          if ! status="$(aws ssm describe-instance-information --region "$AWS_REGION" \
+            --filters "Key=InstanceIds,Values=$MANAGED_NODE" \
+            --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null)"; then
+            echo "::error::The OIDC role could not read the Systems Manager managed node."
+            exit 1
+          fi
+          if [[ "$status" != Online ]]; then
+            echo "::error::The designated Systems Manager managed node is not online."
+            exit 1
+          fi
+          echo "AWS OIDC verified. Lightsail is running and its configured managed node is online."
+          echo "This check does not open a host session or modify order records."
