@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+import nifty_scalper_bot.data.market_data_manager as market_data_module
 from nifty_scalper_bot.data.market_data_manager import MarketDataManager
 
 
@@ -1278,10 +1280,12 @@ def test_pending_counter_exact_across_enqueue_coalesce_pop_requeue_and_drop() ->
         loop.close()
 
 
-def test_pending_heap_compacts_after_repeated_far_replacements() -> None:
+def test_pending_heap_compacts_after_repeated_far_replacements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     mdm = _make_mdm()
     far = "NFO:NIFTY26JUN26000CE"
-    now = time.monotonic()
+    now = 4_000.0
     with mdm._pending_tick_lock:
         mdm._pending_far_ticks[far] = {"_mdm_enqueued_mono": now, "symbol": far}
         mdm._pending_tick_count = 1
@@ -1291,11 +1295,17 @@ def test_pending_heap_compacts_after_repeated_far_replacements() -> None:
                 (now - i - 1, mdm._pending_tick_heap_seq, far)
             )
         mdm._maybe_compact_pending_heap_locked()
+    # Measure which tick survived compaction, not how long CI took to run.
+    monkeypatch.setattr(
+        market_data_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: now + 0.25),
+    )
     stats = mdm.get_tick_pressure_stats()
     assert stats["pending_tick_count"] == 1
     assert stats["pending_heap_size"] == 1
     assert stats["pending_heap_compactions_total"] > 0
-    assert stats["oldest_pending_age_ms"] < 1000
+    assert stats["oldest_pending_age_ms"] == 250.0
 
 
 def test_global_classifier_uses_required_context_not_fresh_irrelevant_option() -> None:
