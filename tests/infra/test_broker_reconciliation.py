@@ -132,3 +132,76 @@ def test_archive_separates_old_terminal_records_from_current_broker_exposure():
     assert result["local_unresolved_terminal_current_session_count"] == 0
     assert result["local_unresolved_terminal_prior_session_count"] == 24
     assert "private_id" not in str(result)
+
+
+def test_archive_joins_stale_terminal_debt_only_by_exact_local_ids(
+    monkeypatch, tmp_path
+):
+    from threading import Lock
+
+    from nifty_scalper_bot.execution.position_manager import PositionManager
+
+    ids = {
+        key: object()
+        for key in (
+            "private-closed",
+            "private-open",
+            "private-ambiguous",
+            "private-missing",
+        )
+    }
+    manager = SimpleNamespace(
+        _lock=Lock(),
+        _unresolved_terminal_orders=ids,
+        unresolved_terminal_summary=lambda: {"count": 4},
+    )
+    manager.read_unresolved_terminal_order_ids = (
+        lambda: PositionManager.read_unresolved_terminal_order_ids(manager)
+    )
+    (tmp_path / "trades.db").touch()
+    monkeypatch.setattr(audit, "get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        audit,
+        "load_trade_ledger_rows",
+        lambda *a, **k: [
+            {
+                "entry_order_id": "private-closed",
+                "exit_order_id": "private-ambiguous",
+                "state": "CLOSED",
+                "ledger_complete": True,
+            },
+            {
+                "entry_order_id": "private-open",
+                "exit_order_id": "private-ambiguous",
+                "state": "OPEN",
+                "ledger_complete": False,
+            },
+        ],
+    )
+    evidence = audit.read_broker_reconciliation(
+        SimpleNamespace(broker_client=Broker(), position_manager=manager)
+    )
+    assert evidence["local_terminal_ledger_links"] == {
+        "status": "observed",
+        "terminal_records_checked": 4,
+        "linked_to_complete_closed_row": 1,
+        "linked_to_other_row": 1,
+        "ambiguous_order_links": 1,
+        "not_in_sampled_journal": 1,
+        "journal_limit_reached": False,
+    }
+    assert "private-" not in str(evidence)
+    assert len(ids) == 4
+    assert evidence["nonflat_positions"] == 0
+
+
+def test_archive_keeps_local_identity_unknown_when_journal_missing(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(audit, "get_data_dir", lambda: tmp_path)
+    manager = SimpleNamespace(read_unresolved_terminal_order_ids=lambda: ("private-a",))
+    result = audit.read_broker_reconciliation(
+        SimpleNamespace(broker_client=Broker(), position_manager=manager)
+    )
+    assert result["local_terminal_ledger_links"] == {"status": "journal_unavailable"}
+    assert "private-a" not in str(result)
