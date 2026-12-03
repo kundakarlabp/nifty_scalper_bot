@@ -3,7 +3,7 @@
 Runtime role:
 - WebSocket token transport: set_tokens/subscribe/unsubscribe/reconnect replay.
 - Preserve KiteTicker host-local naive event time as an aware instant at ingress.
-- Consumes clean token sets from MDM.
+- Consumes clean token sets from MDM; ignores data callbacks from retired sessions.
 - set_order_update_callback delivers Kite account order postbacks serially to
   the canonical order owner off the market tick thread.
 - Must not contain futures/options business logic."""
@@ -880,7 +880,12 @@ class WebSocketManager:
         """Args: ws/response; Returns: none; Raises: none."""
 
         try:
-            if self._ticker is not None and ws is not self._ticker:
+            if (
+                ws is None
+                or ws is not self._ticker
+                or self._shutdown
+                or self._manual_disconnect
+            ):
                 return
             del response
             self._last_pong_mono = time.monotonic()
@@ -891,8 +896,7 @@ class WebSocketManager:
             )
             if self._tokens:
                 token_list = sorted(self._tokens)
-                ws.subscribe(token_list)
-                ws.set_mode(ws.MODE_FULL, token_list)
+                self._subscribe_full(ws, token_list)
                 self._log_ws_subscriptions(token_list)
                 self._logger.info(
                     "WS_REPLAY_SUBSCRIPTIONS total=%d",
@@ -908,7 +912,7 @@ class WebSocketManager:
 
     def _on_ticks(self, ws: Any, ticks: Any) -> None:
         """Route each WebSocket batch through exactly one market-data ingress."""
-        if self._ticker is not None and ws is not self._ticker:
+        if self._shutdown or self._manual_disconnect or ws is not self._ticker:
             return
         if not ticks:
             return
@@ -946,6 +950,10 @@ class WebSocketManager:
                 dispatched_to_mdm = True
             except Exception as exc:
                 self._logger.error("Failure in _on_ticks.process_ticks: %s", exc)
+
+        # MDM dispatch can outlive a concurrent disconnect or ticker swap.
+        if self._shutdown or self._manual_disconnect or ws is not self._ticker:
+            return
 
         now = time.monotonic()
         self._last_tick_mono = now
@@ -1016,7 +1024,7 @@ class WebSocketManager:
         """Args: ws/payload; Returns: none; Raises: none."""
 
         try:
-            if self._ticker is not None and _ws is not self._ticker:
+            if self._shutdown or self._manual_disconnect or _ws is not self._ticker:
                 return
             self._last_pong_mono = time.monotonic()
             if not self._connected.is_set():

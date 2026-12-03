@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import threading
+from unittest.mock import Mock
+
+import pytest
 
 from nifty_scalper_bot.streaming.websocket_manager import (
     ConnectionState,
@@ -143,3 +146,61 @@ def test_kite_order_updates_from_retired_session_and_invalid_ids_are_ignored() -
     manager._on_order_update(active, "invalid")
     assert received == []
     assert manager._order_update_executor is None
+
+
+@pytest.mark.parametrize("retirement", ["stopping", "detached"])
+@pytest.mark.parametrize("callback", ["connect", "ticks", "pong"])
+def test_retired_ticker_cannot_reopen_market_data(
+    retirement: str, callback: str
+) -> None:
+    ticker = Mock()
+    manager = WebSocketManager("test-key", "test-session", tokens=[100])
+    manager._ticker = ticker
+    mdm = Mock()
+    manager._market_data_manager = mdm
+    if retirement == "stopping":
+        manager.stop()
+    else:
+        manager._ticker = None
+
+    if callback == "connect":
+        manager._on_connect(ticker, {})
+    elif callback == "ticks":
+        manager._on_ticks(ticker, [{"instrument_token": 100, "last_price": 200.0}])
+    else:
+        manager._on_pong(ticker)
+
+    assert not manager.is_connected()
+    ticker.subscribe.assert_not_called()
+    mdm.process_ticks.assert_not_called()
+    mdm.update_authoritative_ticks.assert_not_called()
+
+
+def test_market_data_dispatch_cannot_restore_transport_after_stop() -> None:
+    ticker = Mock()
+    manager = WebSocketManager("test-key", "test-session")
+    manager._ticker = ticker
+    mdm = Mock()
+    mdm.process_ticks.side_effect = lambda _: manager.stop()
+    manager._market_data_manager = mdm
+
+    manager._on_ticks(ticker, [{"instrument_token": 100, "last_price": 200.0}])
+
+    mdm.process_ticks.assert_called_once()
+    mdm.update_authoritative_ticks.assert_not_called()
+    assert not manager.is_connected()
+
+
+def test_current_ticker_still_delivers_market_data() -> None:
+    ticker = Mock()
+    manager = WebSocketManager("test-key", "test-session")
+    manager._ticker = ticker
+    mdm = Mock()
+    manager._market_data_manager = mdm
+    ticks = [{"instrument_token": 100, "last_price": 200.0}]
+
+    manager._on_ticks(ticker, ticks)
+
+    mdm.process_ticks.assert_called_once_with(ticks)
+    mdm.update_authoritative_ticks.assert_called_once_with(ticks)
+    assert manager.is_connected()
