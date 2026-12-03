@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 
 import pytest
 
@@ -184,3 +185,64 @@ def test_csv_invalid_numeric_inputs_fail_closed(tmp_path, quantity, price):
     )
     with pytest.raises(ValueError, match="invalid_row"):
         read_broker_tradebook_csv(path)
+
+
+@pytest.mark.parametrize(
+    "problem, verified, unmapped",
+    [
+        (None, 1, 0),
+        ("different_date", 0, 1),
+        ("conflict", 0, 1),
+        ("duplicate_link", 0, 1),
+        ("different_side", 0, 1),
+        ("unmapped", 0, 1),
+    ],
+)
+def test_console_fills_require_exact_recorded_order_identity(
+    tmp_path, problem, verified, unmapped
+):
+    csv_path = tmp_path / "console.csv"
+    # Deliberately give the Console exit ID the same text as the Kite exit ID.
+    # Without an exact recorded link it still must not pass by literal equality.
+    csv_path.write_text(
+        "trade_id,order_id,symbol,trade_type,quantity,price,trade_date\n"
+        "fill-buy,exchange-buy,NIFTYCE,buy,65,100,2026-07-09\n"
+        "fill-sell,exit-1,NIFTYCE,sell,65,104,2026-07-09\n",
+        encoding="utf-8",
+    )
+    state_path = tmp_path / "positions.json"
+    entry = {
+        "order_id": "entry-1",
+        "exchange_order_id": "exchange-buy",
+        "exchange_order_id_conflict": False,
+        "broker_order_timestamp": "2026-07-09 09:30:00",
+        "symbol": "NFO:NIFTYCE",
+        "side": "BUY",
+    }
+    exit_order = dict(
+        entry, order_id="kite-sell", exchange_order_id="exit-1", side="SELL"
+    )
+    orders = {"entry-1": entry, "kite-sell": exit_order}
+    if problem == "different_date":
+        exit_order["broker_order_timestamp"] = "2026-07-10 09:30:00"
+    elif problem == "conflict":
+        exit_order["exchange_order_id_conflict"] = True
+    elif problem == "duplicate_link":
+        orders["duplicate"] = dict(exit_order, order_id="duplicate")
+    elif problem == "different_side":
+        exit_order["side"] = "BUY"
+    elif problem == "unmapped":
+        orders.pop("kite-sell")
+    state_path.write_text(json.dumps({"broker_order_ledger": orders}), encoding="utf-8")
+
+    fills = read_broker_tradebook_csv(csv_path, console_order_state=state_path)
+    # For negative cases prove a literal collision with the unverified Console
+    # ID cannot certify fills. A valid join uses only the confirmed Kite ID.
+    exit_key = "kite-sell" if problem is None else "exit-1"
+    report = summarize_broker_tradebook_reconciliation(
+        [_ledger(exit_order_id=exit_key)], fills
+    )
+    assert report["fills_verified_trade_count"] == verified
+    assert report["unmapped_console_fill_rows"] == unmapped
+    assert report["broker_tradebook_fill_rows"] == 2
+    assert report["live_positions_inferred"] is False

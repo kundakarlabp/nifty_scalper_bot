@@ -5,7 +5,7 @@
 
 Responsibilities: PositionManager maintains pending/terminal order state,
 reconciles broker snapshots with local positions and persists recovery state.
-Copies exact unresolved order identities for an in-process, read-only audit.
+Keeps Kite and exchange order IDs separate for read-only historical matching.
 Key interfaces: PositionManager and broker order/position reconciliation helpers.
 Its canonical risk-circuit snapshot can verify RangeVWAP setup reservations on disk.
 Boundaries: OrderManager submits orders; BracketManager chooses protective exits;
@@ -650,10 +650,23 @@ def _broker_order_timestamp_key(row: Any) -> tuple[str, str]:
 def _broker_ledger_row(*, existing: Mapping[str, Any] | None, broker_payload: Mapping[str, Any], classification: str, broker_position_state: str | None, broker_position_qty: int | None, reason: str | None, managed: bool) -> dict[str, Any]:
     previous = dict(existing or {})
     order_id = str(broker_payload.get("order_id") or "").strip()
+    exchange_id = broker_payload.get("exchange_order_id")
+    exchange_id = str(exchange_id).strip() if type(exchange_id) in (str, int) else ""
+    # An exchange-only legacy row may have used its ID as the fallback ledger key.
+    # That row cannot establish a bridge between Kite and exchange identities.
+    exchange_id = exchange_id if exchange_id != order_id else ""
+    previous_exchange_id = previous.get("exchange_order_id")
     symbol = _canonical_key(broker_payload.get("symbol") or broker_payload.get("tradingsymbol"))
     now = datetime.now(timezone.utc).isoformat()
     return {
         **previous, "order_id": order_id, "broker_order_id": order_id, "symbol": symbol, "tradingsymbol": symbol,
+        "exchange_order_id": previous_exchange_id or exchange_id or None,
+        "exchange_order_id_conflict": bool(previous.get("exchange_order_id_conflict") or (
+            previous_exchange_id and exchange_id and previous_exchange_id != exchange_id
+        )),
+        "broker_order_timestamp": previous.get("broker_order_timestamp") or str(
+            broker_payload.get("order_timestamp") or ""
+        ).strip() or None,
         "side": str(broker_payload.get("side") or "").strip().upper(),
         "quantity": _broker_order_int(broker_payload.get("quantity")),
         "filled_quantity": _broker_order_int(broker_payload.get("filled_quantity")),

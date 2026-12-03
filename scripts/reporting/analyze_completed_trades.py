@@ -2,7 +2,8 @@
 
 Responsibilities: Isolate canonical Range VWAP trade outcomes, observed
 paired bid/ask execution-quality coverage, pre-entry volatility/payoff
-cohorts and 10/25/50-bps stress scenarios.
+cohorts and 10/25/50-bps stress scenarios. Optionally verify Console fills
+through the private Kite/exchange order mapping in a saved state snapshot.
 Safety: No missing premium/quantity, broker-cost identity or independent-trade
 sample may be inferred as zero loss. Calibration is read-only and cannot
 automatically promote any parameter. Sensitivities are not fill-path replays;
@@ -597,6 +598,11 @@ def main(argv: list[str] | None = None) -> int:
             "order IDs and fill prices; does not verify final contract-note charges."
         ),
     )
+    parser.add_argument(
+        "--console-order-state",
+        type=Path,
+        help="Read-only bot state snapshot for a Zerodha Console CSV.",
+    )
     parser.add_argument("--block-size", type=int, default=20)
     parser.add_argument("--walk-forward-min-train", type=int, default=20)
     parser.add_argument("--walk-forward-test-trades", type=int, default=10)
@@ -637,6 +643,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Required attribution component; repeat as needed.",
     )
     args = parser.parse_args(argv)
+    if args.console_order_state is not None and args.broker_trades_csv is None:
+        parser.error("--console-order-state requires --broker-trades-csv")
     components = tuple(args.components or ("ORBPro", "SMC", "VWAPPro"))
     try:
         rows = load_trade_ledger_rows(args.trades_db)
@@ -681,7 +689,9 @@ def main(argv: list[str] | None = None) -> int:
         report["broker_tradebook_reconciliation"] = (
             summarize_broker_tradebook_reconciliation(
                 all_ledger_rows,
-                read_broker_tradebook_csv(args.broker_trades_csv),
+                read_broker_tradebook_csv(
+                    args.broker_trades_csv, console_order_state=args.console_order_state
+                ),
             )
             if args.broker_trades_csv is not None
             else {

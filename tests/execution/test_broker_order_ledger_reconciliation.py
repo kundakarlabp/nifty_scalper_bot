@@ -244,3 +244,44 @@ def test_order_manager_reconciliation_classifies_external_order_without_local_pe
         position_manager.current_entry_protection_blocker(SYMBOL)
         == "active_external_order"
     )
+
+
+def test_kite_exchange_id_link_survives_updates_and_restart(tmp_path):
+    state_file = tmp_path / "positions.json"
+    manager = PositionManager(state_file=str(state_file))
+    manager.set_broker_client(Broker())
+    kite_id = "260709000000014"
+    exchange_id = "1300000029561105"
+
+    manager.reconcile_broker_orders(
+        [dict(_open_order(kite_id), exchange_order_id=None)]
+    )
+    manager.reconcile_broker_orders(
+        [dict(_filled_order(kite_id), exchange_order_id=exchange_id)]
+    )
+    manager.apply_broker_order_update(
+        kite_id, dict(_filled_order(kite_id), exchange_order_id=None)
+    )
+
+    restored = PositionManager(state_file=str(state_file))
+    row = restored.get_broker_order_ledger()[kite_id]
+    assert row["order_id"] == kite_id
+    assert row["exchange_order_id"] == exchange_id
+    assert row["broker_order_timestamp"] == "2026-07-09 09:31:01"
+    assert not row["exchange_order_id_conflict"]
+    assert row["classification"] == "resolved_external_flat"
+
+
+def test_conflicting_exchange_id_never_replaces_original_link(tmp_path):
+    manager = PositionManager(state_file=str(tmp_path / "positions.json"))
+    manager.set_broker_client(Broker())
+    kite_id = "260709000000014"
+    original = "1300000029561105"
+    for value in (original, "1300000029561106", None):
+        manager.apply_broker_order_update(
+            kite_id, dict(_filled_order(kite_id), exchange_order_id=value)
+        )
+    row = manager.get_broker_order_ledger()[kite_id]
+    assert row["exchange_order_id"] == original
+    assert row["exchange_order_id_conflict"] is True
+    assert row["classification"] == "resolved_external_flat"
