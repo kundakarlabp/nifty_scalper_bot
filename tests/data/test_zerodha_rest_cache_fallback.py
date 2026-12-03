@@ -88,3 +88,31 @@ def test_get_account_margins_returns_cached_on_failure(
     result = client.get_account_margins(segment="equity")
 
     assert result == {"available": {"cash": 125_000.0}}
+
+
+@pytest.mark.parametrize("payload", [{}, {"data": None}, {"data": [False]}])
+def test_strict_orderbook_rejects_malformed_results(monkeypatch, payload):
+    client = _build_client()
+    monkeypatch.setattr(client, "_acquire_bucket", lambda *_: None)
+    monkeypatch.setattr(
+        client, "_execute_with_retry", lambda **kwargs: kwargs["operation"]()
+    )
+    monkeypatch.setattr(client, "_make_request", lambda *_args, **_kwargs: payload)
+    with pytest.raises(BrokerError, match="Malformed orders response"):
+        client.get_orders(allow_cache_fallback=False)
+
+
+def test_day_trades_reads_native_kite_endpoint_without_fallback(monkeypatch):
+    client = _build_client()
+    calls = []
+    monkeypatch.setattr(client, "_acquire_bucket", lambda *_: None)
+    monkeypatch.setattr(
+        client,
+        "_make_request",
+        lambda method, path, **kwargs: calls.append((method, path, kwargs))
+        or {"data": []},
+    )
+    assert client.get_day_trades() == []
+    assert calls == [
+        ("GET", "/trades", {"operation_label": "trades.fetch", "with_retry": False})
+    ]

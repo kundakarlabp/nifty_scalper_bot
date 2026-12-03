@@ -460,3 +460,29 @@ def test_preopen_journal_distinguishes_empty_result_from_failure(monkeypatch) ->
     result.stderr = "permission denied"
     with pytest.raises(RuntimeError, match="pre-open journal read failed"):
         archiver._read_startup_journal(start, end)
+
+
+def test_broker_evidence_uses_existing_private_archive_and_no_second_final_read(
+    monkeypatch,
+):
+    calls = []
+    reports = []
+    monkeypatch.setattr(
+        "nifty_scalper_bot.infra.daily_log_archive.is_exchange_holiday", lambda _: False
+    )
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
+        log_reader=lambda _start, _end: "engine log",
+        broker_report=lambda: reports.append(True)
+        or {"v": 1, "status": "observed", "orders": 0},
+    )
+    archiver.archive_once(datetime(2026, 9, 24, 9, 0, tzinfo=IST))
+    archiver.archive_once(datetime(2026, 9, 24, 11, 0, tzinfo=IST))
+    archiver.archive_once(datetime(2026, 9, 24, 16, 0, tzinfo=IST))
+    archiver.archive_once(datetime(2026, 9, 24, 16, 5, tzinfo=IST))
+    assert len(reports) == len(calls) == 2
+    assert (
+        'BROKER_RECONCILIATION {"v":1,"status":"observed","orders":0}'
+        in calls[-1]["log_text"]
+    )

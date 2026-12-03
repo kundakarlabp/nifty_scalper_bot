@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from time import time
 from typing import Any, Awaitable, Callable, cast
@@ -122,9 +123,12 @@ async def run_periodic_task(
             )
 
 
-def start_daily_log_archive_task() -> asyncio.Task[Any] | None:
+def start_daily_log_archive_task(
+    *,
+    broker_report: Callable[[], Mapping[str, Any]] | None = None,
+) -> asyncio.Task[Any] | None:
     """Start optional full-session log archival off the trading hot path."""
-    archiver = build_daily_log_archiver()
+    archiver = build_daily_log_archiver(broker_report=broker_report)
     if archiver is None:
         return None
     return safe_task(
