@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import nifty_scalper_bot.data.market_data_manager as market_data_module
 from nifty_scalper_bot.data.market_data_manager import MarketDataManager
 
 
@@ -1296,7 +1297,8 @@ def test_pending_heap_compacts_after_repeated_far_replacements(
         mdm._maybe_compact_pending_heap_locked()
     # Measure which tick survived compaction, not how long CI took to run.
     monkeypatch.setattr(
-        "nifty_scalper_bot.data.market_data_manager.time",
+        market_data_module,
+        "time",
         SimpleNamespace(monotonic=lambda: now + 0.25),
     )
     stats = mdm.get_tick_pressure_stats()
