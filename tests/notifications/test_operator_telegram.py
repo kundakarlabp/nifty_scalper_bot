@@ -616,3 +616,4 @@ async def test_checks_read_live_context_with_units_and_no_order_control_calls():
         and "unresolved_terminal_prior_sessions: 24" in execution
     )
     assert "unresolved_terminal_this_session: 0" in execution
+    assert "local_entry_precheck: unresolved_terminal_order" in await reply("diag")

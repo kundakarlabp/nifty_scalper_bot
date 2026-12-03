@@ -864,7 +864,40 @@ async def cmd_health(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any)
 
 async def cmd_diag(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
-    await safe_reply(update, "Diagnostics\nConnectivity\n" f"broker: {_component_state('Broker', snap.get('broker'))}\n" f"websocket: {_component_state('WebSocket', snap.get('websocket'))}\n" "Market Data\n" f"mdm: {_component_state('MarketDataManager', snap.get('mdm'))}\n" f"selected_ce: {_value(snap.get('selected_ce'))}\nselected_pe: {_value(snap.get('selected_pe'))}\n" "Hydration\n" f"data_hard_ready: {_bool(snap.get('data_hard_ready'))}\nevaluation_ready: {_bool(snap.get('evaluation_ready'))}\n" "Strategy/Core\n" f"runner: {_component_state('StrategyRunner', snap.get('runner'))}\n" "Execution/Risk\n" f"live_orders_armed: {_bool(snap.get('live_orders_armed'))}\nrisk: {_component_state('RiskManager', snap.get('risk'))}\norder: {_component_state('OrderManager', snap.get('order'))}\n" "Last Errors\n" f"{_recent_errors_text()}")
+    await safe_reply(
+        update,
+        _lines(
+            "Diagnostics",
+            {
+                "broker": _bool(snap.get("broker_ready")),
+                "websocket": _component_state("WebSocket", snap.get("websocket")),
+                "mdm": _component_state("MarketDataManager", snap.get("mdm")),
+                "selected_ce": snap.get("selected_ce"),
+                "selected_pe": snap.get("selected_pe"),
+                "data_hard_ready": _bool(snap.get("data_hard_ready")),
+                "evaluation_ready": _bool(snap.get("evaluation_ready")),
+                "runner": _component_state("StrategyRunner", snap.get("runner")),
+                "live_orders_armed": _bool(snap.get("live_orders_armed")),
+                "risk": _component_state("RiskManager", snap.get("risk")),
+                "order": _component_state("OrderManager", snap.get("order")),
+                "local_entry_precheck": _local_precheck_text(snap),
+                "errors": _recent_errors_text(),
+            },
+            groups={
+                "Connectivity": ("broker", "websocket"),
+                "Market Data": ("mdm", "selected_ce", "selected_pe"),
+                "Hydration": ("data_hard_ready", "evaluation_ready"),
+                "Strategy/Core": ("runner",),
+                "Execution/Risk": (
+                    "live_orders_armed",
+                    "risk",
+                    "order",
+                    "local_entry_precheck",
+                ),
+                "Last Errors": ("errors",),
+            },
+        ),
+    )
 
 
 async def cmd_why(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
