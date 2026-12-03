@@ -28,7 +28,8 @@ emission; only a proven pre-broker rejection releases a reservation.
 assess_option_cost_risk models the bid-price stop trigger separately from
 an adverse stop liquidation fill.
 Safety: LIVE requires an explicit pilot opt-in, attested reversal and quote
-provenance; broker-stop, order affordability and capital gates remain authoritative.
+provenance; isolated replay uses identical entry proofs with a simulated broker.
+Broker-stop, order affordability and capital gates remain authoritative.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
-    range_vwap_live_enabled,
+    range_vwap_entry_enabled,
     range_vwap_local_trend_enabled,
 )
 from nifty_scalper_bot.instruments.active_contracts import (
@@ -836,7 +837,7 @@ def assess_option_cost_risk(
 
 
 class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
-    """Session-VWAP reversal context; broker trigger only in a guarded pilot."""
+    """Session-VWAP reversal context; trigger only in a guarded pilot or replay."""
 
     def __init__(
         self, config: RangeVWAPReclaimStrategyConfig, indicator_engine: Any
@@ -860,7 +861,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
 
     def _load_persistent_guard(self, decision_at: datetime) -> bool:
         """Restore only current-session reservations, or fail closed for LIVE."""
-        if not range_vwap_live_enabled():
+        if not range_vwap_entry_enabled():
             return True
         owner = self._guard_owner
         reader = getattr(owner, "get_risk_circuit_state", None)
@@ -933,7 +934,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
 
     def _persist_guard(self) -> bool:
         """Reserve BEFORE returning a live order signal, verify state on disk."""
-        if not range_vwap_live_enabled():
+        if not range_vwap_entry_enabled():
             return True
         owner = self._guard_owner
         writer = getattr(owner, "persist_range_vwap_setup_guard", None)
@@ -1921,8 +1922,8 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 else "range_conditional_payoff_buffer_insufficient"
             )
             return None
-        live_pilot = range_vwap_live_enabled()
-        if live_pilot and (
+        entry_enabled = range_vwap_entry_enabled()
+        if entry_enabled and (
             budget["worst_stop_loss_including_costs"] > 773.0
             or budget["net_reward_risk"] < 1.5
         ):
@@ -1946,24 +1947,24 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         LOGGER.info(
             "RANGE_SESSION_VWAP_CANDIDATE symbol=%s setup_id=%s "
             "primary_vwap=%s rolling_center=%s net_rr=%s cash_risk=%s "
-            "direction_proof=completed_futures_reclaim live_pilot=%s",
+            "direction_proof=completed_futures_reclaim entry_enabled=%s",
             symbol,
             setup_id,
             structural["session_vwap_before_confirmation"],
             structural["rolling_20m_secondary_center"],
             budget["net_reward_risk"],
             budget["worst_stop_loss_including_costs"],
-            live_pilot,
+            entry_enabled,
         )
         if (
             str(os.getenv("EXECUTION_MODE", "SHADOW")).strip().upper() == "LIVE"
-            and not live_pilot
+            and not entry_enabled
         ):
             self._no_vote("range_live_pilot_not_armed")
             return None
         stop_model = budget["stop_price_model"]
         target_model = budget["vwap_limited_target_price_model"]
-        if live_pilot and not stop_model < current_price < target_model:
+        if entry_enabled and not stop_model < current_price < target_model:
             self._no_vote("range_live_stop_target_vs_latest_price_invalid")
             return None
         # Reserve only an actually emitted vote. The manager/runner already
@@ -1983,7 +1984,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         active_opportunity = self._active_opportunity
         if active_opportunity is not None and active_opportunity in self._opportunities:
             self._opportunities[active_opportunity]["setup_id"] = setup_id
-        if not live_pilot:
+        if not entry_enabled:
             if len(self._seen) > 512:
                 self._seen = {setup_id}
             if len(self._consumed_excursions) > 128:
@@ -1996,25 +1997,25 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             signal="BUY",
             confidence=1.0,
             entry_price=current_price,
-            stop_loss=stop_model if live_pilot else None,
-            target=target_model if live_pilot else None,
+            stop_loss=stop_model if entry_enabled else None,
+            target=target_model if entry_enabled else None,
             quantity=1,
             strategy_name="RangeVWAPReclaim",
             metadata={
-                "role": "trigger" if live_pilot else "context",
-                "can_trigger": live_pilot,
+                "role": "trigger" if entry_enabled else "context",
+                "can_trigger": entry_enabled,
                 "setup_pass": True,
                 "setup_id": setup_id,
                 "setup_name": (
                     "session_vwap_reentry_live"
-                    if live_pilot
+                    if entry_enabled
                     else "session_vwap_reentry_shadow"
                 ),
                 "side": side,
                 "trade_side": side,
                 "contract_side": side,
                 "source_domain": "futures_completed_bars",
-                "research_only": not live_pilot,
+                "research_only": not entry_enabled,
                 "range_option_flow_verified": True,
                 # These are absolute option-premium price levels, not offsets.
                 "bracket_anchor_mode": "absolute_level",

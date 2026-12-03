@@ -19,7 +19,8 @@ Runtime role:
 - get_regime_hard_block_count exposes the existing cumulative option-evaluation
   safety vetoes for accurate, read-only runner interval summaries.
 - can_evaluate_verified_reversal exposes an opt-in evaluation-only capability;
-  actual reversal admission remains owned by the verified range vote contract.
+  actual reversal admission remains owned by the verified range vote contract
+  in either the guarded live pilot or the isolated research replay.
 - _derive_context_direction applies an ATR-scaled floor to EMA spreads and
   percentage-normalized VWAP slopes; material conflicts still fail closed.
 - Context snapshots retain actual same-contract market time and quote VWAP.
@@ -65,7 +66,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_signal_family,
     canonical_strategy_role,
     normalize_strategy_name,
-    range_vwap_live_enabled,
+    range_vwap_entry_enabled,
     strategy_regime_eligible,
 )
 from nifty_scalper_bot.core.active_basket import active_contract_selection_from_basket
@@ -2607,7 +2608,7 @@ class StrategyManager(_BaseStrategyManager):
         executable economics and the absolute risk ceiling before any order.
         Ordinary SMC/VWAP/ORB entries retain their strict direction contract.
         """
-        if not range_vwap_live_enabled():
+        if not range_vwap_entry_enabled():
             return False
         disabled = getattr(self, "_disabled_strategies", set()) or set()
         return any(

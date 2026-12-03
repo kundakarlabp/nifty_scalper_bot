@@ -3,7 +3,7 @@
 Responsibilities: Bind enabled configurations to authoritative trigger/context
 roles and opt-in research extensions without proliferating parallel builders.
 Report effective guarded regime routes in the production strategy profile.
-Safety: RangeVWAPReclaim needs explicit LIVE pilot authorization to trigger.
+Safety: RangeVWAPReclaim triggers only in the LIVE pilot or isolated replay.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Type
 from nifty_scalper_bot.config.entry_policy import resolve_entry_policy
 from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_strategy_role,
-    range_vwap_live_enabled,
+    range_vwap_entry_enabled,
     range_vwap_local_trend_enabled,
     strategy_regime_eligible,
 )
@@ -167,7 +167,7 @@ def _strategy_runtime_role(
     """Return canonical runtime role for a strategy field, or None when inactive."""
     if field_name == "oi_max_pain" and not _env_true("ENABLE_OI_CONTEXT_PROVIDER"):
         return None
-    if field_name == "range_vwap" and range_vwap_live_enabled():
+    if field_name == "range_vwap" and range_vwap_entry_enabled():
         return "trigger" if strategy_mode == "directional_scalp" else None
 
     experimental_flag = _EXPERIMENTAL_CONTEXT_FLAGS.get(field_name)

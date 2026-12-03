@@ -2,7 +2,8 @@
 
 Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
-and captured versus explicitly overridden adaptive-policy provenance. Drive regime
+and captured versus explicitly overridden adaptive-policy provenance. An opt-in
+Range VWAP trial reuses the simulated strategy and broker path. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Resolve captured regime selection or explicit baseline/V2 ablations in
 run_runtime_session; label unrecorded policy provenance.
@@ -339,6 +340,7 @@ def run_runtime_session(
     *,
     slippage_bps: float = 10.0,
     regime_profile: str = "baseline",
+    range_vwap: bool = False,
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
@@ -375,6 +377,7 @@ def run_runtime_session(
         "ALLOW_REAL_BROKER": "false",
         "ALLOW_NETWORK": "false",
         "BROKER_SIMULATION": "true",
+        "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
         "SHADOW_MODE": "false",
         "PAPER_MODE": "false",
         "PAPER__ENABLED": "false",
@@ -523,6 +526,8 @@ def run_runtime_session(
                 return app.initialize_components(settings)
 
             ctx = loop.run_until_complete(initialize())
+            if range_vwap and not ctx.strategy_manager.can_evaluate_verified_reversal():
+                raise RuntimeError("replay_range_vwap_policy_unavailable")
             broker.paper = ctx.paper_engine
             ctx.order_manager.set_broker_client(broker)
 
@@ -706,6 +711,7 @@ def run_runtime_session(
                 "modeled_account": broker.account(),
                 "max_equity_drawdown": max_drawdown,
                 "strategy_mode_profile": profile,
+                "range_vwap_research_enabled": range_vwap,
                 "positions": to_json_safe(broker.get_positions()),
                 "runner_status": to_json_safe(ctx.strategy_runner.get_status()),
                 "limitations": [

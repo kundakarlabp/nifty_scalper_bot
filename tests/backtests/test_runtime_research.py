@@ -146,7 +146,8 @@ def test_replay_regime_policy_preserves_captured_and_explicit_profiles() -> None
         )
 
 
-def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
+@pytest.mark.parametrize("range_vwap", [False, True])
+def test_recorded_feed_bootstraps_real_production_owners(tmp_path, range_vwap):
     import json
     import os
     import subprocess
@@ -280,6 +281,7 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
             str(tmp_path / "archive/2026-10-01.jsonl"),
             "--output",
             str(tmp_path / "run"),
+            *(["--range-vwap"] if range_vwap else []),
         ],
         cwd=tmp_path,
         env=env,
@@ -292,6 +294,7 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path):
         failure.read_text() if failure.exists() else result.returncode
     )
     report = json.loads((tmp_path / "run/report.json").read_text())
+    assert report["range_vwap_research_enabled"] is range_vwap
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
     assert report["strategy_mode_profile"]["live_effective"] is True
     assert report["regime_profile"] == "baseline"
