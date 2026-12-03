@@ -16,6 +16,7 @@ Runtime role:
   drains bounded ordered batches on a dedicated serial worker rather than the
   shared asyncio executor, and exports bounded latency percentiles (worker
   dispatch/await samples are per batch; individual tick samples remain per tick).
+- Teardown closes tick-drain admission before awaiting its owned task.
 - Restricts replay capture to the exchange session, without gating live quotes;
   async shutdown settles the normalized writer after owned producers stop.
 - Owns native bounded ingress (including pre-loop buffering); legacy hardening
@@ -2085,8 +2086,9 @@ class MarketDataManager:
     def _capture_tick_shutdown_tasks(
         self,
     ) -> tuple[asyncio.Task[Any] | None, asyncio.Task[Any] | None]:
-        self._tick_drain_stopping = True
-        return self._tick_drain_task, self._tick_consumer_task
+        with self._pending_tick_lock:
+            self._tick_drain_stopping = True
+            return self._tick_drain_task, self._tick_consumer_task
 
     def _stop_worker_threads_for_shutdown(self) -> None:
         # Deprecated tick worker removed: only the owning asyncio loop drains ticks.
@@ -7704,11 +7706,17 @@ class MarketDataManager:
         self._tick_drain_callbacks_scheduled += 1
 
         def _start() -> None:
-            self._tick_drain_start_pending = False
-            task = getattr(self, "_tick_drain_task", None)
-            if task is not None and not task.done():
-                return
-            self._tick_drain_task = loop.create_task(self._drain_latest_ticks())
+            with self._pending_tick_lock:
+                self._tick_drain_start_pending = False
+                # A callback queued before shutdown may run after the worker
+                # is already closed. Do not create a new drain task then.
+                if self._tick_drain_stopping:
+                    self._tick_drain_scheduled = False
+                    return
+                task = getattr(self, "_tick_drain_task", None)
+                if task is not None and not task.done():
+                    return
+                self._tick_drain_task = loop.create_task(self._drain_latest_ticks())
 
         try:
             loop.call_soon_threadsafe(_start)
@@ -8191,7 +8199,7 @@ class MarketDataManager:
                 self._tick_max_active_drains, self._tick_active_drains
             )
         try:
-            while True:
+            while not self._tick_drain_stopping:
                 batch = self._pop_pending_tick_batch()
                 if not batch:
                     return
