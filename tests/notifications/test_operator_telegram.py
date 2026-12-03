@@ -617,3 +617,78 @@ async def test_checks_read_live_context_with_units_and_no_order_control_calls():
     )
     assert "unresolved_terminal_this_session: 0" in execution
     assert "local_entry_precheck: unresolved_terminal_order" in await reply("diag")
+
+
+@pytest.mark.asyncio
+async def test_layer_reports_do_not_conflate_strategy_with_cached_precheck():
+    app = FakeApp()
+    ctx = SimpleNamespace(
+        market_open=True,
+        live_orders_armed=True,
+        broker_ready=True,
+        data_hard_ready=True,
+        evaluation_ready=True,
+        strategy_runner=SimpleNamespace(last_signal_reason="no_setup_valid_trigger"),
+        order_manager=SimpleNamespace(
+            read_entry_diagnostics=lambda: {
+                "precheck": "unresolved_terminal_order",
+                "precheck_available": True,
+            }
+        ),
+    )
+    register_operator_commands(
+        app, SimpleNamespace(chat_id=12345, deps=SimpleNamespace(bot_context=ctx))
+    )
+
+    async def reply(command):
+        update = DummyUpdate(text=f"/{command}")
+        await _handler(app, command).callback(update, DummyContext())
+        return update.effective_message.replies[-1]
+
+    core = await reply("check_core")
+    assert "last_strategy_gate_reason: no_setup_valid_trigger" in core
+    assert "unresolved_terminal_order" not in core
+    why = await reply("why")
+    assert "final_reason: no_setup_valid_trigger" in why
+    assert "local_entry_precheck: unresolved_terminal_order" in why
+    assert "Execution: BLOCKED" in await reply("check_execution")
+
+
+@pytest.mark.asyncio
+async def test_execution_requires_cached_entry_verdict_and_keeps_pnl_separate():
+    app = FakeApp()
+    ctx = SimpleNamespace(
+        live_orders_armed=True,
+        broker_ready=True,
+        data_hard_ready=True,
+        evaluation_ready=True,
+        order_manager=SimpleNamespace(),
+        position_manager=SimpleNamespace(
+            current_pnl_reconciliation_blocker=lambda: "pnl_baseline_uninitialized"
+        ),
+    )
+    register_operator_commands(
+        app, SimpleNamespace(chat_id=12345, deps=SimpleNamespace(bot_context=ctx))
+    )
+
+    async def reply():
+        update = DummyUpdate(text="/check_execution")
+        await _handler(app, "check_execution").callback(update, DummyContext())
+        return update.effective_message.replies[-1]
+
+    assert "Execution: WAIT" in await reply()
+    ctx.order_manager.read_entry_diagnostics = lambda: {
+        "precheck_available": True,
+        "precheck": None,
+    }
+    result = await reply()
+    assert "Execution: OK" in result
+    assert "current_execution_blocker: none" in result
+    assert "current_pnl_reconciliation_blocker: pnl_baseline_uninitialized" in result
+
+    # A hard blocker reported by the canonical precheck must never be masked.
+    ctx.order_manager.read_entry_diagnostics = lambda: {
+        "precheck_available": True,
+        "precheck": "pnl_baseline_uninitialized",
+    }
+    assert "Execution: BLOCKED" in await reply()

@@ -4,7 +4,7 @@ Runtime role:
 - Owns the production Telegram command registry.
 - Reports runtime state through grouped read-only probes and bounded plain-text replies.
 - Reads live BotContext authorities before legacy dependency projections;
-  distinguishes strategy waiting from cached entry/protection blockers.
+  keeps the last strategy verdict, cached entry precheck and P&L diagnostics separate.
 - Owns aliases, authorization and execution-report classification directly.
 - Exposes guarded control commands for pausing/resuming/shadow mode and emergency handling.
 - Never submits entry orders. Destructive controls require confirmation except the kill-switch emergency.
@@ -26,6 +26,7 @@ from telegram import InputFile, Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 from nifty_scalper_bot.config.env_utils import resolve_build_sha as _resolve_build_sha
+from nifty_scalper_bot.execution.readiness import is_pnl_diagnostic_reason
 from nifty_scalper_bot.infra.diagnostics import LOG_TAP
 from nifty_scalper_bot.risk.expiry_gate import expiry_theta_block, midday_pause_block
 
@@ -445,7 +446,11 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
         if isinstance(raw, Mapping):
             pnl_snapshot = dict(raw)
     pnl_blocker = _safe_call(getattr(position_manager, "current_pnl_reconciliation_blocker", None))
-    if pnl_blocker and not current_execution_blocker:
+    if (
+        pnl_blocker
+        and not current_execution_blocker
+        and not is_pnl_diagnostic_reason(pnl_blocker)
+    ):
         current_execution_blocker = str(pnl_blocker)
 
     broker_ready = _first_attr(ctx, ("broker_ready",))
@@ -660,16 +665,18 @@ def _make_bound_handler(service: Any, func: Handler) -> Callable[[Update, Contex
     return _bound
 
 
-def _why_reason(snap: Mapping[str, Any]) -> str | None:
+def _why_reason(
+    snap: Mapping[str, Any], *, include_local_precheck: bool = True
+) -> str | None:
     for key in (
         "live_block_reason",
         "current_execution_blocker",
-        "current_pnl_reconciliation_blocker",
-        "execution_block_reason",
         "current_risk_breaker_reason",
         "local_entry_precheck",
         "last_signal_reason",
     ):
+        if key == "local_entry_precheck" and not include_local_precheck:
+            continue
         reason = snap.get(key)
         if reason:
             return str(reason)
@@ -902,7 +909,10 @@ async def cmd_diag(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -
 
 async def cmd_why(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
-    reason = _why_reason(snap) or "waiting_for_valid_signal"
+    # A cached entry veto is not proof that the last signal reached execution.
+    reason = (
+        _why_reason(snap, include_local_precheck=False) or "waiting_for_valid_signal"
+    )
     await safe_reply(
         update,
         "Why no trade?\n"
@@ -933,6 +943,7 @@ async def cmd_why(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) ->
         f"  broker_ready: {_bool(snap.get('broker_ready'))}\n"
         "  current_execution_blocker: "
         f"{_value(snap.get('current_execution_blocker'), 'none')}\n"
+        f"  local_entry_precheck: {_local_precheck_text(snap)}\n"
         "  current_pnl_reconciliation_blocker: "
         f"{_value(snap.get('current_pnl_reconciliation_blocker'), 'none')}\n"
         "  current_risk_breaker_reason: "
@@ -1035,7 +1046,7 @@ async def cmd_check_core(update: Update, _: ContextTypes.DEFAULT_TYPE, service: 
                     _first_attr(runner, ("running", "is_running", "_running"))
                 ),
                 "evaluation_ready": _bool(snap.get("evaluation_ready")),
-                "last_strategy_gate_reason": _why_reason(snap) or "none",
+                "last_strategy_gate_reason": snap.get("last_signal_reason") or "none",
                 "last_candidate_rejects": _compact(snap.get("candidate_rejects")),
                 "regime_current_state": _value(snap.get("regime_state")),
                 "regime_raw_state": _value(snap.get("regime_raw_state")),
@@ -1136,7 +1147,14 @@ async def cmd_exec(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -
         or snap.get("local_entry_precheck")
     ):
         status = "BLOCKED"
-    elif snap.get("live_orders_armed") is True and snap.get("broker_ready") is True:
+    elif all(
+        snap.get(key) is True
+        for key in (
+            "live_orders_armed",
+            "broker_ready",
+            "local_entry_precheck_available",
+        )
+    ):
         status = "OK"
     else:
         status = "WAIT"
