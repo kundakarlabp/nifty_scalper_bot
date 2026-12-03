@@ -1,4 +1,5 @@
 import ast
+import json
 from pathlib import Path
 
 import yaml
@@ -12,6 +13,7 @@ EXPECTED_WORKFLOWS = {
     "breeze-2yr-sharded.yml",
     "breeze-targeted-backfill.yml",
     "ci.yml",
+    "lightsail-maintenance-access.yml",
     "orb-historical-research.yml",
     "slow-suite-weekly.yml",
 }
@@ -20,6 +22,34 @@ EXPECTED_WORKFLOWS = {
 def test_workflow_catalog_has_only_canonical_workflows() -> None:
     discovered = {path.name for path in WORKFLOWS.glob("*.yml")}
     assert discovered == EXPECTED_WORKFLOWS
+
+
+def test_lightsail_access_workflow_is_manual_and_read_only() -> None:
+    path = WORKFLOWS / "lightsail-maintenance-access.yml"
+    config = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(config["on"]) == {"workflow_dispatch"}
+    assert config["permissions"] == {}
+    job = config["jobs"]["verify"]
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert job["environment"] == "lightsail-maintenance"
+    assert job["permissions"] == {"id-token": "write"}
+
+    steps = job["steps"]
+    credential_steps = [step for step in steps if "uses" in step]
+    assert len(credential_steps) == 1
+    credentials = credential_steps[0]
+    assert credentials["uses"].startswith("aws-actions/configure-aws-credentials@")
+    assert len(credentials["uses"].rsplit("@", 1)[1]) == 40
+    assert credentials["with"]["role-duration-seconds"] == "900"
+    policy = json.loads(credentials["with"]["inline-session-policy"])
+    (statement,) = policy["Statement"]
+    assert set(statement["Action"]) == {
+        "lightsail:GetInstance",
+        "ssm:DescribeInstanceInformation",
+    }
+    assert statement["Condition"] == {
+        "StringEquals": {"aws:RequestedRegion": "ap-south-1"}
+    }
 
 
 def test_job_environment_does_not_reference_unavailable_runner_context() -> None:
