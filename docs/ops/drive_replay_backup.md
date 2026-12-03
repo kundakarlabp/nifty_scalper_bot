@@ -69,7 +69,9 @@ No market-hour disk compression or Google Drive traffic is added.
 
 The source tape can exceed 400 MiB/day before compression. Monitor Google
 Drive capacity and plan storage upgrades/retention; backup stops visibly on
-quota errors rather than silently sampling or overwriting raw data. If a
-session has unresolved integrity gaps, the uploader refuses the tape.
+quota errors rather than silently sampling or overwriting raw data. The uploader refuses a
+session with unresolved integrity gaps, reports the date and reason, and
+continues to a newer valid session. A remote transfer or checksum failure
+still stops that invocation without a receipt.
 Archive availability and integrity do **not** waive the independent
 backtest-fidelity and cost-model gates.

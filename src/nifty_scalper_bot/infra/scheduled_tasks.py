@@ -178,10 +178,11 @@ def start_replay_compaction_task() -> asyncio.Task[Any] | None:
             try:
                 for saved in backup_prior_sessions(get_data_dir(), remote=remote):
                     LOGGER.info(
-                        "REPLAY_DRIVE_BACKUP day=%s status=%s files=%s",
+                        "REPLAY_DRIVE_BACKUP day=%s status=%s files=%s reason=%s",
                         saved["day"],
                         saved["status"],
                         saved.get("files", 0),
+                        saved.get("error_code") or "none",
                     )
             except (OSError, RuntimeError, ValueError) as exc:
                 LOGGER.warning(

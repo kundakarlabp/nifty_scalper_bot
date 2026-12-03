@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import subprocess
@@ -142,3 +143,28 @@ def test_unconfigured_and_invalid_remotes_are_safe(tmp_path, monkeypatch):
     )
     with pytest.raises(RuntimeError, match="rclone_not_installed"):
         backup_prior_sessions(tmp_path, remote="niftybackup:", now=AFTER)
+
+
+@pytest.mark.parametrize("bad_tape", [b"not-gzip", gzip.compress(b"[]\n")])
+def test_bad_older_tape_cannot_block_verified_newer_backup(
+    tmp_path, monkeypatch, bad_tape
+):
+    source = _source(tmp_path)
+    older = source.with_name("2026-11-03.jsonl.gz")
+    older.write_bytes(bad_tape)
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_drive_backup.shutil.which",
+        lambda _name: "/usr/bin/rclone",
+    )
+    remote = {}
+    reports = backup_prior_sessions(
+        tmp_path, remote="niftybackup:", now=AFTER, runner=_fake_rclone(remote)
+    )
+    assert [(r["day"], r["status"]) for r in reports] == [
+        ("2026-11-03", "invalid_archive_retained"),
+        ("2026-11-04", "uploaded_verified"),
+    ]
+    assert older.read_bytes() == bad_tape
+    assert not any("2026-11-03" in key for key in remote)
+    assert remote["niftybackup:2026/2026-11-04/" + source.name] == source.read_bytes()
+    assert not (tmp_path / "replay_drive_backups" / "2026-11-03.receipt.json").exists()
