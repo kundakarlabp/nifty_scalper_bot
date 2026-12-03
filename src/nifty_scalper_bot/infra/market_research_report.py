@@ -1346,6 +1346,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             (
                 "completed_sessions",
                 "failed_sessions",
+                "unavailable_sessions",
                 "budget_exhausted",
                 "deferred_from",
                 "deferred_epoch",
@@ -1380,6 +1381,8 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 "failed_stress_bps",
                 "timeout_scope",
                 "timeout_seconds",
+                "first_observed_ts",
+                "last_observed_ts",
             ),
         )
         row.update(id=header.get("id"), session_index=index, promotion_eligible=False)

@@ -4,7 +4,8 @@ Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
-run_recorded_replays supports unchanged captured-config and paired exits research.
+run_recorded_replays supports unchanged captured-config and paired exits research;
+marks unverifiable epochs unavailable and can replay independently verified epochs.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -631,33 +632,57 @@ def new_request(days: int = 30, mode: str = "all") -> dict[str, Any]:
     return {"id": f"dashboard-{uuid.uuid4().hex}", "days": days, "mode": mode}
 
 
-def partition_replay_runs(path: Path, destination: Path) -> list[tuple[str, Path]]:
-    """Validate a daily archive and isolate process epochs without restoring state."""
+def partition_replay_runs(
+    path: Path,
+    destination: Path,
+    *,
+    unavailable: dict[str, dict[str, str | float]] | None = None,
+) -> list[tuple[str, Path]]:
+    """Isolate process epochs; optionally mark unprovable epochs unavailable."""
     from nifty_scalper_bot.storage.replay_archive import (
         archive_fingerprint,
         iter_session,
     )
 
-    run_ids: list[str] = []
+    if unavailable is not None:
+        unavailable.clear()
+    source_sha = archive_fingerprint(path)
+    spans: dict[str, tuple[str, str]] = {}
+    upstream_issues: dict[str, str] | None = {} if unavailable is not None else None
     prior_run: str | None = None
-    for event in iter_session(path):
+    for event in iter_session(path, upstream_issues=upstream_issues):
         run_id = event["run_id"]
         if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
             raise ValueError("replay_run_id_invalid")
+        at = event["available_at"]
         if run_id != prior_run:
-            if run_id in run_ids:
+            if run_id in spans:
                 raise ValueError("replay_epoch_noncontiguous")
-            run_ids.append(run_id)
-            if len(run_ids) > 16:
+            if len(spans) >= 16:
                 raise ValueError("replay_epoch_count_exceeded")
+            spans[run_id] = (at, at)
             prior_run = run_id
-    if len(run_ids) == 1:
-        return [(run_ids[0], path)]
+        else:
+            spans[run_id] = (spans[run_id][0], at)
 
-    source_sha = archive_fingerprint(path)
+    # Keep legacy strict behavior unless partial replay is explicitly requested
+    # and the sidecars show a real upstream loss. Counter totals establish an
+    # affected epoch, not the exact instant or symbol of a missing quote.
+    skipped = (
+        upstream_issues
+        if upstream_issues
+        and "replay_capture_upstream_loss" in upstream_issues.values()
+        else {}
+    )
+    if len(spans) == 1 and not skipped:
+        if archive_fingerprint(path) != source_sha:
+            raise ValueError("replay_archive_changed_during_partition")
+        return [(next(iter(spans)), path)]
+
     shards = {
         run_id: destination / f"epoch-{index:02d}" / path.name.removesuffix(".gz")
-        for index, run_id in enumerate(run_ids, 1)
+        for index, run_id in enumerate(spans, 1)
+        if run_id not in skipped
     }
     try:
         # At most 16 verified epochs; buffer each shard once, not once per tick.
@@ -666,10 +691,17 @@ def partition_replay_runs(path: Path, destination: Path) -> list[tuple[str, Path
             for run_id, shard in shards.items():
                 shard.parent.mkdir(parents=True, exist_ok=True)
                 handles[run_id] = stack.enter_context(shard.open("w", encoding="utf-8"))
-            for event in iter_session(path):
-                handles[event["run_id"]].write(
-                    json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n"
-                )
+            refreshed_issues: dict[str, str] | None = (
+                {} if upstream_issues is not None else None
+            )
+            for event in iter_session(path, upstream_issues=refreshed_issues):
+                handle = handles.get(event["run_id"])
+                if handle is not None:
+                    handle.write(
+                        json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n"
+                    )
+        if refreshed_issues != upstream_issues:
+            raise ValueError("replay_capture_accounting_changed_during_partition")
 
         for run_id, shard in shards.items():
             shutil.copyfile(
@@ -679,12 +711,30 @@ def partition_replay_runs(path: Path, destination: Path) -> list[tuple[str, Path
             # Strict capture integrity is checked here; broker positions,
             # warm-up and starting state are validated independently by each
             # child replay. An unusable restart cannot mask other valid runs.
-            sum(1 for _ in iter_session(shard))
+            shard_issues: dict[str, str] | None = {} if skipped else None
+            sum(1 for _ in iter_session(shard, upstream_issues=shard_issues))
+            if shard_issues:
+                raise ValueError("replay_capture_accounting_changed_during_partition")
         if archive_fingerprint(path) != source_sha:
             raise ValueError("replay_archive_changed_during_partition")
     except Exception:
         shutil.rmtree(destination, ignore_errors=True)
         raise
+    if unavailable is not None:
+        unavailable.update(
+            {
+                run_id: {
+                    "error_code": reason,
+                    "first_observed_ts": datetime.fromisoformat(
+                        spans[run_id][0]
+                    ).timestamp(),
+                    "last_observed_ts": datetime.fromisoformat(
+                        spans[run_id][1]
+                    ).timestamp(),
+                }
+                for run_id, reason in skipped.items()
+            }
+        )
     return list(shards.items())
 
 
@@ -877,8 +927,9 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         directory = output / day
         directory.mkdir(parents=True, exist_ok=True)
         scratch = directory / "_epochs"
+        unavailable: dict[str, dict[str, str | float]] = {}
         try:
-            epochs = partition_replay_runs(path, scratch)
+            epochs = partition_replay_runs(path, scratch, unavailable=unavailable)
         except (OSError, ValueError) as exc:
             code = str(exc)
             report["sessions"].append(
@@ -894,6 +945,10 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
             )
             cursor += timedelta(days=1)
             continue
+        report["sessions"].extend(
+            {"date": day, "run_id": run_id, "state": "unavailable", **details}
+            for run_id, details in unavailable.items()
+        )
         try:
             for epoch_index, (run_id, epoch_path) in enumerate(epochs, 1):
                 remaining = deadline - time.monotonic()
@@ -1034,8 +1089,10 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
     failed = sum(row["state"] == "failed" for row in report["sessions"])
     report["completed_sessions"] = completed
     report["failed_sessions"] = failed
+    excluded = sum(row["state"] == "unavailable" for row in report["sessions"])
+    report["unavailable_sessions"] = excluded
     report["available_sessions_fully_processed"] = bool(report["sessions"]) and (
-        not report["budget_exhausted"] and failed == 0
+        not report["budget_exhausted"] and failed == 0 and excluded == 0
     )
     report["state"] = (
         "completed"

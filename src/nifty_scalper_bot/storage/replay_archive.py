@@ -7,7 +7,8 @@ compacted gzip session tapes without changing record identities.
 Ownership: MarketDataManager owns tick quality; ReplayArchive owns the local
 capture and source-preserving integrity sidecars.
 Safety: Do not block trading, manufacture quotes, or infer fills. Dropped,
-coalesced, or corrupted records invalidate research evidence.
+coalesced, or corrupted records invalidate affected execution evidence.
+Partitioning may inventory upstream gaps without admitting their runs to replay.
 verify_raw_ingress_session checks exact per-contract/generation receipt sequences
 and observed-versus-persisted per-day counts before certifying a wire tape.
 """
@@ -305,8 +306,15 @@ class ReplayArchive:
             self._persist_integrity()
 
 
-def iter_session(path: Path) -> Iterator[dict[str, Any]]:
-    """Reject partial writes, sequence gaps, failed capture and backwards clocks."""
+def iter_session(
+    path: Path, *, upstream_issues: dict[str, str] | None = None
+) -> Iterator[dict[str, Any]]:
+    """Validate recorded rows; only partitioning may inventory upstream gaps.
+
+    Even in inventory mode, malformed records or incomplete writer integrity
+    fail closed. Consumers must fully exhaust the iterator before using its
+    results; the upstream sidecars are checked after the final row.
+    """
     event_count = 0
     first = True
     sequences: dict[str, int] = {}
@@ -363,10 +371,25 @@ def iter_session(path: Path) -> Iterator[dict[str, Any]]:
             raise ValueError("replay_capture_incomplete")
         initial = integrity.get("upstream_start")
         ending = integrity.get("upstream_latest")
+        accounted = isinstance(initial, dict) and isinstance(ending, dict)
+        lost = False
         if isinstance(initial, dict) and isinstance(ending, dict):
             for key in ("dropped", "coalesced", "legacy_queue_dropped"):
-                if key in initial and key in ending and ending[key] > initial[key]:
-                    raise ValueError("replay_capture_upstream_loss")
+                before, after = initial.get(key), ending.get(key)
+                if (
+                    type(before) is not int
+                    or type(after) is not int
+                    or not 0 <= before <= after
+                ):
+                    accounted = False
+                    continue
+                lost |= after > before
+        if lost:
+            if upstream_issues is None:
+                raise ValueError("replay_capture_upstream_loss")
+            upstream_issues[run] = "replay_capture_upstream_loss"
+        elif not accounted and upstream_issues is not None:
+            upstream_issues[run] = "replay_upstream_accounting_unverified"
     if not event_count:
         raise ValueError("replay_initial_snapshot_missing")
 

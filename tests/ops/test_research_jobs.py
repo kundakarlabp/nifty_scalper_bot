@@ -854,7 +854,9 @@ def test_recorded_replay_budget_exhaustion_is_partial_not_completed(
     # This test targets deadline bookkeeping, not archive parsing.
     monkeypatch.setattr(
         "nifty_scalper_bot.ops.research_jobs.partition_replay_runs",
-        lambda path, destination: [("0123456789abcdef0123456789abcdef", path)],
+        lambda path, destination, **kwargs: [
+            ("0123456789abcdef0123456789abcdef", path)
+        ],
     )
     clock = iter([0.0, 1.0, 2.0, 3.0, 1501.0])
     monkeypatch.setattr(
@@ -934,7 +936,9 @@ def test_recorded_replay_exposes_sanitized_child_failure_in_status(
     )
     monkeypatch.setattr(
         "nifty_scalper_bot.ops.research_jobs.partition_replay_runs",
-        lambda path, destination: [("0123456789abcdef0123456789abcdef", path)],
+        lambda path, destination, **kwargs: [
+            ("0123456789abcdef0123456789abcdef", path)
+        ],
     )
 
     def failed_replay(command, **kwargs):
