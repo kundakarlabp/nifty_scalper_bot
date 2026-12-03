@@ -8,7 +8,8 @@ Ownership: MarketDataManager owns tick quality; ReplayArchive owns the local
 capture and source-preserving integrity sidecars.
 Safety: Do not block trading, manufacture quotes, or infer fills. Dropped,
 coalesced, or corrupted records invalidate affected execution evidence.
-Partitioning may inventory upstream gaps without admitting their runs to replay.
+Partitioning and storage may inventory upstream gaps without admitting their
+runs to replay.
 verify_raw_ingress_session checks exact per-contract/generation receipt sequences
 and observed-versus-persisted per-day counts before certifying a wire tape.
 """
@@ -20,6 +21,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import threading
 import time
@@ -392,6 +394,22 @@ def iter_session(
             upstream_issues[run] = "replay_upstream_accounting_unverified"
     if not event_count:
         raise ValueError("replay_initial_snapshot_missing")
+
+
+def inspect_recorded_session(
+    path: Path,
+) -> tuple[int, tuple[str, ...], dict[str, str]]:
+    """Inventory exact writer-verified records for storage, not execution."""
+    issues: dict[str, str] = {}
+    runs: set[str] = set()
+    count = 0
+    for event in iter_session(path, upstream_issues=issues):
+        run = event["run_id"]
+        if not isinstance(run, str) or not re.fullmatch(r"[0-9a-f]{32}", run):
+            raise ValueError("replay_run_id_invalid")
+        runs.add(run)
+        count += 1
+    return count, tuple(sorted(runs)), issues
 
 
 def load_session(path: Path) -> list[dict[str, Any]]:

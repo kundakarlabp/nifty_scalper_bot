@@ -1,7 +1,7 @@
 """Lossless verified compaction of completed production replay sessions.
 
 Responsibilities: Validate replay writer counters and raw-byte SHA, compress
-prior-day feeds atomically, and preserve the original session/run identities.
+prior-day feeds atomically, and preserve original run identities and gap labels.
 Safety: Never touch the current trading day; never delete unverified input,
 repair corrupt captures, or run disk-heavy compaction during market hours.
 """
@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from nifty_scalper_bot.storage.replay_archive import iter_session
+from nifty_scalper_bot.storage.replay_archive import inspect_recorded_session
 
 IST = ZoneInfo("Asia/Kolkata")
 _NAME = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
@@ -51,13 +51,14 @@ def compact_completed_session(
     if not path.is_file():
         raise FileNotFoundError(path)
 
-    event_count = sum(1 for _ in iter_session(path))
+    source_inventory = inspect_recorded_session(path)
+    event_count, _run_ids, upstream_issues = source_inventory
     expected_sha = _plain_fingerprint(path)
     target = path.with_name(path.name + ".gz")
     if target.is_file():
         if (
             _plain_fingerprint(target) != expected_sha
-            or sum(1 for _ in iter_session(target)) != event_count
+            or inspect_recorded_session(target) != source_inventory
         ):
             raise ValueError("replay_compaction_existing_target_mismatch")
     else:
@@ -74,7 +75,7 @@ def compact_completed_session(
                 raise ValueError("replay_compaction_sha_mismatch")
             # Only the final name has the recognized gzip suffix for replay.
             temporary.replace(target)
-            if sum(1 for _ in iter_session(target)) != event_count:
+            if inspect_recorded_session(target) != source_inventory:
                 raise ValueError("replay_compaction_integrity_mismatch")
         finally:
             temporary.unlink(missing_ok=True)
@@ -92,7 +93,9 @@ def compact_completed_session(
         "compressed_path": str(target),
         "compressed_bytes": target.stat().st_size,
         "original_removed": remove_original,
-        "complete_integrity_verified": True,
+        "archive_integrity_verified": True,
+        "complete_integrity_verified": not upstream_issues,
+        "upstream_issues": upstream_issues,
     }
 
 

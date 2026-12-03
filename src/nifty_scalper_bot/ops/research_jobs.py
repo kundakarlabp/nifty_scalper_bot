@@ -665,15 +665,9 @@ def partition_replay_runs(
         else:
             spans[run_id] = (spans[run_id][0], at)
 
-    # Keep legacy strict behavior unless partial replay is explicitly requested
-    # and the sidecars show a real upstream loss. Counter totals establish an
-    # affected epoch, not the exact instant or symbol of a missing quote.
-    skipped = (
-        upstream_issues
-        if upstream_issues
-        and "replay_capture_upstream_loss" in upstream_issues.values()
-        else {}
-    )
+    # The strict default is unchanged. Explicit gap-aware analysis must not
+    # treat missing upstream accounting as proof of a clean epoch.
+    skipped = upstream_issues or {}
     if len(spans) == 1 and not skipped:
         if archive_fingerprint(path) != source_sha:
             raise ValueError("replay_archive_changed_during_partition")

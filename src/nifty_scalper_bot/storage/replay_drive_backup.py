@@ -2,7 +2,8 @@
 
 Responsibilities: backup_prior_sessions validates compressed tick tapes and
 integrity sidecars, uploads the exact bytes with rclone, and persists a local
-receipt only after remote MD5 verification. Invalid local days are reported
+receipt only after remote MD5 verification. Valid recorded bytes with upstream
+gaps are backed up with explicit unavailable-run metadata. Corrupt days are reported
 without blocking other archives; remote transfer errors still stop the batch.
 Ownership: ReplayArchive and replay_compaction own local canonical evidence;
 this optional, off-market copier never alters their files or live market data.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from nifty_scalper_bot.storage.replay_archive import iter_session
+from nifty_scalper_bot.storage.replay_archive import inspect_recorded_session
 
 _IST = ZoneInfo("Asia/Kolkata")
 _REMOTE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}:$")
@@ -52,13 +54,14 @@ def _rclone(
     *,
     runner: Callable[..., Any] = subprocess.run,
     deadline: float,
+    binary: str,
 ) -> str:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise RuntimeError("replay_drive_transfer_budget_exceeded")
     try:
         result = runner(
-            ["rclone", *args],
+            [binary, *args],
             capture_output=True,
             text=True,
             check=False,
@@ -72,21 +75,6 @@ def _rclone(
     return str(result.stdout)
 
 
-def _sidecars(directory: Path, day: str) -> list[Path]:
-    matched = []
-    for path in sorted(directory.glob("*.integrity.json")):
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-            count = int(value.get("written_by_day", {}).get(day, 0))
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
-        if count > 0:
-            matched.append(path)
-    if not matched:
-        raise ValueError("replay_drive_integrity_sidecars_missing")
-    return matched
-
-
 def _one_day(
     data_dir: Path,
     tape: Path,
@@ -94,7 +82,9 @@ def _one_day(
     *,
     events: int,
     sidecars: list[Path],
+    upstream_issues: dict[str, str],
     deadline: float,
+    binary: str,
     runner: Callable[..., Any],
 ) -> dict[str, Any]:
     day = tape.name.removesuffix(".jsonl.gz")
@@ -114,12 +104,14 @@ def _one_day(
     receipt_path = manifest_dir / f"{day}.receipt.json"
     tracked = [{"name": name, **_hashes(source)} for name, source in sources]
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "session_date_ist": day,
         "source": "production_recorded_websocket_feed",
         "event_count": events,
         "archive_integrity_verified": True,
         "exchange_message_completeness_proven": False,
+        "upstream_issues": upstream_issues,
+        "upstream_verified_runs": len(sidecars) - len(upstream_issues),
         "files": tracked,
     }
     if receipt_path.exists():
@@ -135,17 +127,30 @@ def _one_day(
         encoding="utf-8",
     )
     temporary.replace(manifest_path)
+    fingerprints = {
+        row["name"]: {k: v for k, v in row.items() if k != "name"} for row in tracked
+    }
+    fingerprints[manifest_path.name] = _hashes(manifest_path)
     sources.append((manifest_path.name, manifest_path))
     remote_prefix = f"{remote}{day[:4]}/{day}/"
     for name, source in sources:
-        expected = _hashes(source)
+        expected = fingerprints[name]
+        if name == manifest_path.name and any(
+            _hashes(original) != fingerprints[label] for label, original in sources[:-1]
+        ):
+            raise ValueError("replay_drive_source_changed_before_manifest")
+        if _hashes(source) != expected:
+            raise ValueError("replay_drive_source_changed_during_upload")
         destination = remote_prefix + name
         _rclone(
             ["copyto", str(source), destination, "--checksum", "--immutable"],
             runner=runner,
             deadline=deadline,
+            binary=binary,
         )
-        md5_lines = _rclone(["md5sum", destination], runner=runner, deadline=deadline)
+        md5_lines = _rclone(
+            ["md5sum", destination], runner=runner, deadline=deadline, binary=binary
+        )
         match = _MD5.match(md5_lines.strip())
         if match is None or match.group(1).lower() != expected["md5"]:
             raise ValueError("replay_drive_remote_checksum_mismatch")
@@ -166,7 +171,12 @@ def _one_day(
         encoding="utf-8",
     )
     temporary.replace(receipt_path)
-    return {"day": day, "status": "uploaded_verified", "files": len(sources)}
+    return {
+        "day": day,
+        "status": "uploaded_verified",
+        "files": len(sources),
+        "upstream_issues": len(upstream_issues),
+    }
 
 
 def backup_prior_sessions(
@@ -188,8 +198,12 @@ def backup_prior_sessions(
         return []
     if not _REMOTE.fullmatch(remote):
         raise ValueError("replay_drive_remote_name_invalid")
-    if shutil.which("rclone") is None:
-        raise RuntimeError("replay_drive_rclone_not_installed")
+    binary = shutil.which("rclone")
+    if binary is None:
+        local_bin = Path.home() / ".local/bin/rclone"
+        if not local_bin.is_file() or not os.access(local_bin, os.X_OK):
+            raise RuntimeError("replay_drive_rclone_not_installed")
+        binary = str(local_bin)
     if limit < 1:
         raise ValueError("replay_drive_limit_invalid")
 
@@ -208,8 +222,8 @@ def backup_prior_sessions(
             break
         try:
             # Check only local data here, never catch/skip transfer failures.
-            events = sum(1 for _ in iter_session(tape))
-            sidecars = _sidecars(tape.parent, day)
+            events, runs, upstream_issues = inspect_recorded_session(tape)
+            sidecars = [tape.parent / f"{run}.integrity.json" for run in runs]
         except (
             OSError,
             ValueError,
@@ -242,7 +256,9 @@ def backup_prior_sessions(
                 remote,
                 events=events,
                 sidecars=sidecars,
+                upstream_issues=upstream_issues,
                 deadline=deadline,
+                binary=binary,
                 runner=runner,
             )
         )

@@ -6,12 +6,13 @@ import gzip
 import hashlib
 import json
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from nifty_scalper_bot.ops.research_jobs import partition_replay_runs
 from nifty_scalper_bot.storage.replay_archive import ReplayArchive, load_session
 from nifty_scalper_bot.storage.replay_compaction import compact_completed_session
 from nifty_scalper_bot.storage.replay_drive_backup import backup_prior_sessions
@@ -23,7 +24,14 @@ AFTER = datetime(2026, 11, 5, 1, 0, tzinfo=IST)
 
 def _source(tmp_path: Path) -> Path:
     directory = tmp_path / "replay_archive"
-    archive = ReplayArchive(directory)
+    archive = ReplayArchive(
+        directory,
+        upstream_provider=lambda: {
+            "dropped": 0,
+            "coalesced": 0,
+            "legacy_queue_dropped": 0,
+        },
+    )
     archive.record(
         "snapshot",
         {
@@ -168,3 +176,95 @@ def test_bad_older_tape_cannot_block_verified_newer_backup(
     assert not any("2026-11-03" in key for key in remote)
     assert remote["niftybackup:2026/2026-11-04/" + source.name] == source.read_bytes()
     assert not (tmp_path / "replay_drive_backups" / "2026-11-03.receipt.json").exists()
+
+
+def test_mixed_integrity_backup_preserves_quotes_but_replays_only_clean_runs(
+    tmp_path, monkeypatch
+):
+    archive_dir = tmp_path / "replay_archive"
+    clean_tick = {
+        "symbol": "NFO:NIFTY26NOVFUT",
+        "bid": 22757.85,
+        "ask": 22758.00,
+        "depth": {
+            "buy": [{"price": 22757.85, "quantity": 65}],
+            "sell": [{"price": 22758.00, "quantity": 130}],
+        },
+    }
+    runs = []
+    for i in range(2):
+        counters = {"dropped": 0, "coalesced": 0, "legacy_queue_dropped": 0}
+        tape = ReplayArchive(archive_dir, upstream_provider=lambda: dict(counters))
+        received = SESSION + timedelta(minutes=i)
+        tape.record("snapshot", {"basket": {}}, received)
+        tape.record("tick", clean_tick, received)
+        counters["coalesced"] = i
+        tape.close()
+        runs.append(tape.run_id)
+    compact = compact_completed_session(archive_dir / "2026-11-04.jsonl", now=AFTER)
+    assert compact["archive_integrity_verified"] is True
+    assert compact["complete_integrity_verified"] is False
+
+    orphan = archive_dir / "orphan.integrity.json"
+    orphan.write_text(json.dumps({"written_by_day": {"2026-11-04": 1}}))
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_drive_backup.shutil.which", lambda _: None
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    binary = tmp_path / ".local/bin/rclone"
+    binary.parent.mkdir(parents=True)
+    binary.touch(mode=0o700)
+    remote = {}
+    fake = _fake_rclone(remote)
+
+    def runner(args, **kwargs):
+        assert args[0] == str(binary)
+        return fake(args, **kwargs)
+
+    result = backup_prior_sessions(
+        tmp_path, remote="niftybackup:", now=AFTER, runner=runner
+    )
+    assert result[0]["status"] == "uploaded_verified"
+    assert result[0]["upstream_issues"] == 1
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    for address, content in remote.items():
+        (restored / address.rsplit("/", 1)[-1]).write_bytes(content)
+    manifest = json.loads((restored / "2026-11-04.manifest.json").read_text())
+    assert manifest["archive_integrity_verified"] is True
+    assert manifest["upstream_verified_runs"] == 1
+    assert manifest["upstream_issues"] == {runs[1]: "replay_capture_upstream_loss"}
+    assert not (restored / orphan.name).exists()
+
+    unavailable = {}
+    replay = partition_replay_runs(
+        restored / "2026-11-04.jsonl.gz", tmp_path / "replay", unavailable=unavailable
+    )
+    assert [run for run, _ in replay] == [runs[0]]
+    assert list(unavailable) == [runs[1]]
+    assert load_session(replay[0][1])[1]["payload"] == clean_tick
+
+
+def test_source_changed_after_first_copy_prevents_commit_manifest(
+    tmp_path, monkeypatch
+):
+    source = _source(tmp_path)
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_drive_backup.shutil.which",
+        lambda _: "/usr/bin/rclone",
+    )
+    remote = {}
+    fake = _fake_rclone(remote)
+
+    def change_source(args, **kwargs):
+        if args[1] == "copyto" and args[2].endswith(".integrity.json"):
+            source.write_bytes(b"unexpected replacement")
+        return fake(args, **kwargs)
+
+    with pytest.raises(ValueError, match="source_changed_before_manifest"):
+        backup_prior_sessions(
+            tmp_path, remote="niftybackup:", now=AFTER, runner=change_source
+        )
+    assert not any(key.endswith(".manifest.json") for key in remote)
+    assert not (tmp_path / "replay_drive_backups" / "2026-11-04.receipt.json").exists()

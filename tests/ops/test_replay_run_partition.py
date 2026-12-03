@@ -27,7 +27,14 @@ def _snapshot() -> dict:
 def _record_two_runs(tmp_path):
     now = datetime.fromisoformat("2026-10-21T10:00:00+05:30")
     for offset in (0, 2):
-        archive = ReplayArchive(tmp_path / "archive")
+        archive = ReplayArchive(
+            tmp_path / "archive",
+            upstream_provider=lambda: {
+                "dropped": 0,
+                "coalesced": 0,
+                "legacy_queue_dropped": 0,
+            },
+        )
         archive.record("snapshot", _snapshot(), now + timedelta(minutes=offset))
         archive.record(
             "tick",
@@ -295,3 +302,22 @@ def test_worker_reports_partial_not_completed_when_an_epoch_is_unavailable(
         json.loads(missing.split(" ", 1)[1])["last_observed_ts"]
         == excluded["last_observed_ts"]
     )
+
+
+def test_explicit_replay_excludes_unknown_upstream_accounting(
+    tmp_path,
+):
+    now = datetime.fromisoformat("2026-10-21T10:00:00+05:30")
+    archive = ReplayArchive(tmp_path / "archive")
+    archive.record("snapshot", _snapshot(), now)
+    archive.close()
+    path = tmp_path / "archive" / "2026-10-21.jsonl"
+    unavailable = {}
+    assert (
+        partition_replay_runs(path, tmp_path / "epochs", unavailable=unavailable) == []
+    )
+    assert (
+        unavailable[archive.run_id]["error_code"]
+        == "replay_upstream_accounting_unverified"
+    )
+    assert partition_replay_runs(path, tmp_path / "legacy") == [(archive.run_id, path)]
