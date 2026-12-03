@@ -1,5 +1,6 @@
 import ast
 import json
+import re
 from pathlib import Path
 
 import yaml
@@ -31,6 +32,8 @@ def test_lightsail_access_workflow_is_manual_and_read_only() -> None:
     assert config["permissions"] == {}
     job = config["jobs"]["verify"]
     assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert "github.repository == 'kundakarlabp/nifty_scalper_bot'" in job["if"]
+    assert set(config["jobs"]) == {"verify"}
     assert job["environment"] == "lightsail-maintenance"
     assert job["permissions"] == {"id-token": "write"}
 
@@ -39,17 +42,21 @@ def test_lightsail_access_workflow_is_manual_and_read_only() -> None:
     assert len(credential_steps) == 1
     credentials = credential_steps[0]
     assert credentials["uses"].startswith("aws-actions/configure-aws-credentials@")
-    assert len(credentials["uses"].rsplit("@", 1)[1]) == 40
+    assert re.fullmatch(r"[0-9a-f]{40}", credentials["uses"].rsplit("@", 1)[1])
     assert credentials["with"]["role-duration-seconds"] == "900"
     policy = json.loads(credentials["with"]["inline-session-policy"])
     (statement,) = policy["Statement"]
-    assert set(statement["Action"]) == {
-        "lightsail:GetInstance",
-        "ssm:DescribeInstanceInformation",
+    assert statement == {
+        "Effect": "Allow",
+        "Action": ["lightsail:GetInstance", "ssm:DescribeInstanceInformation"],
+        "Resource": "*",
+        "Condition": {"StringEquals": {"aws:RequestedRegion": "ap-south-1"}},
     }
-    assert statement["Condition"] == {
-        "StringEquals": {"aws:RequestedRegion": "ap-south-1"}
-    }
+    commands = "\n".join(step.get("run", "") for step in steps)
+    assert re.findall(r"\baws ([a-z-]+ [a-z-]+)", commands) == [
+        "lightsail get-instance",
+        "ssm describe-instance-information",
+    ]
 
 
 def test_job_environment_does_not_reference_unavailable_runner_context() -> None:

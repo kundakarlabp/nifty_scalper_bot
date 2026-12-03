@@ -5,7 +5,9 @@ authenticate to AWS using a short-lived OIDC role, that the bot's Lightsail
 instance is running, and that its configured Systems Manager node is online.
 It cannot start a session, send shell commands, read private order files,
 place orders, or change the bot or AWS resources. It does not replace the
-existing guarded pull-based deployment.
+existing guarded pull-based deployment. CI prohibits the AWS credential
+action in all other workflows and restricts this one to the two metadata
+calls, without SSH, Run Command or Session Manager access.
 
 ## One-time setup by the AWS and GitHub owner
 

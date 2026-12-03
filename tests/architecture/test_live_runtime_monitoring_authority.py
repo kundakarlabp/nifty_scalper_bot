@@ -20,8 +20,13 @@ def test_one_production_release_authority_and_no_github_aws_deploy() -> None:
     assert "lightsail_release.sh" in setup
     for workflow in (ROOT / ".github" / "workflows").glob("*.yml"):
         source = workflow.read_text(encoding="utf-8").lower()
-        assert "aws-actions/configure-aws-credentials" not in source
         assert "appleboy/ssh-action" not in source
+        if workflow.name != "lightsail-maintenance-access.yml":
+            assert "aws-actions/configure-aws-credentials" not in source
+        # The workflow catalog constrains the metadata-only exception.
+        assert "ssm send-command" not in source
+        assert "ssm start-session" not in source
+        assert "lightsail get-instance-access-details" not in source
 
 
 def test_supabase_is_independent_and_read_only_for_operator_monitoring() -> None:
