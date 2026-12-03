@@ -321,3 +321,69 @@ def test_explicit_replay_excludes_unknown_upstream_accounting(
         == "replay_upstream_accounting_unverified"
     )
     assert partition_replay_runs(path, tmp_path / "legacy") == [(archive.run_id, path)]
+
+
+def test_targeted_replay_counts_epochs_before_excluding_gaps(tmp_path, monkeypatch):
+    from nifty_scalper_bot.ops import research_jobs
+
+    path = _record_two_runs(tmp_path)
+    affected, unaffected = _mark_recorded_coalesce(path)
+    before = archive_fingerprint(path)
+    unavailable = {}
+    runs = partition_replay_runs(
+        path, tmp_path / "selected", unavailable=unavailable, epoch_indexes=[1, 2, 3]
+    )
+    assert [run for run, _ in runs] == [unaffected]
+    assert runs[0][1].parent.name == "epoch-02"
+    assert validate_replay_epochs(runs[0][1])[0] == 2
+    assert unavailable[affected]["error_code"] == "replay_capture_upstream_loss"
+    assert unavailable["epoch-03"]["error_code"] == "replay_epoch_not_recorded"
+    assert archive_fingerprint(path) == before
+
+    archive = tmp_path / "replay_archive"
+    path.parent.rename(archive)
+    monkeypatch.setattr("nifty_scalper_bot.config.paths.get_data_dir", lambda: tmp_path)
+    observed = []
+
+    def replay(
+        root, epoch_path, out, env, interpreter, deadline, *, slippage_scenarios
+    ):
+        observed.append((epoch_path.parent.name, out.name, slippage_scenarios))
+        assert env["ALLOW_NETWORK"] == "false"
+        assert env["ALLOW_REAL_BROKER"] == "false"
+        assert env["ENABLE_LIVE_TRADING"] == "false"
+        return {"state": "completed"}
+
+    monkeypatch.setattr(research_jobs, "_run_captured_baseline_stress", replay)
+    report = research_jobs.run_recorded_replays(
+        tmp_path,
+        {
+            "id": "selected",
+            "start": "2026-10-21",
+            "end": "2026-10-21",
+            "profile": "captured_baseline",
+            "epoch_indexes": [2],
+        },
+    )
+    assert observed == [("epoch-02", "result-epoch-02", (25,))]
+    assert report["state"] == "completed"
+    assert report["requested_epochs_fully_processed"] is True
+    assert report["available_sessions_fully_processed"] is False
+    assert report["full_requested_period_covered"] is False
+    assert report["sessions"] == [
+        {
+            "date": "2026-10-21",
+            "run_id": unaffected,
+            "state": "completed",
+            "epoch_index": 2,
+        }
+    ]
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    header, row = runtime_research_log_lines(
+        {"id": "selected", "mode": "runtime", "runtime_replay": report}
+    )
+    assert json.loads(header.split(" ", 1)[1])["requested_epoch_indexes"] == [2]
+    assert json.loads(row.split(" ", 1)[1])["epoch_index"] == 2

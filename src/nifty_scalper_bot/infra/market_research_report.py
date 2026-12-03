@@ -1361,6 +1361,18 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
         sessions_truncated=len(sessions) > 64,
         promotion_eligible=False,
     )
+    indexes = report.get("requested_epoch_indexes")
+    if (
+        isinstance(indexes, list)
+        and 1 <= len(indexes) <= 2
+        and all(type(index) is int for index in indexes)
+    ):
+        header.update(
+            requested_epoch_indexes=indexes,
+            requested_epochs_fully_processed=(
+                report.get("requested_epochs_fully_processed") is True
+            ),
+        )
     lines = [
         "RESEARCH_RUNTIME_STATUS "
         + json.dumps(header, separators=(",", ":"), allow_nan=False)
@@ -1386,6 +1398,9 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             ),
         )
         row.update(id=header.get("id"), session_index=index, promotion_eligible=False)
+        row.update(
+            fields(session, ("epoch_index",)) if "epoch_index" in session else {}
+        )
         stress = session.get("stress")
         if isinstance(stress, list):
             row["stress"] = [

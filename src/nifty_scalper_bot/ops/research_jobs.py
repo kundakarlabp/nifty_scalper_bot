@@ -6,6 +6,8 @@ pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
 run_recorded_replays supports unchanged captured-config and paired exits research;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
+Date-pinned captured baselines can select original epoch numbers for a bounded
+25 bps replay; excluded or missing requested epochs never count as completed.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -32,6 +34,7 @@ IST = ZoneInfo("Asia/Kolkata")
 _COMPONENT_WORKER_BUDGET_SECONDS = 3600
 _RUNTIME_REPLAY_BUDGET_SECONDS = 1500
 _RUNTIME_REPLAY_REPORT_GRACE_SECONDS = 30
+_MAX_REPLAY_EPOCHS = 16
 _WORKER_WAIT_GRACE_SECONDS = 300
 _WORKER_TERMINATION_GRACE_SECONDS = 10
 _SYSTEMD_RESEARCH_UNIT = "niftybot-research-worker.service"
@@ -75,6 +78,7 @@ def validate_request(
         "session_date",
         "profile",
         "expected_uncompressed_sha256",
+        "epoch_indexes",
     }
     if set(payload) - allowed:
         raise ValueError("Unsupported research request field")
@@ -128,7 +132,21 @@ def validate_request(
             raise ValueError("replay_same_day_requires_post_close")
     else:
         end = current_date - timedelta(days=1)
-    request = {
+    epoch_indexes = payload.get("epoch_indexes")
+    if "epoch_indexes" in payload:
+        if pinned is None or mode != "runtime" or profile != "captured_baseline":
+            raise ValueError("epoch_selection_requires_pinned_captured_baseline")
+        if (
+            not isinstance(epoch_indexes, list)
+            or not 1 <= len(epoch_indexes) <= 2
+            or any(
+                type(index) is not int or not 1 <= index <= _MAX_REPLAY_EPOCHS
+                for index in epoch_indexes
+            )
+            or len(set(epoch_indexes)) != len(epoch_indexes)
+        ):
+            raise ValueError("invalid_replay_epoch_selection")
+    request: dict[str, Any] = {
         "id": job_id,
         "days": days,
         "mode": mode,
@@ -139,6 +157,8 @@ def validate_request(
         request["session_date"] = end.isoformat()
     if "profile" in payload:
         request["profile"] = profile
+    if epoch_indexes is not None:
+        request["epoch_indexes"] = sorted(epoch_indexes)
     if mode == "epoch_audit":
         if not isinstance(source_digest, str):
             raise ValueError("epoch_audit_requires_source_sha256")
@@ -211,7 +231,12 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
     identity = ("id", "days", "mode")
     if not all(existing.get(key) == request.get(key) for key in identity):
         return False
-    special = ("session_date", "profile", "expected_uncompressed_sha256")
+    special = (
+        "session_date",
+        "profile",
+        "expected_uncompressed_sha256",
+        "epoch_indexes",
+    )
     if any(key in existing or key in request for key in special):
         if not all(existing.get(key) == request.get(key) for key in special):
             return False
@@ -637,6 +662,7 @@ def partition_replay_runs(
     destination: Path,
     *,
     unavailable: dict[str, dict[str, str | float]] | None = None,
+    epoch_indexes: list[int] | None = None,
 ) -> list[tuple[str, Path]]:
     """Isolate process epochs; optionally mark unprovable epochs unavailable."""
     from nifty_scalper_bot.storage.replay_archive import (
@@ -658,7 +684,7 @@ def partition_replay_runs(
         if run_id != prior_run:
             if run_id in spans:
                 raise ValueError("replay_epoch_noncontiguous")
-            if len(spans) >= 16:
+            if len(spans) >= _MAX_REPLAY_EPOCHS:
                 raise ValueError("replay_epoch_count_exceeded")
             spans[run_id] = (at, at)
             prior_run = run_id
@@ -668,14 +694,20 @@ def partition_replay_runs(
     # The strict default is unchanged. Explicit gap-aware analysis must not
     # treat missing upstream accounting as proof of a clean epoch.
     skipped = upstream_issues or {}
-    if len(spans) == 1 and not skipped:
+    indexed = dict(enumerate(spans, 1))
+    wanted = {
+        index: run_id
+        for index, run_id in indexed.items()
+        if epoch_indexes is None or index in epoch_indexes
+    }
+    if len(spans) == 1 and wanted and not skipped:
         if archive_fingerprint(path) != source_sha:
             raise ValueError("replay_archive_changed_during_partition")
         return [(next(iter(spans)), path)]
 
     shards = {
         run_id: destination / f"epoch-{index:02d}" / path.name.removesuffix(".gz")
-        for index, run_id in enumerate(spans, 1)
+        for index, run_id in wanted.items()
         if run_id not in skipped
     }
     try:
@@ -727,8 +759,23 @@ def partition_replay_runs(
                     ).timestamp(),
                 }
                 for run_id, reason in skipped.items()
+                if run_id in wanted.values()
             }
         )
+        if epoch_indexes is not None:
+            unavailable.update(
+                {
+                    f"epoch-{index:02d}": {
+                        "error_code": "replay_epoch_not_recorded",
+                        "epoch_index": index,
+                    }
+                    for index in epoch_indexes
+                    if index not in indexed
+                }
+            )
+            for index, run_id in wanted.items():
+                if run_id in unavailable:
+                    unavailable[run_id]["epoch_index"] = index
     return list(shards.items())
 
 
@@ -739,8 +786,10 @@ def _run_captured_baseline_stress(
     env: dict[str, str],
     interpreter: Path,
     deadline: float,
+    *,
+    slippage_scenarios: tuple[int, ...] = (10, 25, 50),
 ) -> dict[str, Any]:
-    """Replay the captured configuration unchanged at three execution stresses.
+    """Replay the captured configuration unchanged at the requested stresses.
 
     This never toggles live trailing/strategy settings. Each scenario runs the
     normal isolated production-composition replay, not the paired ablation.
@@ -756,7 +805,7 @@ def _run_captured_baseline_stress(
         "promotion_eligible": False,
         "slippage_stress": [],
     }
-    for bps in (10, 25, 50):
+    for bps in slippage_scenarios:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             result["error_code"] = "replay_runtime_budget_exhausted"
@@ -875,7 +924,7 @@ def _run_captured_baseline_stress(
             }
         )
     if (
-        len(result["slippage_stress"]) == 3
+        len(result["slippage_stress"]) == len(slippage_scenarios)
         and archive_fingerprint(epoch_path) == source_sha
     ):
         result["state"] = "completed"
@@ -898,6 +947,10 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         "requested_start": request["start"],
         "requested_end": request["end"],
     }
+    epoch_indexes = request.get("epoch_indexes")
+    if epoch_indexes is not None:
+        report["scope"] = "production_composition_selected_epoch_replay"
+        report["requested_epoch_indexes"] = epoch_indexes
     cursor = date.fromisoformat(request["start"])
     end = date.fromisoformat(request["end"])
     report["budget_seconds"] = _RUNTIME_REPLAY_BUDGET_SECONDS
@@ -923,7 +976,9 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         scratch = directory / "_epochs"
         unavailable: dict[str, dict[str, str | float]] = {}
         try:
-            epochs = partition_replay_runs(path, scratch, unavailable=unavailable)
+            epochs = partition_replay_runs(
+                path, scratch, unavailable=unavailable, epoch_indexes=epoch_indexes
+            )
         except (OSError, ValueError) as exc:
             code = str(exc)
             report["sessions"].append(
@@ -951,11 +1006,15 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                     report["deferred_from"] = day
                     report["deferred_epoch"] = epoch_index
                     break
-                run_directory = (
-                    directory
-                    if len(epochs) == 1
-                    else directory / f"result-epoch-{epoch_index:02d}"
-                )
+                if epoch_indexes is not None:
+                    label = epoch_path.parent.name if epoch_path != path else "epoch-01"
+                    run_directory = directory / f"result-{label}"
+                else:
+                    run_directory = (
+                        directory
+                        if len(epochs) == 1
+                        else directory / f"result-epoch-{epoch_index:02d}"
+                    )
                 run_directory.mkdir(parents=True, exist_ok=True)
                 # No operator credentials or live broker access cross this boundary.
                 env = {
@@ -987,7 +1046,10 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         env,
                         interpreter,
                         deadline,
+                        slippage_scenarios=(25,) if epoch_indexes else (10, 25, 50),
                     )
+                    if epoch_indexes is not None:
+                        baseline["epoch_index"] = int(label.removeprefix("epoch-"))
                     report["sessions"].append(
                         {"date": day, "run_id": run_id, **baseline}
                     )
@@ -1085,12 +1147,17 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
     report["failed_sessions"] = failed
     excluded = sum(row["state"] == "unavailable" for row in report["sessions"])
     report["unavailable_sessions"] = excluded
-    report["available_sessions_fully_processed"] = bool(report["sessions"]) and (
+    scope_completed = bool(report["sessions"]) and (
         not report["budget_exhausted"] and failed == 0 and excluded == 0
     )
+    report["available_sessions_fully_processed"] = (
+        epoch_indexes is None and scope_completed
+    )
+    if epoch_indexes is not None:
+        report["requested_epochs_fully_processed"] = scope_completed
     report["state"] = (
         "completed"
-        if completed and report["available_sessions_fully_processed"]
+        if completed and scope_completed
         else "partial" if completed else "blocked"
     )
     report["full_requested_period_covered"] = (

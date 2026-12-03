@@ -278,3 +278,29 @@ def test_baseline_timeout_identifies_failed_stress(
     assert row["failed_stress_bps"] == 10
     assert row["timeout_scope"] == scope
     assert row["timeout_seconds"] == timeout
+
+
+def test_targeted_baseline_request_is_bounded_and_immutable():
+    payload = {
+        "id": "targeted",
+        "days": 1,
+        "mode": "runtime",
+        "profile": "captured_baseline",
+        "session_date": "2026-11-04",
+    }
+    now = datetime(2026, 11, 5, 1, 0, tzinfo=IST)
+    request = validate_request({**payload, "epoch_indexes": [8, 7]}, now=now)
+    assert request["epoch_indexes"] == [7, 8]
+    assert not _same_request_definition(
+        request, validate_request({**payload, "epoch_indexes": [7]}, now=now)
+    )
+
+    for invalid in (None, [], [0], [17], [True], ["7"], [7, 7], [7, 8, 9]):
+        with pytest.raises(ValueError, match="invalid_replay_epoch_selection"):
+            validate_request({**payload, "epoch_indexes": invalid}, now=now)
+    for variant in (
+        {"session_date": None},
+        {"profile": "paired_adaptive"},
+    ):
+        with pytest.raises(ValueError, match="epoch_selection_requires_pinned"):
+            validate_request({**payload, **variant, "epoch_indexes": [7]}, now=now)
