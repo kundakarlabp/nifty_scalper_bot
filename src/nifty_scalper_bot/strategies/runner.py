@@ -4,6 +4,7 @@
 """Event-driven strategy runner: the evaluation loop that turns data into orders.
 
 Runtime role:
+- add_symbol returns false on denied admission without activating symbol state.
 - Receives DataHub or market-data callbacks and evaluates the active basket
   using cached bars, live quotes, readiness, regime, and quality gates.
 - Profiles slow tick stages without moving position protection off the ordered
@@ -1761,8 +1762,8 @@ class StrategyRunner:
             self._candle_engines[normalized] = engine
         return engine
 
-    def add_symbol(self, symbol: str) -> None:
-        """Begin tracking a new symbol."""
+    def add_symbol(self, symbol: str) -> bool:
+        """Track a symbol; return false when the running universe denies admission."""
         normalized = self._normalize_symbol(symbol)
         dynamic_option_add_enabled = bool(
             _env_flag("RUNNER_ALLOW_DYNAMIC_SYMBOL_ADD", True)
@@ -1774,16 +1775,6 @@ class StrategyRunner:
         )
         self._mirror_authoritative_candle_engine(normalized)
         with self._lock:
-            state = self._symbol_state.get(normalized)
-            if state is None:
-                state = SymbolRuntimeState(
-                    symbol=normalized,
-                    history_limit=self._config.max_trade_history,
-                )
-                self._symbol_state[normalized] = state
-            else:
-                state.active = True
-
             if (
                 self._running
                 and self._frozen_universe
@@ -1800,7 +1791,7 @@ class StrategyRunner:
                                 "symbol": normalized,
                             },
                         )
-                        return
+                        return False
                     self._frozen_universe.add(normalized)
                     self._logger.info(
                         "Dynamic option symbol admitted to frozen universe",
@@ -1814,7 +1805,17 @@ class StrategyRunner:
                         "Symbol add deferred until next session boundary",
                         extra={"event": "symbol_add_deferred", "symbol": normalized},
                     )
-                    return
+                    return False
+            state = self._symbol_state.get(normalized)
+            if state is None:
+                state = SymbolRuntimeState(
+                    symbol=normalized,
+                    history_limit=self._config.max_trade_history,
+                )
+                self._symbol_state[normalized] = state
+            else:
+                state.active = True
+
             self._active_symbols.add(normalized)
             self._tracked_symbols.add(normalized)
             self._data_phase[normalized] = "HYDRATION"
@@ -1868,6 +1869,7 @@ class StrategyRunner:
         self._hydrate_from_mdm_cache(normalized)
 
         self._logger.info("Tracking symbol %s", normalized)
+        return True
 
     def _get_mdm_bars(self, symbol: str, limit: int) -> list[dict[str, Any]]:
         """Read canonical cached bars; broaden only underlying context windows."""

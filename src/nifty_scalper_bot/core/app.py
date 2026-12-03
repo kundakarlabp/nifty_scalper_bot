@@ -9,6 +9,7 @@ Runtime role:
   tearing down the runner and market data.
 - Recovers failed broker auth/funds through fresh authenticated margins, while
   requiring independent post-recovery position reconciliation before rearming.
+- Retries deferred symbols through the same history/admission gate after basket removal.
 - Computes the canonical readiness/arming decision (history + quote freshness)
   and pushes it to the runner, synchronizing DataHub and regime indicator
   readiness as genuine selected-option history becomes sufficient or regresses.
@@ -1091,64 +1092,66 @@ def _gate_runner_symbol_add(
 
     if not ctx.strategy_runner or not ctx.market_data_manager:
         return False
-    runner_bars = 0
-    try:
-        runner_engine = getattr(ctx.strategy_runner, "_indicator_engine", None)
-        if runner_engine is not None:
-            runner_bars = len(runner_engine.get_history(symbol) or [])
-    except Exception:
-        runner_bars = 0
+    runner_bars = get_runner_history_count(ctx, symbol)
     mdm_bars = len(ctx.market_data_manager.get_ohlc_bars(symbol) or [])
-    required = max(20, _symbol_history_requirement(ctx))
-    quote_ready = False
-    try:
-        quote_ready = bool(ctx.market_data_manager.get_symbol_snapshot(symbol))
-    except Exception:
-        quote_ready = False
-    if runner_bars < required and mdm_bars >= required:
-        sync_symbol_history_to_runner(ctx, symbol, required, source)
-        hydrate_fn = getattr(ctx.strategy_runner, "_hydrate_from_mdm_cache", None)
-        if callable(hydrate_fn):
-            LOGGER.info(
-                "RUNNER_HYDRATION_SYNC_ATTEMPT symbol=%s mdm_bars=%d before_runner_bars=%d",
-                symbol,
-                mdm_bars,
-                runner_bars,
-            )
-            try:
-                hydrate_fn(symbol)
-            except Exception:
-                LOGGER.exception("RUNNER_HYDRATION_SYNC_EXCEPTION symbol=%s", symbol)
-            try:
-                runner_engine = getattr(ctx.strategy_runner, "_indicator_engine", None)
-                if runner_engine is not None:
-                    runner_bars = len(runner_engine.get_history(symbol) or [])
-            except Exception:
-                runner_bars = 0
-            LOGGER.info(
-                "RUNNER_HYDRATION_SYNC_RESULT symbol=%s after_runner_bars=%d required=%d history_ready=%s",
-                symbol,
-                runner_bars,
-                required,
-                runner_bars >= required,
-            )
-    effective_bars = min(mdm_bars, runner_bars)
+    required = _symbol_history_requirement(ctx)
     is_option = symbol.endswith(("CE", "PE"))
-    history_ready = effective_bars >= required
-    add_ready = bool(history_ready if is_option else (quote_ready or mdm_bars >= 1))
+    quote_ready = False
+    if not is_option and mdm_bars == 0:
+        try:
+            snapshot = ctx.market_data_manager.get_symbol_snapshot(symbol)
+            raw_price = (
+                snapshot.get("ltp") if isinstance(snapshot, Mapping) else snapshot.ltp
+            )
+            price = float(raw_price) if raw_price is not None else 0.0
+            age = resolve_tick_age_seconds(snapshot)
+            quote_ready = (
+                math.isfinite(price)
+                and price > 0
+                and age is not None
+                and age <= MarketDataPolicy.from_env().startup_spot_max_age_seconds
+            )
+        except Exception:
+            quote_ready = False
+    if runner_bars < required <= mdm_bars:
+        if callable(getattr(ctx.strategy_runner, "sync_history_from_mdm", None)):
+            result = sync_symbol_history_to_runner(ctx, symbol, required, source)
+            runner_bars = int(result["runner_after"])
+        else:
+            hydrate_fn = getattr(ctx.strategy_runner, "_hydrate_from_mdm_cache", None)
+            if callable(hydrate_fn):
+                try:
+                    hydrate_fn(symbol)
+                    runner_bars = get_runner_history_count(ctx, symbol)
+                except Exception:
+                    LOGGER.exception(
+                        "RUNNER_HYDRATION_SYNC_EXCEPTION symbol=%s", symbol
+                    )
+
+    history_ready = min(mdm_bars, runner_bars) >= required
+    # Startup context must be subscribed before its first tick, while the
+    # separate evaluation/arming gates still require real market evidence.
+    context_startup = not is_option and source == "startup" and token is not None
+    add_ready = (
+        history_ready if is_option else (quote_ready or mdm_bars > 0 or context_startup)
+    )
     if not add_ready:
+        if symbol not in pending_runner_symbols:
+            LOGGER.info(
+                "RUNNER_SYMBOL_DEFERRED_UNTIL_READY symbol=%s token=%s "
+                "runner_bars=%d mdm_bars=%d required_bars=%d source=%s",
+                symbol,
+                token,
+                runner_bars,
+                mdm_bars,
+                required,
+                source,
+            )
         pending_runner_symbols.add(symbol)
-        LOGGER.info(
-            "RUNNER_SYMBOL_DEFERRED_UNTIL_READY symbol=%s token=%s runner_bars=%d mdm_bars=%d required_bars=%d source=%s",
-            symbol,
-            token,
-            runner_bars,
-            mdm_bars,
-            required,
-            source,
-        )
         return False
-    ctx.strategy_runner.add_symbol(symbol)
+    if ctx.strategy_runner.add_symbol(symbol) is False:
+        pending_runner_symbols.add(symbol)
+        return False
     if ctx.data_hub is not None and ctx.strategy_runner is not None:
         canonical_symbol = ctx.data_hub._canonical_quote_symbol(symbol)
         if hasattr(
@@ -1158,6 +1161,14 @@ def _gate_runner_symbol_add(
             if token is not None:
                 ctx.datahub_runner_subscriptions.add(f"TOKEN:{int(token)}")
     pending_runner_symbols.discard(symbol)
+    if history_ready:
+        reason = "history_ready"
+    elif mdm_bars > 0:
+        reason = "context_bar_ready"
+    elif quote_ready:
+        reason = "quote_ready_history_pending"
+    else:
+        reason = "context_subscribed_awaiting_data"
     LOGGER.info(
         "RUNNER_SYMBOL_STATUS symbol=%s token=%s added_to_runner=%s runner_bars=%d mdm_bars=%d required_bars=%d history_ready=%s source=%s reason=%s",
         symbol,
@@ -1168,11 +1179,7 @@ def _gate_runner_symbol_add(
         required,
         history_ready,
         source,
-        (
-            "history_ready"
-            if history_ready
-            else ("quote_ready_history_pending" if quote_ready else "hydration_failed")
-        ),
+        reason,
         extra={
             "event": "RUNNER_SYMBOL_STATUS",
             "symbol": symbol,
@@ -1183,13 +1190,7 @@ def _gate_runner_symbol_add(
             "required_bars": required,
             "history_ready": history_ready,
             "source": source,
-            "reason": (
-                "history_ready"
-                if history_ready
-                else (
-                    "quote_ready_history_pending" if quote_ready else "hydration_failed"
-                )
-            ),
+            "reason": reason,
         },
     )
     try:
@@ -1205,13 +1206,32 @@ def _gate_runner_symbol_add(
         )
     except Exception:  # pragma: no cover - observability must never raise
         pass
-    LOGGER.info(
-        "RUNNER_SYMBOL_ADDED_AFTER_READY symbol=%s token=%s source=%s",
-        symbol,
-        token,
-        source,
-    )
+    if reason != "context_subscribed_awaiting_data":
+        LOGGER.info(
+            "RUNNER_SYMBOL_ADDED_AFTER_READY symbol=%s token=%s source=%s",
+            symbol,
+            token,
+            source,
+        )
     return True
+
+
+def _retry_pending_runner_symbols(
+    ctx: Any, pending: set[str], active_tokens: Mapping[str, int]
+) -> None:
+    """Retry still-current deferred symbols through canonical runner admission."""
+    for symbol in sorted(pending):
+        token = active_tokens.get(symbol)
+        if token is None:
+            continue
+        try:
+            _gate_runner_symbol_add(
+                ctx, symbol, pending, token=token, source="dynamic_universe_retry"
+            )
+        except Exception:
+            LOGGER.exception(
+                "RUNNER_SYMBOL_RETRY_FAILED symbol=%s token=%s", symbol, token
+            )
 
 
 def _emit_option_symbol_pipeline_status(
@@ -13815,60 +13835,6 @@ async def startup_sequence(ctx: BotContext) -> None:
                 nonlocal dynamic_option_symbols
                 while True:
                     try:
-                        # Retry symbols deferred from previous iterations.
-                        if (
-                            pending_runner_symbols
-                            and ctx.strategy_runner
-                            and ctx.market_data_manager
-                        ):
-                            still_pending: set[str] = set()
-                            for _psym in list(pending_runner_symbols):
-                                _mdm_bars = len(
-                                    ctx.market_data_manager.get_ohlc_bars(_psym) or []
-                                )
-                                _runner_bars = 0
-                                try:
-                                    _runner_engine = getattr(
-                                        ctx.strategy_runner, "_indicator_engine", None
-                                    )
-                                    if _runner_engine is not None:
-                                        _runner_bars = len(
-                                            _runner_engine.get_history(_psym) or []
-                                        )
-                                except Exception:
-                                    _runner_bars = 0
-                                if _runner_bars >= _symbol_history_requirement(ctx):
-                                    LOGGER.info(
-                                        "RUNNER_SYMBOL_STATUS symbol=%s token=%s added_to_runner=%s runner_bars=%d mdm_bars=%d required_bars=%d history_ready=%s source=%s reason=%s",
-                                        _psym,
-                                        active_symbol_tokens.get(_psym),
-                                        True,
-                                        _runner_bars,
-                                        _mdm_bars,
-                                        _symbol_history_requirement(ctx),
-                                        True,
-                                        "dynamic_universe",
-                                        "history_now_ready",
-                                        extra={
-                                            "event": "RUNNER_SYMBOL_STATUS",
-                                            "symbol": _psym,
-                                            "runner_bars": _runner_bars,
-                                            "mdm_bars": _mdm_bars,
-                                            "token": active_symbol_tokens.get(_psym),
-                                            "added_to_runner": True,
-                                            "required_bars": _symbol_history_requirement(
-                                                ctx
-                                            ),
-                                            "history_ready": True,
-                                            "source": "dynamic_universe",
-                                            "reason": "history_now_ready",
-                                        },
-                                    )
-                                else:
-                                    still_pending.add(_psym)
-                            pending_runner_symbols.clear()
-                            pending_runner_symbols.update(still_pending)
-
                         if not ctx.option_universe:
                             await asyncio.sleep(30)
                             continue
@@ -14422,6 +14388,10 @@ async def startup_sequence(ctx: BotContext) -> None:
                                 )
                             except Exception:  # pragma: no cover - obs must not raise
                                 pass
+
+                        _retry_pending_runner_symbols(
+                            ctx, pending_runner_symbols, active_symbol_tokens
+                        )
 
                         # A stable basket still needs live callback liveness.
                         # Exact edge probes make this a no-op while healthy and

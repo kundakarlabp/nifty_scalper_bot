@@ -837,3 +837,23 @@ def test_nonselected_signal_cannot_borrow_selected_atm_setup(monkeypatch) -> Non
         call.kwargs.get("reason") == "independent_premium_fallback_changed"
         for call in bot._emit_runner_eval_decision.call_args_list
     )
+
+
+def test_market_closed_admission_does_not_create_a_phantom_active_option(monkeypatch):
+    monkeypatch.setenv("RUNNER_ALLOW_DYNAMIC_SYMBOL_ADD", "true")
+    r = runner()
+    r._lock = threading.RLock()
+    r._symbol_state = {}
+    r._running = True
+    r._active_symbols = {"NFO:NIFTY26JUN24000CE"}
+    r._frozen_universe = set(r._active_symbols)
+    r._mirror_authoritative_candle_engine = Mock()
+    r._dynamic_add_blocked_market_closed = Mock(return_value=True)
+    r._config = StrategyRunnerConfig()
+    r._logger = _SilentLogger()
+    candidate = "NFO:NIFTY26JUN24100CE"
+
+    assert r.add_symbol(candidate) is False
+    assert candidate not in r._symbol_state
+    assert candidate not in r._active_symbols
+    assert candidate not in r._frozen_universe
