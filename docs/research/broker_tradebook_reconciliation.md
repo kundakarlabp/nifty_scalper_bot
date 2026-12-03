@@ -24,3 +24,19 @@ The new broker_tradebook_reconciliation section reports counts and per-trade mis
 The report verifies only that the exported fill prices and quantities are consistent with the local ledger, within a 0.05 INR-per-option-unit price tolerance. Export authenticity and completeness are external responsibilities. A virtual contract note is a broker *estimate*, not a settled daily contract note. This report therefore always leaves final_net_pnl_broker_reconciled=false; it must not be used to claim broker-reconciled profits, promote a strategy, disarm an open position, or accelerate a deployment.
 
 Keep official broker contract notes and transaction-charge details separately for final financial reconciliation. Historical nonclosed rows are not evidence of live positions.
+
+## Zerodha Console F&O export
+
+Kite's day order book provides both its order ID and the exchange order ID.
+Console's `order_id` is the exchange ID in this export. To compare a Console
+CSV, use it unchanged alongside a private PositionManager state snapshot for
+the **same account**:
+
+    python scripts/reporting/analyze_completed_trades.py --trades-db /authorized/path/trades.db --broker-trades-csv /authorized/path/console.csv --console-order-state /authorized/path/positions.json
+
+The report uses the saved Kite-to-exchange link on the same IST date, contract
+and side. An absent, duplicate or conflicting link cannot certify a fill.
+`unmapped_console_fill_rows` records how many rows lacked a usable link; those
+rows never fall back to a matching-looking Kite ID. Saving links going forward
+cannot reconstruct mappings missing from older snapshots. This comparison is
+read-only and never clears unresolved orders or changes the live exposure gate.
