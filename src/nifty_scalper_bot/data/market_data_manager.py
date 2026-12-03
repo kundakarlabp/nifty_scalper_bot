@@ -9042,13 +9042,10 @@ class MarketDataManager:
 
     def _extract_depth_quote_fields(self, raw: Mapping[str, Any]) -> dict[str, Any]:
         """Extract quote/depth fields. Args: raw. Returns: normalized quote fields. Raises: none."""
-        depth = (
-            raw.get("depth")
-            if isinstance(raw, Mapping) and isinstance(raw.get("depth"), Mapping)
-            else {}
-        )
-        buy_levels = depth.get("buy") if isinstance(depth, Mapping) else []
-        sell_levels = depth.get("sell") if isinstance(depth, Mapping) else []
+        raw_depth = raw.get("depth")
+        depth = raw_depth if isinstance(raw_depth, Mapping) else {}
+        buy_levels = depth.get("buy")
+        sell_levels = depth.get("sell")
         buy_top = top_book_level(buy_levels)
         sell_top = top_book_level(sell_levels)
         # Keep any good side, but never promote a deeper level over an invalid top.
