@@ -10,6 +10,7 @@ Key responsibilities:
     - Own bracket-anchor provenance and execution preflight quote selection directly;
       extract cached quote diagnostics once per candidate.
     - Delegate unchanged order operations to ``order_manager_core``.
+    - Expose a cached-only entry diagnostic that never evaluates a live submission.
 
 Operational constraints:
     - Protective exits must bypass entry blocking.
@@ -1332,6 +1333,30 @@ class RuntimeOrderManager(_core.OrderManager):
                     },
                 )
         return remaining
+
+    def read_entry_diagnostics(self) -> dict[str, Any]:
+        """Report local gate evidence without broker I/O, refresh, or latch reset."""
+        latch = _current_entry_blocker(self)
+        reason = None
+        if isinstance(latch, Mapping):
+            reason = latch.get("block_reason") or "entry_reconciliation_pending"
+        provider = getattr(self, "_unresolved_exit_provider", None)
+        checker = getattr(provider, "current_entry_blocker", None)
+        if not reason and callable(checker):
+            try:
+                blocker = checker()
+                if isinstance(blocker, Mapping):
+                    reason = blocker.get("block_reason") or blocker.get("reason")
+                elif blocker:
+                    reason = str(blocker)
+            except Exception:
+                reason = "entry_precheck_unverified"
+        return {
+            "precheck": reason,
+            "precheck_available": callable(checker) or bool(reason),
+            # is_kill_switch_active() can auto-reset; this reports the stored latch.
+            "kill_switch_latched": self._kill_switch_engaged_at is not None,
+        }
 
     def current_entry_blocker(self) -> Mapping[str, Any] | None:
         blocker = _current_entry_blocker(self)

@@ -2,6 +2,7 @@
 
 Safety: No calls to order mutation, authentication, strategy or risk controls.
 Only aggregate counts and fixed status codes leave the process.
+Local terminal lifecycle counts remain separate from broker exposure.
 """
 
 from __future__ import annotations
@@ -111,6 +112,25 @@ def _uncovered_positions(
     return uncovered
 
 
+def _local_lifecycle_counts(ctx: Any) -> dict[str, int]:
+    """Archive aggregate local lifecycle debt, separate from broker truth."""
+    manager = getattr(ctx, "position_manager", None)
+    getter = getattr(manager, "unresolved_terminal_summary", None)
+    if not callable(getter):
+        return {}
+    try:
+        snapshot = getter()
+    except Exception:
+        return {}
+    if not isinstance(snapshot, Mapping):
+        return {}
+    return {
+        f"local_unresolved_terminal_{key}": value
+        for key in ("count", "current_session_count", "prior_session_count")
+        if type(value := snapshot.get(key)) is int and value >= 0
+    }
+
+
 def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
     """Sample orders, fills and positions using the existing broker session.
 
@@ -125,6 +145,7 @@ def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
         "source": "zerodha_rest",
         "observed_at": observed_at.isoformat(),
         "status": "unavailable",
+        **_local_lifecycle_counts(ctx),
     }
     provider = getattr(ctx, "broker_client", None)
     broker = getattr(provider, "client", getattr(provider, "_broker", provider))

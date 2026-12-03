@@ -4350,14 +4350,26 @@ class PositionManager:
         """Return count and oldest age for terminal fills awaiting reconciliation."""
 
         now = _now()
-        unresolved = list(self._unresolved_terminal_orders.values())
-        oldest_age_s = None
-        if unresolved:
-            oldest = min(item.terminal_at for item in unresolved)
-            oldest_age_s = max((now - oldest).total_seconds(), 0.0)
+        with self._lock:
+            terminal_times = tuple(
+                item.terminal_at for item in self._unresolved_terminal_orders.values()
+            )
+        local_zone = ZoneInfo("Asia/Kolkata")
+        session_date = now.astimezone(local_zone).date()
+        current_session_count = sum(
+            stamp.astimezone(local_zone).date() == session_date
+            for stamp in terminal_times
+        )
+        oldest_age_s = (
+            max((now - min(terminal_times)).total_seconds(), 0.0)
+            if terminal_times
+            else None
+        )
         return {
-            "count": len(unresolved),
+            "count": len(terminal_times),
             "oldest_age_s": oldest_age_s,
+            "current_session_count": current_session_count,
+            "prior_session_count": len(terminal_times) - current_session_count,
         }
 
     def confirm_entry_protection(

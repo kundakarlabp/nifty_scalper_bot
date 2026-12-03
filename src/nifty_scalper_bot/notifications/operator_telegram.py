@@ -3,6 +3,8 @@
 Runtime role:
 - Owns the production Telegram command registry.
 - Reports runtime state through grouped read-only probes and bounded plain-text replies.
+- Reads live BotContext authorities before legacy dependency projections;
+  distinguishes strategy waiting from cached entry/protection blockers.
 - Owns aliases, authorization and execution-report classification directly.
 - Exposes guarded control commands for pausing/resuming/shadow mode and emergency handling.
 - Never submits entry orders. Destructive controls require confirmation except the kill-switch emergency.
@@ -188,6 +190,18 @@ def _compact(value: Any, *, limit: int = 180) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+def _format_regime_gate(value: Any) -> str:
+    if isinstance(value, tuple) and len(value) == 3:
+        allowed, reasons, regime = value
+        if isinstance(allowed, bool):
+            detail = "allowed" if allowed else "blocked"
+            result = f"{detail}; regime={regime or 'unknown'}"
+            if reasons and not allowed:
+                result += f"; reasons={_compact(reasons)}"
+            return result
+    return _value(value)
+
+
 def _count(value: Any) -> Any:
     if value is None or isinstance(value, str):
         return value
@@ -218,6 +232,31 @@ def _context(service: Any) -> Any:
     return _dep(service, "bot_context") or service
 
 
+def _runtime_component(service: Any, ctx: Any, *names: str) -> Any:
+    """Read current component wiring without changing control-command resolution."""
+    for name in names:
+        value = getattr(ctx, name, None)
+        if value is not None:
+            return value
+    return _dep(service, *names)
+
+
+def _snapshot_map(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _quote_age_ms(mdm: Any, data_hub: Any, symbol: Any) -> float | None:
+    for source in (mdm, data_hub):
+        for field, scale in (("quote_age_ms", 1), ("quote_age_s", 1000)):
+            value = _symbol_metric(source, symbol, (field,))
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                ms = float(value) * scale
+                # MDM uses this sentinel for an absent cached quote.
+                if 0 <= ms < 1_000_000_000:
+                    return ms
+    return None
+
+
 def _extract_quote_summary(source: Any, symbol: Any) -> str | None:
     if not source or not symbol:
         return None
@@ -230,7 +269,7 @@ def _extract_quote_summary(source: Any, symbol: Any) -> str | None:
         except Exception as exc:  # noqa: BLE001
             return f"WARN: quote failed: {type(exc).__name__}"
     if quote is None:
-        return "missing"
+        return None
     q = _obj_to_dict(quote)
     bid = q.get("bid") or q.get("best_bid")
     ask = q.get("ask") or q.get("best_ask")
@@ -268,16 +307,35 @@ def _bar_count(source: Any, symbol: Any) -> Any:
 
 def _runtime_snapshot(service: Any) -> dict[str, Any]:
     ctx = _context(service)
-    mdm = _dep(service, "market_data_manager")
-    data_hub = _dep(service, "data_hub")
-    runner = _dep(service, "strategy_runner")
-    strategy_manager = _dep(service, "strategy_manager") or _first_attr(runner, ("strategy_manager",))
-    risk = _dep(service, "risk_manager")
-    order = _dep(service, "order_manager", "safe_order_manager")
-    broker = _dep(service, "broker_client", "broker")
-    position_manager = _dep(service, "position_manager") or _first_attr(order, ("position_manager", "positions"))
-    bracket_manager = _dep(service, "bracket_manager") or _first_attr(order, ("bracket_manager",))
-    websocket = _dep(service, "websocket_manager", "streamer", "stream_supervisor")
+    mdm = _runtime_component(service, ctx, "market_data_manager")
+    data_hub = _runtime_component(service, ctx, "data_hub")
+    runner = _runtime_component(service, ctx, "strategy_runner")
+    strategy_manager = _runtime_component(
+        service, ctx, "strategy_manager"
+    ) or _first_attr(runner, ("strategy_manager",))
+    risk = _runtime_component(service, ctx, "risk_manager")
+    order = _runtime_component(service, ctx, "order_manager", "safe_order_manager")
+    broker = _runtime_component(service, ctx, "broker_client", "broker")
+    position_manager = _runtime_component(
+        service, ctx, "position_manager"
+    ) or _first_attr(order, ("position_manager",))
+    bracket_manager = _runtime_component(service, ctx, "bracket_manager") or getattr(
+        order, "_bracket_manager", None
+    )
+    websocket = _runtime_component(
+        service, ctx, "websocket_manager", "streamer", "stream_supervisor"
+    )
+    regime_manager = _runtime_component(
+        service, ctx, "market_regime_manager", "regime_manager"
+    )
+    ws_snapshot = _snapshot_map(_safe_call(getattr(mdm, "ws_status_snapshot", None)))
+    if not ws_snapshot:
+        ws_snapshot = _snapshot_map(
+            _safe_call(getattr(websocket, "status_snapshot", None))
+        )
+    entry_diagnostics = _snapshot_map(
+        _safe_call(getattr(order, "read_entry_diagnostics", None))
+    )
 
     selected_ce = _first_attr(ctx, ("selected_ce", "atm_ce_symbol", "atm_ce", "ce_symbol", "call_symbol"))
     selected_pe = _first_attr(ctx, ("selected_pe", "atm_pe_symbol", "atm_pe", "pe_symbol", "put_symbol"))
@@ -293,14 +351,24 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
 
     selector = _first_attr(runner, ("trade_candidate_selector",)) or _first_attr(runner, ("_trade_candidate_selector",))
     candidate_rejects = _first_attr(runner, ("latest_candidate_rejects", "last_candidate_rejects", "candidate_rejects")) or _first_attr(selector, ("last_rejects", "_last_rejects"))
-    strategy_decision = None
-    for symbol in (selected_ce, selected_pe):
+    strategy_decision_dict: dict[str, Any] = {}
+    rejection_by_side: dict[str, Any] = {}
+    for side, symbol in (("CE", selected_ce), ("PE", selected_pe)):
         getter = getattr(strategy_manager, "get_last_no_signal_decision", None)
         if callable(getter) and symbol:
-            strategy_decision = _safe_call(getter, str(symbol))
-            if strategy_decision:
-                break
-    strategy_decision_dict = _obj_to_dict(strategy_decision)
+            result = _safe_call(getter, str(symbol))
+            if result is None or isinstance(result, str):
+                continue
+            decision = _obj_to_dict(result)
+            if not strategy_decision_dict:
+                strategy_decision_dict = decision
+            rejection = decision.get("strategy_reasons") or decision.get(
+                "no_vote_reason_counts"
+            )
+            if rejection:
+                rejection_by_side[side] = rejection
+    if rejection_by_side:
+        candidate_rejects = rejection_by_side
 
     risk_snapshot = _safe_call(getattr(risk, "snapshot", None)) if risk is not None else None
     risk_snapshot_dict = _obj_to_dict(risk_snapshot)
@@ -340,7 +408,8 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
     if expiry_theta is None:
         expiry_theta = expiry_theta_block()
 
-    open_orders = _first_attr(order, ("open_orders", "get_open_orders", "pending_orders"))
+    # PositionManager's pending orders are local, not a fresh broker orderbook.
+    open_orders = _safe_call(getattr(position_manager, "get_pending_orders", None))
     open_positions = _first_attr(
         position_manager,
         ("open_positions", "positions", "get_open_positions"),
@@ -387,33 +456,91 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
         )
 
     snap: dict[str, Any] = {
-        "mode": _first_attr(ctx, ("mode", "trading_mode", "effective_mode")) or getattr(service, "mode", None),
+        "mode": _first_attr(ctx, ("mode", "trading_mode", "effective_mode"))
+        or getattr(service, "mode", None),
         "effective_mode": _first_attr(ctx, ("effective_mode", "execution_mode")),
-        "market_state": _first_attr(ctx, ("market_state", "market_open", "market_session_state", "session_state")),
+        "market_state": _first_attr(
+            ctx,
+            ("market_state", "market_open", "market_session_state", "session_state"),
+        ),
         "market_open": _first_attr(ctx, ("market_open", "is_market_open")),
         "selected_ce": selected_ce,
         "selected_pe": selected_pe,
-        "spot_price": _first_attr(mdm, ("spot_ltp", "nifty_spot", "spot_price")) or _first_attr(data_hub, ("spot_ltp", "spot_price")),
-        "futures_symbol": _first_attr(ctx, ("futures_symbol", "future_symbol")),
+        "spot_price": _first_attr(mdm, ("spot_ltp", "nifty_spot", "spot_price"))
+        or _safe_call(getattr(mdm, "get_cached_ltp", None), "NSE:NIFTY"),
+        "futures_symbol": (
+            basket.get("futures_symbol")
+            if isinstance(basket, Mapping)
+            else _first_attr(basket, ("futures_symbol",))
+        )
+        or _first_attr(ctx, ("futures_symbol", "future_symbol")),
         "data_hard_ready": _first_attr(ctx, ("data_hard_ready", "market_data_ready")),
-        "evaluation_ready": _first_attr(ctx, ("evaluation_ready", "strategy_evaluation_ready", "strategy_ready")),
+        "evaluation_ready": _first_attr(
+            ctx, ("evaluation_ready", "strategy_evaluation_ready", "strategy_ready")
+        ),
         "live_orders_armed": live_orders_armed,
         "live_block_reason": live_block_reason,
-        "execution_block_reason": _first_attr(ctx, ("execution_block_reason",)) or _first_attr(order, ("execution_block_reason", "last_execution_block_reason")),
+        "execution_block_reason": _first_attr(ctx, ("execution_block_reason",))
+        or _first_attr(
+            order, ("execution_block_reason", "last_execution_block_reason")
+        ),
         "current_execution_blocker": current_execution_blocker,
         "current_risk_breaker": current_risk_breaker,
         "current_risk_breaker_reason": current_risk_breaker_reason,
         "current_pnl_reconciliation_blocker": pnl_blocker,
         "pnl_reconciliation": pnl_snapshot,
-        "selected_ce_exec_ready": _first_attr(ctx, ("selected_ce_exec_ready", "ce_exec_ready")),
-        "selected_pe_exec_ready": _first_attr(ctx, ("selected_pe_exec_ready", "pe_exec_ready")),
+        "selected_ce_exec_ready": _first_attr(
+            ctx, ("selected_ce_exec_ready", "ce_exec_ready")
+        ),
+        "selected_pe_exec_ready": _first_attr(
+            ctx, ("selected_pe_exec_ready", "pe_exec_ready")
+        ),
         "broker_ready": broker_ready,
         "candidate_rejects": candidate_rejects,
-        "last_signal_reason": _first_attr(runner, ("last_signal_reason", "last_signal_reasons", "latest_signal_reason")) or strategy_decision_dict.get("reason") or strategy_decision_dict.get("final_block_reason"),
-        "regime_gate": _first_attr(strategy_manager, ("last_regime_gate", "_last_regime_gate")) or _first_attr(_dep(service, "regime_manager", "market_regime"), ("last_gate_reason", "get_filter_reasons")),
-        "regime_state": _first_attr(strategy_manager, ("regime_state", "_regime_state")) or _first_attr(_dep(service, "regime_manager", "market_regime"), ("current_regime", "regime", "snapshot")),
-        "adx_gate": _first_attr(runner, ("adx_gate", "last_adx_gate", "adx_gate_reason", "last_adx_gate_reason")) or _first_attr(strategy_manager, ("adx_gate", "last_adx_gate_reason")),
-        "orb_direction_block": _first_attr(runner, ("orb_direction_block", "orb_direction_used", "orb_direction_state", "_orb_direction_used")) or _first_attr(strategy_manager, ("orb_direction_block", "orb_direction_state")),
+        "last_signal_reason": _first_attr(
+            runner,
+            ("last_signal_reason", "last_signal_reasons", "latest_signal_reason"),
+        )
+        or strategy_decision_dict.get("reason")
+        or strategy_decision_dict.get("final_block_reason"),
+        "regime_gate": _first_attr(
+            strategy_manager, ("last_regime_gate", "_last_regime_gate")
+        )
+        or _first_attr(
+            _dep(service, "regime_manager", "market_regime"),
+            ("last_gate_reason", "get_filter_reasons"),
+        ),
+        "regime_state": _first_attr(
+            _safe_call(getattr(regime_manager, "get_latest_snapshot", None)),
+            ("regime",),
+        )
+        or _first_attr(
+            _first_attr(strategy_manager, ("regime_state", "_regime_state")),
+            ("regime",),
+        ),
+        "regime_raw_state": _first_attr(
+            _safe_call(getattr(regime_manager, "get_raw_snapshot", None)), ("regime",)
+        ),
+        "adx_gate": _first_attr(
+            runner,
+            ("adx_gate", "last_adx_gate", "adx_gate_reason", "last_adx_gate_reason"),
+        )
+        or _first_attr(strategy_manager, ("adx_gate", "last_adx_gate_reason")),
+        "orb_direction_block": _first_attr(
+            runner,
+            (
+                "orb_direction_block",
+                "orb_direction_used",
+                "orb_direction_state",
+                "_orb_direction_used",
+            ),
+        )
+        or _first_attr(
+            strategy_manager, ("orb_direction_block", "orb_direction_state")
+        ),
+        "recorded_underlying_direction": strategy_decision_dict.get(
+            "underlying_direction_bias"
+        ),
         "last_risk_rejection": last_risk_rejection,
         "risk_breaker": current_risk_breaker,
         "last_order_rejection": last_order_rejection,
@@ -424,14 +551,40 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
         "open_orders": open_orders,
         "open_positions": open_positions,
         "bracket_manager": bracket_manager,
-        "bracket_manager_attached": bracket_manager is not None,
-        "unresolved_exit": _first_attr(bracket_manager, ("has_unresolved_exit", "unresolved_exit", "get_first_unresolved_exit_bracket_id")),
+        "bracket_manager_attached": (
+            bracket_manager is not None
+            if bracket_manager is not None or hasattr(ctx, "bracket_manager")
+            else None
+        ),
+        "local_entry_precheck": entry_diagnostics.get("precheck"),
+        "local_entry_precheck_available": entry_diagnostics.get("precheck_available"),
+        "kill_switch_latched": entry_diagnostics.get("kill_switch_latched"),
+        "unresolved_exit": _first_attr(
+            bracket_manager,
+            (
+                "has_unresolved_exit",
+                "unresolved_exit",
+                "get_first_unresolved_exit_bracket_id",
+            ),
+        ),
         "unresolved_terminal_count": unresolved_summary.get("count"),
+        "unresolved_terminal_prior_sessions": unresolved_summary.get(
+            "prior_session_count"
+        ),
+        "unresolved_terminal_this_session": unresolved_summary.get(
+            "current_session_count"
+        ),
         "oldest_unresolved_terminal_age_s": unresolved_summary.get("oldest_age_s"),
         "active_basket": basket,
-        "active_symbol_tokens": _first_attr(ctx, ("active_symbol_tokens",)) or _first_attr(mdm, ("active_symbol_tokens", "symbol_tokens")),
-        "websocket_subscribed_tokens": _first_attr(websocket, ("subscribed_tokens", "tokens", "get_subscribed_tokens")),
-        "mdm_tracked": _first_attr(mdm, ("tracked_snapshot", "list_tracked", "tracked_symbols", "_tracked_symbols")),
+        "active_symbol_tokens": _first_attr(ctx, ("active_symbol_tokens",))
+        or _first_attr(mdm, ("active_symbol_tokens", "symbol_tokens")),
+        "websocket_subscribed_tokens": ws_snapshot.get("tokens"),
+        "ws_last_tick_age_s": ws_snapshot.get("last_tick_age_s"),
+        "ws_last_pong_age_s": ws_snapshot.get("last_pong_age_s"),
+        "mdm_tracked": _first_attr(
+            mdm,
+            ("tracked_snapshot", "list_tracked", "tracked_symbols", "_tracked_symbols"),
+        ),
         "mdm": mdm,
         "data_hub": data_hub,
         "runner": runner,
@@ -447,8 +600,8 @@ def _runtime_snapshot(service: Any) -> dict[str, Any]:
     }
     snap["selected_ce_quote"] = _extract_quote_summary(data_hub, selected_ce) or _extract_quote_summary(mdm, selected_ce)
     snap["selected_pe_quote"] = _extract_quote_summary(data_hub, selected_pe) or _extract_quote_summary(mdm, selected_pe)
-    snap["selected_ce_tick_age"] = _symbol_metric(mdm, selected_ce, ("quote_age_ms", "tick_age_ms", "last_tick_age")) or _symbol_metric(data_hub, selected_ce, ("quote_age_ms", "quote_age_s", "last_tick_age"))
-    snap["selected_pe_tick_age"] = _symbol_metric(mdm, selected_pe, ("quote_age_ms", "tick_age_ms", "last_tick_age")) or _symbol_metric(data_hub, selected_pe, ("quote_age_ms", "quote_age_s", "last_tick_age"))
+    snap["selected_ce_tick_age"] = _quote_age_ms(mdm, data_hub, selected_ce)
+    snap["selected_pe_tick_age"] = _quote_age_ms(mdm, data_hub, selected_pe)
     snap["selected_ce_bars"] = _bar_count(data_hub, selected_ce) or _bar_count(mdm, selected_ce)
     snap["selected_pe_bars"] = _bar_count(data_hub, selected_pe) or _bar_count(mdm, selected_pe)
     return snap
@@ -508,11 +661,43 @@ def _make_bound_handler(service: Any, func: Handler) -> Callable[[Update, Contex
 
 
 def _why_reason(snap: Mapping[str, Any]) -> str | None:
-    for key in ("live_block_reason", "current_execution_blocker", "current_pnl_reconciliation_blocker", "execution_block_reason", "current_risk_breaker_reason", "last_signal_reason"):
+    for key in (
+        "live_block_reason",
+        "current_execution_blocker",
+        "current_pnl_reconciliation_blocker",
+        "execution_block_reason",
+        "current_risk_breaker_reason",
+        "local_entry_precheck",
+        "last_signal_reason",
+    ):
         reason = snap.get(key)
         if reason:
             return str(reason)
     return None
+
+
+def _operator_readiness(snap: Mapping[str, Any]) -> str:
+    required = (
+        "data_hard_ready",
+        "evaluation_ready",
+        "live_orders_armed",
+        "broker_ready",
+    )
+    blockers = (
+        "live_block_reason",
+        "current_execution_blocker",
+        "current_risk_breaker_reason",
+        "risk_breaker",
+        "kill_switch_latched",
+        "local_entry_precheck",
+    )
+    if any(snap.get(key) for key in blockers) or any(
+        snap.get(key) is False for key in required
+    ):
+        return "BLOCKED"
+    if all(snap.get(key) is True for key in required):
+        return "OK/WAIT"
+    return "WAIT/UNVERIFIED"
 
 
 def _component_state(name: str, value: Any) -> str:
@@ -644,15 +829,7 @@ async def cmd_status(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any)
         "live_orders_armed": _bool(snap.get("live_orders_armed")),
         "live_block_reason": snap.get("live_block_reason") or "none",
     }
-    if top != "none" or snap.get("live_orders_armed") is False:
-        status = "BLOCKED"
-    elif all(
-        snap.get(key) is True
-        for key in ("data_hard_ready", "evaluation_ready", "live_orders_armed")
-    ):
-        status = "OK"
-    else:
-        status = "WAIT"
+    status = _operator_readiness(snap)
     await safe_reply(
         update,
         _lines(
@@ -693,7 +870,50 @@ async def cmd_diag(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -
 async def cmd_why(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
     reason = _why_reason(snap) or "waiting_for_valid_signal"
-    await safe_reply(update, "Why no trade?\n" f"final_reason: {reason}\n" "readiness:\n" f"  market_open: {_bool(snap.get('market_open'))}\n" f"  live_orders_armed: {_bool(snap.get('live_orders_armed'))}\n" f"  live_block_reason: {_value(snap.get('live_block_reason'), 'none')}\n" f"  selected_ce_exec_ready: {_bool(snap.get('selected_ce_exec_ready'))}\n" f"  selected_pe_exec_ready: {_bool(snap.get('selected_pe_exec_ready'))}\n" "data:\n" f"  selected_ce: {_value(snap.get('selected_ce'))}\n" f"  selected_pe: {_value(snap.get('selected_pe'))}\n" f"  data_hard_ready: {_bool(snap.get('data_hard_ready'))}\n" f"  evaluation_ready: {_bool(snap.get('evaluation_ready'))}\n" "strategy:\n" f"  last_signal_reason: {_value(snap.get('last_signal_reason'), 'none')}\n" f"  candidate_rejects: {_compact(snap.get('candidate_rejects'))}\n" f"  regime_gate: {_compact(snap.get('regime_gate'))}\n" f"  adx_gate: {_value(snap.get('adx_gate'), 'none')}\n" "discipline:\n" f"  midday_pause: {_format_gate(snap.get('midday_pause'))}\n" f"  expiry_theta_gate: {_format_gate(snap.get('expiry_theta_gate'))}\n" f"  daily_trades: {_value(snap.get('daily_trades'))}\n" f"  max_trades_per_day: {_value(snap.get('max_trades_per_day'))}\n" f"  orb_direction_block: {_compact(snap.get('orb_direction_block'))}\n" "execution:\n" f"  broker_ready: {_bool(snap.get('broker_ready'))}\n" f"  current_execution_blocker: {_value(snap.get('current_execution_blocker'), 'none')}\n" f"  current_pnl_reconciliation_blocker: {_value(snap.get('current_pnl_reconciliation_blocker'), 'none')}\n" f"  current_risk_breaker_reason: {_value(snap.get('current_risk_breaker_reason'), 'none')}\n" f"  unresolved_terminal_count: {_value(snap.get('unresolved_terminal_count'), '0')}\n" f"  oldest_unresolved_terminal_age_s: {_value(snap.get('oldest_unresolved_terminal_age_s'), 'none')}\n" "recent_history:\n" f"  last_risk_rejection: {_value(snap.get('last_risk_rejection'), 'none')}\n" f"  last_order_rejection: {_value(snap.get('last_order_rejection'), 'none')}\n" f"  open_orders: {_compact(_count(snap.get('open_orders')))}\n" f"  open_positions: {_compact(_count(snap.get('open_positions')))}")
+    await safe_reply(
+        update,
+        "Why no trade?\n"
+        f"final_reason: {reason}\n"
+        "readiness:\n"
+        f"  market_open: {_bool(snap.get('market_open'))}\n"
+        f"  live_orders_armed: {_bool(snap.get('live_orders_armed'))}\n"
+        f"  live_block_reason: {_value(snap.get('live_block_reason'), 'none')}\n"
+        f"  selected_ce_exec_ready: {_bool(snap.get('selected_ce_exec_ready'))}\n"
+        f"  selected_pe_exec_ready: {_bool(snap.get('selected_pe_exec_ready'))}\n"
+        "data:\n"
+        f"  selected_ce: {_value(snap.get('selected_ce'))}\n"
+        f"  selected_pe: {_value(snap.get('selected_pe'))}\n"
+        f"  data_hard_ready: {_bool(snap.get('data_hard_ready'))}\n"
+        f"  evaluation_ready: {_bool(snap.get('evaluation_ready'))}\n"
+        "strategy:\n"
+        f"  last_signal_reason: {_value(snap.get('last_signal_reason'), 'none')}\n"
+        f"  candidate_rejects: {_compact(snap.get('candidate_rejects'))}\n"
+        f"  regime_gate: {_format_regime_gate(snap.get('regime_gate'))}\n"
+        f"  adx_gate: {_value(snap.get('adx_gate'), 'none')}\n"
+        "discipline:\n"
+        f"  midday_pause: {_format_gate(snap.get('midday_pause'))}\n"
+        f"  expiry_theta_gate: {_format_gate(snap.get('expiry_theta_gate'))}\n"
+        f"  daily_trades: {_value(snap.get('daily_trades'))}\n"
+        f"  max_trades_per_day: {_value(snap.get('max_trades_per_day'))}\n"
+        f"  orb_direction_block: {_compact(snap.get('orb_direction_block'))}\n"
+        "execution:\n"
+        f"  broker_ready: {_bool(snap.get('broker_ready'))}\n"
+        "  current_execution_blocker: "
+        f"{_value(snap.get('current_execution_blocker'), 'none')}\n"
+        "  current_pnl_reconciliation_blocker: "
+        f"{_value(snap.get('current_pnl_reconciliation_blocker'), 'none')}\n"
+        "  current_risk_breaker_reason: "
+        f"{_value(snap.get('current_risk_breaker_reason'), 'none')}\n"
+        "  unresolved_terminal_count: "
+        f"{_value(snap.get('unresolved_terminal_count'), 'WARN: unavailable')}\n"
+        "  oldest_unresolved_terminal_age_s: "
+        f"{_value(snap.get('oldest_unresolved_terminal_age_s'), 'none')}\n"
+        "recent_history:\n"
+        f"  last_risk_rejection: {_value(snap.get('last_risk_rejection'), 'none')}\n"
+        f"  last_order_rejection: {_value(snap.get('last_order_rejection'), 'none')}\n"
+        f"  local_pending_orders: {_compact(_count(snap.get('open_orders')))}\n"
+        f"  local_open_positions: {_compact(_count(snap.get('open_positions')))}",
+    )
 
 
 async def cmd_check(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
@@ -708,7 +928,22 @@ async def cmd_check_connectivity(update: Update, _: ContextTypes.DEFAULT_TYPE, s
 
 
 def _market_items(snap: Mapping[str, Any]) -> dict[str, Any]:
-    return {"spot_price": snap.get("spot_price"), "selected_ce": snap.get("selected_ce"), "selected_ce_quote": snap.get("selected_ce_quote"), "selected_ce_tick_age": snap.get("selected_ce_tick_age"), "selected_ce_bars": snap.get("selected_ce_bars"), "selected_pe": snap.get("selected_pe"), "selected_pe_quote": snap.get("selected_pe_quote"), "selected_pe_tick_age": snap.get("selected_pe_tick_age"), "selected_pe_bars": snap.get("selected_pe_bars"), "futures_symbol": snap.get("futures_symbol"), "active_basket_symbols": _count(snap.get("active_basket")), "active_symbol_tokens": _count(snap.get("active_symbol_tokens")), "websocket_subscribed_tokens": _count(snap.get("websocket_subscribed_tokens")), "mdm_tracked_symbols": _count(snap.get("mdm_tracked"))}
+    return {
+        "spot_price": snap.get("spot_price"),
+        "selected_ce": snap.get("selected_ce"),
+        "selected_ce_quote": snap.get("selected_ce_quote"),
+        "selected_ce_tick_age_ms": snap.get("selected_ce_tick_age"),
+        "selected_ce_bars": snap.get("selected_ce_bars"),
+        "selected_pe": snap.get("selected_pe"),
+        "selected_pe_quote": snap.get("selected_pe_quote"),
+        "selected_pe_tick_age_ms": snap.get("selected_pe_tick_age"),
+        "selected_pe_bars": snap.get("selected_pe_bars"),
+        "futures_symbol": snap.get("futures_symbol"),
+        "active_basket_symbols": _count(snap.get("active_basket")),
+        "active_symbol_tokens": _count(snap.get("active_symbol_tokens")),
+        "websocket_subscribed_tokens": _count(snap.get("websocket_subscribed_tokens")),
+        "mdm_tracked_symbols": _count(snap.get("mdm_tracked")),
+    }
 
 
 async def cmd_check_market(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
@@ -730,13 +965,13 @@ async def cmd_market(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any)
                 "Call (CE)": (
                     "selected_ce",
                     "selected_ce_quote",
-                    "selected_ce_tick_age",
+                    "selected_ce_tick_age_ms",
                     "selected_ce_bars",
                 ),
                 "Put (PE)": (
                     "selected_pe",
                     "selected_pe_quote",
-                    "selected_pe_tick_age",
+                    "selected_pe_tick_age_ms",
                     "selected_pe_bars",
                 ),
                 "Readiness": ("data_hard_ready", "evaluation_ready"),
@@ -755,11 +990,45 @@ async def cmd_check_core(update: Update, _: ContextTypes.DEFAULT_TYPE, service: 
     snap = _runtime_snapshot(service)
     ctx = _context(service)
     runner = snap.get("runner")
-    await safe_reply(update, _lines("Core", {"startup_phase": _first_attr(ctx, ("startup_phase", "phase")), "data_phase": _first_attr(ctx, ("data_phase",)), "runner": _component_state("StrategyRunner", runner), "runner_running": _bool(_first_attr(runner, ("running", "is_running", "started"))), "evaluation_ready": _bool(snap.get("evaluation_ready")), "last_strategy_gate_reason": _why_reason(snap) or "none", "last_candidate_rejects": _compact(snap.get("candidate_rejects")), "regime_current_state": _compact(snap.get("regime_state")), "regime_gate": _compact(snap.get("regime_gate")), "adx_gate": _value(snap.get("adx_gate"), "none"), "orb_direction_state": _compact(snap.get("orb_direction_block"))}))
+    await safe_reply(
+        update,
+        _lines(
+            "Core",
+            {
+                "startup_phase": _first_attr(ctx, ("startup_phase", "phase")),
+                "data_phase": _first_attr(ctx, ("data_phase", "readiness_mode")),
+                "runner": _component_state("StrategyRunner", runner),
+                "runner_running": _bool(
+                    _first_attr(runner, ("running", "is_running", "_running"))
+                ),
+                "evaluation_ready": _bool(snap.get("evaluation_ready")),
+                "last_strategy_gate_reason": _why_reason(snap) or "none",
+                "last_candidate_rejects": _compact(snap.get("candidate_rejects")),
+                "regime_current_state": _value(snap.get("regime_state")),
+                "regime_raw_state": _value(snap.get("regime_raw_state")),
+                "recorded_underlying_direction": _value(
+                    snap.get("recorded_underlying_direction")
+                ),
+                "regime_gate": _format_regime_gate(snap.get("regime_gate")),
+                "adx_gate": _value(snap.get("adx_gate"), "none"),
+                "orb_direction_state": _compact(snap.get("orb_direction_block")),
+            },
+        ),
+    )
+
+
+def _local_precheck_text(snap: Mapping[str, Any]) -> str:
+    return _value(
+        snap.get("local_entry_precheck"),
+        (
+            "clear on cached state"
+            if snap.get("local_entry_precheck_available")
+            else "WARN: unverified"
+        ),
+    )
 
 
 def _execution_items(snap: Mapping[str, Any]) -> dict[str, Any]:
-    order = snap.get("order")
     items = {
         "live_orders_armed": _bool(snap.get("live_orders_armed")),
         "live_block_reason": snap.get("live_block_reason") or "none",
@@ -779,7 +1048,13 @@ def _execution_items(snap: Mapping[str, Any]) -> dict[str, Any]:
         "current_risk_breaker_reason": (
             snap.get("current_risk_breaker_reason") or "none"
         ),
-        "unresolved_terminal_count": snap.get("unresolved_terminal_count") or 0,
+        "unresolved_terminal_count": snap.get("unresolved_terminal_count"),
+        "unresolved_terminal_prior_sessions": snap.get(
+            "unresolved_terminal_prior_sessions"
+        ),
+        "unresolved_terminal_this_session": snap.get(
+            "unresolved_terminal_this_session"
+        ),
         "oldest_unresolved_terminal_age_s": (
             snap.get("oldest_unresolved_terminal_age_s") or "none"
         ),
@@ -789,17 +1064,12 @@ def _execution_items(snap: Mapping[str, Any]) -> dict[str, Any]:
         "expiry_theta_gate": _format_gate(snap.get("expiry_theta_gate")),
         "recent_last_order_rejection": snap.get("last_order_rejection") or "none",
         "recent_last_risk_rejection": snap.get("last_risk_rejection") or "none",
-        "open_orders": _compact(_count(snap.get("open_orders"))),
-        "open_positions": _compact(_count(snap.get("open_positions"))),
+        "local_pending_orders": _count(snap.get("open_orders")),
+        "local_open_positions": _count(snap.get("open_positions")),
+        "local_entry_precheck": _local_precheck_text(snap),
         "bracket_manager_attached": _bool(snap.get("bracket_manager_attached")),
         "unresolved_exit": _value(snap.get("unresolved_exit"), "none"),
-        "emergency_stop": _value(
-            _first_attr(
-                order,
-                ("emergency_stopped", "kill_switch_engaged", "is_kill_switch_engaged"),
-            ),
-            "WARN: state unavailable",
-        ),
+        "kill_switch_latched": snap.get("kill_switch_latched"),
     }
 
     last_order_rejection = snap.get("last_order_rejection")
@@ -828,7 +1098,9 @@ async def cmd_exec(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -
         blocker
         or snap.get("live_orders_armed") is False
         or snap.get("broker_ready") is False
-        or snap.get("current_risk_breaker") is True
+        or snap.get("risk_breaker") is True
+        or snap.get("kill_switch_latched") is True
+        or snap.get("local_entry_precheck")
     ):
         status = "BLOCKED"
     elif snap.get("live_orders_armed") is True and snap.get("broker_ready") is True:
@@ -858,15 +1130,18 @@ async def cmd_exec(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -
                     "max_trades_per_day",
                     "midday_pause",
                     "expiry_theta_gate",
-                    "emergency_stop",
+                    "kill_switch_latched",
                 ),
                 "Exposure and protection": (
-                    "open_orders",
-                    "open_positions",
+                    "local_pending_orders",
+                    "local_open_positions",
                     "bracket_manager_attached",
+                    "local_entry_precheck",
                     "unresolved_exit",
                     "unresolved_terminal_count",
                     "oldest_unresolved_terminal_age_s",
+                    "unresolved_terminal_prior_sessions",
+                    "unresolved_terminal_this_session",
                 ),
                 "Recent rejection history": (
                     "recent_last_order_rejection",
@@ -968,7 +1243,25 @@ async def cmd_reconcile(update: Update, _: ContextTypes.DEFAULT_TYPE, service: A
 async def cmd_doctor(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
     reason = _why_reason(snap) or "waiting_for_valid_signal"
-    await safe_reply(update, _lines("Doctor", {"status": "BLOCKED" if reason != "waiting_for_valid_signal" else "OK/WAIT", "top_reason": reason, "data_hard_ready": _bool(snap.get("data_hard_ready")), "evaluation_ready": _bool(snap.get("evaluation_ready")), "live_orders_armed": _bool(snap.get("live_orders_armed")), "execution_blocker": snap.get("current_execution_blocker") or "none", "risk_breaker_reason": snap.get("current_risk_breaker_reason") or "none", "errors": _recent_errors_text(short=True)}))
+    status = _operator_readiness(snap)
+    await safe_reply(
+        update,
+        _lines(
+            "Doctor",
+            {
+                "status": status,
+                "top_reason": reason,
+                "data_hard_ready": _bool(snap.get("data_hard_ready")),
+                "evaluation_ready": _bool(snap.get("evaluation_ready")),
+                "live_orders_armed": _bool(snap.get("live_orders_armed")),
+                "execution_blocker": snap.get("current_execution_blocker") or "none",
+                "local_entry_precheck": _local_precheck_text(snap),
+                "risk_breaker_reason": snap.get("current_risk_breaker_reason")
+                or "none",
+                "errors": _recent_errors_text(short=True),
+            },
+        ),
+    )
 
 
 async def cmd_today(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
@@ -996,7 +1289,30 @@ async def cmd_today(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) 
 
 async def cmd_latency(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     snap = _runtime_snapshot(service)
-    await safe_reply(update, _lines("Latency", {"selected_ce_tick_age": snap.get("selected_ce_tick_age"), "selected_pe_tick_age": snap.get("selected_pe_tick_age"), "ws_heartbeat_age": _first_attr(snap.get("websocket"), ("heartbeat_age_ms", "last_heartbeat_age_ms", "heartbeat_delta_ms", "last_heartbeat_delta_ms")), "order_latency_ms": _first_attr(snap.get("order"), ("last_order_latency_ms", "order_latency_ms", "p95_order_latency_ms")), "rest_latency_ms": _first_attr(snap.get("broker"), ("last_latency_ms", "latency_ms", "p95_latency_ms"))}))
+    await safe_reply(
+        update,
+        _lines(
+            "Latency",
+            {
+                "selected_ce_tick_age_ms": snap.get("selected_ce_tick_age"),
+                "selected_pe_tick_age_ms": snap.get("selected_pe_tick_age"),
+                "ws_last_tick_age_s": snap.get("ws_last_tick_age_s"),
+                "ws_last_pong_age_s": snap.get("ws_last_pong_age_s"),
+                "order_latency_ms": _first_attr(
+                    snap.get("order"),
+                    (
+                        "last_order_latency_ms",
+                        "order_latency_ms",
+                        "p95_order_latency_ms",
+                    ),
+                ),
+                "rest_latency_ms": _first_attr(
+                    snap.get("broker"),
+                    ("last_latency_ms", "latency_ms", "p95_latency_ms"),
+                ),
+            },
+        ),
+    )
 
 
 async def cmd_version(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
