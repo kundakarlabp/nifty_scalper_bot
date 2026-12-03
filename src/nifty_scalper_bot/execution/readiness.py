@@ -3,8 +3,8 @@
 Responsibilities: Resolve finite bid/ask, spread, quote age and tradability;
 provide arming and gate diagnostics without inventing market evidence.
 Boundaries: Trading strategy and broker submission remain with their owners.
-Safety: Non-finite prices, crossed books and future-dated quotes cannot prove
-tradability.
+Safety: Non-finite prices, malformed book levels, crossed books and
+future-dated quotes cannot prove tradability.
 """
 
 from __future__ import annotations
@@ -614,6 +614,13 @@ def resolve_quote_age_seconds(payload: dict | object) -> float | None:
     return None
 
 
+def top_book_level(levels: object) -> Mapping[str, object]:
+    """Return a mapped first level without searching past malformed top-of-book."""
+    if isinstance(levels, (list, tuple)) and levels and isinstance(levels[0], Mapping):
+        return levels[0]
+    return {}
+
+
 def resolve_quote_bid_ask_spread(
     quote: dict | object,
 ) -> tuple[float | None, float | None, float | None, str]:
@@ -655,19 +662,11 @@ def resolve_quote_bid_ask_spread(
 
     if bid is None:
         depth = getter("depth", None)
-        buy_levels: list[object] = []
-        sell_levels: list[object] = []
-        if isinstance(depth, dict):
-            buy_levels = list(depth.get("buy") or [])
-            sell_levels = list(depth.get("sell") or [])
-        buy_top = buy_levels[0] if isinstance(buy_levels, list) and buy_levels else {}
-        sell_top = (
-            sell_levels[0] if isinstance(sell_levels, list) and sell_levels else {}
-        )
-        raw_bid = _quote_float(buy_top, "price") if isinstance(buy_top, dict) else None
-        raw_ask = (
-            _quote_float(sell_top, "price") if isinstance(sell_top, dict) else None
-        )
+        if isinstance(depth, Mapping):
+            raw_bid = _quote_float(top_book_level(depth.get("buy")), "price")
+            raw_ask = _quote_float(top_book_level(depth.get("sell")), "price")
+        else:
+            raw_bid = raw_ask = None
         if (
             raw_bid is not None
             and raw_bid > 0
@@ -741,7 +740,7 @@ def evaluate_quote_readiness(
     ltp_ready = bool(ltp is not None and ltp > 0)
     depth = getter("depth", None)
     depth_available = (
-        bool(depth.get("buy") and depth.get("sell"))
+        bool(top_book_level(depth.get("buy")) and top_book_level(depth.get("sell")))
         if isinstance(depth, Mapping)
         else bool(getter("depth_available", False))
     )
