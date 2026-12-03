@@ -2,7 +2,8 @@
 
 Responsibilities: backup_prior_sessions validates compressed tick tapes and
 integrity sidecars, uploads the exact bytes with rclone, and persists a local
-receipt only after remote MD5 verification. Research JSON is included if present.
+receipt only after remote MD5 verification. Invalid local days are reported
+without blocking other archives; remote transfer errors still stop the batch.
 Ownership: ReplayArchive and replay_compaction own local canonical evidence;
 this optional, off-market copier never alters their files or live market data.
 Safety: No credentials in code, shell commands, network I/O during market hours,
@@ -17,6 +18,7 @@ import re
 import shutil
 import subprocess
 import time
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -90,13 +92,14 @@ def _one_day(
     tape: Path,
     remote: str,
     *,
-    runner: Callable[..., Any] = subprocess.run,
+    events: int,
+    sidecars: list[Path],
+    deadline: float,
+    runner: Callable[..., Any],
 ) -> dict[str, Any]:
     day = tape.name.removesuffix(".jsonl.gz")
-    # Strictly validate the original event sequence and per-run sidecars.
-    events = sum(1 for _ in iter_session(tape))
     sources: list[tuple[str, Path]] = [(tape.name, tape)]
-    sources.extend((p.name, p) for p in _sidecars(tape.parent, day))
+    sources.extend((p.name, p) for p in sidecars)
     for label, folder in (
         ("capture-fidelity.json", data_dir / "research" / "fidelity"),
         ("market-research.json", data_dir / "research" / "markouts"),
@@ -134,7 +137,6 @@ def _one_day(
     temporary.replace(manifest_path)
     sources.append((manifest_path.name, manifest_path))
     remote_prefix = f"{remote}{day[:4]}/{day}/"
-    deadline = time.monotonic() + 1800  # Entire daily transfer <= 30 min.
     for name, source in sources:
         expected = _hashes(source)
         destination = remote_prefix + name
@@ -191,7 +193,9 @@ def backup_prior_sessions(
     if limit < 1:
         raise ValueError("replay_drive_limit_invalid")
 
-    reports = []
+    reports: list[dict[str, Any]] = []
+    uploaded = 0
+    deadline = time.monotonic() + 1800  # All validation and transfers share one budget.
     archive = data_dir / "replay_archive"
     for tape in sorted(archive.glob("????-??-??.jsonl.gz")):
         day = tape.name.removesuffix(".jsonl.gz")
@@ -200,7 +204,49 @@ def backup_prior_sessions(
         receipt = data_dir / "replay_drive_backups" / f"{day}.receipt.json"
         if receipt.is_file():
             continue
-        reports.append(_one_day(data_dir, tape, remote, runner=runner))
-        if len(reports) >= limit:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            # Check only local data here, never catch/skip transfer failures.
+            events = sum(1 for _ in iter_session(tape))
+            sidecars = _sidecars(tape.parent, day)
+        except (
+            OSError,
+            ValueError,
+            EOFError,
+            zlib.error,
+            AttributeError,
+            TypeError,
+        ) as exc:
+            code = str(exc)
+            reports.append(
+                {
+                    "day": day,
+                    "status": "invalid_archive_retained",
+                    "error_code": (
+                        code
+                        if re.fullmatch(
+                            r"(?:replay|invalid_replay)_[a-z0-9_]{1,80}", code
+                        )
+                        else "replay_drive_local_archive_invalid"
+                    ),
+                }
+            )
+            continue
+        if time.monotonic() >= deadline:
+            break
+        reports.append(
+            _one_day(
+                data_dir,
+                tape,
+                remote,
+                events=events,
+                sidecars=sidecars,
+                deadline=deadline,
+                runner=runner,
+            )
+        )
+        uploaded += 1
+        if uploaded >= limit:
             break
     return reports

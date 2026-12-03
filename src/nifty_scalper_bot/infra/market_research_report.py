@@ -79,7 +79,7 @@ def capture_storage_status(
     pending = 0
     recorded = 0
     upstream_missing = 0
-    upstream_losses = 0
+    upstream_by_source = {"dropped": 0, "coalesced": 0, "legacy_queue_dropped": 0}
     max_queue = 0
     max_writer_lag_ms = 0.0
     effective_capacities: list[int] = []
@@ -106,14 +106,19 @@ def capture_storage_status(
             )
             initial = obj.get("upstream_start")
             latest = obj.get("upstream_latest")
+            accounting_valid = isinstance(initial, dict) and isinstance(latest, dict)
             if isinstance(initial, dict) and isinstance(latest, dict):
-                for key in ("dropped", "coalesced", "legacy_queue_dropped"):
-                    if key in initial and key in latest:
-                        upstream_losses += max(0, int(latest[key]) - int(initial[key]))
-                    else:
-                        upstream_missing += 1
-                        break
-            else:
+                for key in upstream_by_source:
+                    before, after = initial.get(key), latest.get(key)
+                    if (
+                        type(before) is not int
+                        or type(after) is not int
+                        or not 0 <= before <= after
+                    ):
+                        accounting_valid = False
+                        continue
+                    upstream_by_source[key] += after - before
+            if not accounting_valid:
                 upstream_missing += 1
             dropped += max(0, int(obj.get("dropped") or 0))
             failed += max(0, int(obj.get("failed") or 0))
@@ -127,8 +132,10 @@ def capture_storage_status(
         ceiling = min(effective_capacities)
     enabled = os.getenv("REPLAY_CAPTURE_ENABLED", "true").lower() == "true"
     used_fraction = None if is_compressed else round(size / ceiling, 4)
+    tape_present = tape.is_file()
+    upstream_losses = sum(upstream_by_source.values())
     warnings = []
-    if enabled and not tape.is_file():
+    if enabled and not tape_present:
         warnings.append("session_tape_not_recorded")
     if enabled and size and runs == 0:
         warnings.append("writer_integrity_sidecars_missing")
@@ -148,7 +155,7 @@ def capture_storage_status(
         "v": 1,
         "date": session_date.isoformat(),
         "capture_enabled": enabled,
-        "tape_present": tape.is_file(),
+        "tape_present": tape_present,
         "tape_compressed": is_compressed,
         "bytes": size,
         "capacity_bytes": ceiling,
@@ -163,9 +170,12 @@ def capture_storage_status(
         "max_writer_queue_pending": max_queue,
         "max_writer_lag_ms": round(max_writer_lag_ms, 3),
         "upstream_lost_or_coalesced": upstream_losses,
+        "upstream_loss_by_source": upstream_by_source,
         "upstream_accounting_unavailable_runs": upstream_missing,
         "observed_loss_free": bool(
-            runs
+            tape_present
+            and size > 0
+            and runs
             and not (dropped or failed or pending or upstream_losses)
             and not upstream_missing
         ),
@@ -1329,6 +1339,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
     sessions = report.get("sessions")
     if not isinstance(sessions, list):
         sessions = []
+    missing_dates = report.get("missing_dates")
     header.update(
         fields(
             report,
@@ -1341,6 +1352,9 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 "available_sessions_fully_processed",
                 "full_requested_period_covered",
             ),
+        ),
+        missing_calendar_dates=(
+            len(missing_dates) if isinstance(missing_dates, list) else None
         ),
         sessions_reported=min(len(sessions), 64),
         sessions_truncated=len(sessions) > 64,

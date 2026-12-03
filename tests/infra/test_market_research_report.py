@@ -303,6 +303,11 @@ def test_session_storage_flags_upstream_loss_and_reports_queue_lag(tmp_path):
     archive.close()
     quality = capture_storage_status(DECISION.date(), directory=folder)
     assert quality["upstream_lost_or_coalesced"] == 1
+    assert quality["upstream_loss_by_source"] == {
+        "dropped": 0,
+        "coalesced": 1,
+        "legacy_queue_dropped": 0,
+    }
     assert quality["observed_loss_free"] is False
     assert "upstream_drop_or_coalescing" in quality["warnings"]
     assert quality["max_writer_queue_pending"] >= 1
@@ -970,3 +975,41 @@ def test_conflicting_observed_and_catalog_lot_is_not_costed(tmp_path) -> None:
         and row["option_cost_adjusted"] is None
         for row in report["range_excursion_horizons"]
     )
+
+
+def test_stale_sidecar_without_tape_cannot_claim_loss_free_capture(tmp_path):
+    from nifty_scalper_bot.infra.market_research_report import capture_storage_status
+
+    archive = ReplayArchive(
+        tmp_path,
+        upstream_provider=lambda: {
+            "dropped": 0,
+            "coalesced": 0,
+            "legacy_queue_dropped": 0,
+        },
+    )
+    archive.record("snapshot", {"basket": {}}, DECISION)
+    archive.close()
+    (tmp_path / f"{DECISION.date()}.jsonl").unlink()
+    result = capture_storage_status(DECISION.date(), directory=tmp_path)
+    assert result["writer_runs"] == 1
+    assert result["tape_present"] is False
+    assert result["observed_loss_free"] is False
+    assert "session_tape_not_recorded" in result["warnings"]
+
+
+def test_runtime_summary_reports_missing_capture_dates_without_assuming_market_days():
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    report = {
+        "mode": "runtime",
+        "runtime_replay": {
+            "missing_dates": ["2026-11-22", "2026-11-23"],
+            "full_requested_period_covered": False,
+        },
+    }
+    header = json.loads(runtime_research_log_lines(report)[0].split(" ", 1)[1])
+    assert header["missing_calendar_dates"] == 2
+    assert header["full_requested_period_covered"] is False
