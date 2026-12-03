@@ -763,11 +763,17 @@ def partition_replay_runs(
         if epoch_indexes is not None:
             unavailable.update(
                 {
-                    f"epoch-{index:02d}": {"error_code": "replay_epoch_not_recorded"}
+                    f"epoch-{index:02d}": {
+                        "error_code": "replay_epoch_not_recorded",
+                        "epoch_index": index,
+                    }
                     for index in epoch_indexes
                     if index not in indexed
                 }
             )
+            for index, run_id in wanted.items():
+                if run_id in unavailable:
+                    unavailable[run_id]["epoch_index"] = index
     return list(shards.items())
 
 
@@ -1040,6 +1046,8 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         deadline,
                         slippage_scenarios=(25,) if epoch_indexes else (10, 25, 50),
                     )
+                    if epoch_indexes is not None:
+                        baseline["epoch_index"] = int(label.removeprefix("epoch-"))
                     report["sessions"].append(
                         {"date": day, "run_id": run_id, **baseline}
                     )
