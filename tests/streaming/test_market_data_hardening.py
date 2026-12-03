@@ -54,7 +54,9 @@ def test_ws_batch_ingress_suppresses_legacy_callback_when_mdm_present() -> None:
     manager._market_data_manager = mdm
 
     tick = {"instrument_token": 101, "last_price": 123.45}
-    manager._on_ticks(object(), [tick])
+    active = object()
+    manager._ticker = active
+    manager._on_ticks(active, [tick])
 
     assert mdm.processed == [[tick]]
     assert mdm.authoritative == [[tick]]
@@ -76,7 +78,9 @@ def test_kite_sdk_naive_exchange_datetime_preserves_host_local_instant() -> None
         "exchange_timestamp": naive,
         "last_trade_time": naive,
     }
-    manager._on_ticks(object(), [raw])
+    active = object()
+    manager._ticker = active
+    manager._on_ticks(active, [raw])
 
     delivered = mdm.processed[0][0]
     assert delivered is not raw
@@ -103,7 +107,9 @@ def test_kite_sdk_already_aware_and_numeric_times_remain_unchanged() -> None:
         "last_price": 124.45,
         "exchange_timestamp": aware.timestamp(),
     }
-    manager._on_ticks(object(), [aware_tick, epoch_tick])
+    active = object()
+    manager._ticker = active
+    manager._on_ticks(active, [aware_tick, epoch_tick])
 
     assert mdm.processed[0] == [aware_tick, epoch_tick]
     assert mdm.processed[0][0] is aware_tick
@@ -121,7 +127,9 @@ def test_ws_legacy_callback_still_runs_without_mdm_batch_ingress() -> None:
     )
 
     tick = {"instrument_token": 202, "last_price": 234.56}
-    manager._on_ticks(object(), [tick])
+    active = object()
+    manager._ticker = active
+    manager._on_ticks(active, [tick])
 
     assert callback_ticks == [tick]
 

@@ -880,7 +880,12 @@ class WebSocketManager:
         """Args: ws/response; Returns: none; Raises: none."""
 
         try:
-            if self._shutdown or self._manual_disconnect or ws is not self._ticker:
+            if (
+                ws is None
+                or ws is not self._ticker
+                or self._shutdown
+                or self._manual_disconnect
+            ):
                 return
             del response
             self._last_pong_mono = time.monotonic()
