@@ -482,3 +482,138 @@ async def test_version_uses_same_build_sha_as_status(
     update = DummyUpdate(text="/version")
     await _handler(app, "version").callback(update, DummyContext())  # type: ignore[arg-type]
     assert "git_sha: deployed-sha" in update.effective_message.replies[-1]
+
+
+@pytest.mark.asyncio
+async def test_doctor_distinguishes_waiting_for_setup_from_an_entry_block():
+    app = FakeApp()
+    ctx = SimpleNamespace(
+        live_orders_armed=True,
+        broker_ready=True,
+        data_hard_ready=True,
+        evaluation_ready=True,
+        strategy_runner=SimpleNamespace(last_signal_reason="no_setup_valid_trigger"),
+    )
+    service = SimpleNamespace(chat_id=12345, deps=SimpleNamespace(bot_context=ctx))
+    register_operator_commands(app, service)
+    update = DummyUpdate(text="/doctor")
+    await _handler(app, "doctor").callback(update, DummyContext())
+    assert "status: OK/WAIT" in update.effective_message.replies[-1]
+    assert "top_reason: no_setup_valid_trigger" in update.effective_message.replies[-1]
+
+    ctx.order_manager = SimpleNamespace(
+        read_entry_diagnostics=lambda: {
+            "precheck": "unresolved_terminal_order",
+            "precheck_available": True,
+        }
+    )
+    await _handler(app, "doctor").callback(update, DummyContext())
+    assert "status: BLOCKED" in update.effective_message.replies[-1]
+    assert (
+        "top_reason: unresolved_terminal_order" in update.effective_message.replies[-1]
+    )
+
+
+@pytest.mark.asyncio
+async def test_checks_read_live_context_with_units_and_no_order_control_calls():
+    def forbidden():
+        pytest.fail("a diagnostic cannot invoke broker reconciliation or reset a latch")
+
+    def quote(symbol):
+        return {"bid": 10, "ask": 11, "ltp": 10.5}
+
+    def no_signal(symbol):
+        return {
+            "reason": "no_setup_valid_trigger",
+            "strategy_reasons": {
+                "ORBPro": (
+                    "awaiting_orb_retest"
+                    if symbol.endswith("PE")
+                    else "underlying_direction_conflict_fail_closed"
+                )
+            },
+        }
+
+    mdm = SimpleNamespace(
+        get_quote=quote,
+        quote_age_ms=lambda symbol: 957 if symbol.endswith("PE") else 0,
+        get_cached_ltp=lambda symbol: 25654.0,
+        ws_status_snapshot=lambda: {
+            "tokens": 10,
+            "last_tick_age_s": 0.5,
+            "last_pong_age_s": 0,
+        },
+    )
+    ctx = SimpleNamespace(
+        live_orders_armed=True,
+        broker_ready=True,
+        data_hard_ready=True,
+        evaluation_ready=True,
+        market_data_manager=mdm,
+        bracket_manager=SimpleNamespace(has_unresolved_exit=lambda: False),
+        order_manager=SimpleNamespace(
+            current_entry_blocker=forbidden,
+            is_kill_switch_active=forbidden,
+            read_entry_diagnostics=lambda: {
+                "precheck": "unresolved_terminal_order",
+                "precheck_available": True,
+                "kill_switch_latched": False,
+            },
+        ),
+        position_manager=SimpleNamespace(
+            get_pending_orders=lambda: [],
+            get_open_positions=lambda: [],
+            unresolved_terminal_summary=lambda: {
+                "count": 24,
+                "oldest_age_s": 4919085,
+                "current_session_count": 0,
+                "prior_session_count": 24,
+            },
+        ),
+        strategy_runner=SimpleNamespace(_running=True),
+        strategy_manager=SimpleNamespace(get_last_no_signal_decision=no_signal),
+        market_regime_manager=SimpleNamespace(
+            get_latest_snapshot=lambda: SimpleNamespace(regime="trend"),
+            get_raw_snapshot=lambda: SimpleNamespace(regime="volatile"),
+        ),
+        active_contract_basket={"futures_symbol": "NFO:NIFTY26DECFUT"},
+        selected_ce="NFO:NIFTY26D0825650CE",
+        selected_pe="NFO:NIFTY26D0825650PE",
+    )
+    app = FakeApp()
+    service = SimpleNamespace(chat_id=12345, deps=SimpleNamespace(bot_context=ctx))
+    register_operator_commands(app, service)
+
+    async def reply(command):
+        update = DummyUpdate(text=f"/{command}")
+        await _handler(app, command).callback(update, DummyContext())
+        return update.effective_message.replies[-1]
+
+    market = await reply("check_market")
+    assert (
+        "spot_price: 25654.0" in market
+        and "futures_symbol: NFO:NIFTY26DECFUT" in market
+    )
+    assert "websocket_subscribed_tokens: 10" in market
+    assert (
+        "selected_ce_tick_age_ms: 0" in market
+        and "selected_pe_tick_age_ms: 957" in market
+    )
+    latency = await reply("latency")
+    assert "ws_last_tick_age_s: 0.5" in latency and "ws_last_pong_age_s: 0" in latency
+    core = await reply("check_core")
+    assert (
+        "regime_current_state: trend" in core and "regime_raw_state: volatile" in core
+    )
+    assert "runner_running: OK" in core and "awaiting_orb_retest" in core
+    execution = await reply("check_execution")
+    assert (
+        "Execution: BLOCKED" in execution
+        and "bracket_manager_attached: OK" in execution
+    )
+    assert (
+        "local_pending_orders: 0" in execution
+        and "unresolved_terminal_prior_sessions: 24" in execution
+    )
+    assert "unresolved_terminal_this_session: 0" in execution
+    assert "local_entry_precheck: unresolved_terminal_order" in await reply("diag")

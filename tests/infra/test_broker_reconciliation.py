@@ -114,3 +114,21 @@ def test_distinct_non_nifty_symbol_is_ignored():
     )
     assert result["status"] == "observed"
     assert result["orders"] == 0
+
+
+def test_archive_separates_old_terminal_records_from_current_broker_exposure():
+    manager = SimpleNamespace(
+        unresolved_terminal_summary=lambda: {
+            "count": 24,
+            "current_session_count": 0,
+            "prior_session_count": 24,
+            "private_id": "must-not-leave-the-host",
+        }
+    )
+    result = audit.read_broker_reconciliation(
+        SimpleNamespace(broker_client=Broker(), position_manager=manager)
+    )
+    assert result["nonflat_positions"] == 0
+    assert result["local_unresolved_terminal_current_session_count"] == 0
+    assert result["local_unresolved_terminal_prior_session_count"] == 24
+    assert "private_id" not in str(result)
