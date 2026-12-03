@@ -193,3 +193,105 @@ def test_partition_preserves_unrestored_open_position_as_independent_blocker(
     assert validate_replay_epochs(epochs[0][1])[0] == 2
     with pytest.raises(ValueError, match="replay_initial_positions_unsupported"):
         validate_replay_epochs(epochs[1][1])
+
+
+def _mark_recorded_coalesce(path):
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    affected, unaffected = rows[0]["run_id"], rows[-1]["run_id"]
+    for run_id, coalesces in ((affected, 1), (unaffected, 0)):
+        sidecar = path.parent / f"{run_id}.integrity.json"
+        integrity = json.loads(sidecar.read_text())
+        counts = {"dropped": 0, "coalesced": 0, "legacy_queue_dropped": 0}
+        integrity.update(
+            upstream_start=counts,
+            upstream_latest={**counts, "coalesced": coalesces},
+        )
+        sidecar.write_text(json.dumps(integrity))
+    return affected, unaffected
+
+
+def test_gap_reporting_salvages_only_verified_separate_epochs(tmp_path):
+    path = _record_two_runs(tmp_path)
+    affected, unaffected = _mark_recorded_coalesce(path)
+    before = archive_fingerprint(path)
+    with pytest.raises(ValueError, match="replay_capture_upstream_loss"):
+        partition_replay_runs(path, tmp_path / "strict")
+
+    unavailable = {}
+    usable = partition_replay_runs(path, tmp_path / "partial", unavailable=unavailable)
+    assert [run for run, _ in usable] == [unaffected]
+    assert validate_replay_epochs(usable[0][1])[0] == 2
+    assert list(unavailable) == [affected]
+    excluded = unavailable[affected]
+    assert excluded["error_code"] == "replay_capture_upstream_loss"
+    assert excluded["first_observed_ts"] < excluded["last_observed_ts"]
+    assert archive_fingerprint(path) == before
+
+    # A second epoch without trustworthy loss counters must not be called clean.
+    sidecar = path.parent / f"{unaffected}.integrity.json"
+    integrity = json.loads(sidecar.read_text())
+    integrity.pop("upstream_latest")
+    sidecar.write_text(json.dumps(integrity))
+    assert (
+        partition_replay_runs(path, tmp_path / "unproven", unavailable=unavailable)
+        == []
+    )
+    assert (
+        unavailable[unaffected]["error_code"] == "replay_upstream_accounting_unverified"
+    )
+
+    integrity["written_by_day"]["2026-10-21"] += 1
+    sidecar.write_text(json.dumps(integrity))
+    with pytest.raises(ValueError, match="replay_capture_incomplete"):
+        partition_replay_runs(path, tmp_path / "broken", unavailable={})
+
+
+def test_worker_reports_partial_not_completed_when_an_epoch_is_unavailable(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+    from nifty_scalper_bot.ops.research_jobs import run_recorded_replays
+
+    path = _record_two_runs(tmp_path)
+    affected, unaffected = _mark_recorded_coalesce(path)
+    archive_dir = tmp_path / "archive"
+    data = tmp_path / "data"
+    data.mkdir()
+    archive_dir.rename(data / "replay_archive")
+    monkeypatch.setattr("nifty_scalper_bot.config.paths.get_data_dir", lambda: data)
+    used = []
+
+    def worker(command, **kwargs):
+        session = Path(command[command.index("--session") + 1])
+        used.append(json.loads(session.read_text().splitlines()[0])["run_id"])
+        output = Path(command[command.index("--output") + 1])
+        (output / "paired-comparison.json").write_text(
+            '{"state":"MODELED_COMPARISON_ONLY","stress":[]}', encoding="utf-8"
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("nifty_scalper_bot.ops.research_jobs.subprocess.run", worker)
+    report = run_recorded_replays(
+        tmp_path, {"id": "gap-fixture", "start": "2026-10-21", "end": "2026-10-21"}
+    )
+    assert used == [unaffected]
+    assert report["state"] == "partial"
+    assert report["completed_sessions"] == 1
+    assert report["unavailable_sessions"] == 1
+    assert report["full_requested_period_covered"] is False
+    assert report["available_sessions_fully_processed"] is False
+    [excluded] = [s for s in report["sessions"] if s["state"] == "unavailable"]
+    assert excluded["run_id"] == affected
+    assert excluded["error_code"] == "replay_capture_upstream_loss"
+    status, missing, _completed = runtime_research_log_lines(
+        {"mode": "runtime", "runtime_replay": report}
+    )
+    assert json.loads(status.split(" ", 1)[1])["unavailable_sessions"] == 1
+    assert (
+        json.loads(missing.split(" ", 1)[1])["last_observed_ts"]
+        == excluded["last_observed_ts"]
+    )
