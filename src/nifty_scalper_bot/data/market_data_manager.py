@@ -8933,7 +8933,7 @@ class MarketDataManager:
         except Exception:
             return None
 
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             return None
 
         timestamp_source, ts = self._resolve_candle_tick_timestamp(
@@ -14001,7 +14001,7 @@ class MarketDataManager:
         ltp_raw = raw.get("ltp") or raw.get("last_price") or raw.get("price")
         with suppress(Exception):
             ltp = float(ltp_raw)
-            if ltp <= 0:
+            if not math.isfinite(ltp) or ltp <= 0:
                 return None
             try:
                 normalized_ts = normalize_market_tick_timestamp(raw)
@@ -14491,7 +14491,7 @@ class MarketDataManager:
                         ltp = nested_ltp
                         break
 
-        if ltp is None or ltp <= 0:
+        if ltp is None or not math.isfinite(ltp) or ltp <= 0:
             return None
 
         # 2. Extract Bid/Ask

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -42,7 +43,9 @@ def _to_ist(value: Any) -> pd.Timestamp:
 
 def validate_tick(raw_tick: Mapping[str, Any]) -> Tick:
     try:
-        symbol = normalized_symbol(raw_tick.get("symbol") or raw_tick.get("trading_symbol"))
+        symbol = normalized_symbol(
+            raw_tick.get("symbol") or raw_tick.get("trading_symbol")
+        )
     except ValueError as exc:
         raise DataIntegrityError("Missing symbol") from exc
 
@@ -55,8 +58,11 @@ def validate_tick(raw_tick: Mapping[str, Any]) -> Tick:
     ltp_raw = raw_tick.get("ltp") or raw_tick.get("last_price")
     if ltp_raw is None:
         raise DataIntegrityError("Missing ltp/last_price")
-    ltp = float(ltp_raw)
-    if ltp <= 0:
+    try:
+        ltp = float(ltp_raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DataIntegrityError("Invalid price") from exc
+    if not math.isfinite(ltp) or ltp <= 0:
         raise DataIntegrityError("Invalid price")
 
     volume_raw: Any = 0.0
