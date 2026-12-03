@@ -2,12 +2,13 @@
 
 Safety: No calls to order mutation, authentication, strategy or risk controls.
 Only aggregate counts and fixed status codes leave the process.
-Local terminal lifecycle counts remain separate from broker exposure.
+Local terminal lifecycle counts and exact local journal links are reported
+separately from broker exposure; a journal link is not broker fill proof.
 """
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from time import monotonic
@@ -131,6 +132,61 @@ def _local_lifecycle_counts(ctx: Any) -> dict[str, int]:
     }
 
 
+def _local_terminal_ledger_links(
+    ctx: Any, journal: list[dict[str, Any]] | None, *, journal_limit: int
+) -> dict[str, str | int | bool]:
+    """Join exact local order IDs without archiving IDs or treating links as proof."""
+    getter = getattr(
+        getattr(ctx, "position_manager", None),
+        "read_unresolved_terminal_order_ids",
+        None,
+    )
+    if not callable(getter):
+        return {"status": "terminal_snapshot_unavailable"}
+    try:
+        order_ids = getter()
+    except Exception:
+        return {"status": "terminal_snapshot_unavailable"}
+    if not isinstance(order_ids, tuple) or any(
+        not isinstance(order_id, str) or not order_id for order_id in order_ids
+    ):
+        return {"status": "terminal_snapshot_unavailable"}
+    if order_ids and not journal:
+        return {"status": "journal_unavailable"}
+
+    exact_links: dict[str, list[bool]] = defaultdict(list)
+    for row in journal or ():
+        closed = row.get("state") == "CLOSED" and row.get("ledger_complete") is True
+        for field in ("entry_order_id", "exit_order_id"):
+            order_id = row.get(field)
+            if isinstance(order_id, str) and order_id:
+                exact_links[order_id].append(closed)
+
+    checked = {
+        "linked_to_complete_closed_row": 0,
+        "linked_to_other_row": 0,
+        "ambiguous_order_links": 0,
+        "not_in_sampled_journal": 0,
+    }
+    for order_id in order_ids:
+        candidates = exact_links.get(order_id, [])
+        if not candidates:
+            key = "not_in_sampled_journal"
+        elif len(candidates) != 1:
+            key = "ambiguous_order_links"
+        elif candidates[0]:
+            key = "linked_to_complete_closed_row"
+        else:
+            key = "linked_to_other_row"
+        checked[key] += 1
+    return {
+        "status": "observed",
+        "terminal_records_checked": len(order_ids),
+        **checked,
+        "journal_limit_reached": journal is not None and len(journal) >= journal_limit,
+    }
+
+
 def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
     """Sample orders, fills and positions using the existing broker session.
 
@@ -192,10 +248,12 @@ def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
 
     # Broker day trade IDs and local ledger IDs never leave the host. Only
     # order identity is compared here; this is not a P&L/cost audit.
+    journal_limit = 1000
+    journal = None
     try:
         path = get_data_dir() / "trades.db"
         journal = (
-            load_trade_ledger_rows(path, limit=1000, closed_only=False)
+            load_trade_ledger_rows(path, limit=journal_limit, closed_only=False)
             if path.is_file()
             else None
         )
@@ -209,6 +267,7 @@ def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
             len(set(fill_qty) - local_ids) if journal is not None else None
         )
     except Exception:  # local journal absence is unknown, not an empty ledger
+        journal = None
         fills_without_ledger = None
 
     consistent = (
@@ -222,6 +281,9 @@ def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
         "unknown_order_states": states.count(DomainOrderState.UNKNOWN),
         "fills": len(trades),
         "filled_orders_without_ledger_id": fills_without_ledger,
+        "local_terminal_ledger_links": _local_terminal_ledger_links(
+            ctx, journal, journal_limit=journal_limit
+        ),
         "nonflat_positions": sum(row.quantity != 0 for row in positions),
         "positions_without_exact_broker_stop": uncovered,
     }

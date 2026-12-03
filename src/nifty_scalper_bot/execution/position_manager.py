@@ -5,6 +5,7 @@
 
 Responsibilities: PositionManager maintains pending/terminal order state,
 reconciles broker snapshots with local positions and persists recovery state.
+Copies exact unresolved order identities for an in-process, read-only audit.
 Key interfaces: PositionManager and broker order/position reconciliation helpers.
 Its canonical risk-circuit snapshot can verify RangeVWAP setup reservations on disk.
 Boundaries: OrderManager submits orders; BracketManager chooses protective exits;
@@ -4345,6 +4346,11 @@ class PositionManager:
         if symbol_key is not None:
             orders = (order for order in orders if order.symbol == symbol_key)
         return [order for order in orders if order.status not in self.FINAL_STATUSES]
+
+    def read_unresolved_terminal_order_ids(self) -> tuple[str, ...]:
+        """Copy the local registry keys; never return or mutate its records."""
+        with self._lock:
+            return tuple(self._unresolved_terminal_orders)
 
     def unresolved_terminal_summary(self) -> dict[str, object]:
         """Return count and oldest age for terminal fills awaiting reconciliation."""

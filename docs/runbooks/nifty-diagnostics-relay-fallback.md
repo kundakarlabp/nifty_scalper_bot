@@ -127,4 +127,8 @@ journal entry. The broker's three reads are not atomic; differing order and
 trade quantities are labeled inconsistent and are checked again on the next
 existing archive tick. Only a matching resting stop is counted; an OPEN
 triggered limit order does not count. With no open position, protection was
-not exercised. Nothing in the report authorizes or changes a trade.
+not exercised. Nothing in the report authorizes or changes a trade. The
+`local_terminal_ledger_links` audit compares exact flagged IDs to the sampled
+local journal (up to 1,000 rows), publishing counts only. A link to a complete
+closed journal row is not broker identity, accounting, or protection proof.
+Missing or ambiguous links remain unresolved; the audit cannot clear the gate.
