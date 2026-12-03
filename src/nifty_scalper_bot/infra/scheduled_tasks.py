@@ -142,7 +142,7 @@ def start_daily_log_archive_task(
 
 
 def start_replay_compaction_task() -> asyncio.Task[Any] | None:
-    """Compress validated prior-day feed archives strictly off market hours."""
+    """Preserve validated prior-day feed bytes and report gaps off market hours."""
     if os.getenv("REPLAY_ARCHIVE_COMPACTION_ENABLED", "true").strip().lower() not in {
         "1",
         "true",
@@ -162,11 +162,12 @@ def start_replay_compaction_task() -> asyncio.Task[Any] | None:
             compact_prior_sessions(get_data_dir() / "replay_archive"),
         )
         for item in reports:
-            if item.get("complete_integrity_verified"):
+            if item.get("archive_integrity_verified"):
                 LOGGER.info(
-                    "REPLAY_ARCHIVE_COMPACTED day=%s bytes=%s",
+                    "REPLAY_ARCHIVE_COMPACTED day=%s bytes=%s upstream_issues=%s",
                     item["session_date"],
                     item["compressed_bytes"],
+                    len(cast(dict[str, str], item["upstream_issues"])),
                 )
             else:
                 LOGGER.warning(
@@ -183,10 +184,12 @@ def start_replay_compaction_task() -> asyncio.Task[Any] | None:
             try:
                 for saved in backup_prior_sessions(get_data_dir(), remote=remote):
                     LOGGER.info(
-                        "REPLAY_DRIVE_BACKUP day=%s status=%s files=%s reason=%s",
+                        "REPLAY_DRIVE_BACKUP day=%s status=%s files=%s "
+                        "upstream_issues=%s reason=%s",
                         saved["day"],
                         saved["status"],
                         saved.get("files", 0),
+                        saved.get("upstream_issues", 0),
                         saved.get("error_code") or "none",
                     )
             except (OSError, RuntimeError, ValueError) as exc:

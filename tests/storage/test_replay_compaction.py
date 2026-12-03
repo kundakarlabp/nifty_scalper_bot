@@ -1,5 +1,6 @@
 """Completed replay compression cannot change or fabricate archived market data."""
 
+import gzip
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -14,8 +15,9 @@ SESSION = datetime(2026, 11, 3, 4, 0, tzinfo=timezone.utc)
 AFTER = datetime(2026, 11, 4, 0, 30, tzinfo=timezone.utc)
 
 
-def _archive(directory):
-    recorder = ReplayArchive(directory)
+def _archive(directory, *, upstream_gap=False):
+    counters = {"dropped": 0, "coalesced": 0, "legacy_queue_dropped": 0}
+    recorder = ReplayArchive(directory, upstream_provider=lambda: dict(counters))
     recorder.record(
         "snapshot",
         {"basket": {"selected_ce": "NFO:NIFTY26N0323750CE"}, "history": {}},
@@ -33,6 +35,7 @@ def _archive(directory):
         },
         SESSION + timedelta(seconds=1),
     )
+    counters["coalesced"] = int(upstream_gap)
     recorder.close()
     return directory / "2026-11-03.jsonl"
 
@@ -83,3 +86,16 @@ def test_compaction_rejects_corrupted_existing_gzip(tmp_path):
     with pytest.raises((ValueError, OSError)):
         compact_completed_session(original, now=AFTER)
     assert original.exists()
+
+
+def test_upstream_gap_is_preserved_without_certifying_full_session(tmp_path):
+    original = _archive(tmp_path, upstream_gap=True)
+    recorded_bytes = original.read_bytes()
+    result = compact_completed_session(original, now=AFTER)
+    compressed = tmp_path / "2026-11-03.jsonl.gz"
+    assert gzip.decompress(compressed.read_bytes()) == recorded_bytes
+    assert result["archive_integrity_verified"] is True
+    assert result["complete_integrity_verified"] is False
+    assert list(result["upstream_issues"].values()) == ["replay_capture_upstream_loss"]
+    with pytest.raises(ValueError, match="replay_capture_upstream_loss"):
+        load_session(compressed)

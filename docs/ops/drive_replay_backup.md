@@ -17,12 +17,18 @@ No new trading-data ingestor, order path, listener, or independent schedule exis
 ChatGPT's connected Drive OAuth is not a credential for the Lightsail service.
 A separate, securely stored Google Drive authorization is required once.
 
-1. Install a supported `rclone` version on the Lightsail host.
+1. Install a supported `rclone` version on the Lightsail host. The uploader
+   finds it on PATH or, for a user-local installation, in
+   `$HOME/.local/bin/rclone` for the bot service user.
 2. As the Linux user that runs the `niftybot` service, run `rclone config`.
    Configure a `drive` remote named `niftybackup`, authorize the intended
    Google account through Google's browser/OAuth process, and set its advanced
    `root_folder_id` to the **existing private archive folder ID**. Use a
-   Google OAuth client per current rclone guidance where required.
+   Google OAuth client following [rclone’s Drive documentation](https://rclone.org/drive/#making-your-own-client-id).
+   A remote folder root is a destination boundary, not a Google OAuth
+   permission boundary. Prefer a dedicated Google identity with access to only
+   this archive if broader Drive delegation is not acceptable. Never publish
+   the remote configuration or credentials. See the [headless setup guide](https://rclone.org/remote_setup/).
 3. Confirm read/write access with `rclone lsd niftybackup:`, and ensure the
    rclone configuration is readable only by the bot service user. Never
    commit OAuth tokens, rclone config, Google client secrets or session files.
@@ -45,8 +51,8 @@ With an unset remote, all cloud-upload behavior is disabled.
   JSONL into verified `YYYY-MM-DD.jsonl.gz`. It does not touch the current
   day, and validates the uncompressed SHA before deleting its local plain copy.
 - At the next off-market maintenance cycle, the backup job validates the
-  compressed tape with `iter_session`, and uploads that file, matching run
-  integrity sidecars, optional research JSON, and a SHA-256 manifest to
+  compressed tape and its exact run sidecars, and uploads the tape, those
+  sidecars, optional research JSON, and a SHA-256 manifest to
   `niftybackup:YYYY/YYYY-MM-DD/`.
 - Each file is verified against Google Drive's remote MD5 through rclone.
   MD5 is used *only for remote byte comparison*; local SHA-256 manifests retain
@@ -56,7 +62,16 @@ With an unset remote, all cloud-upload behavior is disabled.
   Existing receipt skips prevent duplicate uploads. A failed transfer is retried
   off-market, without claiming success.
 
-The copied tape provides replay evidence for **subscribed contracts**. It
+The v2 manifest records upstream gaps and runs with unverified upstream
+accounting. Backed-up bytes are not a full-feed certification. After download,
+verify the SHA-256 entries, preserving filenames and the same-directory run
+sidecars. The existing isolated backtest worker can replay independently
+eligible runs and reports affected runs as unavailable; it does not splice
+epochs or fabricate bids, asks or depth. Backup does not launch a backtest by
+itself. The worker can continue to use the same canonical files on Lightsail.
+
+The copied tape provides NIFTY index, futures and selected options evidence for
+**subscribed instruments**, with recorded bid/ask and available depth. It
 does not prove the entire NSE option chain, complete exchange packet delivery,
 broker fills, or execution profitability. Preserve the integrity sidecars
 alongside the tape; replay validation requires them.
@@ -69,9 +84,10 @@ No market-hour disk compression or Google Drive traffic is added.
 
 The source tape can exceed 400 MiB/day before compression. Monitor Google
 Drive capacity and plan storage upgrades/retention; backup stops visibly on
-quota errors rather than silently sampling or overwriting raw data. The uploader refuses a
-session with unresolved integrity gaps, reports the date and reason, and
-continues to a newer valid session. A remote transfer or checksum failure
+quota errors rather than silently sampling or overwriting raw data. A source
+with missing/corrupt writer evidence is retained locally and reported, and it
+does not block later valid sessions. Known pre-recorder gaps do not prevent
+backing up intact recorded bytes; their run-level labels remain attached. A remote transfer or checksum failure
 still stops that invocation without a receipt.
 Archive availability and integrity do **not** waive the independent
 backtest-fidelity and cost-model gates.
