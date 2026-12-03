@@ -371,5 +371,19 @@ def test_targeted_replay_counts_epochs_before_excluding_gaps(tmp_path, monkeypat
     assert report["available_sessions_fully_processed"] is False
     assert report["full_requested_period_covered"] is False
     assert report["sessions"] == [
-        {"date": "2026-10-21", "run_id": unaffected, "state": "completed"}
+        {
+            "date": "2026-10-21",
+            "run_id": unaffected,
+            "state": "completed",
+            "epoch_index": 2,
+        }
     ]
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    header, row = runtime_research_log_lines(
+        {"id": "selected", "mode": "runtime", "runtime_replay": report}
+    )
+    assert json.loads(header.split(" ", 1)[1])["requested_epoch_indexes"] == [2]
+    assert json.loads(row.split(" ", 1)[1])["epoch_index"] == 2
