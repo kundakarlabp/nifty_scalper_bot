@@ -1,5 +1,7 @@
 from unittest.mock import Mock
 
+import pytest
+
 import nifty_scalper_bot.strategies.elite_strategies.order_flow as order_flow_module
 from nifty_scalper_bot.strategies.elite_strategies.order_flow import (
     OrderFlowStrategy,
@@ -304,11 +306,33 @@ def test_live_depth_persistence_survives_multiple_fast_quote_versions(
     assert confirmed.metadata["effective_context_alignment"] is True
 
 
+@pytest.mark.parametrize(
+    ("mode", "isolated", "expect_holdoff"),
+    [
+        ("LIVE", False, True),
+        ("LIVE_SIMULATION", True, True),
+        ("LIVE_SIMULATION", False, False),
+    ],
+)
 def test_recent_opposing_live_ofi_cannot_instantly_confirm_smc_context(
     monkeypatch,
+    mode,
+    isolated,
+    expect_holdoff,
 ) -> None:
-    """A one-second favourable OFI flip cannot erase a recent adverse book."""
-    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    """The protected replay reproduces a recent adverse book on its clock."""
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    if mode == "LIVE_SIMULATION":
+        monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "true" if isolated else "false")
+        monkeypatch.setenv("BROKER_SIMULATION", "true")
+        for key in (
+            "ALLOW_NETWORK",
+            "ALLOW_REAL_BROKER",
+            "ENABLE_LIVE",
+            "ENABLE_LIVE_TRADING",
+            "ORDERS__ENABLE_LIVE",
+        ):
+            monkeypatch.setenv(key, "false")
     monkeypatch.setenv("ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS", "15")
     clock = [100.0]
     monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
@@ -328,11 +352,13 @@ def test_recent_opposing_live_ofi_cannot_instantly_confirm_smc_context(
     premature = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
     assert premature is not None
     assert premature.metadata["ofi_supports_side"] is True
-    assert premature.metadata["ofi_reversal_holdoff_active"] is True
-    assert premature.metadata["effective_context_alignment"] is False
-    assert (
-        premature.metadata["context_alignment_block_reason"] == "ofi_reversal_holdoff"
-    )
+    assert premature.metadata["ofi_reversal_holdoff_active"] is expect_holdoff
+    if expect_holdoff:
+        assert premature.metadata["effective_context_alignment"] is False
+        assert (
+            premature.metadata["context_alignment_block_reason"]
+            == "ofi_reversal_holdoff"
+        )
 
     clock[0] = 115.1
     indicators["ofi_3s_normalized"] = 0.47
