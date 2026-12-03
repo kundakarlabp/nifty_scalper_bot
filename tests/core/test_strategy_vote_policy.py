@@ -425,3 +425,42 @@ def test_nested_range_pilot_requires_arming_and_local_proof(monkeypatch) -> None
         strategy="RangeVWAPReclaim",
         side="CE",
     )
+
+
+def test_isolated_range_replay_uses_trigger_without_live_authority(monkeypatch) -> None:
+    from nifty_scalper_bot.config.strategy_taxonomy import range_vwap_live_enabled
+
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+        "BROKER_SIMULATION": "true",
+        "ENABLE_LIVE": "false",
+        "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "ENABLE_RANGE_VWAP_REPLAY": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+    assert not range_vwap_live_enabled()
+    assert canonical_strategy_role("RangeVWAPReclaim") == "trigger"
+
+    for key, unsafe in (
+        ("EXECUTION_MODE", "SHADOW"),
+        ("EXECUTION_MODE", "PAPER"),
+        ("EXECUTION_MODE", "LIVE"),
+        ("REPLAY_ISOLATED_PROCESS", "false"),
+        ("ALLOW_REAL_BROKER", "true"),
+        ("ALLOW_NETWORK", "true"),
+        ("BROKER_SIMULATION", "false"),
+        ("ENABLE_LIVE", "true"),
+        ("ENABLE_LIVE_TRADING", "true"),
+        ("ORDERS__ENABLE_LIVE", "true"),
+        ("ENABLE_RANGE_VWAP_REPLAY", "false"),
+    ):
+        with monkeypatch.context() as scoped:
+            scoped.setenv(key, unsafe)
+            assert canonical_strategy_role("RangeVWAPReclaim") == "context", key

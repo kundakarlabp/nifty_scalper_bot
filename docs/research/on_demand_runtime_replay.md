@@ -199,3 +199,15 @@ missing quote tape, corrupt capture, differing entries, partial fills, or
 unresolved broker simulation remains a failure, not a positive P&L delta.
 The research budget and trading-session deployment guards are unchanged.
 Reports are not a live-policy activation or proof of broker-executable alpha.
+
+### Explicit Range VWAP replay trial
+
+The single-session CLI accepts `--range-vwap` inside the dedicated offline
+worker (`REPLAY_ISOLATED_PROCESS=true`). It lets Range VWAP submit modeled
+entries to the existing simulated broker using the same reversal proofs and
+cash-risk checks as the live pilot. It does not turn on real broker or network
+access, change live authorizations, or modify the captured regime baseline.
+It does not remove other captured strategies; attribute any result to the
+verified strategy rather than labeling aggregate P&L as Range VWAP P&L.
+Without this switch, the runner leaves Range VWAP context-only. Reports record
+the explicit research switch; missing quotes and unfilled orders stay explicit.

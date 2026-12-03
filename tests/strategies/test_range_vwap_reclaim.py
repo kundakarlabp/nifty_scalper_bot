@@ -10,7 +10,10 @@ import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from nifty_scalper_bot.config.strategy_taxonomy import canonical_strategy_role
+from nifty_scalper_bot.core.strategy_vote_policy import verified_range_vwap_reversal
 from nifty_scalper_bot.execution.position_manager import PositionManager
 from nifty_scalper_bot.strategies.elite_strategies import (
     range_vwap_reclaim as range_module,
@@ -1031,16 +1034,28 @@ def test_authenticated_history_recovery_preserves_open_anchor() -> None:
     assert status == "unverified_recovered_bar"
 
 
-def test_live_range_pilot_emits_executable_stop_target_only_with_proof(
+@pytest.mark.parametrize("mode", ["LIVE", "LIVE_SIMULATION"])
+def test_range_pilot_emits_executable_stop_target_only_with_proof(
     monkeypatch,
     tmp_path,
+    mode,
 ) -> None:
-    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
-    monkeypatch.setenv("ENABLE_LIVE", "true")
-    monkeypatch.setenv("ENABLE_RANGE_VWAP_LIVE", "true")
-    monkeypatch.setenv("PAPER__ENABLED", "false")
-    monkeypatch.setenv("PAPER_MODE", "false")
-    monkeypatch.setenv("SHADOW_MODE", "false")
+    for key, value in {
+        "EXECUTION_MODE": mode,
+        "ENABLE_LIVE": "true" if mode == "LIVE" else "false",
+        "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
+        "ENABLE_RANGE_VWAP_LIVE": "true" if mode == "LIVE" else "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+        "BROKER_SIMULATION": "true",
+        "ENABLE_RANGE_VWAP_REPLAY": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
     # Isolate the approval plumbing from the separate option cost-model tests.
     monkeypatch.setattr(
         range_module,
@@ -1076,6 +1091,38 @@ def test_live_range_pilot_emits_executable_stop_target_only_with_proof(
     assert signal.metadata["range_option_flow_verified"] is True
     assert signal.stop_loss == 94.0
     assert signal.target == 112.0
+    assert verified_range_vwap_reversal(
+        signal.metadata, strategy=signal.strategy_name, side="CE"
+    )
+    if mode == "LIVE_SIMULATION":
+        from types import SimpleNamespace
+
+        from nifty_scalper_bot.backtesting.runtime_research import ArchivedBroker
+        from nifty_scalper_bot.execution.paper_fill_engine import PaperFillEngine
+
+        monkeypatch.setenv("PAPER__SLIPPAGE_BPS", "0")
+        broker = ArchivedBroker({})
+        broker.paper = PaperFillEngine(
+            SimpleNamespace(
+                get_quote=lambda *a, **k: {
+                    "ltp": 99.9,
+                    "bid": 99.8,
+                    "ask": 100.0,
+                    "ask_quantity": 65,
+                }
+            ),
+            SimpleNamespace(lot_size_for_symbol=lambda symbol: 65),
+        )
+        simulated_fill = broker.place_order(
+            symbol=signal.symbol,
+            transaction_type=signal.signal,
+            order_type="LIMIT",
+            quantity=65,
+            price=signal.entry_price,
+        )
+        assert simulated_fill["filled_quantity"] == 65
+        assert simulated_fill["average_price"] == 100.0
+        assert simulated_fill["fees"] > 0
 
     # The first strategy evaluation can reuse the manager's two completed
     # RANGE observations, but only at the exact futures evidence timestamp.

@@ -4,7 +4,7 @@
 Responsibilities: Preflight recorded quote/depth integrity and compare matched
 adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
 run_paired_replays shares one captured or explicitly selected classifier policy
-across both isolated exit arms.
+across both isolated exit arms. Single runs can opt into Range VWAP research.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
 Safety: Reject unresolved orders, incomplete evidence and divergent entries;
@@ -361,6 +361,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--slippage-bps", type=float, default=10.0)
     parser.add_argument("--compare-adaptive", action="store_true")
+    parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
         "--regime-profile",
@@ -371,6 +372,8 @@ def main() -> int:
         "--stress-bps", type=float, nargs="+", default=[10.0, 25.0, 50.0]
     )
     args = parser.parse_args()
+    if args.compare_adaptive and args.range_vwap:
+        parser.error("--range-vwap is for a single recorded-session run")
     if args.compare_adaptive:
         try:
             report = run_paired_replays(
@@ -410,6 +413,7 @@ def main() -> int:
             args.output,
             slippage_bps=args.slippage_bps,
             regime_profile=args.regime_profile,
+            range_vwap=args.range_vwap,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

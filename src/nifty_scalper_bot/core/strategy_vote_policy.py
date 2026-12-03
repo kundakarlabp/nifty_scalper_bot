@@ -7,7 +7,8 @@ Responsibilities:
 
 Boundaries: Pure vote policy; no quote fetching, symbol selection or order entry.
 Safety: Context-only votes cannot create triggers; range reversal requires a
-separately attested structural and option-flow contract in LIVE pilot mode.
+separately attested structural and option-flow contract in the LIVE pilot or
+isolated replay.
 The stronger nested/conditional reversal payoff floor survives final repricing.
 """
 
@@ -21,7 +22,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_signal_family,
     is_context_only_strategy,
     normalize_strategy_name,
-    range_vwap_live_enabled,
+    range_vwap_entry_enabled,
     range_vwap_local_trend_enabled,
 )
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
@@ -59,12 +60,12 @@ def _range_minimum_net_rr(metadata: Mapping[str, Any]) -> float:
 def verified_range_vwap_reversal(
     metadata: Mapping[str, Any], *, strategy: str | None, side: str
 ) -> bool:
-    """Authorize only the internally generated LIVE range reversal contract.
+    """Authorize only the internally generated range reversal contract.
 
     This is not a broker-risk override: the runner validates execution price,
     affordability, stop, exposure and protective-order readiness independently.
     """
-    if not range_vwap_live_enabled():
+    if not range_vwap_entry_enabled():
         return False
     if normalize_strategy_name(strategy) != "range_vwap_reclaim":
         return False

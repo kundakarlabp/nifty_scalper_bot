@@ -1,7 +1,8 @@
 """Purpose: Own canonical names, context roles and signal-family semantics.
 
 Responsibilities: Normalize strategy identity; classify RangeVWAPReclaim as a
-trigger only under the explicit LIVE pilot and otherwise as research context.
+trigger in the explicit LIVE pilot or an isolated, broker-free replay trial;
+otherwise it remains research context.
 strategy_regime_eligible maps structural entry triggers to the canonical market
 regime without replacing strategy-owned setup checks or OrderFlow context.
 Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
@@ -105,9 +106,34 @@ def range_vwap_live_enabled() -> bool:
     )
 
 
+def range_vwap_entry_enabled() -> bool:
+    """Keep real-broker authorization separate from an explicit replay trial."""
+    if range_vwap_live_enabled():
+        return True
+    return (
+        os.getenv("EXECUTION_MODE") == "LIVE_SIMULATION"
+        and os.getenv("REPLAY_ISOLATED_PROCESS") == "true"
+        and os.getenv("ENABLE_RANGE_VWAP_REPLAY") == "true"
+        and os.getenv("BROKER_SIMULATION") == "true"
+        and all(
+            os.getenv(key) == "false"
+            for key in (
+                "ALLOW_REAL_BROKER",
+                "ALLOW_NETWORK",
+                "ENABLE_LIVE",
+                "ENABLE_LIVE_TRADING",
+                "ORDERS__ENABLE_LIVE",
+                "PAPER__ENABLED",
+                "PAPER_MODE",
+                "SHADOW_MODE",
+            )
+        )
+    )
+
+
 def range_vwap_local_trend_enabled() -> bool:
     """Guarded nested-range route; existing live pilot authorization is required."""
-    return range_vwap_live_enabled() and os.getenv(
+    return range_vwap_entry_enabled() and os.getenv(
         "ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE", "true"
     ).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -115,7 +141,7 @@ def range_vwap_local_trend_enabled() -> bool:
 def canonical_strategy_role(name: str | None, *, default: str = "trigger") -> str:
     taxon = strategy_taxon(name)
     if taxon is not None and taxon.key == "range_vwap_reclaim":
-        return "trigger" if range_vwap_live_enabled() else "context"
+        return "trigger" if range_vwap_entry_enabled() else "context"
     return taxon.role if taxon is not None else default
 
 
@@ -170,6 +196,7 @@ __all__ = [
     "canonical_strategy_role",
     "is_context_only_strategy",
     "normalize_strategy_name",
+    "range_vwap_entry_enabled",
     "range_vwap_live_enabled",
     "range_vwap_local_trend_enabled",
     "strategy_taxon",
