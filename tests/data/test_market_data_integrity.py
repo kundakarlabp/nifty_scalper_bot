@@ -103,7 +103,8 @@ def test_suspended_context_does_not_bypass_cached_ltp_guards(
 
     manager._latest_ticks[symbol]["source"] = "ws"
     manager._last_tick_time[symbol] = time()
-    assert manager.get_cached_ltp(symbol, max_age_seconds=10.0, require_ws=True) == 100.0
+    guarded_ltp = manager.get_cached_ltp(symbol, max_age_seconds=10.0, require_ws=True)
+    assert guarded_ltp == 100.0
 
 
 @pytest.mark.parametrize(
