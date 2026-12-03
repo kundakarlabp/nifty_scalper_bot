@@ -3,7 +3,7 @@
 Runtime role:
 - Single read surface that strategies/execution use to access ticks, quotes,
   OHLC, open interest, and active-basket context.
-- Delegates all data access to MarketDataManager; binds to the MDM tick bus.
+- Delegates to MarketDataManager; quote freshness requires actual market time.
 - set_active_bracket_symbols forwards the canonical held-option protection set
   to MDM, including across ATM basket rotation; it owns no subscription list.
 
@@ -48,7 +48,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Mapping, Option
 
 import pandas as pd
 
-from nifty_scalper_bot.execution.readiness import resolve_quote_bid_ask_spread
+from nifty_scalper_bot.execution.readiness import (
+    quote_timestamp_quality_allows_hard_readiness,
+    resolve_quote_bid_ask_spread,
+)
 from nifty_scalper_bot.instruments.active_contracts import canonical_nifty_future_symbol
 from nifty_scalper_bot.storage.hub_store import HubStore
 from nifty_scalper_bot.utils.options_math import (
@@ -123,14 +126,14 @@ def _timestamp_quality(payload: Mapping[str, Any]) -> str:
 
 
 def _quote_timestamp_ms(payload: Mapping[str, Any]) -> float | None:
-    for key in ("timestamp_ms", "exchange_timestamp", "timestamp", "received_at"):
+    for key in ("timestamp_ms", "exchange_timestamp", "timestamp"):
         value = payload.get(key)
         if key == "timestamp_ms":
             try:
                 parsed = float(value) if value is not None else None
             except (TypeError, ValueError):
                 parsed = None
-            if parsed is not None and parsed > 0:
+            if parsed is not None and isfinite(parsed) and parsed >= 1_577_836_800:
                 return parsed if parsed > 1e11 else parsed * 1000.0
         parsed = _valid_timestamp_ms(value)
         if parsed is not None:
@@ -799,7 +802,11 @@ class DataHub:
             stamped["quote_identity_timestamp_rejected"] = True
             return stamped
         stamped["last_tick_ts_ms"] = ts_ms
-        age_ms = max(0.0, self._now() * 1000.0 - ts_ms)
+        age_ms = self._now() * 1000.0 - ts_ms
+        if age_ms < 0:
+            stamped["quote_identity_timestamp_rejected"] = True
+            stamped["hard_readiness_eligible"] = False
+            return stamped
         stamped["tick_age_ms"] = age_ms
         stamped["quote_age_ms"] = age_ms
         stamped["last_tick_age_ms"] = age_ms
@@ -1042,25 +1049,6 @@ class DataHub:
         if not raw_symbol:
             return ""
         return self._canonical_quote_symbol(raw_symbol)
-
-    def _timestamp_ms(self, timestamp: Any) -> float:
-        if timestamp is None or timestamp == "":
-            return self._now() * 1000.0
-        try:
-            if isinstance(timestamp, datetime):
-                ts = pd.Timestamp(timestamp)
-            elif isinstance(timestamp, (int, float)):
-                value = float(timestamp)
-                if value <= 0:
-                    return self._now() * 1000.0
-                return value * 1000.0 if value < 1e11 else value
-            else:
-                ts = pd.to_datetime(timestamp, utc=True, errors="coerce")
-            if pd.isna(ts) or ts.year < 2020:
-                return self._now() * 1000.0
-            return float(pd.Timestamp(ts).timestamp() * 1000.0)
-        except Exception:
-            return self._now() * 1000.0
 
     def _coerce_tick_timestamp(self, raw_ts: Any) -> tuple[str, float]:
         """Args: raw_ts. Returns: (timestamp_iso_utc, timestamp_ms). Raises: None."""
@@ -2154,8 +2142,8 @@ class DataHub:
             ts_ms = _quote_timestamp_ms(quote)
             if ts_ms is None:
                 return None
-            age_s = max(0.0, time.time() - (ts_ms / 1000.0))
-            if age_s > max(0.0, float(max_age_seconds)):
+            age_s = self._now() - (ts_ms / 1000.0)
+            if not 0.0 <= age_s <= max(0.0, float(max_age_seconds)):
                 return None
         return self._tick_price(quote)
 
@@ -2427,32 +2415,31 @@ class DataHub:
                 return False
         return bool(self._quotes)
 
-    def is_fresh(self, symbol: str, *, threshold_ms: Optional[float] = None) -> tuple[bool, Dict[str, Any]]:
+    def is_fresh(
+        self, symbol: str, *, threshold_ms: Optional[float] = None
+    ) -> tuple[bool, Dict[str, Any]]:
         sym = self._canonical_quote_symbol(symbol)
-        threshold = float(threshold_ms) if threshold_ms is not None else max(self._stale_tick_max_age_ms, 0.0)
+        threshold = (
+            float(threshold_ms)
+            if threshold_ms is not None
+            else max(self._stale_tick_max_age_ms, 0.0)
+        )
+        details: dict[str, Any] = {"symbol": sym, "threshold_ms": threshold}
         quote = self.get_quote(sym, allow_pull=False)
         if not quote:
-            return False, {"reason": "no_tick", "symbol": sym, "threshold_ms": threshold}
-        source = str(quote.get("source") or "ws").lower()
-        now_ms = self._now() * 1000.0
-        ts_ms = self._timestamp_ms(quote.get("timestamp"))
-        effective_ms = max(0.0, now_ms - ts_ms)
+            return False, {**details, "reason": "no_tick"}
+        details["source"] = str(quote.get("source") or "ws").lower()
+        ts_ms = _quote_timestamp_ms(quote)
+        if ts_ms is None or not quote_timestamp_quality_allows_hard_readiness(quote):
+            return False, {**details, "reason": "timestamp_quality_unusable"}
+        effective_ms = self._now() * 1000.0 - ts_ms
+        if effective_ms < 0:
+            return False, {**details, "reason": "future_timestamp"}
+        details["effective_ms"] = effective_ms
         if (self._monotonic() - self._start_mono) < self._warmup_grace_s:
-            return True, {
-                "symbol": sym,
-                "source": source,
-                "effective_ms": effective_ms,
-                "threshold_ms": threshold,
-                "reason": "warmup_grace",
-            }
+            return True, {**details, "reason": "warmup_grace"}
         fresh = effective_ms <= threshold
-        return fresh, {
-            "symbol": sym,
-            "source": source,
-            "effective_ms": effective_ms,
-            "threshold_ms": threshold,
-            "reason": None if fresh else "stale",
-        }
+        return fresh, {**details, "reason": None if fresh else "stale"}
 
     def get_iv(self, symbol: str) -> Optional[float]:
         normalized = self._canonical_quote_symbol(symbol)
