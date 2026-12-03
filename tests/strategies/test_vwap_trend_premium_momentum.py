@@ -524,15 +524,67 @@ def test_research_neutral_slope_needs_completed_option_momentum(monkeypatch):
     assert strategy.last_no_vote_reason == "futures_slope_not_aligned"
 
 
+_ISOLATED_REPLAY_FLAGS = {
+    "REPLAY_ISOLATED_PROCESS": "true",
+    "BROKER_SIMULATION": "true",
+    "ALLOW_NETWORK": "false",
+    "ALLOW_REAL_BROKER": "false",
+    "ENABLE_LIVE": "false",
+    "ENABLE_LIVE_TRADING": "false",
+    "ORDERS__ENABLE_LIVE": "false",
+}
+
+
+@pytest.fixture(params=["LIVE", "LIVE_SIMULATION"])
+def live_entry_policy_mode(request, monkeypatch):
+    if request.param == "LIVE_SIMULATION":
+        for name, value in _ISOLATED_REPLAY_FLAGS.items():
+            monkeypatch.setenv(name, value)
+    return request.param
+
+
+@pytest.mark.parametrize("missing_flag", _ISOLATED_REPLAY_FLAGS)
+def test_unisolated_simulation_does_not_get_live_neutral_slope(
+    monkeypatch, missing_flag
+):
+    for name, value in _ISOLATED_REPLAY_FLAGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(missing_flag)
+    monkeypatch.delenv("VWAP_LIVE_NEUTRAL_SLOPE_ENABLED", raising=False)
+    strategy, signal = _evaluate(
+        monkeypatch,
+        enabled=False,
+        execution_mode="LIVE_SIMULATION",
+        futures_vwap_slope=0.0001,
+        current_price=104.1,
+        bid=104.0,
+        ask=104.2,
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "futures_slope_not_aligned"
+
+
+def test_live_entry_policy_rejects_stale_premium_in_replay(
+    monkeypatch, live_entry_policy_mode
+):
+    strategy, signal = _evaluate(
+        monkeypatch, execution_mode=live_entry_policy_mode, data_age_seconds=46.0
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "stale_or_invalid_data"
+
+
 @pytest.mark.parametrize("side", ["CE", "PE"])
-def test_live_neutral_slope_enables_quality_proven_entry_by_default(monkeypatch, side):
+def test_live_neutral_slope_enables_quality_proven_entry_by_default(
+    monkeypatch, side, live_entry_policy_mode
+):
     monkeypatch.delenv("VWAP_LIVE_NEUTRAL_SLOPE_ENABLED", raising=False)
     near_neutral = 0.0001 if side == "CE" else -0.0001
     _, signal = _evaluate(
         monkeypatch,
         side=side,
         enabled=False,
-        execution_mode="LIVE",
+        execution_mode=live_entry_policy_mode,
         futures_vwap_slope=near_neutral,
         current_price=104.1,
         bid=104.0,
@@ -552,11 +604,13 @@ def test_live_neutral_slope_enables_quality_proven_entry_by_default(monkeypatch,
     assert signal.metadata["bracket_anchor_mode"] == "absolute_level"
 
 
-def test_live_neutral_slope_rejects_unconfirmed_breakout_bid(monkeypatch):
+def test_live_neutral_slope_rejects_unconfirmed_breakout_bid(
+    monkeypatch, live_entry_policy_mode
+):
     strategy, signal = _evaluate(
         monkeypatch,
         enabled=False,
-        execution_mode="LIVE",
+        execution_mode=live_entry_policy_mode,
         futures_vwap_slope=0.0001,
         current_price=104.1,
         bid=103.9,
@@ -567,14 +621,16 @@ def test_live_neutral_slope_rejects_unconfirmed_breakout_bid(monkeypatch):
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
-def test_live_neutral_slope_rolls_back_with_one_switch(monkeypatch, side):
+def test_live_neutral_slope_rolls_back_with_one_switch(
+    monkeypatch, side, live_entry_policy_mode
+):
     monkeypatch.setenv("VWAP_LIVE_NEUTRAL_SLOPE_ENABLED", "false")
     near_neutral = 0.0001 if side == "CE" else -0.0001
     strategy, signal = _evaluate(
         monkeypatch,
         side=side,
         enabled=False,
-        execution_mode="LIVE",
+        execution_mode=live_entry_policy_mode,
         futures_vwap_slope=near_neutral,
     )
     assert signal is None
@@ -641,11 +697,15 @@ def test_live_neutral_slope_rolls_back_with_one_switch(monkeypatch, side):
     ],
 )
 def test_live_neutral_slope_preserves_structural_guards(
-    monkeypatch, side, updates, reason
+    monkeypatch, side, updates, reason, live_entry_policy_mode
 ):
     monkeypatch.delenv("VWAP_LIVE_NEUTRAL_SLOPE_ENABLED", raising=False)
     strategy, signal = _evaluate(
-        monkeypatch, side=side, enabled=False, execution_mode="LIVE", **updates
+        monkeypatch,
+        side=side,
+        enabled=False,
+        execution_mode=live_entry_policy_mode,
+        **updates,
     )
     assert signal is None
     assert strategy.last_no_vote_reason == reason
