@@ -8,6 +8,7 @@ to the originating option contract, and report effective context gate settings.
 Safety: Never bypass fresh bars, bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
+Isolated no-network/no-broker replay uses the same LIVE entry policy.
 """
 from __future__ import annotations
 
@@ -153,11 +154,28 @@ class VWAPProStrategy(EliteStrategy):
         self._trend_momentum_enabled = str(
             os.getenv("VWAP_TREND_MOMENTUM_ENABLED", "false")
         ).strip().lower() in {"1", "true", "yes", "on"}
+        # This selects signal policy only; it never grants order permissions.
+        execution_mode = os.getenv("EXECUTION_MODE", "SHADOW").strip().upper()
+        self._uses_live_entry_policy = execution_mode == "LIVE" or (
+            execution_mode == "LIVE_SIMULATION"
+            and os.getenv("REPLAY_ISOLATED_PROCESS") == "true"
+            and os.getenv("BROKER_SIMULATION") == "true"
+            and all(
+                os.getenv(flag) == "false"
+                for flag in (
+                    "ALLOW_NETWORK",
+                    "ALLOW_REAL_BROKER",
+                    "ENABLE_LIVE",
+                    "ENABLE_LIVE_TRADING",
+                    "ORDERS__ENABLE_LIVE",
+                )
+            )
+        )
         # LIVE near-neutral-slope candidate (independent opt-out switch).
         # Default-on is limited to the strict trend/premium/volume evidence
         # path, not a global relaxation of the ordinary VWAP setup.
         self._live_neutral_slope_enabled = bool(
-            os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "LIVE"
+            self._uses_live_entry_policy
             and str(os.getenv("VWAP_LIVE_NEUTRAL_SLOPE_ENABLED", "true"))
             .strip()
             .lower()
@@ -571,12 +589,7 @@ class VWAPProStrategy(EliteStrategy):
                 return None
 
             required_data_present = bool(vwap > 0 and atr >= 0)
-            max_data_age = (
-                45.0
-                if str(os.getenv("EXECUTION_MODE", "SHADOW")).strip().upper()
-                == "LIVE"
-                else 120.0
-            )
+            max_data_age = 45.0 if self._uses_live_entry_policy else 120.0
             stale_data = bool(indicators.get("stale_data_used")) or float(
                 indicators.get("data_age_seconds") or 0.0
             ) > max_data_age
@@ -929,10 +942,7 @@ class VWAPProStrategy(EliteStrategy):
                 if not slope_support:
                     reasons.append("futures_slope_conflict")
 
-            execution_mode = str(
-                os.getenv("EXECUTION_MODE", "SHADOW") or "SHADOW"
-            ).strip().upper()
-            is_live = execution_mode == "LIVE"
+            is_live = self._uses_live_entry_policy
             require_alignment_live = str(
                 os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_LIVE", "true")
             ).lower() in {"1", "true", "yes", "on"}
