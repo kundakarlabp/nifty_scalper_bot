@@ -2,8 +2,8 @@
 
 Runtime role:
 - Receives broker ticks (WebSocket/REST), maintains the live quote cache
-  including finite, broker-supplied VWAP/average-price provenance (never LTP
-  substitutes), and routes ticks/history through CandleEngine for OHLC bars.
+  including validated top-of-book shape and finite broker-supplied VWAP
+  provenance (never LTP substitutes), and routes ticks/history to CandleEngine.
 - Fans ticks out to subscribers via the message bus.
 - Performs broker history fetch/backfill (ensure_history) into the per-symbol
   CandleEngine registry used as the finalized-OHLC SSOT.
@@ -96,6 +96,7 @@ from nifty_scalper_bot.execution.readiness import (
     evaluate_quote_readiness,
     quote_timestamp_quality_allows_hard_readiness,
     resolve_quote_bid_ask_spread,
+    top_book_level,
 )
 from nifty_scalper_bot.infra.metrics import METRICS
 from nifty_scalper_bot.instruments.active_contracts import (
@@ -4306,11 +4307,9 @@ class MarketDataManager:
             return None
         if self.is_context_symbol_suspended(canonical_symbol):
             with self._lock:
-                cached_tick = self._latest_ticks.get(canonical_symbol)
-            if isinstance(cached_tick, Mapping):
-                return self._extract_ltp_from_quote(cached_tick)
-            return None
-        tick = self.get_latest_tick(canonical_symbol)
+                tick = self._latest_ticks.get(canonical_symbol)
+        else:
+            tick = self.get_latest_tick(canonical_symbol)
         if not isinstance(tick, Mapping):
             return None
         if max_age_seconds is not None:
@@ -9043,17 +9042,17 @@ class MarketDataManager:
 
     def _extract_depth_quote_fields(self, raw: Mapping[str, Any]) -> dict[str, Any]:
         """Extract quote/depth fields. Args: raw. Returns: normalized quote fields. Raises: none."""
-        depth = (
-            raw.get("depth")
-            if isinstance(raw, Mapping) and isinstance(raw.get("depth"), Mapping)
-            else {}
-        )
-        buy_levels = depth.get("buy") if isinstance(depth, Mapping) else []
-        sell_levels = depth.get("sell") if isinstance(depth, Mapping) else []
-        buy_top = buy_levels[0] if isinstance(buy_levels, list) and buy_levels else {}
-        sell_top = (
-            sell_levels[0] if isinstance(sell_levels, list) and sell_levels else {}
-        )
+        raw_depth = raw.get("depth")
+        depth = raw_depth if isinstance(raw_depth, Mapping) else {}
+        buy_levels = depth.get("buy")
+        sell_levels = depth.get("sell")
+        buy_top = top_book_level(buy_levels)
+        sell_top = top_book_level(sell_levels)
+        # Keep any good side, but never promote a deeper level over an invalid top.
+        if buy_levels and not buy_top:
+            depth = {**depth, "buy": []}
+        if sell_levels and not sell_top:
+            depth = {**depth, "sell": []}
         bid = _coerce_float(
             raw.get("bid")
             or raw.get("best_bid")
@@ -9078,12 +9077,7 @@ class MarketDataManager:
             or raw.get("sell_quantity")
             or (sell_top or {}).get("quantity")
         )
-        depth_available = bool(
-            isinstance(buy_levels, list)
-            and buy_levels
-            and isinstance(sell_levels, list)
-            and sell_levels
-        )
+        depth_available = bool(buy_top and sell_top)
         spread = (
             (ask - bid) if (bid is not None and ask is not None and ask > bid) else None
         )
