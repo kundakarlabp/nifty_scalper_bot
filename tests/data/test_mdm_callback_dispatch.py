@@ -345,6 +345,35 @@ def test_same_timestamp_ws_full_depth_change_reaches_subscribers() -> None:
     assert seen[-1]["depth"]["sell"][0]["quantity"] == 195
 
 
+def test_same_timestamp_ws_open_interest_change_reaches_subscribers() -> None:
+    symbol = "NFO:NIFTY26SEP23100CE"
+    token = 123
+    mdm = MarketDataManager(DummyBroker(), websocket=None)
+    mdm.register_symbol(symbol, token)
+    seen: list[dict[str, Any]] = []
+    mdm.subscribe(symbol, seen.append)
+    tick = {
+        "instrument_token": token,
+        "last_price": 100.0,
+        "volume_traded": 1_000,
+        "exchange_timestamp": datetime.now(timezone.utc),
+        "depth": {
+            "buy": [{"price": 99.9, "quantity": 65}],
+            "sell": [{"price": 100.1, "quantity": 65}],
+        },
+        "oi": 10_000,
+    }
+
+    mdm._process_queued_tick(tick)
+    mdm._process_queued_tick({**tick, "oi": 10_065})
+    mdm._process_queued_tick({**tick, "oi": 10_065})
+
+    assert [item["oi"] for item in seen] == [10_000, 10_065]
+    assert [item["volume_delta"] for item in seen] == [0, 0]
+    quote = mdm.get_quote(symbol)
+    assert quote is not None and quote["oi"] == 10_065
+
+
 def test_option_parser_uses_broker_expiry_for_weekly_and_monthly_symbols() -> None:
     weekly = "NFO:NIFTY26O0622700CE"
     monthly = "NFO:NIFTY26OCT22700PE"

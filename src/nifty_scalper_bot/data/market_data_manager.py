@@ -9453,6 +9453,9 @@ class MarketDataManager:
                 for key in ("bid", "ask", "bid_qty", "ask_qty", "depth")
             }
             current_volume = raw.get("volume_traded_today") or raw.get("volume_traded")
+            # FULL packets can change open interest without changing any trade
+            # or book fields within the same exchange timestamp.
+            quote_snapshot["oi"] = _coerce_int(raw.get("oi"))
             last_ts = self._last_tick_ts.get(symbol)
             if last_ts is not None:
                 last_ts = pd.to_datetime(last_ts, utc=True, errors="coerce")
