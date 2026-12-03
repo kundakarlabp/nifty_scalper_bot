@@ -1100,9 +1100,10 @@ def _gate_runner_symbol_add(
     if not is_option and mdm_bars == 0:
         try:
             snapshot = ctx.market_data_manager.get_symbol_snapshot(symbol)
-            price = float(
+            raw_price = (
                 snapshot.get("ltp") if isinstance(snapshot, Mapping) else snapshot.ltp
             )
+            price = float(raw_price) if raw_price is not None else 0.0
             age = resolve_tick_age_seconds(snapshot)
             quote_ready = (
                 math.isfinite(price)
