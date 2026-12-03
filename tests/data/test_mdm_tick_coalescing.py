@@ -2604,3 +2604,25 @@ async def test_bounded_worker_batch_avoids_per_tick_dispatch(monkeypatch):
     assert stats["unexplained_loss"] == 0
     assert stats["max_active_drains"] == 1
     await _stop_mdm(mdm)
+
+
+@pytest.mark.asyncio
+async def test_async_stop_does_not_create_drain_from_already_queued_callback():
+    mdm = _make_mdm()
+    mdm._replay_archive = None
+    loop = asyncio.get_running_loop()
+    mdm._enqueue_latest_tick_for_drain(
+        {"instrument_token": 1, "last_price": 100, "timestamp": 1}, loop
+    )
+    assert mdm._tick_drain_start_pending
+    # Do not yield between enqueuing the callback and shutting down.
+    assert mdm._tick_drain_task is None
+    await mdm.async_stop()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task = mdm._tick_drain_task
+    if task is not None:
+        result = await asyncio.gather(task, return_exceptions=True)
+        pytest.fail(f"shutdown created a late drain task: {result}")
+    assert not mdm._tick_drain_start_pending
+    assert not mdm._tick_drain_scheduled

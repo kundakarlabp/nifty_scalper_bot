@@ -5,6 +5,8 @@ Runtime role:
   execution, risk, notifications) in one place.
 - Owns the startup sequence: broker auth, instrument load, subsystem bring-up,
   the data-hydration/readiness pipeline, and the live-arming gate.
+- Owns and stops periodic readiness and broker reconciliation tasks before
+  tearing down the runner and market data.
 - Recovers failed broker auth/funds through fresh authenticated margins, while
   requiring independent post-recovery position reconciliation before rearming.
 - Computes the canonical readiness/arming decision (history + quote freshness)
@@ -3242,6 +3244,7 @@ class BotContext:
     # Retained so the periodic reconciliation task is neither garbage collected
     # nor able to die unobserved.
     position_reconciliation_task: "asyncio.Task[Any] | None" = None
+    live_readiness_rearm_task: "asyncio.Task[Any] | None" = None
     position_reconciliation_last_run: dict[str, Any] = field(default_factory=dict)
     position_reconciliation_active_run_ids: set[str] = field(default_factory=set)
     unresolved_reconciliation_symbols: set[str] = field(default_factory=set)
@@ -15523,7 +15526,9 @@ async def startup_sequence(ctx: BotContext) -> None:
             ctx.position_reconciliation_task.add_done_callback(
                 _log_reconciliation_task_exit
             )
-            asyncio.create_task(_live_readiness_rearm_loop(ctx))
+            ctx.live_readiness_rearm_task = _create_named_task(
+                _live_readiness_rearm_loop(ctx), name="live-readiness-rearm"
+            )
 
         except Exception as e:
             LOGGER.error(f"Post-start tasks failed: {e}")
@@ -15749,6 +15754,8 @@ async def shutdown_sequence(ctx: BotContext, *, reason: str = "shutdown") -> Non
     with suppress(Exception):
         ctx.effective_mode = "SHUTDOWN"
     for task_name in (
+        "live_readiness_rearm_task",
+        "position_reconciliation_task",
         "instrument_refresh_task",
         "deferred_basket_retry_task",
         "monitor_task",
@@ -16104,7 +16111,15 @@ async def _reconcile_state(ctx: BotContext, *, source: str = "unknown") -> None:
         try:
             sync_started_at = datetime.now(timezone.utc)
             run_record["sync_started_at"] = sync_started_at.isoformat()
-            broker_positions = await asyncio.to_thread(safe_sync_fetch)
+            sync_task = asyncio.create_task(asyncio.to_thread(safe_sync_fetch))
+            try:
+                await asyncio.shield(sync_task)
+            except asyncio.CancelledError:
+                # Cancellation cannot stop the synchronous broker worker.
+                # Do not tear down its order/position owners while it still runs.
+                with suppress(Exception):
+                    await sync_task
+                raise
             reconciled_flat_exits = _reconcile_flat_exit_brackets(ctx)
             if reconciled_flat_exits > 0:
                 LOGGER.info(
