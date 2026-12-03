@@ -896,8 +896,7 @@ class WebSocketManager:
             )
             if self._tokens:
                 token_list = sorted(self._tokens)
-                ws.subscribe(token_list)
-                ws.set_mode(ws.MODE_FULL, token_list)
+                self._subscribe_full(ws, token_list)
                 self._log_ws_subscriptions(token_list)
                 self._logger.info(
                     "WS_REPLAY_SUBSCRIPTIONS total=%d",
