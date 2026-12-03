@@ -7,6 +7,8 @@ Runtime role:
 - Public instrument downloads cannot clear or consume an authenticated re-probe.
 - Only the HTTP request boundary reserves a re-probe; available funds never use
   cached margin payloads as fresh broker evidence.
+- get_day_trades returns uncached REST fills; strict get_orders rejects
+  incomplete responses instead of interpreting them as flat.
 - Provides broker data to owner modules.
 - Must not own live contract selection."""
 
@@ -1373,6 +1375,12 @@ class ZerodhaKiteClient(BaseBrokerClient):
                         "GET", "/orders", operation_label=label, with_retry=False
                     )
                 )
+                data = payload.get("data")
+                if not allow_cache_fallback and (
+                    not isinstance(data, list)
+                    or any(not isinstance(row, Mapping) for row in data)
+                ):
+                    raise BrokerError("Malformed orders response")
                 orders = cast(list[dict], payload.get("data", []))
 
             # [FIX] Only log INFO if we actually have orders, otherwise DEBUG
@@ -1412,6 +1420,22 @@ class ZerodhaKiteClient(BaseBrokerClient):
                 if cached is not None:
                     return cast(list[dict], cached)
             raise
+
+    def get_day_trades(self) -> list[dict[str, Any]]:
+        """Read Zerodha day fills without cache fallback or trade mutations."""
+        with _BROKER_SYNC_LOCK:
+            self._acquire_bucket(self._GENERAL_BUCKET)
+            payload = self._ensure_json(
+                self._make_request(
+                    "GET", "/trades", operation_label="trades.fetch", with_retry=False
+                )
+            )
+        data = payload.get("data")
+        if not isinstance(data, list) or any(
+            not isinstance(row, Mapping) for row in data
+        ):
+            raise BrokerError("Malformed trades response")
+        return [dict(row) for row in data]
 
     def get_pnl_snapshot(self) -> dict[str, Any]:
         """Return native broker account/tradebook P&L evidence (diagnostic)."""

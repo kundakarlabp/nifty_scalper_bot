@@ -10,6 +10,8 @@ Responsibilities:
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
+- Optionally append the host broker audit's sanitized counts, without
+  changing the archive schedule or the trading session window.
 - archive_interval_seconds enforces a minimum reporting interval.
 
 Boundaries: Observability only; the local journal/engine remain authoritative.
@@ -80,12 +82,16 @@ def archive_interval_seconds() -> float:
         return 300.0
 
 
-def build_daily_log_archiver() -> "DailyLogArchiver | None":
+def build_daily_log_archiver(
+    *,
+    broker_report: Callable[[], Mapping[str, Any]] | None = None,
+) -> "DailyLogArchiver | None":
     if not supabase_telemetry_enabled("SUPABASE_LOG_ARCHIVE_ENABLED"):
         return None
     return DailyLogArchiver(
         endpoint_url=os.getenv("SUPABASE_LOG_ARCHIVE_URL", DEFAULT_ARCHIVE_URL),
         service_name=os.getenv("BOT_SERVICE_NAME", "niftybot"),
+        broker_report=broker_report,
     )
 
 
@@ -102,12 +108,14 @@ class DailyLogArchiver:
         log_reader: Callable[[datetime, datetime], str] | None = None,
         research_runner: Callable[[date, str], Mapping[str, Any]] | None = None,
         startup_log_reader: Callable[[datetime, datetime], str] | None = None,
+        broker_report: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self._endpoint_url = str(endpoint_url).strip()
         self._service_name = str(service_name).strip() or "niftybot"
         self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._transport = transport or _post_json
         self._log_reader = log_reader or self._read_journal
+        self._broker_report = broker_report
         self._startup_log_reader = startup_log_reader or (
             self._read_startup_journal if log_reader is None else None
         )
@@ -219,6 +227,22 @@ class DailyLogArchiver:
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning(
                     "REPLAY_CAPTURE_STORAGE_UNAVAILABLE error_type=%s",
+                    type(exc).__name__,
+                )
+
+        if self._broker_report is not None and not is_exchange_holiday(session_date):
+            try:
+                report = self._broker_report()
+                prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
+                text += (
+                    "\n"
+                    + prefix
+                    + "BROKER_RECONCILIATION "
+                    + json.dumps(report, separators=(",", ":"), allow_nan=False)
+                )
+            except Exception as exc:  # diagnostics cannot interrupt log archival
+                LOGGER.warning(
+                    "BROKER_RECONCILIATION_ARCHIVE_FAILED error_type=%s",
                     type(exc).__name__,
                 )
 

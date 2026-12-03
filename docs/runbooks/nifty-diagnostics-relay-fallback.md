@@ -101,3 +101,30 @@ Confirm the running risk snapshot and `max_day_loss` before stating that the
 ceiling is enforced. On an already-traded day, the risk circuit intentionally
 freezes its original daily cap to avoid rebasing against reduced free cash;
 a tightened policy requires explicit safe cutover validation.
+
+## Routine Zerodha reconciliation without a browser
+
+The existing market-day archive job reads Kite Connect day orders, day trades
+and net positions on Lightsail, using the running bot's existing session. It
+includes a `BROKER_RECONCILIATION` record (aggregate counts only). Scheduled
+GitHub runners neither log into Kite nor receive broker credentials. The
+existing Kite Connect session renewal still applies.
+
+Read the latest private archive for the session:
+
+```sql
+select trading_date, captured_at, build_sha,
+       substring(log_text from 'BROKER_RECONCILIATION ([^\n]+)') as reconciliation
+from public.nifty_daily_market_logs
+where trading_date = (now() at time zone 'Asia/Kolkata')::date;
+```
+
+Use the embedded UTC `observed_at` for evidence freshness, not the archive
+timestamp. A missing, unavailable or stale report does not prove a flat
+account. The scope is NIFTY options only (not holdings or GTT). A fill without a
+matching local entry/exit order ID may be manual/external or a delayed/missing
+journal entry. The broker's three reads are not atomic; differing order and
+trade quantities are labeled inconsistent and are checked again on the next
+existing archive tick. Only a matching resting stop is counted; an OPEN
+triggered limit order does not count. With no open position, protection was
+not exercised. Nothing in the report authorizes or changes a trade.

@@ -7,6 +7,7 @@ and provide explicit startup/shutdown management.
 Health also reports effective, read-only canonical risk settings and a safe
 allowlisted summary of the actual loaded runtime strategy profile.
 Health labels separate execution permission from observed signal pipeline activity.
+Lifespan supplies the existing engine context to the archive's broker audit.
 Read-only status unifies source-owned per-symbol feed proof, tick percentiles,
 strategy evidence, risk readiness, and last historical execution rejection.
 Key interfaces: lifespan, livez, readyz and trading/status handlers.
@@ -35,6 +36,7 @@ from nifty_scalper_bot.config.defaults import (
 )
 from nifty_scalper_bot.config.paths import get_data_dir
 from nifty_scalper_bot.core.runtime_install_proof import build_runtime_install_proof
+from nifty_scalper_bot.infra.broker_reconciliation import read_broker_reconciliation
 from nifty_scalper_bot.infra.scheduled_tasks import (
     get_trade_replication_status,
     start_daily_log_archive_task,
@@ -263,7 +265,9 @@ async def lifespan(app: FastAPI):
     app.state.startup_build_sha = STARTUP_BUILD_SHA
 
     replication_task = start_trade_replication_task(get_data_dir() / "trades.db")
-    log_archive_task = start_daily_log_archive_task()
+    log_archive_task = start_daily_log_archive_task(
+        broker_report=lambda: read_broker_reconciliation(_latest_context()),
+    )
     replay_compaction_task = start_replay_compaction_task()
     heartbeat_task = start_runtime_heartbeat_task()
     task = safe_task(_run_bot_background(app))
@@ -354,7 +358,7 @@ def livez():
     }
 
 
-def _latest_context():
+def _latest_context() -> Any:
     bot = getattr(app.state, "bot", None)
     ctx = getattr(bot, "_ctx", None)
     if ctx is not None:
@@ -414,7 +418,7 @@ def _risk_control_state(ctx: Any) -> dict[str, Any]:
 @app.get("/internal/admin/risk/status")  # type: ignore[untyped-decorator]
 def local_risk_status(request: Request) -> dict[str, Any]:
     _require_local_risk_command(request, "risk_status")
-    ctx = _latest_context()  # type: ignore[no-untyped-call]
+    ctx = _latest_context()
     if ctx is None:
         raise HTTPException(status_code=503, detail="live_engine_unavailable")
     return _risk_control_state(ctx)
@@ -424,7 +428,7 @@ def local_risk_status(request: Request) -> dict[str, Any]:
 def local_risk_reset(request: Request) -> dict[str, Any]:
     """One verified host-local operator rebase; no restart or broker order."""
     _require_local_risk_command(request, "risk_reset")
-    ctx = _latest_context()  # type: ignore[no-untyped-call]
+    ctx = _latest_context()
     if ctx is None:
         raise HTTPException(status_code=503, detail="live_engine_unavailable")
     if (
