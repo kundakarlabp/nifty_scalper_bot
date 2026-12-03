@@ -1110,8 +1110,8 @@ def _gate_runner_symbol_add(
                 and age is not None
                 and age <= MarketDataPolicy.from_env().startup_spot_max_age_seconds
             )
-        except (AttributeError, TypeError, ValueError, OverflowError):
-            pass
+        except Exception:
+            quote_ready = False
     if runner_bars < required <= mdm_bars:
         if callable(getattr(ctx.strategy_runner, "sync_history_from_mdm", None)):
             result = sync_symbol_history_to_runner(ctx, symbol, required, source)
