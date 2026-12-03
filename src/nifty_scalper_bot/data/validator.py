@@ -1,4 +1,9 @@
-"""Strict market-data tick validation."""
+"""Validate raw market ticks before candle ingestion.
+
+Responsibilities: Normalize the instrument and event timestamp into Tick.
+Safety: Reject invalid or non-finite last prices before they change OHLC state.
+Boundaries: Transport and subscriptions remain with MarketDataManager.
+"""
 
 from __future__ import annotations
 
