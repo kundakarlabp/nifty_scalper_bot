@@ -496,3 +496,98 @@ def test_denied_range_observation_uses_authoritative_basket_lot() -> None:
     basket["metadata"]["option_lot_size_by_symbol"] = {"NFO:NIFTY26D0125650PE": 65}
     manager._observe_denied_range_research(symbol, manager._regime_manager)
     assert "lot_size" not in observed[-1]
+
+
+def test_manager_releases_only_range_votes_it_did_not_forward(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    symbol = "NFO:NIFTY26NOV25700CE"
+    setup_id = "range_session_vwap:fixture"
+    calls = []
+
+    class ReadyIndicators(_EmptyIndicatorEngine):
+        def get_indicators(self, _symbol, _names=None):
+            return {"vwap": 100.0, "volume": 1000, "avg_volume": 100, "regime": "RANGE"}
+
+    strategy = SimpleNamespace(
+        name="RangeVWAPReclaim",
+        notify_entry_rejected=lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    candidate = _signal(
+        symbol,
+        metadata={
+            "role": "trigger",
+            "can_trigger": True,
+            "side": "CE",
+            "setup_id": setup_id,
+        },
+    )
+    strategy.generate_signal = lambda *_: candidate
+    manager = StrategyManager(
+        [], ReadyIndicators(), SimpleNamespace(get_position=lambda _symbol: None)
+    )
+    manager._strategies = [strategy]
+    combined_results = (
+        (None, True),
+        (_signal(symbol, metadata={"is_approved": False}), True),
+        (
+            _signal(
+                symbol,
+                metadata={
+                    "is_approved": True,
+                    "strategy": "ORBPro",
+                    "setup_id": "other",
+                },
+            ),
+            True,
+        ),
+        (
+            _signal(
+                symbol,
+                metadata={
+                    "is_approved": True,
+                    "strategy": "RangeVWAPReclaim",
+                    "setup_id": setup_id,
+                },
+            ),
+            False,
+        ),
+        (
+            _signal(
+                symbol, metadata={"is_approved": True, "strategy": "RangeVWAPReclaim"}
+            ),
+            False,
+        ),
+    )
+    for combined, should_release in combined_results:
+        calls.clear()
+        monkeypatch.setattr(manager, "_combine_strategy_votes", lambda **_: combined)
+        assert manager.generate_signal(symbol, 100.0) is (
+            combined if combined and combined.metadata["is_approved"] else None
+        )
+        assert calls == (
+            [(("CE",), {"setup_id": setup_id, "reason": "strategy_vote_not_forwarded"})]
+            if should_release
+            else []
+        )
+
+    # Explicitly rejected side evidence never reaches the combiner.
+    calls.clear()
+    candidate.metadata["trade_side"] = "PE"
+    monkeypatch.setattr(
+        manager,
+        "_combine_strategy_votes",
+        lambda **_: (_ for _ in ()).throw(
+            AssertionError("invalid vote reached combiner")
+        ),
+    )
+    assert manager.generate_signal(symbol, 100.0) is None
+    assert calls == [
+        (("CE",), {"setup_id": setup_id, "reason": "strategy_vote_not_forwarded"})
+    ]
+
+    # A later duplicate evaluation returns no newly reserved candidate.
+    calls.clear()
+    strategy.generate_signal = lambda *_: None
+    assert manager.generate_signal(symbol, 100.0) is None
+    assert calls == []

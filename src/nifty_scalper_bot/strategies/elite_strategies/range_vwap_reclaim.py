@@ -24,7 +24,8 @@ de-duplication; the manager, runner and broker own execution and protection.
 Entry lifecycle: notify_entry_accepted and notify_entry_rejected use existing
 StrategyManager callbacks; exact setup/consumption state is restored and
 write-verified through PositionManager's same-day risk circuit before LIVE
-emission; only a proven pre-broker rejection releases a reservation.
+emission; only a proven manager non-forward or pre-broker capacity rejection
+releases a reservation.
 assess_option_cost_risk models the bid-price stop trigger separately from
 an adverse stop liquidation fill.
 Safety: LIVE requires an explicit pilot opt-in, attested reversal and quote
@@ -1348,8 +1349,11 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
     def notify_entry_rejected(
         self, side: str, *, setup_id: str | None = None, reason: str | None = None
     ) -> None:
-        """Release only proven pre-broker capacity rejects; never unknown orders."""
-        if reason != "no_affordable_execution_candidate":
+        """Release a definitive non-forward or capacity reject, never unknown orders."""
+        if reason not in {
+            "no_affordable_execution_candidate",
+            "strategy_vote_not_forwarded",
+        }:
             return
         identity = str(setup_id or "")
         with self._guard_lock:
@@ -1405,7 +1409,15 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 r.get("status") == "broker_order_accepted" for r in records
             ),
             "prebroker_capacity_rejections": sum(
-                r.get("status") == "prebroker_rejected" for r in records
+                r.get("status") == "prebroker_rejected"
+                and r.get("prebroker_rejection_reason")
+                == "no_affordable_execution_candidate"
+                for r in records
+            ),
+            "prebroker_arbitration_rejections": sum(
+                r.get("status") == "prebroker_rejected"
+                and r.get("prebroker_rejection_reason") == "strategy_vote_not_forwarded"
+                for r in records
             ),
             "post_cost_rejection_reasons": list(
                 Counter(

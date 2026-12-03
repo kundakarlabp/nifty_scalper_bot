@@ -21,6 +21,8 @@ Runtime role:
 - can_evaluate_verified_reversal exposes an opt-in evaluation-only capability;
   actual reversal admission remains owned by the verified range vote contract
   in either the guarded live pilot or the isolated research replay.
+- Release a fresh Range VWAP reservation only when this evaluation proves
+  it did not forward that setup to the runner.
 - _derive_context_direction applies an ATR-scaled floor to EMA spreads and
   percentage-normalized VWAP slopes; material conflicts still fail closed.
 - Context snapshots retain actual same-contract market time and quote VWAP.
@@ -2948,6 +2950,25 @@ class StrategyManager(_BaseStrategyManager):
         error_strategies: list[str] = []
         signals: list[Signal] = []
         signal_votes: list[tuple[Signal, StrategyEvidence]] = []
+        range_reservations: list[tuple[str, str]] = []
+
+        def _release_unforwarded_range(combined: Signal | None) -> None:
+            result = (combined.metadata or {}) if combined is not None else {}
+            approved = bool(result.get("is_approved"))
+            origin = normalize_strategy_name(result.get("strategy") or result.get("strategy_name"))
+            winner_setup = result.get("setup_id")
+            # An approved result without a proven origin or Range setup is
+            # ambiguous: keep the durable guard rather than risking a retry.
+            if approved and (not origin or (origin == "range_vwap_reclaim" and not winner_setup)):
+                return
+            for side, setup_id in range_reservations:
+                if approved and origin == "range_vwap_reclaim" and setup_id == winner_setup:
+                    continue
+                self.notify_entry_rejected(
+                    "RangeVWAPReclaim", side, setup_id=setup_id,
+                    reason="strategy_vote_not_forwarded",
+                )
+
         disabled: list[str] = []
         empty: list[str] = []
         no_vote_reason_counts: dict[str, int] = {}
@@ -4326,6 +4347,20 @@ class StrategyManager(_BaseStrategyManager):
                             },
                         )
                 continue
+            if strategy_name == "RangeVWAPReclaim":
+                emitted = base_signal.metadata or {}
+                side = emitted.get("side")
+                setup_id = emitted.get("setup_id")
+                if (
+                    emitted.get("role") == "trigger"
+                    and emitted.get("can_trigger") is True
+                    and side in ("CE", "PE")
+                    and isinstance(setup_id, str)
+                    and setup_id
+                ):
+                    # Only this invocation's freshly emitted trigger can be
+                    # released. A duplicate evaluation returns no signal.
+                    range_reservations.append((side, setup_id))
             adjusted = base_signal
             signals.append(adjusted)
             vote = signal_to_evidence(adjusted, strategy.name)
@@ -4444,6 +4479,7 @@ class StrategyManager(_BaseStrategyManager):
                     summary["total_no_votes"] = int(summary["total_no_votes"]) + int(count)
                     summary["symbol_counts"][symbol] = int(summary["symbol_counts"].get(symbol, 0)) + int(count)
         if not signals:
+            _release_unforwarded_range(None)
             missing = sorted(
                 name
                 for name in self._required_indicators
@@ -4561,6 +4597,7 @@ class StrategyManager(_BaseStrategyManager):
             no_vote_reason_counts=no_vote_reason_counts,
             strategy_reasons=strategy_reasons,
         )
+        _release_unforwarded_range(combined)
         if combined is None or not bool(getattr(combined, "metadata", {}).get("is_approved")):
             decision = self.get_last_no_signal_decision(symbol)
             blocked_reason = str(getattr(decision, "reason", "") or "") or ("combined_none" if combined is None else "combined_not_approved")

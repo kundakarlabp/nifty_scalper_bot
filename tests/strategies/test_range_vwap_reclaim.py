@@ -1243,7 +1243,10 @@ def test_live_range_pilot_rejects_unpriced_or_overbudget_signal(monkeypatch) -> 
         assert strategy._evaluate_signal(OPTION, indicators(), 100.0) is None
 
 
-def test_range_setup_lifecycle_reuses_manager_broker_callbacks() -> None:
+@pytest.mark.parametrize(
+    "reason", ["no_affordable_execution_candidate", "strategy_vote_not_forwarded"]
+)
+def test_range_setup_lifecycle_reuses_manager_broker_callbacks(reason) -> None:
     strategy = RangeVWAPReclaimStrategy(
         RangeVWAPReclaimStrategyConfig(), History(bars())
     )
@@ -1271,16 +1274,19 @@ def test_range_setup_lifecycle_reuses_manager_broker_callbacks() -> None:
     )
     assert setup_id in strategy._seen and key in strategy._consumed_excursions
 
-    # Runner invokes this only after a deterministic no-broker affordability veto.
-    strategy.notify_entry_rejected(
-        "CE", setup_id=setup_id, reason="no_affordable_execution_candidate"
-    )
+    # Only deterministic pre-broker rejection can release the guard.
+    strategy.notify_entry_rejected("CE", setup_id=setup_id, reason=reason)
     assert setup_id not in strategy._seen
     assert key not in strategy._consumed_excursions
     assert setup_id not in strategy._pending_excursions
     report = strategy.get_research_snapshot()
     assert report["cost_eligible_candidates"] == 1
-    assert report["prebroker_capacity_rejections"] == 1
+    assert report["prebroker_capacity_rejections"] == int(
+        reason == "no_affordable_execution_candidate"
+    )
+    assert report["prebroker_arbitration_rejections"] == int(
+        reason == "strategy_vote_not_forwarded"
+    )
     assert report["broker_orders_accepted"] == 0
 
     # Accepted order claims remain consumed even on subsequent rejection calls.
