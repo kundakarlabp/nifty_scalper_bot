@@ -10,6 +10,8 @@ Responsibilities:
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
+- Optionally append the host broker audit's sanitized counts, without
+  changing the archive schedule or the trading session window.
 - archive_interval_seconds enforces a minimum reporting interval.
 
 Boundaries: Observability only; the local journal/engine remain authoritative.

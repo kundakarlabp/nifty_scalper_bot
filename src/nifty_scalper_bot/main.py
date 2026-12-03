@@ -7,6 +7,7 @@ and provide explicit startup/shutdown management.
 Health also reports effective, read-only canonical risk settings and a safe
 allowlisted summary of the actual loaded runtime strategy profile.
 Health labels separate execution permission from observed signal pipeline activity.
+Lifespan supplies the existing engine context to the archive's broker audit.
 Read-only status unifies source-owned per-symbol feed proof, tick percentiles,
 strategy evidence, risk readiness, and last historical execution rejection.
 Key interfaces: lifespan, livez, readyz and trading/status handlers.

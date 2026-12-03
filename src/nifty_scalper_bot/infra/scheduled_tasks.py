@@ -2,6 +2,7 @@
 
 Responsibilities: Schedule trade replication, archived market logs, heartbeats,
 order-history rotation, verified replay compression and optional Drive backups.
+The market-day archive can call an optional read-only broker summary.
 The start_replay_compaction_task worker invokes archival strictly off-market.
 Safety: Maintenance cannot alter strategy decisions, broker orders or risk;
 Drive credentials remain outside the application and uploads never run in-market.

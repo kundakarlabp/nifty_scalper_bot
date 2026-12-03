@@ -1,6 +1,6 @@
 """Read-only NIFTY broker evidence for the existing private market-day archive.
 
-No calls to order mutation, authentication, strategy or risk controls.
+Safety: No calls to order mutation, authentication, strategy or risk controls.
 Only aggregate counts and fixed status codes leave the process.
 """
 

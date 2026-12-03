@@ -7,6 +7,8 @@ Runtime role:
 - Public instrument downloads cannot clear or consume an authenticated re-probe.
 - Only the HTTP request boundary reserves a re-probe; available funds never use
   cached margin payloads as fresh broker evidence.
+- get_day_trades returns uncached REST fills; strict get_orders rejects
+  incomplete responses instead of interpreting them as flat.
 - Provides broker data to owner modules.
 - Must not own live contract selection."""
 
