@@ -3,7 +3,8 @@
 Responsibility: derive same-contract microstructure confirmation and conflict
 metadata from prepared quotes, while the canonical underlying direction and
 broker-safe entry/risk checks retain authority. Anchor reversal holdoff to
-distinct adverse book observations; retain SHADOW research evidence.
+distinct adverse book observations; retain SHADOW research evidence. Isolated
+no-broker/no-network replay uses the live context policy on its recorded clock.
 Observability: _should_log_context_evidence emits one per-symbol evidence
 snapshot every five minutes, or a material state change at most once per
 minute. Numeric tick, OFI and depth churn do not cause additional INFO logs.
@@ -247,7 +248,23 @@ class OrderFlowStrategy(EliteStrategy):
             execution_mode = (
                 str(os.getenv("EXECUTION_MODE", "SHADOW") or "SHADOW").strip().upper()
             )
-            is_live = execution_mode == "LIVE"
+            # Reproduce the context policy without granting broker authority.
+            # LIVE_SIMULATION alone cannot opt another caller into replay.
+            is_live = execution_mode == "LIVE" or (
+                execution_mode == "LIVE_SIMULATION"
+                and os.getenv("REPLAY_ISOLATED_PROCESS") == "true"
+                and os.getenv("BROKER_SIMULATION") == "true"
+                and all(
+                    os.getenv(key) == "false"
+                    for key in (
+                        "ALLOW_NETWORK",
+                        "ALLOW_REAL_BROKER",
+                        "ENABLE_LIVE",
+                        "ENABLE_LIVE_TRADING",
+                        "ORDERS__ENABLE_LIVE",
+                    )
+                )
+            )
             max_spread_pct = safe_float_env(
                 "ORDERFLOW_CONTEXT_MAX_SPREAD_PCT",
                 0.75 if is_live else 12.0,
