@@ -97,6 +97,34 @@ def test_new_strategy_instance_recovers_same_contract_same_session_thesis(monkey
     assert "2026-09-08 04:31:00+00:00" in signal.metadata["setup_id"]
 
 
+@pytest.mark.parametrize("age", [float("nan"), -0.01, -float("inf"), True])
+def test_vwap_pro_invalid_quote_age_cannot_arm_thesis(monkeypatch, age):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine([]))
+    symbol = "NFO:NIFTY2690823650CE"
+    evidence = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:02:00+05:30"
+    )
+    rejected = dict(evidence, low=99.0, data_age_seconds=age)
+    assert strategy._evaluate_signal(symbol, rejected, 103.0) is None
+    assert strategy.last_no_vote_reason == "stale_or_invalid_data"
+    assert strategy._evaluate_signal(symbol, evidence, 103.0) is None
+    assert strategy.last_no_vote_reason == "vwap_thesis_not_armed"
+
+
+@pytest.mark.parametrize("label", ["synthetic", "provisional"])
+def test_vwap_pro_recovery_rejects_non_observed_thesis_bar(monkeypatch, label):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    false_touch = _bar("2026-09-08T10:01:00", open_=101, high=104, low=99, close=102)
+    false_touch[label] = True
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine([false_touch]))
+    evidence = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:02:00+05:30"
+    )
+    assert strategy._evaluate_signal("NFO:NIFTY2690823650CE", evidence, 103.0) is None
+    assert strategy.last_no_vote_reason == "vwap_thesis_not_armed"
+
+
 def test_default_recovery_scans_all_available_same_session_history(monkeypatch):
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     monkeypatch.delenv("VWAP_THESIS_RECOVERY_LOOKBACK_BARS", raising=False)

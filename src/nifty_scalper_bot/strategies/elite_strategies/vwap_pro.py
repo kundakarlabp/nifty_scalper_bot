@@ -5,7 +5,8 @@
 
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
-Safety: Never bypass fresh bars, bid/ask quality, trend proof, risk geometry or
+Safety: Reject invalid explicit quote ages and non-observed history before
+arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
 Isolated no-network/no-broker replay uses the same LIVE entry policy.
@@ -312,6 +313,8 @@ class VWAPProStrategy(EliteStrategy):
         already observable before process restart; it does not create a new
         trigger, relax a structural prerequisite, or borrow state from another strike.
         """
+        from nifty_scalper_bot.data.normalizers import is_observed_completed_row
+
         if session_scope == "unknown" or vwap <= 0 or observation_anchor in (None, ""):
             return None
         try:
@@ -365,7 +368,7 @@ class VWAPProStrategy(EliteStrategy):
         for raw in sorted(rows, key=_bar_timestamp):
             if not isinstance(raw, Mapping):
                 continue
-            if raw.get("is_provisional") is True or raw.get("is_complete") is False:
+            if not is_observed_completed_row(raw):
                 continue
             timestamp = raw.get("timestamp") or raw.get("date") or raw.get("time")
             if timestamp in (None, ""):
@@ -446,6 +449,9 @@ class VWAPProStrategy(EliteStrategy):
         position: Any | None = None,
     ) -> EliteSignal | None:
         """Args: symbol, indicators, current_price, position. Returns: EliteSignal|None. Raises: Exception."""
+        # Keep the data package out of strategy/config bootstrap.
+        from nifty_scalper_bot.data.normalizers import is_observed_completed_row
+
         del position
         try:
             self._no_vote("stale_or_invalid_data")
@@ -590,9 +596,14 @@ class VWAPProStrategy(EliteStrategy):
 
             required_data_present = bool(vwap > 0 and atr >= 0)
             max_data_age = 45.0 if self._uses_live_entry_policy else 120.0
-            stale_data = bool(indicators.get("stale_data_used")) or float(
-                indicators.get("data_age_seconds") or 0.0
-            ) > max_data_age
+            raw_data_age = indicators.get("data_age_seconds", 0.0)
+            data_age = _optional_float(raw_data_age)
+            stale_data = (
+                bool(indicators.get("stale_data_used"))
+                or isinstance(raw_data_age, bool)
+                or data_age is None
+                or not 0.0 <= data_age <= max_data_age
+            )
             # A stale premium candle must not prime a VWAP thesis. The runner
             # has a separate safety veto, but this strategy is responsible for
             # qualifying its own evidence before creating a candidate.
@@ -1170,7 +1181,7 @@ class VWAPProStrategy(EliteStrategy):
                             )
                             contiguous = bool(
                                 prior.get("is_complete") is True
-                                and prior.get("is_provisional") is not True
+                                and is_observed_completed_row(prior)
                                 and current_ts - prior_ts == timedelta(minutes=1)
                             )
                             if contiguous:
