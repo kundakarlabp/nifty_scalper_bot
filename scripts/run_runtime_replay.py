@@ -182,16 +182,12 @@ def compare_paired_reports(
     try:
         lhs = _entry_signature(baseline)
         rhs = _entry_signature(adaptive)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         result["blocker"] = str(exc)
         return result
     result["baseline_entry_count"] = len(lhs)
     result[f"{other}_entry_count"] = len(rhs)
     result["entry_parity"] = lhs == rhs
-    if local_range and not (lhs or rhs):
-        result["state"] = "MODELED_NO_ENTRIES"
-        result["blocker"] = "paired_replay_no_completed_entries"
-        return result
     if not local_range and (not lhs or lhs != rhs):
         result["blocker"] = "paired_replay_entry_divergence_or_no_fills"
         return result
@@ -212,6 +208,17 @@ def compare_paired_reports(
             raise ValueError
     except (KeyError, TypeError, ValueError):
         result["blocker"] = "paired_replay_account_metrics_invalid"
+        return result
+    if local_range and not (lhs or rhs):
+        if any(value != 0.0 for value in (bn, an, bf, af, bd, ad)):
+            result["blocker"] = "paired_replay_no_entries_account_mismatch"
+            return result
+        result.update(
+            state="MODELED_NO_ENTRIES",
+            baseline_net=0.0,
+            candidate_net=0.0,
+            blocker="paired_replay_no_completed_entries",
+        )
         return result
     result.update(
         state="MODELED_PAIRED_COMPARISON",

@@ -782,13 +782,24 @@ def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
             local_range=True,
         )
 
-    assert compare(reports[0], dict(reports[1], adaptive_profit_lock_enabled=False))[
-        "state"
-    ] == "UNRESOLVED"
-    assert compare(reports[0], dict(reports[1], events_processed=13))[
-        "state"
-    ] == "UNRESOLVED"
-    empty = compare(dict(reports[0], orders=[]), dict(reports[1], orders=[]))
+    assert (
+        compare(reports[0], dict(reports[1], adaptive_profit_lock_enabled=False))[
+            "state"
+        ]
+        == "UNRESOLVED"
+    )
+    assert (
+        compare(reports[0], dict(reports[1], events_processed=13))["state"]
+        == "UNRESOLVED"
+    )
+    empty_control = dict(
+        reports[0],
+        orders=[],
+        modeled_account={"net_equity_pnl": 0.0, "fees": 0.0},
+        max_equity_drawdown=0.0,
+    )
+    empty_candidate = dict(empty_control, range_vwap_local_replay=True)
+    empty = compare(empty_control, empty_candidate)
     assert empty["state"] == "MODELED_NO_ENTRIES"
     assert empty["net_delta"] is None
 

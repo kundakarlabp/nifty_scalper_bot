@@ -1015,8 +1015,8 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                     report["deferred_from"] = day
                     report["deferred_epoch"] = epoch_index
                     break
+                label = epoch_path.parent.name if epoch_path != path else "epoch-01"
                 if epoch_indexes is not None:
-                    label = epoch_path.parent.name if epoch_path != path else "epoch-01"
                     run_directory = directory / f"result-{label}"
                 else:
                     run_directory = (
