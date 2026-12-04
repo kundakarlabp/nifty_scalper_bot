@@ -347,9 +347,10 @@ def test_overnight_gap_does_not_request_intraday_recovery() -> None:
     runner._candle_engines = {
         symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
     }
-    runner._schedule_runtime_history_ensure = lambda *a, **k: (
-        _ for _ in ()
-    ).throw(AssertionError("overnight closure is not an intraday gap"))
+    def unexpected_recovery(*args, **kwargs):
+        raise AssertionError("overnight closure is not an intraday gap")
+
+    runner._schedule_runtime_history_ensure = unexpected_recovery
     previous = _bar(datetime(2026, 12, 3, 9, 59, tzinfo=timezone.utc), 100.0)
     incoming = _bar(datetime(2026, 12, 4, 3, 45, tzinfo=timezone.utc), 102.0)
     assert runner._repair_candle_gap(symbol, previous, incoming) == []
