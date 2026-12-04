@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -204,3 +206,61 @@ def test_current_ticker_still_delivers_market_data() -> None:
     mdm.process_ticks.assert_called_once_with(ticks)
     mdm.update_authoritative_ticks.assert_called_once_with(ticks)
     assert manager.is_connected()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("received_tick", [False, True])
+async def test_watchdog_disconnects_silent_subscribed_stream(
+    monkeypatch: pytest.MonkeyPatch, received_tick: bool
+) -> None:
+    manager = WebSocketManager(
+        "key",
+        "token",
+        tokens=[100],
+        heartbeat_interval_seconds=0.001,
+        heartbeat_timeout_seconds=60.0,
+        stale_threshold_seconds=1.0,
+        trading_window_enabled=False,
+    )
+    ticker = Mock()
+    manager._ticker = ticker
+    manager._connected.set()
+    manager._state = ConnectionState.CONNECTED
+    manager._connect_started_mono = time.monotonic() - 5.0
+    manager._last_tick_mono = manager._connect_started_mono if received_tick else 0.0
+    manager._last_pong_mono = time.monotonic()
+    reconnects: list[str] = []
+
+    def schedule(reason: str) -> None:
+        reconnects.append(reason)
+        manager._shutdown = True
+
+    monkeypatch.setattr(manager, "_schedule_reconnect", schedule)
+
+    await asyncio.wait_for(manager._watchdog_loop(), timeout=1.0)
+
+    assert reconnects == ["watchdog_tick_stale"]
+    assert not manager.is_connected()
+    assert manager._stream_health == "degraded"
+
+    manager._shutdown = False
+    manager._on_pong(ticker)
+
+    assert not manager.is_connected()
+    assert manager._stream_health == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_replacing_ticker_invalidates_previous_session_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = WebSocketManager("key", "token", tokens=[100])
+    manager._last_tick_mono = time.monotonic()
+    manager._last_pong_mono = time.monotonic()
+    ticker = Mock()
+    monkeypatch.setattr(manager, "_build_ticker", lambda: ticker)
+
+    await manager._replace_ticker()
+
+    assert manager._last_tick_mono == 0.0
+    assert manager._last_pong_mono == 0.0
