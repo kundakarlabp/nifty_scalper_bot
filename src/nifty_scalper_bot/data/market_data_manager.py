@@ -10436,6 +10436,19 @@ class MarketDataManager:
                             "dropped": int(self._tick_dropped_total),
                             "coalesced": int(self._tick_coalesced_total),
                             "legacy_queue_dropped": int(self._tick_queue_dropped),
+                            **{
+                                "coalesced_priority:" + bucket: int(
+                                    self._tick_coalesced_by_priority.get(bucket, 0)
+                                )
+                                for bucket in (
+                                    "open_position",
+                                    "selected_option",
+                                    "spot_future_context",
+                                    "near_atm",
+                                    "context_or_far",
+                                    "protected",
+                                )
+                            },
                         },
                     )
                 basket = getattr(self, "_active_contract_basket", None)
@@ -14241,9 +14254,7 @@ class MarketDataManager:
             )
             self._request_spot_resubscribe_if_due(symbol, reason="first_tick_missing")
             return
-        age_ms = self.symbol_data_age_ms_or_none(symbol)
-        if age_ms is None:
-            return
+        age_ms = self.symbol_data_age_ms(symbol)
         threshold_ms = self._ltp_stale_threshold_for_symbol(symbol) * 1000.0
         self._logger.debug(
             "SPOT_WS_HEALTH_CHECK symbol=%s age=%.2fs threshold=%.2fs",
