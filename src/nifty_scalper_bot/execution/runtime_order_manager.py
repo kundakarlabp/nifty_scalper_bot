@@ -1072,8 +1072,8 @@ def _cached_quote(provider: Any, symbol: str) -> Mapping[str, Any] | None:
 class RuntimeOrderManager(_core.OrderManager):
     """Production order manager with native recovery and entry gating."""
 
-    _entry_submission_active_tag: str | None
-    _entry_submission_owner_thread: int | None
+    _entry_submission_active_tag: str | None = None
+    _entry_submission_owner_thread: int | None = None
 
     def _extract_quote_diagnostics(self, quote: Mapping[str, Any]) -> dict[str, Any]:
         """Extend core diagnostics with existing Zerodha FULL depth fields."""
