@@ -9805,13 +9805,13 @@ async def _recompute_and_push_runtime_readiness(
         ):
             return False
         if age is not None:
-            return 0 <= age <= age_limit
+            return 0 <= float(age) <= age_limit
         last_tick_ts = getattr(mdm, "_last_tick_ts", {}) if mdm is not None else {}
         ts = last_tick_ts.get(sym) if isinstance(last_tick_ts, dict) else None
         dt = pd.to_datetime(ts, utc=True, errors="coerce")
         if pd.isna(dt):
             return False
-        return 0 <= (pd.Timestamp.utcnow() - dt).total_seconds() <= age_limit
+        return 0 <= float((pd.Timestamp.utcnow() - dt).total_seconds()) <= age_limit
 
     def _snapshot_value(snap: Any, key: str, default: Any = None) -> Any:
         if isinstance(snap, Mapping):
