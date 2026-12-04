@@ -1949,6 +1949,17 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         if local_center_ahead:
             local_barrier_points = abs(local_center - fut_tick)
             remaining_distance = min(remaining_distance, local_barrier_points)
+        # In the local trial, the session VWAP may instead be the nearer
+        # forward barrier. Do not price reward through that known obstacle.
+        if local_center_replay and (
+            (side == "CE" and max(entry, fut_tick) < exchange_vwap < target)
+            or (side == "PE" and target < exchange_vwap < min(entry, fut_tick))
+        ):
+            remaining_distance = min(
+                remaining_distance,
+                abs(exchange_vwap - entry),
+                abs(exchange_vwap - fut_tick),
+            )
         stop_distance = max(abs(entry - invalidation), abs(fut_tick - invalidation))
         budget = assess_option_cost_risk(
             quote,
@@ -2141,9 +2152,11 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 ),
                 "research_opportunity_id": opportunity_key,
                 "setup_reasons": [
-                    "closed_local_vwap_band_reentry"
-                    if local_center_replay
-                    else "closed_session_vwap_band_reentry"
+                    (
+                        "closed_local_vwap_band_reentry"
+                        if local_center_replay
+                        else "closed_session_vwap_band_reentry"
+                    )
                 ],
                 "required_data_present": True,
                 "stale_data_used": False,

@@ -225,7 +225,8 @@ python scripts/run_runtime_replay.py --session "$TAPE" --output "$LOCAL" --regim
 Use the existing isolated worker, separate empty output directories and the same
 validated tape. The candidate tests 3 ATR rather than 1.5 ATR displacement for
 intermediate ADX structural RANGE (same efficiency and crossings), and tests a
-frozen rolling-center reclaim only when the session setup fails the center-gap
+frozen rolling-center reclaim (payoff capped at any nearer forward session
+VWAP) only when the session setup fails the center-gap
 gate. It requires aligned confirmed canonical RANGE, completed persistent local
 structure, the original exchange session VWAP provenance, same-quote stronger
 option flow, the existing 1.75-or-higher net RR buffer and all existing entry,

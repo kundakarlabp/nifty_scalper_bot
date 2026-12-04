@@ -605,7 +605,8 @@ def test_local_center_replay_uses_frozen_target_and_stronger_payoff(
     )
     assert signal.metadata["range_required_net_rr"] >= 1.75
     assert calls[0]["futures_target_distance"] == pytest.approx(
-        structure["rolling_20m_secondary_center"] - context["futures_ltp"]
+        min(structure["rolling_20m_secondary_center"], context["futures_vwap"])
+        - context["futures_ltp"]
     )
     assert verified_range_vwap_reversal(
         signal.metadata, strategy=signal.strategy_name, side="CE"
