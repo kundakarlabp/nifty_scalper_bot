@@ -1,7 +1,8 @@
 """Purpose: Guarded LIVE pilot and research NIFTY futures session-VWAP reclaim.
 
 Responsibilities: Verify or strictly recover authenticated completed futures
-minutes, pre-confirmation volatility pressure and live-quote target proximity;
+minutes (rejecting synthetic and provisional history), pre-confirmation
+volatility pressure and live-quote target proximity;
 has_ist_session_anchor verifies UTC/IST session-open
 identity for bounded local recovery. Frozen ATR/sigma and session-anchored
 bands are compared without look-ahead, before later quote admission.
@@ -49,6 +50,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_entry_enabled,
     range_vwap_local_trend_enabled,
 )
+from nifty_scalper_bot.data.normalizers import is_observed_completed_row
 from nifty_scalper_bot.instruments.active_contracts import (
     canonical_nifty_future_symbol,
     canonical_nifty_option_symbol,
@@ -137,7 +139,7 @@ def _verified_completed_bars(
     for raw in observed:
         if not isinstance(raw, Mapping):
             return [], "invalid_futures_bar"
-        if raw.get("is_provisional") is True or raw.get("is_complete") is not True:
+        if raw.get("is_complete") is not True or not is_observed_completed_row(raw):
             continue
         stamp = _time(raw.get("timestamp") or raw.get("datetime") or raw.get("time"))
         if stamp is None:
@@ -216,7 +218,7 @@ def _restore_authenticated_session_bars(
             bar.get("source") != "local_persisted_1m_futures"
             or canonical_nifty_future_symbol(bar.get("symbol")) != future
             or bar.get("is_complete") is not True
-            or bar.get("is_provisional") is True
+            or not is_observed_completed_row(bar)
             or start is None
             or available is None
             or start.date() != decision_at.date()

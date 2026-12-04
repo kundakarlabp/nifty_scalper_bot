@@ -166,6 +166,17 @@ def test_true_session_anchor_and_rolling_secondary_agree() -> None:
     assert report["session_vwap_before_confirmation"] > 25245.3
 
 
+@pytest.mark.parametrize("label", ["synthetic", "provisional"])
+def test_range_vwap_never_uses_non_observed_futures_volume(label: str) -> None:
+    data = bars()
+    data[10][label] = True
+    report = assess_range_vwap_reclaim(
+        data, decision_at=decision_at(), config=RangeVWAPReclaimStrategyConfig()
+    )
+    assert report["qualified"] is False
+    assert report["reason"] == "futures_history_gap"
+
+
 def shifted_failed_breakout() -> list[dict]:
     """Synthetic shift with 1.0-1.25 ATR center gap and true reclaim."""
     data = bars()
