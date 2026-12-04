@@ -954,11 +954,7 @@ class WebSocketManager:
                         "WS_REPLAY_SUBSCRIPTIONS total=%d",
                         len(token_list),
                     )
-                if (
-                    ws is not self._ticker
-                    or self._shutdown
-                    or self._manual_disconnect
-                ):
+                if ws is not self._ticker or self._shutdown or self._manual_disconnect:
                     return
                 self._connected.set()
                 self._state = ConnectionState.CONNECTED
@@ -1209,9 +1205,7 @@ class WebSocketManager:
         payload = sorted(self._tokens)
         for idx in range(0, len(payload), 200):
             batch = payload[idx : idx + 200]
-            await asyncio.to_thread(
-                self._apply_subscription_delta, ticker, add=batch
-            )
+            await asyncio.to_thread(self._apply_subscription_delta, ticker, add=batch)
 
     def _log_ws_subscriptions(self, tokens: Sequence[int]) -> None:
         """Emit symbol/token subscription logs once per token. Args: tokens. Returns: none. Raises: none."""
