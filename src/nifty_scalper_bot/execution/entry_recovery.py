@@ -636,9 +636,11 @@ def _reconcile_intent(
                 except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
                     exact_geometry = False
                 if not exact_geometry:
-                    return "unknown", None, {
-                        "reason": "matching_order_geometry_unverified"
-                    }
+                    return (
+                        "unknown",
+                        None,
+                        {"reason": "matching_order_geometry_unverified"},
+                    )
             oid = str(order.get("order_id") or order.get("id") or "")
             if oid:
                 return "order_found", oid, {"order": dict(order)}
