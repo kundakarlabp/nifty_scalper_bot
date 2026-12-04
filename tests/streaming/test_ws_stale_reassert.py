@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
 from nifty_scalper_bot.data.market_data_manager import MarketDataManager
-from nifty_scalper_bot.streaming.websocket_manager import WebSocketManager
+from nifty_scalper_bot.streaming.websocket_manager import (
+    ConnectionState,
+    WebSocketManager,
+)
 
 
 class _RecordingTicker:
@@ -114,3 +119,110 @@ def test_stale_required_option_reasserts_ws_and_rest(monkeypatch) -> None:
 
     assert recovered == [(symbol, "required_option_ws_tick_stale")]
     assert refreshed == [(symbol, "ws_symbol_stale_recovery")]
+
+
+class _ActiveTicker(_RecordingTicker):
+    def __init__(self, tokens: set[int]) -> None:
+        super().__init__()
+        self.active = set(tokens)
+
+    def subscribe(self, tokens: list[int]) -> None:
+        super().subscribe(tokens)
+        self.active.update(tokens)
+
+    def unsubscribe(self, tokens: list[int]) -> None:
+        super().unsubscribe(tokens)
+        self.active.difference_update(tokens)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rapid_atm_rotation_keeps_latest_tokens_and_held_position(
+    reverse: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = WebSocketManager("key", "token", tokens=[101, 999])
+    ticker = _ActiveTicker({101, 999})
+    ws._ticker = ticker
+    ws._connected.set()
+    jobs: list[Callable[[], Any]] = []
+    monkeypatch.setattr(ws, "_schedule_blocking", jobs.append)
+
+    ws.set_tokens([202, 999])
+    ws.set_tokens([101, 999])
+
+    for job in reversed(jobs) if reverse else jobs:
+        job()
+
+    assert ticker.active == {101, 999}
+    assert ws.tokens_snapshot() == [101, 999]
+    assert all(999 not in tokens for tokens in ticker.unsubscribed)
+
+
+def test_queued_recovery_cannot_resurrect_removed_strike(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = WebSocketManager("key", "token", tokens=[101, 999])
+    ticker = _ActiveTicker({101, 999})
+    ws._ticker = ticker
+    ws._connected.set()
+    jobs: list[Callable[[], Any]] = []
+    monkeypatch.setattr(ws, "_schedule_blocking", jobs.append)
+
+    ws.resubscribe([101])
+    assert ws.reassert_full_mode([101])
+    ws.set_tokens([202, 999])
+
+    for job in reversed(jobs):
+        job()
+
+    assert ticker.active == {202, 999}
+    assert ticker.subscribed == [[202]]
+    assert ticker.modes == [("full", [202])]
+
+
+def test_retired_ticker_subscription_jobs_are_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = WebSocketManager("key", "token", tokens=[101, 999])
+    retired = _ActiveTicker({101, 999})
+    ws._ticker = retired
+    ws._connected.set()
+    jobs: list[Callable[[], Any]] = []
+    monkeypatch.setattr(ws, "_schedule_blocking", jobs.append)
+
+    ws.set_tokens([202, 999])
+    active = _ActiveTicker(set())
+    ws._connected.clear()
+    ws._ticker = active
+    ws._on_connect(active, {})
+    for job in jobs:
+        job()
+
+    assert retired.subscribed == []
+    assert retired.unsubscribed == []
+    assert active.active == {202, 999}
+    assert active.modes == [("full", [202, 999])]
+
+
+def test_rotation_during_connect_reconciles_after_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = WebSocketManager("key", "token", tokens=[101, 999])
+    ticker = _ActiveTicker(set())
+    ws._ticker = ticker
+    ws._state = ConnectionState.CONNECTING
+    jobs: list[Callable[[], Any]] = []
+    monkeypatch.setattr(ws, "_schedule_blocking", jobs.append)
+    original_subscribe = ticker.subscribe
+
+    def rotate_during_subscribe(tokens: list[int]) -> None:
+        original_subscribe(tokens)
+        ws.set_tokens([202, 999])
+
+    monkeypatch.setattr(ticker, "subscribe", rotate_during_subscribe)
+    ws._on_connect(ticker, {})
+    assert ws.is_connected()
+    for job in jobs:
+        job()
+
+    assert ticker.active == {202, 999}
+    assert ticker.modes[-1] == ("full", [202])
