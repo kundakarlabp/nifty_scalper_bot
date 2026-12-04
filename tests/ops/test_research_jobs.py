@@ -923,7 +923,9 @@ def test_paired_local_range_request_reuses_verified_epoch_worker(tmp_path, monke
     from pathlib import Path
     from types import SimpleNamespace
 
-    from nifty_scalper_bot.infra.market_research_report import runtime_research_log_lines
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
     from nifty_scalper_bot.ops.research_jobs import run_recorded_replays
 
     payload = {

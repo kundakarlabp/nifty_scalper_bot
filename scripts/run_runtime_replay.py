@@ -110,7 +110,9 @@ def compare_paired_reports(
         "evidence": "RESEARCH_CANDIDATE_MODELED_BROKER_NOT_EXCHANGE_FILLED",
         "slippage_bps_per_side": slippage_bps,
         "baseline_policy": (
-            "session_range_vwap" if local_range else "adaptive_disabled_research_control"
+            "session_range_vwap"
+            if local_range
+            else "adaptive_disabled_research_control"
         ),
         f"{other}_policy": (
             "coordinated_local_range" if local_range else "adaptive_enabled"
