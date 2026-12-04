@@ -36,8 +36,8 @@ Safe-edit notes:
   additional cumulative fills still reach position and protection owners.
 - Impossible cumulative quantities are quarantined before lifecycle mutations;
   the existing entry gate stays blocked pending broker reconciliation.
-- EXIT/REDUCE broker submissions are write-ahead reserved; ambiguous broker
-  responses remain blocked across timeout and process restart until reconciled.
+- LIVE entries and reducing placements are write-ahead reserved. Ambiguous
+  broker responses do not authorize another placement across timeout or restart.
 - Selected-option bid/ask admission applies to entry, not protective reductions;
   an attached canonical bracket exclusively owns stop-triggered exits.
 - LIVE reducing quantities require fresh signed broker net and authoritative
@@ -140,7 +140,11 @@ from nifty_scalper_bot.risk.session_gate import can_trade
 from nifty_scalper_bot.storage.journal import AtomicKV
 from nifty_scalper_bot.utils import metrics
 from nifty_scalper_bot.utils.circuit_breaker import CircuitBreaker
-from nifty_scalper_bot.utils.errors import RateLimitError
+from nifty_scalper_bot.utils.errors import (
+    OrderSubmissionRejected,
+    OrderSubmissionUncertain,
+    RateLimitError,
+)
 from nifty_scalper_bot.utils.log_throttle import (
     log_on_change,
 )
@@ -1060,6 +1064,15 @@ class OrderManager:
             except (OSError, ValueError, TypeError):
                 self._exit_ledger_corrupt = True
         self._uncertain_exit_ledger = AtomicKV(exit_ledger_path)
+        entry_ledger_path = self._history_path.parent / "uncertain_entry_orders.json"
+        self._entry_submission_ledger_corrupt = False
+        if entry_ledger_path.exists():
+            try:
+                payload = json.loads(entry_ledger_path.read_text(encoding="utf-8"))
+                self._entry_submission_ledger_corrupt = not isinstance(payload, dict)
+            except (OSError, ValueError, TypeError):
+                self._entry_submission_ledger_corrupt = True
+        self._entry_submission_ledger = AtomicKV(entry_ledger_path)
         self._orders: dict[str, OrderDetails] = {}
         # ENTRY submissions currently between the single-position gate and
         # local order registration (symbol -> reservation wall-clock ts).
@@ -1281,7 +1294,15 @@ class OrderManager:
             if not callable(get_orders):
                 return None
 
-            orders = get_orders() or []
+            orders = (
+                get_orders(allow_cache_fallback=False)
+                if self.execution_mode == "LIVE"
+                else get_orders()
+            )
+            if not isinstance(orders, (list, tuple)) or any(
+                not isinstance(row, Mapping) for row in orders
+            ):
+                return None
             wanted = str(client_order_id or "").strip()
             wanted_upper = wanted.upper()
 
@@ -2642,6 +2663,12 @@ class OrderManager:
                 "uncertain_exit_orders_count": len(uncertain_exits),
                 "uncertain_exit_symbols": sorted(uncertain_exits),
                 "uncertain_exit_ledger_corrupt": self._exit_ledger_corrupt,
+                "uncertain_live_entry_submission": bool(
+                    self._entry_submission_ledger.snapshot()
+                ),
+                "uncertain_live_entry_ledger_corrupt": (
+                    self._entry_submission_ledger_corrupt
+                ),
                 "consecutive_failures": self._consecutive_failures,
             }
 
@@ -2987,7 +3014,8 @@ class OrderManager:
         entry_blocker = getattr(self, "current_entry_blocker", None)
         entry_block = (
             entry_blocker()
-            if callable(entry_blocker)
+            if normalized_intent in {"ENTRY", "SCALE_IN", "REVERSAL"}
+            and callable(entry_blocker)
             else getattr(self, "_entry_lifecycle_blocker", None)
         )
         if normalized_intent in {"ENTRY", "SCALE_IN", "REVERSAL"} and entry_block:
@@ -3938,6 +3966,13 @@ class OrderManager:
                         "REJECTED",
                     }:
                         return None
+                    if self.execution_mode == "LIVE" and broker_status not in {
+                        "OPEN",
+                        "OPEN PENDING",
+                        "VALIDATION PENDING",
+                        "PUT ORDER REQ RECEIVED",
+                    }:
+                        return None
                     # The legacy finder can return a partial-tag match. Never
                     # adopt it as this order without exact identity and geometry.
                     found_id = str(existing.get("client_order_id") or "").strip()
@@ -3982,12 +4017,55 @@ class OrderManager:
             return None
 
         def _extract_order_id(response: object) -> str | None:
-            if isinstance(response, Mapping):
-                raw = response.get("order_id") or response.get("id")
-                return str(raw) if raw else None
-            if response:
-                return str(response)
-            return None
+            if not isinstance(response, Mapping):
+                return None
+            raw = response.get("order_id") or response.get("id")
+            if type(raw) not in (str, int):
+                return None
+            value = str(raw).strip()
+            return value if value.lower() not in {"", "none", "null", "0"} else None
+
+        durable_entry = entry_lifecycle and self.execution_mode == "LIVE"
+        if durable_entry:
+            # Reserve globally so a different symbol/signal cannot bypass a lost ack.
+            with self._lock:
+                if (
+                    self._entry_submission_ledger_corrupt
+                    or self._entry_submission_ledger.snapshot()
+                ):
+                    entry_block_reason = "uncertain_entry_reconciliation_required"
+                else:
+                    try:
+                        self._entry_submission_ledger.set(
+                            "pending",
+                            {
+                                "client_order_id": unique_client_id,
+                                "symbol": normalized_symbol,
+                                "side": normalized_side,
+                                "product": str(product),
+                                "quantity": int(quantity),
+                                "submitted_at": time.time(),
+                            },
+                        )
+                        entry_block_reason = None
+                    except (OSError, TypeError, ValueError):
+                        entry_block_reason = "uncertain_entry_ledger_write_failed"
+            if entry_block_reason:
+                _log_order_decision(
+                    allowed=False,
+                    block_reason=entry_block_reason,
+                    broker_attempted=False,
+                )
+                if pending_signal_marked:
+                    self._clear_pending_signal(signal_id)
+                return None
+
+        def _release_entry_submission() -> None:
+            if durable_entry:
+                try:
+                    self._entry_submission_ledger.delete("pending")
+                except OSError:
+                    self._logger.critical("ENTRY_SUBMISSION_HOLD_CLEAR_FAILED")
 
         if normalized_intent in {"EXIT", "REDUCE"}:
             # Atomic, durable write-ahead reservation before any broker request.
@@ -4142,6 +4220,8 @@ class OrderManager:
                         response = existing_after_timeout
 
                 # Re-raise exceptions captured in thread
+                if isinstance(response, OrderSubmissionRejected):
+                    raise response
                 if isinstance(response, Exception):
                     existing_after_error = _find_existing_order_after_uncertain_submit()
                     if existing_after_error is not None:
@@ -4228,6 +4308,9 @@ class OrderManager:
                     # UNKNOWN_ORDER every sync -> all new entries blocked and
                     # the position left on a wide guard bracket.
                     position_sync_ok = False
+                    registry_before = getattr(
+                        self._positions, "_registry_state_write_generation", None
+                    )
                     if hasattr(self._positions, "add_pending_order"):
                         try:
                             self._positions.add_pending_order(
@@ -4257,6 +4340,13 @@ class OrderManager:
                     # position-tracked exits release the write-ahead hold.
                     # Unknown/late/partial fills must otherwise be reconciled
                     # by the canonical position/bracket owners before retry.
+                    if position_sync_ok and (
+                        not isinstance(registry_before, int)
+                        or getattr(
+                            self._positions, "_registry_state_write_generation", -1
+                        ) > registry_before
+                    ):
+                        _release_entry_submission()
                     if normalized_intent in {"EXIT", "REDUCE"} and position_sync_ok:
                         try:
                             self._uncertain_exit_ledger.delete(normalized_symbol)
@@ -4442,14 +4532,42 @@ class OrderManager:
                             if isinstance(response, dict)
                             else {"raw_response": repr(response)}
                         ),
-                        "retryable": True,
+                        "retryable": False,
                     },
                 )
-                raise OrderPlacementError(
-                    f"missing_order_id: broker response did not include order_id payload={response!r}"
-                )
+                raise OrderSubmissionUncertain("order_submission_unconfirmed")
 
             except Exception as e:
+                if isinstance(e, OrderSubmissionRejected):
+                    _release_entry_submission()
+                    if normalized_intent in {"EXIT", "REDUCE"}:
+                        try:
+                            self._uncertain_exit_ledger.delete(normalized_symbol)
+                        except OSError:
+                            self._logger.critical("EXIT_SUBMISSION_HOLD_CLEAR_FAILED")
+                    if pending_signal_marked:
+                        self._clear_pending_signal(signal_id)
+                    _log_order_decision(
+                        allowed=False,
+                        block_reason="broker_rejected",
+                        details={"broker_rejection": self._sanitize_broker_error(e)},
+                        broker_attempted=True,
+                    )
+                    return None
+                if durable_entry or isinstance(e, OrderSubmissionUncertain):
+                    self._mark_order_uncertain(unique_client_id)
+                    if pending_signal_marked:
+                        self._clear_pending_signal(signal_id)
+                    _log_order_decision(
+                        allowed=False,
+                        block_reason=(
+                            "uncertain_exit_reconciliation_required"
+                            if normalized_intent in {"EXIT", "REDUCE"}
+                            else "uncertain_order_reconciliation_pending"
+                        ),
+                        broker_attempted=True,
+                    )
+                    return None
                 msg = str(e).lower()
                 failure_class = "unexpected_exception"
                 if "rate" in msg and "limit" in msg:
