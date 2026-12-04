@@ -219,3 +219,153 @@ def test_only_fresh_exact_terminal_unfilled_order_and_flat_position_resolve():
     broker.positions = []
     assert pending_entry_is_terminal_unfilled(manager, pending, now=now)
     assert all(broker.strict_reads)
+
+
+def _late_fill(order, *, quantity=65, filled=65, status="COMPLETE"):
+    return {
+        "order_id": "late-order-1",
+        "tag": order["client_order_id"],
+        "order_timestamp": datetime.fromtimestamp(
+            order["submitted_at"] + 1, timezone.utc
+        ).isoformat(),
+        "exchange": "NFO",
+        "tradingsymbol": SYMBOL.removeprefix("NFO:"),
+        "transaction_type": "BUY",
+        "product": "MIS",
+        "quantity": quantity,
+        "order_type": "LIMIT",
+        "price": 100,
+        "filled_quantity": filled,
+        "pending_quantity": quantity - filled,
+        "cancelled_quantity": 0,
+        "average_price": 100,
+        "status": status,
+    }
+
+
+def test_delayed_partial_fill_recovers_original_order_after_restart(
+    monkeypatch, tmp_path
+):
+    from unittest.mock import MagicMock
+
+    broker = _Broker()
+    first = _manager(monkeypatch, tmp_path, broker)
+    assert (
+        first.place_order(
+            symbol=SYMBOL,
+            side="BUY",
+            quantity=130,
+            order_type=OrderType.LIMIT,
+            price=100,
+            stop_loss=95,
+            take_profit=110,
+            check_risk=False,
+            intent="ENTRY",
+            signal_id="late-two-lot",
+            resolved_lot_size=65,
+            requested_lots=2,
+        )
+        is None
+    )
+    saved = first._entry_submission_ledger.get("pending")
+    assert saved["order_template"]["stop_loss"] == 95
+    assert first._entry_submission_active_tag is None
+    manager = _manager(monkeypatch, tmp_path, broker)
+    manager._positions.set_broker_client(broker)
+    bm = MagicMock()
+    brackets = {}
+    bm.get_bracket.side_effect = brackets.get
+    bm.register_virtual_bracket.side_effect = lambda **kw: brackets.update(
+        {
+            kw["order_id"]: SimpleNamespace(
+                active=True,
+                entry_confirmed=True,
+                sl_trigger_price=kw["sl"],
+                remaining_quantity=kw["qty"],
+                bracket_id=kw["order_id"],
+            )
+        }
+    )
+    bm.is_symbol_managed.return_value = False
+    bm.has_active_bracket.return_value = False
+    bm.confirm_partial_entry_fill.return_value = True
+    manager.set_bracket_manager(bm)
+    broker.cancel_order = MagicMock()
+    broker.orders = [_late_fill(saved, quantity=130, filled=65, status="OPEN")]
+    broker.positions = [
+        {
+            "tradingsymbol": SYMBOL,
+            "exchange": "NFO",
+            "product": "MIS",
+            "quantity": 65,
+            "average_price": 100,
+        }
+    ]
+    monkeypatch.setattr(time, "time", lambda: saved["submitted_at"] + 40)
+
+    exact = broker.orders[0]
+    broker.orders = [{**exact, "price": 101}]
+    manager.reconcile_open_orders_with_broker()
+    assert not manager._orders and not bm.register_virtual_bracket.called
+    broker.orders = [exact]
+    manager.reconcile_open_orders_with_broker()
+    # Duplicate broker evidence is idempotent.
+    manager.reconcile_open_orders_with_broker()
+    assert broker.calls == 1
+    assert broker.strict_reads and all(broker.strict_reads)
+    order = manager._orders["late-order-1"]
+    assert order.intent == "ENTRY"
+    assert order.filled_quantity == 65
+    assert manager._positions.get_position(SYMBOL).quantity == 65
+    assert (
+        manager._positions.get_broker_order_ledger()["late-order-1"]["classification"]
+        == "managed_order"
+    )
+    assert bm.register_virtual_bracket.call_args.kwargs["sl"] == 95
+    assert bm.register_virtual_bracket.call_args.kwargs["qty"] == 65
+    bm.confirm_partial_entry_fill.assert_called_once_with("late-order-1", 65, 100)
+    broker.cancel_order.assert_called_once_with("late-order-1")
+    assert manager.execution_health_snapshot()["uncertain_live_entry_submission"]
+
+
+def test_filled_hold_requires_matching_exit_fills_and_no_working_order(
+    monkeypatch, tmp_path
+):
+    broker = _Broker()
+    manager = _manager(monkeypatch, tmp_path, broker)
+    manager._positions.set_broker_client(broker)
+    assert _submit(manager, "already-closed") is None
+    saved = manager._entry_submission_ledger.get("pending")
+    entry = _late_fill(saved)
+    exit_order = {
+        **entry,
+        "order_id": "exit-order",
+        "tag": "exit-tag",
+        "transaction_type": "SELL",
+    }
+    broker.orders = [entry, exit_order]
+    trades = []
+    broker.get_day_trades = lambda: trades
+    monkeypatch.setattr(time, "time", lambda: saved["submitted_at"] + 40)
+
+    manager.reconcile_open_orders_with_broker()
+    assert manager.execution_health_snapshot()["uncertain_live_entry_submission"]
+    for index, order in enumerate((entry, exit_order), 1):
+        trades.append(
+            {
+                **order,
+                "trade_id": f"trade-{index}",
+                "fill_timestamp": datetime.fromtimestamp(
+                    saved["submitted_at"] + index + 2, timezone.utc
+                ).isoformat(),
+            }
+        )
+    working = {**exit_order, "order_id": "unsettled-stop", "status": "TRIGGER PENDING"}
+    broker.orders.append(working)
+    manager.reconcile_open_orders_with_broker()
+    assert manager.execution_health_snapshot()["uncertain_live_entry_submission"]
+    broker.orders.pop()
+    manager.reconcile_open_orders_with_broker()
+    assert not manager.execution_health_snapshot()["uncertain_live_entry_submission"]
+    assert not manager._orders  # a historic round trip must not reopen exposure
+    assert broker.calls == 1
