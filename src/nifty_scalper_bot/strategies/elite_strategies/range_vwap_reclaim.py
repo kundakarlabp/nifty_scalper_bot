@@ -610,7 +610,9 @@ def assess_range_vwap_reclaim(
                     "lower_band_before_confirmation": round(local_lower, 4),
                     "upper_band_before_confirmation": round(local_upper, 4),
                     "invalidation_futures": float(
-                        previous["low"] if local_reclaim_side == "CE" else previous["high"]
+                        previous["low"]
+                        if local_reclaim_side == "CE"
+                        else previous["high"]
                     ),
                     "previous_excursion_timestamp": previous["timestamp"],
                     "reachable_futures_distance": round(
@@ -1758,8 +1760,9 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             return None
 
         # The entry band is frozen at pre-confirmation bar close; the actual
-        # trading TARGET is the independent exchange-reported session futures
-        # VWAP from a fresh cached quote, never a rolling pseudo-VWAP.
+        # Session targets use the independent exchange-reported VWAP. The
+        # isolated local trial still verifies this provenance before using its
+        # frozen rolling target.
         exchange_vwap = _value(indicators.get("futures_vwap"))
         calculated_vwap = _value(structural.get("session_vwap_before_confirmation"))
         if (

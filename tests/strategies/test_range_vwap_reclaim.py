@@ -600,7 +600,8 @@ def test_local_center_replay_uses_frozen_target_and_stronger_payoff(
     assert signal is not None, strategy.last_no_vote_reason
     assert signal.metadata["range_local_center_replay"] is True
     assert (
-        signal.metadata["range_futures_target"] == structure["rolling_20m_secondary_center"]
+        signal.metadata["range_futures_target"]
+        == structure["rolling_20m_secondary_center"]
     )
     assert signal.metadata["range_required_net_rr"] >= 1.75
     assert calls[0]["futures_target_distance"] == pytest.approx(

@@ -148,7 +148,12 @@ def test_replay_regime_policy_preserves_captured_and_explicit_profiles() -> None
 
 @pytest.mark.parametrize(
     ("range_vwap", "retest_only", "local_range"),
-    [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, False, True),
+    ],
 )
 def test_recorded_feed_bootstraps_real_production_owners(
     tmp_path, range_vwap, retest_only, local_range
@@ -289,7 +294,11 @@ def test_recorded_feed_bootstraps_real_production_owners(
             "--output",
             str(tmp_path / "run"),
             *(["--range-vwap"] if range_vwap else []),
-            *(["--range-vwap-local", "--regime-profile", "structural_v2"] if local_range else []),
+            *(
+                ["--range-vwap-local", "--regime-profile", "structural_v2"]
+                if local_range
+                else []
+            ),
             *(["--vwap-retest-rebreak-only"] if retest_only else []),
         ],
         cwd=tmp_path,
