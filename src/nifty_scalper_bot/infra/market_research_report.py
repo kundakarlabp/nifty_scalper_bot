@@ -19,6 +19,7 @@ Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
 All markout passes must read the same immutable replay bytes.
+Observation-only quote coverage is independent of executable replay eligibility.
 """
 
 from __future__ import annotations
@@ -1529,7 +1530,7 @@ def run_postmarket_research(session_date: date, journal: str) -> dict[str, Any]:
     )
     quality_path = data_dir / "research" / "fidelity" / f"{session_date}.json"
     try:
-        fidelity = audit_session(path, gap_seconds=3)
+        fidelity = audit_session(path, gap_seconds=3, observation_only=True)
         # Both analyses must observe identical immutable tape bytes. The
         # recorder may still be appending after the nominal settlement window;
         # never certify quote markouts from different archive revisions.
@@ -1563,7 +1564,12 @@ def run_postmarket_research(session_date: date, journal: str) -> dict[str, Any]:
         }
         summary = {
             "status": "audited",
-            "archive_integrity_verified": True,
+            "observation_only": True,
+            "writer_integrity_verified": fidelity["writer_integrity_verified"],
+            "archive_integrity_verified": fidelity["archive_integrity_verified"],
+            "recording_runs": fidelity["recording_runs"],
+            "upstream_issues": fidelity["upstream_issues"],
+            "observed_symbols": len(fidelity["symbol_quote_update_coverage"]),
             "observed_selected_context_available": fidelity[
                 "observed_selected_context_available"
             ],
