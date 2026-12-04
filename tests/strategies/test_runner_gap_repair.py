@@ -347,6 +347,7 @@ def test_overnight_gap_does_not_request_intraday_recovery() -> None:
     runner._candle_engines = {
         symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
     }
+
     def unexpected_recovery(*args, **kwargs):
         raise AssertionError("overnight closure is not an intraday gap")
 
