@@ -4,6 +4,7 @@ Runtime role:
 - WebSocket token transport: set_tokens/subscribe/unsubscribe/reconnect replay.
 - Preserve KiteTicker host-local naive event time as an aware instant at ingress.
 - Consumes clean token sets from MDM; ignores data callbacks from retired sessions.
+- Detects silent or stale subscribed streams; pong alone cannot restore readiness.
 - set_order_update_callback delivers Kite account order postbacks serially to
   the canonical order owner off the market tick thread.
 - Must not contain futures/options business logic."""
@@ -778,8 +779,11 @@ class WebSocketManager:
                         self._schedule_reconnect("watchdog_pong_timeout")
                         continue
 
-                if self._connected.is_set() and self._last_tick_mono > 0.0:
-                    last_tick_age = now - self._last_tick_mono
+                tick_reference = self._last_tick_mono
+                if tick_reference <= 0.0 and self._tokens:
+                    tick_reference = self._connect_started_mono
+                if self._connected.is_set() and tick_reference > 0.0:
+                    last_tick_age = now - tick_reference
                     if last_tick_age > self._stale_threshold:
                         if not self._is_within_trading_window():
                             # Outside market hours: no ticks are expected.
@@ -808,6 +812,9 @@ class WebSocketManager:
                                     self._logger.error(
                                         "Failure in _watchdog_loop.fallback_start: %s", e
                                     )
+                            self._connected.clear()
+                            self._state = ConnectionState.DISCONNECTED
+                            self._stream_health = "degraded"
                             self._schedule_reconnect("watchdog_tick_stale")
         except asyncio.CancelledError:
             return
@@ -825,6 +832,8 @@ class WebSocketManager:
 
         old = self._ticker
         self._ticker = self._build_ticker()
+        self._last_tick_mono = 0.0
+        self._last_pong_mono = 0.0
         self._ticker.on_ticks = self._on_ticks
         self._ticker.on_connect = self._on_connect
         self._ticker.on_close = self._on_close
@@ -1026,10 +1035,8 @@ class WebSocketManager:
         try:
             if self._shutdown or self._manual_disconnect or _ws is not self._ticker:
                 return
+            # A control frame proves transport activity, not a recovered feed.
             self._last_pong_mono = time.monotonic()
-            if not self._connected.is_set():
-                self._connected.set()
-                self._state = ConnectionState.CONNECTED
         except Exception as e:
             self._logger.error("Failure in _on_pong: %s", e)
 
