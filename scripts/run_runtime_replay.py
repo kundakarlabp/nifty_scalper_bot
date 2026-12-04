@@ -4,12 +4,14 @@
 Responsibilities: Preflight recorded quote/depth integrity and compare matched
 adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
 run_paired_replays shares one captured or explicitly selected classifier policy
-across both isolated exit arms. Single runs can opt into Range VWAP research
+across both isolated exit arms, or compares coordinated local-range entry policy
+with the session-VWAP control on the same verified tape. Single runs opt into Range VWAP
 or the VWAP Pro retest-and-rebreak continuation ablation. The coordinated
 local-center range ablation requires the V2 classifier and Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
-Safety: Reject unresolved orders, incomplete evidence and divergent entries;
+Safety: Reject unresolved orders and incomplete evidence; exit comparisons also
+reject divergent entries, while entry-policy comparisons label divergence;
 never load broker credentials or claim modeled improvement is live profitability.
 """
 
@@ -99,17 +101,27 @@ def compare_paired_reports(
     *,
     expected_sha: str,
     slippage_bps: float,
+    local_range: bool = False,
 ) -> dict[str, object]:
-    """Conservative quantitative comparison; never infer profitable live fills."""
+    """Compare matched tape/policy arms; never infer profitable live fills."""
+    other = "candidate" if local_range else "adaptive"
     result: dict[str, object] = {
         "state": "UNRESOLVED",
         "evidence": "RESEARCH_CANDIDATE_MODELED_BROKER_NOT_EXCHANGE_FILLED",
         "slippage_bps_per_side": slippage_bps,
-        "baseline_policy": "adaptive_disabled_research_control",
-        "adaptive_policy": "adaptive_enabled",
-        "net_delta_semantics": "adaptive_minus_legacy_control",
+        "baseline_policy": (
+            "session_range_vwap" if local_range else "adaptive_disabled_research_control"
+        ),
+        f"{other}_policy": (
+            "coordinated_local_range" if local_range else "adaptive_enabled"
+        ),
+        "net_delta_semantics": (
+            "local_range_minus_session_range"
+            if local_range
+            else "adaptive_minus_legacy_control"
+        ),
         "baseline_net": None,
-        "adaptive_net": None,
+        f"{other}_net": None,
         "net_delta": None,
         "promotion_eligible": False,
     }
@@ -135,6 +147,35 @@ def compare_paired_reports(
     ):
         result["blocker"] = "paired_replay_input_parity_mismatch"
         return result
+    if local_range:
+        result.update(
+            archive_sha256=expected_sha,
+            observed_selected_context_available=True,
+            comparison_scope="full_engine_entry_policy",
+            events_processed=baseline.get("events_processed"),
+        )
+        if not (
+            baseline.get("regime_profile") == "structural_v2"
+            and baseline.get("range_vwap_local_replay") is False
+            and adaptive.get("range_vwap_local_replay") is True
+            and baseline.get("range_vwap_research_enabled") is True
+            and adaptive.get("range_vwap_research_enabled") is True
+            and baseline.get("vwap_retest_rebreak_only") is False
+            and adaptive.get("vwap_retest_rebreak_only") is False
+            and isinstance(baseline.get("adaptive_profit_lock_enabled"), bool)
+            and baseline.get("adaptive_profit_lock_enabled")
+            == adaptive.get("adaptive_profit_lock_enabled")
+            and baseline.get("adaptive_policy_source")
+            == adaptive.get("adaptive_policy_source")
+            and baseline.get("slippage_bps_per_side") == slippage_bps
+            and adaptive.get("slippage_bps_per_side") == slippage_bps
+            and baseline.get("events_processed") == fidelity.get("event_count")
+            and baseline.get("snapshots_processed") == fidelity.get("snapshot_count")
+            and isinstance(baseline.get("positions"), list)
+            and isinstance(adaptive.get("positions"), list)
+        ):
+            result["blocker"] = "paired_replay_range_policy_or_input_mismatch"
+            return result
     if baseline.get("positions") or adaptive.get("positions"):
         result["blocker"] = "paired_replay_open_position"
         return result
@@ -145,9 +186,13 @@ def compare_paired_reports(
         result["blocker"] = str(exc)
         return result
     result["baseline_entry_count"] = len(lhs)
-    result["adaptive_entry_count"] = len(rhs)
+    result[f"{other}_entry_count"] = len(rhs)
     result["entry_parity"] = lhs == rhs
-    if not lhs or lhs != rhs:
+    if local_range and not (lhs or rhs):
+        result["state"] = "MODELED_NO_ENTRIES"
+        result["blocker"] = "paired_replay_no_completed_entries"
+        return result
+    if not local_range and (not lhs or lhs != rhs):
         result["blocker"] = "paired_replay_entry_divergence_or_no_fills"
         return result
     try:
@@ -173,13 +218,17 @@ def compare_paired_reports(
         regime_profile=baseline.get("regime_profile"),
         regime_profile_source=baseline.get("regime_profile_source"),
         baseline_net=round(bn, 2),
-        adaptive_net=round(an, 2),
         net_delta=round(an - bn, 2),
         baseline_fees=round(bf, 2),
-        adaptive_fees=round(af, 2),
         baseline_drawdown=round(bd, 2),
-        adaptive_drawdown=round(ad, 2),
         blocker="broker_fills_and_holdout_unverified",
+    )
+    result.update(
+        {
+            f"{other}_net": round(an, 2),
+            f"{other}_fees": round(af, 2),
+            f"{other}_drawdown": round(ad, 2),
+        }
     )
     return result
 
@@ -191,6 +240,7 @@ def run_paired_replays(
     stress_bps: tuple[float, ...] = (10.0, 25.0, 50.0),
     budget_seconds: float = 1500.0,
     regime_profile: str = "baseline",
+    local_range: bool = False,
 ) -> dict[str, object]:
     """Run two isolated production-composition workers per slippage scenario."""
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
@@ -205,11 +255,17 @@ def run_paired_replays(
         raise ValueError("paired_replay_invalid_budget")
     if regime_profile not in {"baseline", "structural_v2", "captured"}:
         raise ValueError("paired_replay_invalid_regime_profile")
+    if local_range and regime_profile != "structural_v2":
+        raise ValueError("paired_replay_local_range_requires_structural_v2")
     deadline = time.monotonic() + budget_seconds
     output.mkdir(parents=True, exist_ok=True)
     fidelity = write_capture_preflight(session, output)
     result: dict[str, object] = {
-        "scope": "offline_paired_runtime_adaptive_exit_comparison",
+        "scope": (
+            "offline_paired_runtime_local_range_comparison"
+            if local_range
+            else "offline_paired_runtime_adaptive_exit_comparison"
+        ),
         "session": session.name,
         "state": "BLOCKED",
         "promotion_eligible": False,
@@ -218,7 +274,11 @@ def run_paired_replays(
         "stress": [],
         "limitations": [
             "Modeled fills are not Zerodha order confirmations",
-            "Only identical filled-entry paths are compared",
+            (
+                "Full-engine entry policy comparison, not strategy-attributed P&L"
+                if local_range
+                else "Only identical filled-entry paths are compared"
+            ),
             "Exchange SL-LIMIT gap/queue/modification parity unverified",
             "A single session cannot supply chronological out-of-sample evidence",
         ],
@@ -235,9 +295,10 @@ def run_paired_replays(
     fingerprint = archive_fingerprint(session)
     result["archive_sha256"] = fingerprint
     statuses: list[dict[str, object]] = []
+    other = "local-range" if local_range else "adaptive"
     for bps in stress_bps:
         reports: dict[str, dict[str, object]] = {}
-        for name, enabled in (("baseline", False), ("adaptive", True)):
+        for name, enabled in (("baseline", False), (other, True)):
             remaining = deadline - time.monotonic()
             if remaining <= 1:
                 result["blocker"] = "paired_replay_budget_exhausted"
@@ -254,7 +315,6 @@ def run_paired_replays(
             env.update(
                 REPLAY_ISOLATED_PROCESS="true",
                 PYTHONPATH=str(ROOT / "src"),
-                ADAPTIVE_PROFIT_LOCK_ENABLED="true" if enabled else "false",
                 ENABLE_LIVE="false",
                 ENABLE_LIVE_TRADING="false",
                 ALLOW_REAL_BROKER="false",
@@ -263,6 +323,8 @@ def run_paired_replays(
                 BROKER_API_SECRET="offline_replay",
                 BROKER_ACCESS_TOKEN="offline_replay",
             )
+            if not local_range:
+                env["ADAPTIVE_PROFIT_LOCK_ENABLED"] = "true" if enabled else "false"
             command = [
                 sys.executable,
                 str(Path(__file__).resolve()),
@@ -275,6 +337,10 @@ def run_paired_replays(
                 "--regime-profile",
                 regime_profile,
             ]
+            if local_range:
+                command.append("--range-vwap")
+                if enabled:
+                    command.append("--range-vwap-local")
             try:
                 process = subprocess.run(
                     command,
@@ -330,10 +396,11 @@ def run_paired_replays(
             break
         candidate = compare_paired_reports(
             reports["baseline"],
-            reports["adaptive"],
+            reports[other],
             fidelity,
             expected_sha=fingerprint,
             slippage_bps=bps,
+            local_range=local_range,
         )
         statuses.append(candidate)
     result["stress"] = statuses
@@ -341,7 +408,11 @@ def run_paired_replays(
         "MODELED_COMPARISON_ONLY"
         if statuses
         and len(statuses) == len(stress_bps)
-        and all(row["state"] == "MODELED_PAIRED_COMPARISON" for row in statuses)
+        and all(
+            row["state"] == "MODELED_PAIRED_COMPARISON"
+            or (local_range and row["state"] == "MODELED_NO_ENTRIES")
+            for row in statuses
+        )
         else "BLOCKED"
     )
     if result["state"] != "MODELED_COMPARISON_ONLY":
@@ -362,7 +433,9 @@ def main() -> int:
     parser.add_argument("--session", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--slippage-bps", type=float, default=10.0)
-    parser.add_argument("--compare-adaptive", action="store_true")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-adaptive", action="store_true")
+    comparison.add_argument("--compare-local-range", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
     parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
@@ -378,11 +451,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.range_vwap_local and not args.range_vwap:
         parser.error("--range-vwap-local requires --range-vwap")
-    if args.compare_adaptive and args.range_vwap:
+    paired = args.compare_adaptive or args.compare_local_range
+    if paired and args.range_vwap:
         parser.error("--range-vwap is for a single recorded-session run")
-    if args.compare_adaptive and args.vwap_retest_rebreak_only:
+    if paired and args.vwap_retest_rebreak_only:
         parser.error("--vwap-retest-rebreak-only is for a single recorded-session run")
-    if args.compare_adaptive:
+    if paired:
         try:
             report = run_paired_replays(
                 args.session,
@@ -390,6 +464,7 @@ def main() -> int:
                 stress_bps=tuple(args.stress_bps),
                 budget_seconds=args.budget_seconds,
                 regime_profile=args.regime_profile,
+                local_range=args.compare_local_range,
             )
         except (ValueError, OSError) as exc:
             args.output.mkdir(parents=True, exist_ok=True)

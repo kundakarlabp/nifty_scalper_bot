@@ -919,6 +919,83 @@ def test_runtime_mode_is_bounded_and_requires_no_operator_login(tmp_path, monkey
         validate_request({"id": "bad", "mode": "shell"})
 
 
+def test_paired_local_range_request_reuses_verified_epoch_worker(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.infra.market_research_report import runtime_research_log_lines
+    from nifty_scalper_bot.ops.research_jobs import run_recorded_replays
+
+    payload = {
+        "id": "local-range-test",
+        "mode": "runtime",
+        "days": 1,
+        "session_date": "2026-09-30",
+        "profile": "paired_local_range",
+        "epoch_indexes": [2],
+    }
+    request = validate_request(payload, today=date(2026, 10, 1))
+    with pytest.raises(ValueError, match="local_range_requires_pinned_epoch_selection"):
+        validate_request(
+            {key: val for key, val in payload.items() if key != "epoch_indexes"},
+            today=date(2026, 10, 1),
+        )
+    archive = tmp_path / "data/replay_archive"
+    archive.mkdir(parents=True)
+    session = archive / "2026-09-30.jsonl"
+    session.write_text("{}\n")
+    monkeypatch.setattr(
+        "nifty_scalper_bot.config.paths.get_data_dir", lambda: tmp_path / "data"
+    )
+    shard = tmp_path / "epoch-02" / session.name
+
+    def partition(path, destination, *, unavailable, epoch_indexes):
+        assert path == session and epoch_indexes == [2]
+        return [("0123456789abcdef0123456789abcdef", shard)]
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.ops.research_jobs.partition_replay_runs", partition
+    )
+
+    def compare(command, *, env, **_kwargs):
+        assert "--compare-local-range" in command
+        assert "--compare-adaptive" not in command
+        assert command[command.index("--stress-bps") + 1] == "25"
+        assert command[command.index("--session") + 1] == str(shard)
+        assert env["ALLOW_NETWORK"] == env["ALLOW_REAL_BROKER"] == "false"
+        out = Path(command[command.index("--output") + 1])
+        (out / "paired-comparison.json").write_text(
+            json.dumps(
+                {
+                    "state": "MODELED_COMPARISON_ONLY",
+                    "archive_sha256": "verified_sha",
+                    "stress": [
+                        {
+                            "state": "MODELED_NO_ENTRIES",
+                            "candidate_entry_count": 0,
+                            "archive_sha256": "verified_sha",
+                            "observed_selected_context_available": True,
+                            "net_delta": None,
+                            "raw_quote": "must-not-export",
+                        }
+                    ],
+                }
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("nifty_scalper_bot.ops.research_jobs.subprocess.run", compare)
+    report = run_recorded_replays(tmp_path, request)
+    assert report["requested_epochs_fully_processed"] is True
+    header, row = runtime_research_log_lines({**request, "runtime_replay": report})
+    assert json.loads(header.split(" ", 1)[1])["profile"] == "paired_local_range"
+    exported = json.loads(row.split(" ", 1)[1])
+    assert exported["epoch_index"] == 2
+    assert exported["archive_sha256"] == "verified_sha"
+    assert exported["stress"][0]["candidate_entry_count"] == 0
+    assert "raw_quote" not in exported["stress"][0]
+
+
 def test_recorded_replay_exposes_sanitized_child_failure_in_status(
     tmp_path, monkeypatch
 ):

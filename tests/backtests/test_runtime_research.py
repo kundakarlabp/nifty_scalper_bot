@@ -725,6 +725,74 @@ def test_paired_run_uses_sanitized_isolated_offline_workers(monkeypatch, tmp_pat
     assert report["promotion_eligible"] is False
 
 
+def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
+    monkeypatch, tmp_path
+):
+    session = tmp_path / "2026-10-21.jsonl"
+    session.write_text("immutable archive")
+    monkeypatch.setenv("ADAPTIVE_PROFIT_LOCK_ENABLED", "false")
+    monkeypatch.setattr(archive, "archive_fingerprint", lambda _path: "verified_sha")
+    fidelity = {**_paired_fidelity(), "event_count": 12, "snapshot_count": 1}
+    monkeypatch.setattr(worker, "write_capture_preflight", lambda *_: fidelity)
+    reports = []
+
+    def fake_run(command, *, env, **_kwargs):
+        assert env["ALLOW_NETWORK"] == env["ALLOW_REAL_BROKER"] == "false"
+        assert "ADAPTIVE_PROFIT_LOCK_ENABLED" not in env
+        assert "--range-vwap" in command
+        assert command[command.index("--regime-profile") + 1] == "structural_v2"
+        local = "--range-vwap-local" in command
+        row = _paired_report(net=260 if local else 200, price=103 if local else 102)
+        row.update(
+            range_vwap_research_enabled=True,
+            range_vwap_local_replay=local,
+            vwap_retest_rebreak_only=False,
+            adaptive_profit_lock_enabled=True,
+            adaptive_policy_source="captured_effective",
+            slippage_bps_per_side=25,
+        )
+        reports.append(row)
+        output = command[command.index("--output") + 1]
+        Path(output, "report.json").write_text(json.dumps(row))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    result = worker.run_paired_replays(
+        session,
+        tmp_path / "out",
+        stress_bps=(25,),
+        regime_profile="structural_v2",
+        local_range=True,
+    )
+    assert result["state"] == "MODELED_COMPARISON_ONLY"
+    row = result["stress"][0]
+    assert row["entry_parity"] is False
+    assert row["candidate_net"] == 260
+    assert row["net_delta"] == 60
+    assert row["promotion_eligible"] is False
+    assert row["archive_sha256"] == "verified_sha"
+
+    def compare(control, candidate):
+        return worker.compare_paired_reports(
+            control,
+            candidate,
+            fidelity,
+            expected_sha="verified_sha",
+            slippage_bps=25,
+            local_range=True,
+        )
+
+    assert compare(reports[0], dict(reports[1], adaptive_profit_lock_enabled=False))[
+        "state"
+    ] == "UNRESOLVED"
+    assert compare(reports[0], dict(reports[1], events_processed=13))[
+        "state"
+    ] == "UNRESOLVED"
+    empty = compare(dict(reports[0], orders=[]), dict(reports[1], orders=[]))
+    assert empty["state"] == "MODELED_NO_ENTRIES"
+    assert empty["net_delta"] is None
+
+
 def test_paired_run_missing_capture_refuses_subprocess(monkeypatch, tmp_path):
     monkeypatch.setattr(
         worker,
