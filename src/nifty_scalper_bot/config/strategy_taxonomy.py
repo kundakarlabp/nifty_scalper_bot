@@ -2,7 +2,8 @@
 
 Responsibilities: Normalize strategy identity; classify RangeVWAPReclaim as a
 trigger in the explicit LIVE pilot or an isolated, broker-free replay trial;
-otherwise it remains research context.
+otherwise it remains research context. The coordinated local-center ablation
+requires an explicitly armed, isolated Range VWAP replay.
 strategy_regime_eligible maps structural entry triggers to the canonical market
 regime without replacing strategy-owned setup checks or OrderFlow context.
 Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
@@ -131,6 +132,15 @@ def range_vwap_entry_enabled() -> bool:
     )
 
 
+def range_vwap_local_replay_enabled() -> bool:
+    """Authorize the coordinated classifier/local-center ablation offline only."""
+    return (
+        os.getenv("EXECUTION_MODE") == "LIVE_SIMULATION"
+        and os.getenv("RANGE_VWAP_LOCAL_REPLAY") == "true"
+        and range_vwap_entry_enabled()
+    )
+
+
 def range_vwap_local_trend_enabled() -> bool:
     """Guarded nested-range route; existing live pilot authorization is required."""
     return range_vwap_entry_enabled() and os.getenv(
@@ -198,6 +208,7 @@ __all__ = [
     "normalize_strategy_name",
     "range_vwap_entry_enabled",
     "range_vwap_live_enabled",
+    "range_vwap_local_replay_enabled",
     "range_vwap_local_trend_enabled",
     "strategy_taxon",
     "strategy_regime_eligible",

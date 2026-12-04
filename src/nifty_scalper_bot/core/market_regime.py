@@ -8,7 +8,8 @@ Independent price-volatility hazard cannot be hidden by a directional score.
 Volume corroborates activity but cannot establish a price-volatility hazard.
 Intermediate ADX and directional-volatility multi-horizon structural candidates
 can select the canonical regime under the production v2 policy or an isolated
-replay comparison, preserving independent volatility protection;
+replay comparison, preserving independent volatility protection; the isolated
+local-center comparison tests a wider displacement boundary.
 completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
@@ -30,6 +31,7 @@ from typing import Callable, Deque, Dict, Iterable, Mapping, Sequence, cast
 
 import nifty_scalper_bot.config.settings as app_settings
 from nifty_scalper_bot.config.regime_ontology import MarketRegime
+from nifty_scalper_bot.config.strategy_taxonomy import range_vwap_local_replay_enabled
 from nifty_scalper_bot.infra.metrics import METRICS
 from nifty_scalper_bot.risk.regime_sizing import RegimeSizer, RegimeType
 from nifty_scalper_bot.utils.logging import get_logger
@@ -591,7 +593,13 @@ class MarketRegimeDetector:
                 if (
                     regime == "unknown"
                     and efficiency <= 0.25
-                    and abs(displacement) <= 1.5
+                    and abs(displacement)
+                    <= (
+                        3.0
+                        if self._structural_policy != "baseline"
+                        and range_vwap_local_replay_enabled()
+                        else 1.5
+                    )
                     and crossings >= 3
                 ):
                     candidate = "RANGE"

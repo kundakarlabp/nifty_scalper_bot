@@ -211,3 +211,28 @@ It does not remove other captured strategies; attribute any result to the
 verified strategy rather than labeling aggregate P&L as Range VWAP P&L.
 Without this switch, the runner leaves Range VWAP context-only. Reports record
 the explicit research switch; missing quotes and unfilled orders stay explicit.
+
+
+### Coordinated local-center Range VWAP trial
+
+Compare the existing session-VWAP control with one joint research candidate:
+
+```sh
+python scripts/run_runtime_replay.py --session "$TAPE" --output "$BASELINE" --regime-profile structural_v2 --range-vwap --slippage-bps 25
+python scripts/run_runtime_replay.py --session "$TAPE" --output "$LOCAL" --regime-profile structural_v2 --range-vwap --range-vwap-local --slippage-bps 25
+```
+
+Use the existing isolated worker, separate empty output directories and the same
+validated tape. The candidate tests 3 ATR rather than 1.5 ATR displacement for
+intermediate ADX structural RANGE (same efficiency and crossings), and tests a
+frozen rolling-center reclaim (payoff capped at any nearer forward session
+VWAP) only when the session setup fails the center-gap
+gate. It requires aligned confirmed canonical RANGE, completed persistent local
+structure, the original exchange session VWAP provenance, same-quote stronger
+option flow, the existing 1.75-or-higher net RR buffer and all existing entry,
+stop, cost and cash-risk checks. It does not rearm earlier than the session
+control or modify real-broker authorization. The baseline ignores inherited
+local-replay flags. Compare strategy-attributed outcomes, not aggregate trade
+counts; a classifier change can also affect other simulated strategies. Repeat
+at 10 and 50 bps and on untouched chronological sessions. Fixture CI is not
+profitability evidence, and no live promotion is authorized by this flag.

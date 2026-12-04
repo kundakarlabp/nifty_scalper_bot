@@ -12,7 +12,9 @@ basis and emits conservative option IV/theta/time-stop and early-exit scenarios.
 RangeVWAPReclaimStrategy records first-seen futures excursions, shadow local
 range evidence including canonical UNKNOWN independently of live admission.
 Rolling-center-only reclaims have separate research identities and never reserve
-a live session-VWAP opportunity.
+a live session-VWAP opportunity. An explicit isolated replay may promote a
+center-disagreement-only rejection using the frozen local band and center;
+ordinary session setups, capital gates and conservative excursion rearm stay intact.
 Unique research records use their own bounded dedup, not generic log sampling. In the
 existing eligible RANGE route, verified local breakouts veto reversal entries;
 strong opposing 60-bar context requires local confirmation and the existing
@@ -48,6 +50,7 @@ from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_entry_enabled,
+    range_vwap_local_replay_enabled,
     range_vwap_local_trend_enabled,
 )
 from nifty_scalper_bot.instruments.active_contracts import (
@@ -595,6 +598,31 @@ def assess_range_vwap_reclaim(
             and failed_breakout_quality
         )
         if not conditional:
+            # Keep the session observation truthful. Only the isolated
+            # strategy evaluator can promote a completed local reclaim.
+            if range_vwap_local_replay_enabled() and local_reclaim_side is not None:
+                evidence["local_replay_candidate"] = {
+                    "qualified": True,
+                    "reason": "precomputed_local_band_closed_reentry",
+                    "side": local_reclaim_side,
+                    "reversal_direction_source": "two_completed_futures_candles",
+                    "underlying_entry_close": current_close,
+                    "lower_band_before_confirmation": round(local_lower, 4),
+                    "upper_band_before_confirmation": round(local_upper, 4),
+                    "invalidation_futures": float(
+                        previous["low"]
+                        if local_reclaim_side == "CE"
+                        else previous["high"]
+                    ),
+                    "previous_excursion_timestamp": previous["timestamp"],
+                    "reachable_futures_distance": round(
+                        abs(rolling_center - current_close), 4
+                    ),
+                    "remaining_vwap_distance_atr": round(
+                        abs(rolling_center - current_close) / atr, 4
+                    ),
+                    "range_local_center_replay": True,
+                }
             return {**evidence, "reason": "session_rolling_center_disagree"}
         evidence["conditional_center_exception_used"] = True
     if rvol < config.min_reclaim_volume_ratio:
@@ -1651,6 +1679,16 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         if not regime_confirmed:
             self._no_vote("range_two_completed_regime_bars_required")
             return None
+        local_candidate = structural.get("local_replay_candidate")
+        local_center_replay = bool(
+            range_vwap_local_replay_enabled()
+            and canonical_range_confirmed
+            and isinstance(local_candidate, Mapping)
+        )
+        if local_center_replay and isinstance(local_candidate, Mapping):
+            structural = {**structural, **local_candidate}
+            # The rolling excursion must not inherit a session opportunity ID.
+            self._active_opportunity = None
         if not structural.get("qualified"):
             self._no_vote(str(structural["reason"]))
             return None
@@ -1722,8 +1760,9 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             return None
 
         # The entry band is frozen at pre-confirmation bar close; the actual
-        # trading TARGET is the independent exchange-reported session futures
-        # VWAP from a fresh cached quote, never a rolling pseudo-VWAP.
+        # Session targets use the independent exchange-reported VWAP. The
+        # isolated local trial still verifies this provenance before using its
+        # frozen rolling target.
         exchange_vwap = _value(indicators.get("futures_vwap"))
         calculated_vwap = _value(structural.get("session_vwap_before_confirmation"))
         if (
@@ -1747,8 +1786,16 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         if (side == "CE" and fut_tick <= lower) or (side == "PE" and fut_tick >= upper):
             self._no_vote("range_futures_rebroke_outer_band")
             return None
-        if (side == "CE" and fut_tick >= exchange_vwap) or (
-            side == "PE" and fut_tick <= exchange_vwap
+        target = (
+            _value(structural.get("rolling_20m_secondary_center"))
+            if local_center_replay
+            else exchange_vwap
+        )
+        if target is None:
+            self._no_vote("range_local_center_unverified")
+            return None
+        if (side == "CE" and fut_tick >= target) or (
+            side == "PE" and fut_tick <= target
         ):
             self._no_vote("range_futures_target_already_reached")
             return None
@@ -1803,7 +1850,12 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             return None
 
         conditional_center = structural.get("conditional_center_exception_used") is True
-        stronger_context = conditional_center or counter_broad_trend or local_in_trend
+        stronger_context = (
+            conditional_center
+            or counter_broad_trend
+            or local_in_trend
+            or local_center_replay
+        )
         if stronger_context and (
             ofi is None or ofi < self._cfg.min_conditional_option_ofi_3s
         ):
@@ -1859,7 +1911,6 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             "futures_atr": structural.get("futures_atr"),
         }
         entry = _value(structural.get("underlying_entry_close"))
-        target = exchange_vwap
         invalidation = _value(structural.get("invalidation_futures"))
         if entry is None or target is None or invalidation is None:
             self._no_vote("range_structural_prices_unavailable")
@@ -1898,6 +1949,17 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         if local_center_ahead:
             local_barrier_points = abs(local_center - fut_tick)
             remaining_distance = min(remaining_distance, local_barrier_points)
+        # In the local trial, the session VWAP may instead be the nearer
+        # forward barrier. Do not price reward through that known obstacle.
+        if local_center_replay and (
+            (side == "CE" and max(entry, fut_tick) < exchange_vwap < target)
+            or (side == "PE" and target < exchange_vwap < min(entry, fut_tick))
+        ):
+            remaining_distance = min(
+                remaining_distance,
+                abs(exchange_vwap - entry),
+                abs(exchange_vwap - fut_tick),
+            )
         stop_distance = max(abs(entry - invalidation), abs(fut_tick - invalidation))
         budget = assess_option_cost_risk(
             quote,
@@ -1962,8 +2024,11 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             row["option_cost_risk"] = budget
             self._record_excursion_decision("cost_eligible")
 
+        setup_basis = (
+            "range_local_vwap" if local_center_replay else "range_session_vwap"
+        )
         setup_id = (
-            f"range_session_vwap:{future}:{side}:"
+            f"{setup_basis}:{future}:{side}:"
             f"{structural['previous_excursion_timestamp']}"
         )
         if setup_id in self._seen:
@@ -2032,9 +2097,13 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 "setup_pass": True,
                 "setup_id": setup_id,
                 "setup_name": (
-                    "session_vwap_reentry_live"
-                    if entry_enabled
-                    else "session_vwap_reentry_shadow"
+                    "local_vwap_reentry_replay"
+                    if local_center_replay
+                    else (
+                        "session_vwap_reentry_live"
+                        if entry_enabled
+                        else "session_vwap_reentry_shadow"
+                    )
                 ),
                 "side": side,
                 "trade_side": side,
@@ -2067,6 +2136,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                     "failed_breakout_quality"
                 ),
                 "range_conditional_center_exception": conditional_center,
+                "range_local_center_replay": local_center_replay,
                 "range_counter_broad_trend": counter_broad_trend,
                 "range_local_trend_pilot": local_in_trend,
                 "range_spot_broad_trend_side": spot_broad_side,
@@ -2081,7 +2151,13 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                     "net_cash_surplus_above_1_5r"
                 ),
                 "research_opportunity_id": opportunity_key,
-                "setup_reasons": ["closed_session_vwap_band_reentry"],
+                "setup_reasons": [
+                    (
+                        "closed_local_vwap_band_reentry"
+                        if local_center_replay
+                        else "closed_session_vwap_band_reentry"
+                    )
+                ],
                 "required_data_present": True,
                 "stale_data_used": False,
             },

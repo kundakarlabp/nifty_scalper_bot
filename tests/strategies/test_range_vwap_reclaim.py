@@ -539,6 +539,88 @@ def test_local_range_is_independent_of_session_center_gate() -> None:
     )
 
 
+def test_local_center_replay_uses_frozen_target_and_stronger_payoff(
+    monkeypatch, tmp_path
+) -> None:
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "ENABLE_RANGE_VWAP_REPLAY": "true",
+        "RANGE_VWAP_LOCAL_REPLAY": "true",
+        "BROKER_SIMULATION": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+        "ENABLE_LIVE": "false",
+        "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+    }.items():
+        monkeypatch.setenv(key, value)
+    cfg = RangeVWAPReclaimStrategyConfig(max_secondary_center_deviation_atr=0.001)
+    structure = assess_range_vwap_reclaim(bars(), decision_at=decision_at(), config=cfg)
+    assert structure["reason"] == "session_rolling_center_disagree"
+    assert structure["qualified"] is False
+    assert structure["local_replay_candidate"]["side"] == "CE"
+
+    # This fixture tests the admission handoff, not historical profitability.
+    calls = []
+
+    def model(_quote, **kwargs):
+        calls.append(kwargs)
+        return {
+            "qualified": True,
+            "worst_stop_loss_including_costs": 650.0,
+            "net_reward_risk": 1.8,
+            "stop_price_model": 94.0,
+            "vwap_limited_target_price_model": 112.0,
+            "model_only": True,
+        }
+
+    monkeypatch.setattr(range_module, "assess_option_cost_risk", model)
+    monkeypatch.setattr(
+        PositionManager,
+        "_trading_date_ist",
+        staticmethod(lambda now=None: "2026-11-18"),
+    )
+    strategy = RangeVWAPReclaimStrategy(cfg, History(bars()))
+    strategy.attach_persistent_guard(PositionManager(str(tmp_path / "local.json")))
+    stamp = datetime.fromisoformat(bars()[-1]["timestamp"]).timestamp()
+    context = indicators(
+        regime="RANGE",
+        regime_raw="RANGE",
+        regime_stable="RANGE",
+        regime_gate_allowed=True,
+        regime_transition_pending=False,
+        regime_confirmed_completed_bars=2,
+        _regime_adjustments={"completed_bar_timestamp": stamp},
+    )
+    signal = strategy._evaluate_signal(OPTION, context, 100.0)
+    assert signal is not None, strategy.last_no_vote_reason
+    assert signal.metadata["range_local_center_replay"] is True
+    assert (
+        signal.metadata["range_futures_target"]
+        == structure["rolling_20m_secondary_center"]
+    )
+    assert signal.metadata["range_required_net_rr"] >= 1.75
+    assert calls[0]["futures_target_distance"] == pytest.approx(
+        min(structure["rolling_20m_secondary_center"], context["futures_vwap"])
+        - context["futures_ltp"]
+    )
+    assert verified_range_vwap_reversal(
+        signal.metadata, strategy=signal.strategy_name, side="CE"
+    )
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ENABLE_RANGE_VWAP_LIVE", "true")
+    assert not verified_range_vwap_reversal(
+        signal.metadata, strategy=signal.strategy_name, side="CE"
+    )
+    live = assess_range_vwap_reclaim(bars(), decision_at=decision_at(), config=cfg)
+    assert "local_replay_candidate" not in live
+
+
 def test_local_regime_is_logged_without_session_excursion(caplog) -> None:
     data = bars()
     data[-2] = dict(data[-3], timestamp=data[-2]["timestamp"])

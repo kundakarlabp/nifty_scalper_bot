@@ -9,7 +9,8 @@ Boundaries: Pure vote policy; no quote fetching, symbol selection or order entry
 Safety: Context-only votes cannot create triggers; range reversal requires a
 separately attested structural and option-flow contract in the LIVE pilot or
 isolated replay.
-The stronger nested/conditional reversal payoff floor survives final repricing.
+The stronger nested/conditional/local-replay reversal payoff floor survives final
+repricing; local-center evidence is accepted only in an isolated replay.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     is_context_only_strategy,
     normalize_strategy_name,
     range_vwap_entry_enabled,
+    range_vwap_local_replay_enabled,
     range_vwap_local_trend_enabled,
 )
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
@@ -43,9 +45,13 @@ def _range_minimum_net_rr(metadata: Mapping[str, Any]) -> float:
         metadata.get("range_local_trend_pilot") is True
         or metadata.get("range_counter_broad_trend") is True
         or metadata.get("range_conditional_center_exception") is True
+        or metadata.get("range_local_center_replay") is True
         or (
             isinstance(structure, Mapping)
-            and structure.get("conditional_center_exception_used") is True
+            and (
+                structure.get("conditional_center_exception_used") is True
+                or structure.get("range_local_center_replay") is True
+            )
         )
     )
     floor = 1.75 if stronger else 1.5
@@ -83,6 +89,15 @@ def verified_range_vwap_reversal(
         or structure.get("reversal_direction_source") != "two_completed_futures_candles"
         or economics.get("qualified") is not True
         or economics.get("model_only") is not True
+    ):
+        return False
+    if (
+        metadata.get("range_local_center_replay") is True
+        or structure.get("range_local_center_replay") is True
+    ) and not (
+        range_vwap_local_replay_enabled()
+        and structure.get("local_range_confirmed") is True
+        and structure.get("local_reclaim_side") == side
     ):
         return False
     if metadata.get("range_local_trend_pilot") is True and not (
