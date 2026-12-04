@@ -4344,7 +4344,8 @@ class OrderManager:
                         not isinstance(registry_before, int)
                         or getattr(
                             self._positions, "_registry_state_write_generation", -1
-                        ) > registry_before
+                        )
+                        > registry_before
                     ):
                         _release_entry_submission()
                     if normalized_intent in {"EXIT", "REDUCE"} and position_sync_ok:
