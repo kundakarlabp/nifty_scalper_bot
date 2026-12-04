@@ -2,6 +2,7 @@
 
 The hooks here are deliberately narrow.  They harden live-data failure modes
 without changing contract selection, strategy logic, or order execution.
+Fresh WebSocket proof requires explicit transport and nonfuture broker time.
 Native MDM ingress owns receipt accounting and pre-loop buffering; do not
 replace it with the legacy fallback queue adapter.
 """
@@ -9,7 +10,7 @@ replace it with the legacy fallback queue adapter.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+import math
 import os
 import queue
 import threading
@@ -17,6 +18,10 @@ import time
 from typing import Any, Mapping
 
 import pandas as pd
+
+from nifty_scalper_bot.execution.readiness import (
+    quote_timestamp_quality_allows_hard_readiness,
+)
 
 _INSTALLED_ATTR = "_freshness_hardening_installed"
 _ORIGINAL_INIT_ATTR = "_freshness_hardening_original_init"
@@ -26,8 +31,7 @@ _ORIGINAL_ENQUEUE_ATTR = "_fallback_hardening_original_enqueue_tick_threadsafe"
 _ORIGINAL_ENSURE_CONSUMER_ATTR = "_candle_flush_original_ensure_tick_consumer"
 _ORIGINAL_STOP_ATTR = "_candle_flush_original_stop"
 
-_SYNTHETIC_QUALITIES = {"synthetic", "unknown", "invalid"}
-_ALLOWED_WS_SOURCES = {"ws", "ws_full", "full"}
+_ALLOWED_WS_SOURCES = {"ws", "ws_full", "full", "websocket"}
 _IST_TZ = "Asia/Kolkata"
 
 
@@ -209,29 +213,6 @@ def _tag_fast_cache_quality(self: Any, *, symbol: str, token: int | None, qualit
                 cached["timestamp_quality"] = quality
 
 
-def _tick_age_seconds(tick_ts: Any, now: float) -> float | None:
-    if isinstance(tick_ts, datetime):
-        ts = tick_ts if tick_ts.tzinfo is not None else tick_ts.replace(tzinfo=timezone.utc)
-        return max((datetime.now(timezone.utc) - ts).total_seconds(), 0.0)
-    if tick_ts is None:
-        return None
-    try:
-        raw = float(tick_ts)
-    except (TypeError, ValueError):
-        try:
-            parsed = pd.to_datetime(tick_ts, utc=True, errors="coerce")
-        except Exception:
-            return None
-        if pd.isna(parsed):
-            return None
-        return max(now - float(pd.Timestamp(parsed).timestamp()), 0.0)
-    if raw > 1e12:
-        raw /= 1000.0
-    if raw < 946684800:
-        return None
-    return max(now - raw, 0.0)
-
-
 def _has_fresh_ws_ltp_strict(self: Any, symbols: list[str] | tuple[str, ...] | None = None, max_age_seconds: float = 5.0) -> bool:
     """Return fresh WS LTP proof only when timestamp quality is acceptable."""
     now = time.time()
@@ -248,21 +229,25 @@ def _has_fresh_ws_ltp_strict(self: Any, symbols: list[str] | tuple[str, ...] | N
             tick = self._latest_ticks.get(symbol)
             if not isinstance(tick, Mapping):
                 continue
-            source = str(tick.get("source") or self._last_tick_source.get(symbol) or "").lower()
-            if source not in _ALLOWED_WS_SOURCES:
-                continue
-            quality = str(tick.get("timestamp_quality") or "").lower()
-            if quality in _SYNTHETIC_QUALITIES:
+            source = str(tick.get("source") or "").strip().lower()
+            if (
+                source not in _ALLOWED_WS_SOURCES
+                or not quote_timestamp_quality_allows_hard_readiness(tick)
+            ):
                 continue
             price = tick.get("ltp", tick.get("last_price", tick.get("price", 0)))
             try:
                 ltp = float(price)
             except (TypeError, ValueError):
                 continue
-            if ltp <= 0:
+            if not math.isfinite(ltp) or ltp <= 0:
                 continue
-            age = _tick_age_seconds(tick.get("exchange_timestamp") or tick.get("timestamp"), now)
-            if age is not None and age <= max_age:
+            stamp = self._parse_wallclock(
+                tick.get("exchange_timestamp")
+                or tick.get("timestamp")
+                or tick.get("timestamp_ms")
+            )
+            if stamp is not None and 0 <= now - stamp <= max_age:
                 return True
     return False
 
