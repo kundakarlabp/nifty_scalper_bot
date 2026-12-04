@@ -326,9 +326,7 @@ def test_observation_only_inventory_keeps_restart_epochs_and_loss_explicit(
     assert report["basket_segments"] == 2
     assert report["writer_integrity_verified"]
     assert not report["archive_integrity_verified"]
-    assert set(report["upstream_issues"].values()) == {
-        "replay_capture_upstream_loss"
-    }
+    assert set(report["upstream_issues"].values()) == {"replay_capture_upstream_loss"}
     assert report["roles"]["CE"]["observed_market_minutes"] == 2
     assert report["symbol_quote_update_coverage"][CE] == {
         "observed_ticks": 2,
