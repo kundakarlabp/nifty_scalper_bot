@@ -3,7 +3,8 @@
 Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. An opt-in
-Range VWAP trial reuses the simulated strategy and broker path. Drive regime
+Range VWAP trial and VWAP Pro retest-only arm reuse the simulated strategy and
+broker path. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Resolve captured regime selection or explicit baseline/V2 ablations in
 run_runtime_session; label unrecorded policy provenance.
@@ -341,6 +342,7 @@ def run_runtime_session(
     slippage_bps: float = 10.0,
     regime_profile: str = "baseline",
     range_vwap: bool = False,
+    vwap_retest_rebreak_only: bool = False,
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
@@ -364,6 +366,13 @@ def run_runtime_session(
     effective_regime, regime_source = _resolve_replay_regime_policy(
         configuration, regime_profile
     )
+    if vwap_retest_rebreak_only and str(
+        configuration.get(
+            "VWAP_STRICT_CONTINUATION_ENABLED",
+            os.getenv("VWAP_STRICT_CONTINUATION_ENABLED", "true"),
+        )
+    ).strip().lower() not in {"1", "true", "yes", "on"}:
+        raise ValueError("replay_vwap_retest_requires_strict_continuation")
     adaptive_value, adaptive_source = _resolve_replay_adaptive_policy(configuration)
     overrides = {
         **configuration,
@@ -378,6 +387,9 @@ def run_runtime_session(
         "ALLOW_NETWORK": "false",
         "BROKER_SIMULATION": "true",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
+        "VWAP_RESEARCH_RETEST_REBREAK_ONLY": (
+            "true" if vwap_retest_rebreak_only else "false"
+        ),
         "SHADOW_MODE": "false",
         "PAPER_MODE": "false",
         "PAPER__ENABLED": "false",
@@ -712,6 +724,7 @@ def run_runtime_session(
                 "max_equity_drawdown": max_drawdown,
                 "strategy_mode_profile": profile,
                 "range_vwap_research_enabled": range_vwap,
+                "vwap_retest_rebreak_only": vwap_retest_rebreak_only,
                 "positions": to_json_safe(broker.get_positions()),
                 "runner_status": to_json_safe(ctx.strategy_runner.get_status()),
                 "limitations": [

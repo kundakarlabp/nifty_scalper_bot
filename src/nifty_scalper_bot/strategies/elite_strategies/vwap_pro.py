@@ -9,7 +9,8 @@ Safety: Reject invalid explicit quote ages and non-observed history before
 arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
-Isolated no-network/no-broker replay uses the same LIVE entry policy.
+Isolated no-network/no-broker replay uses the same LIVE entry policy and may
+opt into the existing research-only continuation ablation.
 """
 from __future__ import annotations
 
@@ -157,7 +158,7 @@ class VWAPProStrategy(EliteStrategy):
         ).strip().lower() in {"1", "true", "yes", "on"}
         # This selects signal policy only; it never grants order permissions.
         execution_mode = os.getenv("EXECUTION_MODE", "SHADOW").strip().upper()
-        self._uses_live_entry_policy = execution_mode == "LIVE" or (
+        isolated_replay = (
             execution_mode == "LIVE_SIMULATION"
             and os.getenv("REPLAY_ISOLATED_PROCESS") == "true"
             and os.getenv("BROKER_SIMULATION") == "true"
@@ -172,6 +173,7 @@ class VWAPProStrategy(EliteStrategy):
                 )
             )
         )
+        self._uses_live_entry_policy = execution_mode == "LIVE" or isolated_replay
         # LIVE near-neutral-slope candidate (independent opt-out switch).
         # Default-on is limited to the strict trend/premium/volume evidence
         # path, not a global relaxation of the ordinary VWAP setup.
@@ -221,10 +223,10 @@ class VWAPProStrategy(EliteStrategy):
             os.getenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
         ).strip().lower() in {"1", "true", "yes", "on"}
         # Causal ablation on the existing continuation proof, never a second
-        # entry path. Explicitly restricted to SHADOW; LIVE/PAPER are unchanged
-        # even if a deployed environment accidentally sets the research flag.
+        # entry path. SHADOW and guarded offline replay only; LIVE/PAPER ignore
+        # the flag even if it leaks into their environment.
         self._research_retest_rebreak_only = bool(
-            os.getenv("EXECUTION_MODE", "SHADOW").strip().upper() == "SHADOW"
+            (execution_mode == "SHADOW" or isolated_replay)
             and str(os.getenv("VWAP_RESEARCH_RETEST_REBREAK_ONLY", "false"))
             .strip().lower() in {"1", "true", "yes", "on"}
         )

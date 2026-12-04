@@ -4,7 +4,8 @@
 Responsibilities: Preflight recorded quote/depth integrity and compare matched
 adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
 run_paired_replays shares one captured or explicitly selected classifier policy
-across both isolated exit arms. Single runs can opt into Range VWAP research.
+across both isolated exit arms. Single runs can opt into Range VWAP research
+or the VWAP Pro retest-and-rebreak continuation ablation.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
 Safety: Reject unresolved orders, incomplete evidence and divergent entries;
@@ -362,6 +363,7 @@ def main() -> int:
     parser.add_argument("--slippage-bps", type=float, default=10.0)
     parser.add_argument("--compare-adaptive", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
+    parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
         "--regime-profile",
@@ -374,6 +376,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.compare_adaptive and args.range_vwap:
         parser.error("--range-vwap is for a single recorded-session run")
+    if args.compare_adaptive and args.vwap_retest_rebreak_only:
+        parser.error("--vwap-retest-rebreak-only is for a single recorded-session run")
     if args.compare_adaptive:
         try:
             report = run_paired_replays(
@@ -414,6 +418,7 @@ def main() -> int:
             slippage_bps=args.slippage_bps,
             regime_profile=args.regime_profile,
             range_vwap=args.range_vwap,
+            vwap_retest_rebreak_only=args.vwap_retest_rebreak_only,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

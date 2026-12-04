@@ -984,8 +984,12 @@ def test_strict_continuation_does_not_restrict_vwap_reclaim(monkeypatch):
     assert signal.metadata["vwap_finalized_bar_required"] is False
 
 
-def test_retest_rebreak_ablation_rejects_momentum_only_in_shadow(monkeypatch):
+@pytest.mark.parametrize("execution_mode", ["SHADOW", "LIVE_SIMULATION"])
+def test_retest_rebreak_ablation_rejects_momentum_only(monkeypatch, execution_mode):
     """Only the existing confirmation branch changes, not signal economics."""
+    if execution_mode == "LIVE_SIMULATION":
+        for name, value in _ISOLATED_REPLAY_FLAGS.items():
+            monkeypatch.setenv(name, value)
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     monkeypatch.delenv("VWAP_RESEARCH_RETEST_REBREAK_ONLY", raising=False)
     monkeypatch.setattr(
@@ -995,7 +999,7 @@ def test_retest_rebreak_ablation_rejects_momentum_only_in_shadow(monkeypatch):
     )
     kwargs = {
         "enabled": False,
-        "execution_mode": "SHADOW",
+        "execution_mode": execution_mode,
         "low": 100.0,
         "prior_open": 101.5,
         "prior_low": 100.5,
@@ -1014,13 +1018,17 @@ def test_retest_rebreak_ablation_rejects_momentum_only_in_shadow(monkeypatch):
     assert strategy.last_no_vote_reason == "vwap_research_retest_rebreak_required"
 
 
-def test_retest_rebreak_ablation_keeps_confirmed_retest_in_shadow(monkeypatch):
+@pytest.mark.parametrize("execution_mode", ["SHADOW", "LIVE_SIMULATION"])
+def test_retest_rebreak_ablation_keeps_confirmed_retest(monkeypatch, execution_mode):
+    if execution_mode == "LIVE_SIMULATION":
+        for name, value in _ISOLATED_REPLAY_FLAGS.items():
+            monkeypatch.setenv(name, value)
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     monkeypatch.setenv("VWAP_RESEARCH_RETEST_REBREAK_ONLY", "true")
     _, signal = _evaluate(
         monkeypatch,
         enabled=False,
-        execution_mode="SHADOW",
+        execution_mode=execution_mode,
         low=100.0,
         prior_high=102.0,
     )
@@ -1029,10 +1037,11 @@ def test_retest_rebreak_ablation_keeps_confirmed_retest_in_shadow(monkeypatch):
     assert signal.metadata["vwap_research_retest_rebreak_only"] is True
 
 
-@pytest.mark.parametrize("execution_mode", ["LIVE", "PAPER"])
-def test_retest_rebreak_ablation_cannot_change_live_or_paper(
+@pytest.mark.parametrize("execution_mode", ["LIVE", "PAPER", "LIVE_SIMULATION"])
+def test_retest_rebreak_ablation_cannot_change_unisolated_execution(
     monkeypatch, execution_mode
 ):
+    monkeypatch.delenv("REPLAY_ISOLATED_PROCESS", raising=False)
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     monkeypatch.setenv("VWAP_RESEARCH_RETEST_REBREAK_ONLY", "true")
     monkeypatch.setattr(

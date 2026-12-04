@@ -80,3 +80,20 @@ baseline settings remain unchanged.
 
 Engineering research branch only; no new backtest results, profitability
 verification, deployment, or change to the production engine claimed.
+
+## Matched recorded-quote replay
+
+From the research checkout, run a validated single-epoch tape twice:
+
+```bash
+env -i PATH="$PATH" REPLAY_ISOLATED_PROCESS=true python scripts/run_runtime_replay.py --session "$TAPE" --output "$BASELINE" --regime-profile captured --slippage-bps 25
+env -i PATH="$PATH" REPLAY_ISOLATED_PROCESS=true python scripts/run_runtime_replay.py --session "$TAPE" --output "$RETEST" --regime-profile captured --slippage-bps 25 --vwap-retest-rebreak-only
+```
+
+Use separate empty output directories. Both runs must use the same unchanged
+tape, costs, and captured policy; repeat at matched 10 and 50 bps if needed.
+The replay report records `vwap_retest_rebreak_only`. The option only gates
+strict VWAP Pro continuation candidates, not its other entry types. Baseline
+explicitly disables the research flag even if inherited. This switch only
+works in the isolated worker; it is not an operator or live setting. A gap
+affecting a would-be fill is unavailable evidence, not zero P&L.
