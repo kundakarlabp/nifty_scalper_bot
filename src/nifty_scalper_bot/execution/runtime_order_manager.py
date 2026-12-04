@@ -1370,8 +1370,8 @@ class RuntimeOrderManager(_core.OrderManager):
 
     def read_entry_diagnostics(self) -> dict[str, Any]:
         """Report local gate evidence without broker I/O, refresh, or latch reset."""
-        latch = self._pending_entry_submission_blocker(
-            reconcile=False
+        latch = RuntimeOrderManager._pending_entry_submission_blocker(
+            self, reconcile=False
         ) or _current_entry_blocker(self)
         reason = None
         if isinstance(latch, Mapping):
