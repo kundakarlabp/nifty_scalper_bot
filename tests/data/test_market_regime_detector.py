@@ -446,6 +446,55 @@ def test_structural_selection_uses_canonical_router_and_preserves_risk(
     assert MarketRegimeDetector().evaluate("NIFTY", range_inputs).regime == "unknown"
 
 
+def test_local_range_displacement_ablation_is_isolated(monkeypatch) -> None:
+    import time
+
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "ENABLE_RANGE_VWAP_REPLAY": "true",
+        "RANGE_VWAP_LOCAL_REPLAY": "true",
+        "BROKER_SIMULATION": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+        "ENABLE_LIVE": "false",
+        "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+    }.items():
+        monkeypatch.setenv(key, value)
+    stamp = int(time.time() // 60) * 60 - 60
+    inputs = {
+        "adx": 20.0,
+        "atr": 6.0,
+        "price": 25000.0,
+        "price_series": [24998.0, 25000.0],
+        "ema_fast": 25005.0,
+        "ema_slow": 25000.0,
+        "completed_bar_timestamp": float(stamp),
+        "verified_completed_bars": 35.0,
+        "local_30bar_directional_efficiency": 0.2,
+        "local_30bar_displacement_atr": 2.5,
+        "local_30bar_center_crossings": 3.0,
+    }
+    detector = MarketRegimeDetector(structural_research=True)
+    assert detector.evaluate("NIFTY", inputs).regime == "range"
+    assert detector.evaluate("NIFTY", dict(inputs, atr=40.0)).regime == "event"
+    assert (
+        detector.evaluate(
+            "NIFTY", dict(inputs, local_30bar_center_crossings=1.0)
+        ).regime
+        == "unknown"
+    )
+    monkeypatch.setenv("ALLOW_NETWORK", "true")
+    assert detector.evaluate("NIFTY", inputs).regime == "unknown"
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    live = MarketRegimeDetector(structural_selection=True)
+    assert live.evaluate("NIFTY", inputs).regime == "unknown"
+
+
 def test_volume_spike_alone_cannot_establish_price_volatility() -> None:
     detector = MarketRegimeDetector()
     for volume in (2.0, 5.0, 100.0):

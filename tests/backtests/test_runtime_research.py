@@ -147,10 +147,11 @@ def test_replay_regime_policy_preserves_captured_and_explicit_profiles() -> None
 
 
 @pytest.mark.parametrize(
-    ("range_vwap", "retest_only"), [(False, False), (True, False), (False, True)]
+    ("range_vwap", "retest_only", "local_range"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],
 )
 def test_recorded_feed_bootstraps_real_production_owners(
-    tmp_path, range_vwap, retest_only
+    tmp_path, range_vwap, retest_only, local_range
 ):
     import json
     import os
@@ -269,6 +270,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
     env.update(
         REPLAY_ISOLATED_PROCESS="true",
         VWAP_RESEARCH_RETEST_REBREAK_ONLY="true",  # baseline must ignore inheritance
+        RANGE_VWAP_LOCAL_REPLAY="true",
         EXECUTION_MODE="LIVE_SIMULATION",
         ENABLE_LIVE="false",
         ENABLE_LIVE_TRADING="false",
@@ -287,6 +289,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
             "--output",
             str(tmp_path / "run"),
             *(["--range-vwap"] if range_vwap else []),
+            *(["--range-vwap-local", "--regime-profile", "structural_v2"] if local_range else []),
             *(["--vwap-retest-rebreak-only"] if retest_only else []),
         ],
         cwd=tmp_path,
@@ -304,7 +307,8 @@ def test_recorded_feed_bootstraps_real_production_owners(
     assert report["vwap_retest_rebreak_only"] is retest_only
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
     assert report["strategy_mode_profile"]["live_effective"] is True
-    assert report["regime_profile"] == "baseline"
+    assert report["range_vwap_local_replay"] is local_range
+    assert report["regime_profile"] == ("structural_v2" if local_range else "baseline")
     assert report["regime_profile_source"] == "research_override"
     assert report["adaptive_policy_source"] == "unrecorded_default"
     assert report["adaptive_profit_lock_enabled"] is False
