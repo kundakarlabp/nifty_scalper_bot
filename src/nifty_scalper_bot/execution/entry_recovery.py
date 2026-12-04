@@ -9,7 +9,7 @@ Responsibilities:
 Boundaries: Wrap existing OrderManager operations; no new independent entry route.
 Safety: Never retry ambiguous broker outcomes before reconciliation. Terminal
 zero-fill cancellation is released only after confirmed flat broker exposure.
-- Ambiguous live submissions can clear only on exact fresh terminal no-fill proof.
+- Match delayed live orders by saved identity and prove a terminal flat settlement.
 """
 
 from __future__ import annotations
@@ -506,6 +506,172 @@ def _broker_positions(manager: Any) -> PositionSnapshot | None:
         return None
 
 
+_TERMINAL_PENDING_ENTRY = frozenset({"CANCELLED", "REJECTED", "EXPIRED", "COMPLETE"})
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _receipt_epoch(value: object) -> float:
+    if not isinstance(value, str):
+        raise ValueError("missing broker timestamp")
+    stamp = datetime.fromisoformat(value)
+    return (
+        stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=_IST)
+    ).timestamp()
+
+
+def _broker_whole_quantity(value: object) -> int:
+    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
+        raise ValueError("invalid broker quantity type")
+    number = float(value)
+    if not number.is_integer() or number < 0:
+        raise ValueError("invalid broker quantity")
+    return int(number)
+
+
+def pending_entry_order_evidence(
+    pending: Mapping[str, Any],
+    orders: object,
+    *,
+    now: float,
+) -> tuple[Mapping[str, Any], int] | None:
+    """Match a single uncached Kite order to the write-ahead entry."""
+    try:
+        sent = float(pending["submitted_at"])
+        if (
+            now - sent < 30
+            or datetime.fromtimestamp(now, _IST).date()
+            != datetime.fromtimestamp(sent, _IST).date()
+            or not isinstance(orders, (list, tuple))
+            or any(not isinstance(row, Mapping) for row in orders)
+        ):
+            return None
+        tag = pending["client_order_id"]
+        side = pending["side"]
+        product = pending["product"]
+        symbol = _symbol_key(pending["symbol"])
+        quantity = _broker_whole_quantity(pending["quantity"])
+        if not tag or not symbol or not product or side not in {"BUY", "SELL"}:
+            return None
+        matches = [row for row in orders if row.get("tag") == tag]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        oid = row.get("order_id")
+        filled = _broker_whole_quantity(row["filled_quantity"])
+        status = row.get("status")
+        if (
+            not isinstance(oid, str)
+            or not oid.strip()
+            or row.get("exchange") != "NFO"
+            or _symbol_key(row.get("tradingsymbol")) != symbol
+            or row.get("product") != product
+            or row.get("transaction_type") != side
+            or _broker_whole_quantity(row["quantity"]) != quantity
+            or not 0 <= filled <= quantity
+            or not sent - 2 <= _receipt_epoch(row.get("order_timestamp")) <= now
+            or status not in _TERMINAL_PENDING_ENTRY | {"OPEN", "PARTIALLY_FILLED"}
+            or (status == "COMPLETE" and (filled != quantity or not filled))
+            or (
+                status in {"OPEN", "PARTIALLY_FILLED"}
+                and (
+                    filled == quantity
+                    or filled
+                    + _broker_whole_quantity(row["pending_quantity"])
+                    + _broker_whole_quantity(row.get("cancelled_quantity", 0))
+                    != quantity
+                )
+            )
+            or (
+                status in _TERMINAL_PENDING_ENTRY
+                and _broker_whole_quantity(row.get("pending_quantity", 0)) != 0
+            )
+        ):
+            return None
+        return row, filled
+    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def pending_entry_is_settled(
+    broker: Any,
+    pending: Mapping[str, Any],
+    orders: list[Mapping[str, Any]],
+    row: Mapping[str, Any],
+    filled: int,
+    *,
+    now: float,
+) -> bool:
+    """Release only a terminal order with no working orders and proved flatness."""
+    symbol = pending["symbol"]
+    product = pending["product"]
+    if row.get("status") not in _TERMINAL_PENDING_ENTRY or any(
+        other is not row
+        and _symbol_key(other.get("tradingsymbol") or other.get("symbol"))
+        == _symbol_key(symbol)
+        and other.get("status") not in _TERMINAL_PENDING_ENTRY
+        for other in orders
+    ):
+        return False
+    try:
+        snapshot = decode_position_snapshot(broker.get_positions())
+        if snapshot.quantity_for(symbol, product=product) != 0:
+            return False
+        if not filled:
+            return True
+        fills = broker.get_day_trades()
+        if not isinstance(fills, list) or any(
+            not isinstance(t, Mapping) for t in fills
+        ):
+            return False
+        sent = float(pending["submitted_at"])
+        entry = exit_ = 0
+        last_entry = 0.0
+        first_exit = float("inf")
+        seen: set[str] = set()
+        orders_by_id = {order.get("order_id"): order for order in orders}
+        for fill in fills:
+            if _symbol_key(fill.get("tradingsymbol")) != _symbol_key(symbol):
+                continue
+            if fill.get("exchange") != "NFO" or fill.get("product") != product:
+                return False
+            at = _receipt_epoch(fill.get("fill_timestamp"))
+            if at < sent - 2:
+                continue
+            if at > now:
+                return False
+            trade_id = fill.get("trade_id")
+            if not isinstance(trade_id, str) or not trade_id or trade_id in seen:
+                return False
+            seen.add(trade_id)
+            qty = _broker_whole_quantity(fill.get("quantity"))
+            price = _positive(fill, "average_price")
+            if not qty or price is None or price <= 0:
+                return False
+            oid = fill.get("order_id")
+            same_side = fill.get("transaction_type") == pending["side"]
+            if oid == row.get("order_id") and same_side:
+                entry += qty
+                last_entry = max(last_entry, at)
+            elif not same_side and fill.get("transaction_type") in {"BUY", "SELL"}:
+                other = orders_by_id.get(oid)
+                if (
+                    not other
+                    or other.get("status") not in _TERMINAL_PENDING_ENTRY
+                    or other.get("exchange") != "NFO"
+                    or other.get("product") != product
+                    or _symbol_key(other.get("tradingsymbol")) != _symbol_key(symbol)
+                    or other.get("transaction_type") != fill.get("transaction_type")
+                ):
+                    return False
+                exit_ += qty
+                first_exit = min(first_exit, at)
+            else:
+                return False
+        return entry == exit_ == filled and last_entry <= first_exit
+    except Exception:  # broker or evidence failure must keep the durable hold
+        return False
+
+
 def pending_entry_is_terminal_unfilled(
     manager: Any,
     pending: Mapping[str, Any],
@@ -517,66 +683,21 @@ def pending_entry_is_terminal_unfilled(
     if broker is None:
         return False
     try:
-        submitted_at = float(pending["submitted_at"])
-        ist = timezone(timedelta(hours=5, minutes=30))
-        if (
-            now - submitted_at < 30
-            or datetime.fromtimestamp(now, ist).date()
-            != datetime.fromtimestamp(submitted_at, ist).date()
-        ):
-            return False
-        tag = pending["client_order_id"]
-        symbol = pending["symbol"]
-        product = str(pending["product"]).strip().upper()
-        side = str(pending["side"]).strip().upper()
-        if not tag or not symbol or not product or side not in {"BUY", "SELL"}:
-            return False
         orders = broker.get_orders(allow_cache_fallback=False)
-        if not isinstance(orders, (list, tuple)) or any(
-            not isinstance(row, Mapping) for row in orders
-        ):
-            return False
-        matches = [row for row in orders if row.get("tag") == tag]
-        if len(matches) != 1:
-            return False
-        row = matches[0]
-        observed = row.get("order_timestamp")
-        if not isinstance(observed, str):
-            return False
-        order_time = datetime.fromisoformat(observed)
-        if order_time.tzinfo is None:
-            order_time = order_time.replace(tzinfo=ist)
-        if not submitted_at - 2 <= order_time.timestamp() <= now:
-            return False
-        if (
-            not str(row.get("order_id") or "").strip()
-            or row.get("exchange") != "NFO"
-            or _symbol_key(row.get("tradingsymbol")) != _symbol_key(symbol)
-            or row.get("product") != product
-            or row.get("transaction_type") != side
-            or float(row["quantity"]) != float(pending["quantity"])
-            or row.get("status") not in {"CANCELLED", "REJECTED", "EXPIRED"}
-            or type(row.get("filled_quantity")) is bool
-            or float(row["filled_quantity"]) != 0
-        ):
-            return False
-        # An unrelated working order or malformed position for this contract
-        # must not be used to resolve the hold.
-        if any(
-            other is not row
-            and _symbol_key(other.get("tradingsymbol") or other.get("symbol"))
-            == _symbol_key(symbol)
-            and other.get("status")
-            not in {"CANCELLED", "REJECTED", "EXPIRED", "COMPLETE"}
-            for other in orders
-        ):
-            return False
-        quantity: int = decode_position_snapshot(broker.get_positions()).quantity_for(
-            symbol, product=product
-        )
-        return quantity == 0
-    except Exception:  # broker or evidence failure must leave the durable hold
+    except Exception:
         return False
+    evidence = pending_entry_order_evidence(pending, orders, now=now)
+    if evidence is None:
+        return False
+    row, filled = evidence
+    return not filled and pending_entry_is_settled(
+        broker,
+        pending,
+        list(orders),
+        row,
+        filled,
+        now=now,
+    )
 
 
 def _reconcile_intent(
