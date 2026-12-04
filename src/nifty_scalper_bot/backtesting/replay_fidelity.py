@@ -4,6 +4,8 @@ Responsibilities: Validate archive integrity with the existing replay validators
 audit_session inspects selected CE/PE quote provenance, two-sided books and five-level
 depth within each basket segment. _missing_market_minute_ranges reports exact IST
 minutes without observed quote updates, without reconstructing or inventing ticks.
+Observation-only inventory can span independent process runs with explicit upstream
+loss labels; executable replay validation remains strict.
 Ownership stays with the offline replay-audit layer.
 Safety: Missing or partial depth cannot certify quote context; this audit never
 recovers exchange messages, proves fills, or changes live trading decisions.
@@ -20,7 +22,10 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from nifty_scalper_bot.backtesting.runtime_research import validate_replay_epochs
+from nifty_scalper_bot.backtesting.runtime_research import (
+    validate_replay_epochs,
+    validate_snapshot,
+)
 from nifty_scalper_bot.storage.replay_archive import archive_fingerprint, iter_session
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -116,13 +121,23 @@ def _missing_market_minute_ranges(observed: set[str]) -> list[dict[str, Any]]:
     ]
 
 
-def audit_session(path: Path, *, gap_seconds: float = 120) -> dict[str, Any]:
+def audit_session(
+    path: Path, *, gap_seconds: float = 120, observation_only: bool = False
+) -> dict[str, Any]:
+    """Audit observed coverage without treating restart epochs as continuous state."""
     if not math.isfinite(gap_seconds) or not 0 < gap_seconds <= 900:
         raise ValueError("replay_audit_invalid_gap")
-    events, first, snapshots = validate_replay_epochs(path)
-    active = _selected(first)
-    if not active:
-        raise ValueError("replay_audit_missing_selected_contracts")
+    upstream_issues: dict[str, str] | None = {} if observation_only else None
+    if not observation_only:
+        _, first, _ = validate_replay_epochs(path)
+        if not _selected(first):
+            raise ValueError("replay_audit_missing_selected_contracts")
+    events = snapshots = 0
+    active: dict[str, str] = {}
+    run_ids: set[str] = set()
+    current_run: str | None = None
+    symbol_minutes: dict[str, set[str]] = defaultdict(set)
+    symbol_ticks: Counter[str] = Counter()
     counts: dict[str, Counter[str]] = defaultdict(Counter)
     minutes: dict[str, set[str]] = defaultdict(set)
     # WS two-sided quote minutes are stricter than all delivered tick minutes.
@@ -147,11 +162,25 @@ def audit_session(path: Path, *, gap_seconds: float = 120) -> dict[str, Any]:
         if path.name.endswith(".jsonl.gz")
         else path.stem
     )
-    for event in iter_session(path):
+    for event in iter_session(path, upstream_issues=upstream_issues):
+        events += 1
+        run = str(event["run_id"])
+        if run != current_run:
+            if run in run_ids:
+                raise ValueError("replay_audit_interleaved_runs")
+            run_ids.add(run)
+            current_run = run
+            current_segment = None
+            current_selection = None
+            active = {}
+            previous.clear()
         t = datetime.fromisoformat(event["available_at"]).astimezone(IST)
         if t.date().isoformat() != session_date:
             raise ValueError("replay_audit_session_date_mismatch")
         if event["kind"] == "snapshot":
+            snapshots += 1
+            if observation_only:
+                validate_snapshot(event["payload"])
             active = _selected(event["payload"])
             if not active:
                 raise ValueError("replay_audit_snapshot_basket_unidentified")
@@ -170,6 +199,10 @@ def audit_session(path: Path, *, gap_seconds: float = 120) -> dict[str, Any]:
         if not isinstance(symbol, str):
             missing_symbol += 1
             continue
+        symbol_ticks[symbol] += 1
+        in_market = 9 * 60 + 15 <= t.hour * 60 + t.minute < 15 * 60 + 30
+        if in_market:
+            symbol_minutes[symbol].add(t.strftime("%H:%M"))
         role = next((k for k, v in active.items() if v == symbol), None)
         if role is None and symbol == "NSE:NIFTY":
             role = "SPOT"
@@ -180,7 +213,7 @@ def audit_session(path: Path, *, gap_seconds: float = 120) -> dict[str, Any]:
         c["ticks"] += 1
         if current_segment is not None:
             current_segment[role]["ticks"] += 1
-        if 9 * 60 + 15 <= t.hour * 60 + t.minute < 15 * 60 + 30:
+        if in_market:
             c["market_session_ticks"] += 1
             minutes[role].add(t.strftime("%H:%M"))
             seconds_observed[role].add(t.strftime("%H:%M:%S"))
@@ -198,9 +231,7 @@ def audit_session(path: Path, *, gap_seconds: float = 120) -> dict[str, Any]:
         ):
             bid, ask = tick.get("bid"), tick.get("ask")
             valid_top = _number(bid) and _number(ask) and bid <= ask
-            if (top or valid_top) and (
-                9 * 60 + 15 <= t.hour * 60 + t.minute < 15 * 60 + 30
-            ):
+            if (top or valid_top) and in_market:
                 websocket_quote_minutes[role].add(t.strftime("%H:%M"))
         if top:
             c["uncrossed_two_sided_depth_ticks"] += 1
@@ -292,6 +323,17 @@ def audit_session(path: Path, *, gap_seconds: float = 120) -> dict[str, Any]:
         "capture_sha256": archive_fingerprint(path),
         "event_count": events,
         "snapshot_count": snapshots,
+        "recording_runs": len(run_ids),
+        "observation_only": observation_only,
+        "upstream_issues": dict(upstream_issues or {}),
+        "symbol_quote_update_coverage": {
+            symbol: {
+                "observed_ticks": count,
+                "observed_market_minutes": len(symbol_minutes[symbol]),
+                "observed_minute_labels_ist": sorted(symbol_minutes[symbol]),
+            }
+            for symbol, count in sorted(symbol_ticks.items())
+        },
         "basket_versions": len(basket_versions),
         "basket_segments": len(basket_segments),
         "basket_segments_with_quote_context": verified_segments,
@@ -305,7 +347,8 @@ def audit_session(path: Path, *, gap_seconds: float = 120) -> dict[str, Any]:
         "quote_update_coverage_is_not_exchange_completeness": True,
         "full_session_selected_coverage_proven": False,
         "roles": roles,
-        "archive_integrity_verified": True,
+        "writer_integrity_verified": True,
+        "archive_integrity_verified": not bool(upstream_issues),
         "observed_selected_context_available": usable_context,
         "actual_exchange_stream_completeness_proven": False,
         "historical_exchange_fills_available": False,
