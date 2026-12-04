@@ -1,4 +1,9 @@
-"""Typed exception hierarchy for the Nifty scalper bot."""
+"""Typed failure hierarchy for the NIFTY scalper.
+
+Broker placement distinguishes an explicit rejection from an unknown outcome
+so order owners can keep the reconciliation hold without re-sending requests.
+These exceptions classify failures only; they do not perform recovery.
+"""
 
 from __future__ import annotations
 
