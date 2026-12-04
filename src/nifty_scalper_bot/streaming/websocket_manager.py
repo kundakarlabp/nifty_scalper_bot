@@ -435,9 +435,10 @@ class WebSocketManager:
     ) -> None:
         """Apply still-relevant commands serially to the current ticker."""
         with self._subscription_lock:
+            active_ticker = self._ticker
             if (
-                ticker is None
-                or ticker is not self._ticker
+                ticker is not active_ticker
+                or active_ticker is None
                 or self._shutdown
                 or self._manual_disconnect
                 or not self._connected.is_set()
@@ -446,14 +447,14 @@ class WebSocketManager:
             try:
                 wanted = sorted(set(add) & self._tokens)
                 if wanted:
-                    self._subscribe_full(ticker, wanted)
+                    self._subscribe_full(active_ticker, wanted)
                     self._log_ws_subscriptions(wanted)
                 mode_tokens = sorted(set(full_only) & self._tokens)
                 if mode_tokens:
-                    ticker.set_mode(ticker.MODE_FULL, mode_tokens)
+                    active_ticker.set_mode(active_ticker.MODE_FULL, mode_tokens)
                 obsolete = sorted(set(remove) - self._tokens)
                 if obsolete:
-                    ticker.unsubscribe(obsolete)
+                    active_ticker.unsubscribe(obsolete)
             except Exception as exc:
                 self._logger.error(
                     "WebSocket subscription dispatch failed: %s", exc, exc_info=True
