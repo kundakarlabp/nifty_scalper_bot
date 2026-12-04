@@ -38,6 +38,7 @@ Safe-edit notes:
   the existing entry gate stays blocked pending broker reconciliation.
 - LIVE entries and reducing placements are write-ahead reserved. Ambiguous
   broker responses do not authorize another placement across timeout or restart.
+  Write-ahead entries retain a canonical order template for delayed fills.
 - Selected-option bid/ask admission applies to entry, not protective reductions;
   an attached canonical bracket exclusively owns stop-triggered exits.
 - LIVE reducing quantities require fresh signed broker net and authoritative
@@ -69,7 +70,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import Event, RLock, Thread, get_ident
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1073,6 +1074,8 @@ class OrderManager:
             except (OSError, ValueError, TypeError):
                 self._entry_submission_ledger_corrupt = True
         self._entry_submission_ledger = AtomicKV(entry_ledger_path)
+        self._entry_submission_active_tag: str | None = None
+        self._entry_submission_owner_thread: int | None = None
         self._orders: dict[str, OrderDetails] = {}
         # ENTRY submissions currently between the single-position gate and
         # local order registration (symbol -> reservation wall-clock ts).
@@ -4025,6 +4028,46 @@ class OrderManager:
             value = str(raw).strip()
             return value if value.lower() not in {"", "none", "null", "0"} else None
 
+        def _new_order_details(order_id: str) -> OrderDetails:
+            return OrderDetails(
+                order_id=order_id,
+                symbol=normalized_symbol,
+                side=side,
+                order_type=order_type,
+                quantity=quantity,
+                price=float(price or 0.0),
+                status=OrderStatus.PENDING,
+                timestamp=datetime.now(timezone.utc),
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                tag=tag,
+                product=product,
+                average_price=0.0,
+                intent=cast(OrderIntent, normalized_intent),
+                intended_position_side=intended_position_side,
+                signal_id=signal_id,
+                client_order_id=client_order_id,
+                trade_lifecycle_id=trade_lifecycle_id,
+                linked_entry_order_id=linked_entry_order_id,
+                bracket_id=bracket_id,
+                basket_version=basket_version,
+                instrument_token=instrument_token,
+                contract_expiry=contract_expiry,
+                requested_lots=requested_lots,
+                resolved_lot_size=resolved_lot_size,
+                trade_provenance={
+                    **dict(trade_provenance or {}),
+                    **(
+                        {"entry_order_original_limit_price": float(price)}
+                        if normalized_intent == "ENTRY"
+                        and side == "BUY"
+                        and normalized_symbol.endswith(("CE", "PE"))
+                        and price is not None
+                        else {}
+                    ),
+                },
+            )
+
         durable_entry = entry_lifecycle and self.execution_mode == "LIVE"
         if durable_entry:
             # Reserve globally so a different symbol/signal cannot bypass a lost ack.
@@ -4045,8 +4088,14 @@ class OrderManager:
                                 "product": str(product),
                                 "quantity": int(quantity),
                                 "submitted_at": time.time(),
+                                "order_template": {
+                                    **self._serialize(_new_order_details("")),
+                                    "tag": tag,
+                                },
                             },
                         )
+                        self._entry_submission_active_tag = unique_client_id
+                        self._entry_submission_owner_thread = get_ident()
                         entry_block_reason = None
                     except (OSError, TypeError, ValueError):
                         entry_block_reason = "uncertain_entry_ledger_write_failed"
@@ -4260,44 +4309,7 @@ class OrderManager:
                         )
 
                     # B. Register Order Locally
-                    details = OrderDetails(
-                        order_id=order_id,
-                        symbol=normalized_symbol,
-                        side=side,
-                        order_type=order_type,
-                        quantity=quantity,
-                        price=float(price or 0.0),
-                        status=OrderStatus.PENDING,
-                        timestamp=datetime.now(timezone.utc),
-                        stop_loss=stop_loss,
-                        take_profit=take_profit,
-                        tag=tag,
-                        product=product,
-                        average_price=0.0,
-                        intent=cast(OrderIntent, normalized_intent),
-                        intended_position_side=intended_position_side,
-                        signal_id=signal_id,
-                        client_order_id=client_order_id,
-                        trade_lifecycle_id=trade_lifecycle_id,
-                        linked_entry_order_id=linked_entry_order_id,
-                        bracket_id=bracket_id,
-                        basket_version=basket_version,
-                        instrument_token=instrument_token,
-                        contract_expiry=contract_expiry,
-                        requested_lots=requested_lots,
-                        resolved_lot_size=resolved_lot_size,
-                        trade_provenance={
-                            **dict(trade_provenance or {}),
-                            **(
-                                {"entry_order_original_limit_price": float(price)}
-                                if normalized_intent == "ENTRY"
-                                and side == "BUY"
-                                and normalized_symbol.endswith(("CE", "PE"))
-                                and price is not None
-                                else {}
-                            ),
-                        },
-                    )
+                    details = _new_order_details(order_id)
                     self._register_order(details)
                     # Sync PositionManager's pending-order registry so the
                     # incoming broker fill is attributed to OUR order (intent
@@ -14421,7 +14433,19 @@ class OrderManager:
                 return
 
             # 3. Fetch Orders safely via Circuit Breaker
-            response = self._call_broker(fetcher)
+            repair = getattr(self, "_recover_delayed_entry_from_orders", None)
+            reconcile_uncertain_entry = (
+                callable(repair)
+                and self.execution_mode == "LIVE"
+                and bool(self._entry_submission_ledger.get("pending"))
+            )
+            if reconcile_uncertain_entry:
+                strict_fetch = getattr(self._broker, "get_orders", None)
+                if not callable(strict_fetch):
+                    return
+                response = self._call_broker(strict_fetch, allow_cache_fallback=False)
+            else:
+                response = self._call_broker(fetcher)
             if not response:
                 return
 
@@ -14433,6 +14457,12 @@ class OrderManager:
                 response, (str, bytes)
             ):
                 broker_orders = list(response)
+
+            if reconcile_uncertain_entry and callable(repair):
+                recovered_id = repair(response)
+                if recovered_id:
+                    # The canonical update path has already applied this evidence.
+                    pending_ids.discard(recovered_id)
 
             # Feed the exact broker orderbook snapshot into the canonical
             # PositionManager ledger even when there are no locally pending orders.
