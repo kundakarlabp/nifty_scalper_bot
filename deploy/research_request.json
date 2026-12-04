@@ -1,8 +1,11 @@
 {
-  "id": "research-20261203-targeted-epochs-07-08",
+  "id": "research-20261203-local-range-paired-07-08",
   "days": 1,
   "mode": "runtime",
   "session_date": "2026-12-03",
-  "profile": "captured_baseline",
-  "epoch_indexes": [7, 8]
+  "profile": "paired_local_range",
+  "epoch_indexes": [
+    7,
+    8
+  ]
 }

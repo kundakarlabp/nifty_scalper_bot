@@ -13,7 +13,8 @@ Independent rolling-VWAP reclaims are separate from session-VWAP excursions.
 Range markouts consume causal catalog lots scoped to the observed contract phase.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
-Runtime worker summaries expose allowlisted aggregates, never raw tapes or fills.
+Runtime worker summaries expose allowlisted paired-exit and local-range
+aggregates and tape digests, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1388,6 +1389,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 "profile",
                 "state",
                 "comparison_state",
+                "archive_sha256",
                 "error_code",
                 "worker_error_code",
                 "failed_stress_bps",
@@ -1411,16 +1413,25 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                         "slippage_bps_per_side",
                         "baseline_entry_count",
                         "adaptive_entry_count",
+                        "candidate_entry_count",
+                        "comparison_scope",
+                        "archive_sha256",
+                        "events_processed",
+                        "observed_selected_context_available",
                         "entry_parity",
                         "regime_profile",
                         "regime_profile_source",
                         "baseline_net",
                         "adaptive_net",
+                        "candidate_net",
                         "net_delta",
+                        "net_delta_semantics",
                         "baseline_fees",
                         "adaptive_fees",
+                        "candidate_fees",
                         "baseline_drawdown",
                         "adaptive_drawdown",
+                        "candidate_drawdown",
                         "blocker",
                     ),
                 )

@@ -4,7 +4,8 @@ Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
-run_recorded_replays supports unchanged captured-config and paired exits research;
+run_recorded_replays supports captured-config, paired exits and paired local-range
+research on the host's existing tape;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
@@ -88,7 +89,7 @@ def validate_request(
     profile = payload.get("profile", "paired_adaptive")
     if mode not in {"all", "components", "runtime", "epoch_audit"}:
         raise ValueError("unsupported research mode")
-    if profile not in {"paired_adaptive", "captured_baseline"}:
+    if profile not in {"paired_adaptive", "captured_baseline", "paired_local_range"}:
         raise ValueError("unsupported research replay profile")
     if profile != "paired_adaptive" and mode != "runtime":
         raise ValueError("captured_baseline_requires_runtime_mode")
@@ -133,8 +134,16 @@ def validate_request(
     else:
         end = current_date - timedelta(days=1)
     epoch_indexes = payload.get("epoch_indexes")
+    if profile == "paired_local_range" and (
+        pinned is None or mode != "runtime" or "epoch_indexes" not in payload
+    ):
+        raise ValueError("local_range_requires_pinned_epoch_selection")
     if "epoch_indexes" in payload:
-        if pinned is None or mode != "runtime" or profile != "captured_baseline":
+        if (
+            pinned is None
+            or mode != "runtime"
+            or profile not in {"captured_baseline", "paired_local_range"}
+        ):
             raise ValueError("epoch_selection_requires_pinned_captured_baseline")
         if (
             not isinstance(epoch_indexes, list)
@@ -1006,8 +1015,8 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                     report["deferred_from"] = day
                     report["deferred_epoch"] = epoch_index
                     break
+                label = epoch_path.parent.name if epoch_path != path else "epoch-01"
                 if epoch_indexes is not None:
-                    label = epoch_path.parent.name if epoch_path != path else "epoch-01"
                     run_directory = directory / f"result-{label}"
                 else:
                     run_directory = (
@@ -1060,6 +1069,26 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                     report["deferred_from"] = day
                     report["deferred_epoch"] = epoch_index
                     break
+                local_range = request.get("profile") == "paired_local_range"
+                comparison_args = (
+                    [
+                        "--compare-local-range",
+                        "--regime-profile",
+                        "structural_v2",
+                        "--stress-bps",
+                        "25",
+                    ]
+                    if local_range
+                    else [
+                        "--compare-adaptive",
+                        "--regime-profile",
+                        "captured",
+                        "--stress-bps",
+                        "10",
+                        "25",
+                        "50",
+                    ]
+                )
                 with (run_directory / "worker.log").open("w") as log:
                     try:
                         result = subprocess.run(
@@ -1070,15 +1099,9 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                 str(epoch_path.resolve()),
                                 "--output",
                                 str(run_directory.resolve()),
-                                "--compare-adaptive",
-                                "--regime-profile",
-                                "captured",
                                 "--budget-seconds",
                                 str(remaining - _RUNTIME_REPLAY_REPORT_GRACE_SECONDS),
-                                "--stress-bps",
-                                "10",
-                                "25",
-                                "50",
+                                *comparison_args,
                             ],
                             cwd=run_directory,
                             env=env,
@@ -1114,6 +1137,19 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                     "run_id": run_id,
                                     "state": "completed" if success else "failed",
                                     "comparison_state": payload.get("state"),
+                                    **(
+                                        {
+                                            "profile": "paired_local_range",
+                                            "epoch_index": int(
+                                                label.removeprefix("epoch-")
+                                            ),
+                                            "archive_sha256": payload.get(
+                                                "archive_sha256"
+                                            ),
+                                        }
+                                        if local_range
+                                        else {}
+                                    ),
                                     "error_code": payload.get("blocker")
                                     or payload.get("error_code"),
                                     "worker_error_code": payload.get(
