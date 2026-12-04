@@ -31,6 +31,14 @@ class OrderPlacementError(BrokerError):
     """Raised when order placement fails after retries or validation."""
 
 
+class OrderSubmissionUncertain(OrderPlacementError):
+    """The order may have reached the broker; do not submit it again."""
+
+
+class OrderSubmissionRejected(OrderPlacementError):
+    """A structured broker response explicitly declined the placement."""
+
+
 class DataStaleError(BotError):
     """Raised when market data is considered stale."""
 
@@ -47,6 +55,8 @@ __all__ = [
     "BrokerAuthenticationError",
     "BrokerBalanceUnavailableError",
     "OrderPlacementError",
+    "OrderSubmissionRejected",
+    "OrderSubmissionUncertain",
     "DataStaleError",
     "WebSocketError",
 ]
