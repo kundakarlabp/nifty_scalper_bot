@@ -81,6 +81,8 @@ def capture_storage_status(
     recorded = 0
     upstream_missing = 0
     upstream_by_source = {"dropped": 0, "coalesced": 0, "legacy_queue_dropped": 0}
+    coalesced_by_priority: dict[str, int] = defaultdict(int)
+    coalescing_unattributed = 0
     max_queue = 0
     max_writer_lag_ms = 0.0
     effective_capacities: list[int] = []
@@ -119,6 +121,36 @@ def capture_storage_status(
                         accounting_valid = False
                         continue
                     upstream_by_source[key] += after - before
+                start_total = initial.get("coalesced")
+                end_total = latest.get("coalesced")
+                if (
+                    type(start_total) is int
+                    and type(end_total) is int
+                    and 0 <= start_total <= end_total
+                ):
+                    priority_prefix = "coalesced_priority:"
+                    role_counts: dict[str, int] = {}
+                    valid_roles = True
+                    for key in latest:
+                        if not key.startswith(priority_prefix):
+                            continue
+                        before, after = initial.get(key), latest.get(key)
+                        if (
+                            type(before) is not int
+                            or type(after) is not int
+                            or not 0 <= before <= after
+                        ):
+                            valid_roles = False
+                            break
+                        role_counts[key[len(priority_prefix) :]] = after - before
+                    total = end_total - start_total
+                    attributed = sum(role_counts.values())
+                    if valid_roles and attributed <= total:
+                        for role, count in role_counts.items():
+                            coalesced_by_priority[role] += count
+                        coalescing_unattributed += total - attributed
+                    else:
+                        coalescing_unattributed += total
             if not accounting_valid:
                 upstream_missing += 1
             dropped += max(0, int(obj.get("dropped") or 0))
@@ -172,6 +204,8 @@ def capture_storage_status(
         "max_writer_lag_ms": round(max_writer_lag_ms, 3),
         "upstream_lost_or_coalesced": upstream_losses,
         "upstream_loss_by_source": upstream_by_source,
+        "upstream_coalesced_by_priority": dict(coalesced_by_priority),
+        "upstream_coalesced_unattributed": coalescing_unattributed,
         "upstream_accounting_unavailable_runs": upstream_missing,
         "observed_loss_free": bool(
             tape_present
