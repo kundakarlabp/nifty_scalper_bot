@@ -114,6 +114,41 @@ async def test_runtime_readiness_uses_live_tick_without_subscription() -> None:
 
 
 @pytest.mark.asyncio
+async def test_future_cache_time_cannot_prove_selected_option_delivery(
+    monkeypatch,
+) -> None:
+    snaps = {
+        "NSE:NIFTY": Snap(25000, 2),
+        "NFO:CE": SimpleNamespace(ltp=100),
+        "NFO:PE": SimpleNamespace(ltp=110),
+    }
+    future = (datetime.now(UTC) + timedelta(minutes=2)).isoformat()
+    mdm = SimpleNamespace(
+        get_symbol_snapshot=lambda s: snaps.get(s),
+        get_ohlc_bars=lambda s, **k: _history_bars(),
+        _confirmed_subscriptions=set(),
+        _symbol_to_token={"NFO:CE": 1, "NFO:PE": 2},
+        _last_tick_ts={"NFO:CE": future, "NFO:PE": future},
+    )
+    ctx = make_ctx(mdm)
+    lines = []
+    monkeypatch.setattr(
+        app.LOGGER,
+        "info",
+        lambda fmt, *args, **kwargs: (
+            lines.append(fmt % args)
+            if fmt.startswith("LIVE_READINESS_COMPUTED")
+            else None
+        ),
+    )
+    await app._recompute_and_push_runtime_readiness(ctx, reason="test")
+    (line,) = lines
+    assert "ce_subscription_or_live_tick=False" in line
+    assert "pe_subscription_or_live_tick=False" in line
+    assert ctx.live_orders_armed is False
+
+
+@pytest.mark.asyncio
 async def test_live_orders_not_armed_without_tradable_quote() -> None:
     snaps = {
         "NSE:NIFTY": Snap(25000, 2),

@@ -6144,10 +6144,9 @@ class MarketDataManager:
                 tick = self._latest_ticks.get(symbol)
                 if not isinstance(tick, Mapping):
                     continue
-                source = str(
-                    tick.get("source") or self._last_tick_source.get(symbol) or ""
-                ).lower()
-                bid_ask_source = str(tick.get("bid_ask_source") or "").lower()
+                source = str(tick.get("source") or "").strip().lower()
+                if source not in {"ws", "ws_full", "full", "websocket"}:
+                    continue
                 qr = evaluate_quote_readiness(
                     symbol,
                     tick,
@@ -6156,11 +6155,7 @@ class MarketDataManager:
                     ),
                     max_age_s=self._option_stale_seconds,
                 )
-                if qr.tradable_quote_ready and (
-                    source in {"ws", "ws_full", "full"}
-                    or bid_ask_source
-                    in {"market_depth", "ws_full", "top_level", "best_bid_ask"}
-                ):
+                if qr.tradable_quote_ready:
                     return True
         return False
 
@@ -13717,8 +13712,8 @@ class MarketDataManager:
             return 1_000_000_000
         if ts_ms is None:
             return 1_000_000_000
-        age_ms = int(max(0.0, self._now_ms() - float(ts_ms)))
-        return age_ms
+        age_ms = self._now_ms() - float(ts_ms)
+        return int(age_ms) if math.isfinite(age_ms) and age_ms >= 0 else 1_000_000_000
 
     def cached_mid(self, symbol: str) -> tuple[float | None, int | None]:
         """Return cached mid-price and age for *symbol* if available.
@@ -13754,8 +13749,10 @@ class MarketDataManager:
         if not mid_entry:
             return None, None
         mid_price, ts_ms = mid_entry
-        age_ms = int(max(0.0, self._now_ms() - float(ts_ms)))
-        return float(mid_price), age_ms
+        age_ms = self._now_ms() - float(ts_ms)
+        if not math.isfinite(age_ms) or age_ms < 0:
+            return None, None
+        return float(mid_price), int(age_ms)
 
     def _jittered_interval(self, base: float) -> float:
         """Return a jittered interval preserving *base* expectation."""
