@@ -10592,7 +10592,8 @@ class MarketDataManager:
                     valid_market_time = quote_timestamp_quality_allows_hard_readiness(
                         tick
                     )
-                    receipt_age = time.time() - self._tick_received_at_epoch(tick)
+                    received_at = self._tick_received_at_epoch(tick)
+                    receipt_age = time.time() - received_at
                     receipt_mono = now_mono - receipt_age
                     if (
                         token_int is not None
