@@ -10,6 +10,8 @@ Runtime role:
 - Fast WebSocket receipt caching refuses retired option/futures tokens and
   cannot demote a validated exchange-time quote to an unverified arrival.
 - Preserves queued subscription generation through final normalization and cache writes.
+- Accepted market time and original receipt time bound quote freshness; raw
+  transport batches cannot renew authoritative feed age.
 - Rejects wrong-token and retired-generation queued ticks before candle mutation;
   preserves original ingress receipt time through normalized quote delivery.
 - Verifies reconnect from fresh current-generation required-symbol WS receipts;
@@ -724,7 +726,7 @@ class MarketDataManager:
         self._margin_snapshot: dict[str, Any] | None = None
         self._last_margin_refresh: float = 0.0
         self.latest_ticks: list[dict[str, Any]] = []
-        self.last_tick_time = time.time()
+        self.last_tick_time = 0.0
         self._stale_threshold_seconds = self._parse_float_env(
             "MDM_STALE_THRESHOLD_SECONDS", default=10.0, minimum=1.0
         )
@@ -6298,6 +6300,7 @@ class MarketDataManager:
             if not bool(readiness.get("ready")):
                 stale_required_symbols.append(symbol)
         recovery_active = bool(stale_required_symbols)
+        option_ages = [self.symbol_data_age_ms(symbol) for symbol in option_symbols]
         return {
             "trading_feed_healthy": futures_fresh
             and options_fresh
@@ -6314,6 +6317,7 @@ class MarketDataManager:
                 else 1_000_000_000
             ),
             "option_symbols": option_symbols,
+            "options_age_ms": max(option_ages, default=1_000_000_000),
             "threshold_ms": threshold,
             "required_symbols": required_symbols,
             "stale_required_symbols": stale_required_symbols,
@@ -8632,11 +8636,8 @@ class MarketDataManager:
                 self._logger.debug("process_ticks enqueue failed: %s", exc)
 
     def update_authoritative_ticks(self, ticks: list[dict[str, Any]]) -> None:
-        """Update authoritative wall-clock tick snapshot. Args: ticks. Returns: None. Raises: None."""
-
-        now = time.time()
+        """Retain the transport batch for diagnostics; accepted ticks own feed age."""
         with self._authoritative_tick_lock:
-            self.last_tick_time = now
             self.latest_ticks = list(ticks)
 
     def is_data_stale(self) -> bool:
@@ -8646,22 +8647,12 @@ class MarketDataManager:
             return (time.time() - self.last_tick_time) > self._stale_threshold_seconds
 
     def data_age_ms(self) -> int:
-        """Return authoritative feed age in milliseconds. Args: none. Returns: age ms. Raises: none."""
-
-        now = time.time()
+        """Age of the freshest accepted, market-timestamped observation."""
         with self._authoritative_tick_lock:
             last_authoritative = float(self.last_tick_time or 0.0)
-        if last_authoritative > 0.0:
-            return int(max(0.0, (now - last_authoritative) * 1000.0))
-        with self._lock:
-            tick_wallclock_values = list(self._last_tick_wallclock.values())
-            tick_arrival_values = list(self._last_tick_time.values())
-        candidates = [float(ts) for ts in tick_wallclock_values if float(ts) > 0.0]
-        candidates.extend(float(ts) for ts in tick_arrival_values if float(ts) > 0.0)
-        if not candidates:
+        if last_authoritative <= 0.0:
             return 1_000_000_000
-        freshest = max(candidates)
-        return int(max(0.0, (now - freshest) * 1000.0))
+        return int(max(0.0, (time.time() - last_authoritative) * 1000.0))
 
     def _resolve_symbol_key_safe(self, symbol: str | int) -> str | None:
         """Resolve symbol/token aliases to canonical symbol. Args: symbol. Returns: canonical or None. Raises: none."""
@@ -8683,21 +8674,9 @@ class MarketDataManager:
             return None
 
     def symbol_data_age_ms(self, symbol: str | int) -> int:
-        """Return age in milliseconds for one symbol/token. Args: symbol/token. Returns: age ms. Raises: none."""
-
-        resolved_symbol = self._resolve_symbol_key_safe(symbol)
-        if not resolved_symbol:
-            return 1_000_000_000
-        now = time.time()
-        with self._lock:
-            wallclock = float(
-                self._last_tick_wallclock.get(resolved_symbol, 0.0) or 0.0
-            )
-            arrival = float(self._last_tick_time.get(resolved_symbol, 0.0) or 0.0)
-        freshest = max(wallclock, arrival)
-        if freshest <= 0.0:
-            return 1_000_000_000
-        return int(max(0.0, (now - freshest) * 1000.0))
+        """Return conservative quote age or the missing-data sentinel."""
+        age = self.symbol_data_age_ms_or_none(symbol)
+        return 1_000_000_000 if age is None else age
 
     def symbol_data_age_ms_or_none(self, symbol: str | int) -> int | None:
         """Return age in milliseconds or None when no tick exists. Args: symbol/token. Returns: age ms or none. Raises: none."""
@@ -8725,9 +8704,29 @@ class MarketDataManager:
         with self._lock:
             freshest = 0.0
             for candidate in set(candidates):
-                wallclock = float(self._last_tick_wallclock.get(candidate, 0.0) or 0.0)
-                arrival = float(self._last_tick_time.get(candidate, 0.0) or 0.0)
-                freshest = max(freshest, wallclock, arrival)
+                tick = self._tick_cache.get(candidate) or self._latest_ticks.get(
+                    candidate
+                )
+                if tick:
+                    if not quote_timestamp_quality_allows_hard_readiness(tick):
+                        continue
+                    event = self._tick_event_wallclock(tick)
+                    received = self._tick_wallclock(tick)
+                    if (
+                        event is None
+                        or received is None
+                        or not 0.0 < event <= now
+                        or not 0.0 < received <= now
+                    ):
+                        continue
+                    freshest = max(freshest, min(event, received))
+                else:
+                    # Legacy diagnostic callers may seed receipt clocks directly.
+                    wallclock = float(
+                        self._last_tick_wallclock.get(candidate, 0.0) or 0.0
+                    )
+                    arrival = float(self._last_tick_time.get(candidate, 0.0) or 0.0)
+                    freshest = max(freshest, wallclock, arrival)
         if freshest <= 0.0:
             return None
         return int(max(0.0, (now - freshest) * 1000.0))
@@ -9908,7 +9907,8 @@ class MarketDataManager:
         token_value = cached_tick.get("instrument_token") or cached_tick.get("token")
         token_int = int(token_value) if token_value is not None else None
         now_wall = time.time()
-        exchange_ts = self._tick_wallclock(cached_tick) or now_wall
+        received_at = min(self._tick_wallclock(cached_tick) or now_wall, now_wall)
+        event_at = self._tick_event_wallclock(cached_tick)
         with self._lock:
             generation = cached_tick.get("_mdm_subscription_generation")
             if (
@@ -9936,7 +9936,7 @@ class MarketDataManager:
                 self._set_symbol_token_mapping(symbol, token_int, source="store_tick")
             self._latest_ticks[symbol] = cached_tick
             self._tick_cache[symbol] = cached_tick
-            self._last_tick_time[symbol] = float(exchange_ts)
+            self._last_tick_time[symbol] = received_at
             if "ltp" not in cached_tick or cached_tick.get("timestamp") is None:
                 self._logger.debug(
                     "Condition met: mdm_history_append_rejected",
@@ -9946,8 +9946,17 @@ class MarketDataManager:
             self._raw_tick_history[symbol].append(cached_tick)
             self._ticks_received_per_symbol[symbol] += 1
             self._symbols_with_tick.add(symbol)
-            self._last_tick_wallclock[symbol] = float(now_wall)
-            accepted_at_ms = self._now_ms()
+            self._last_tick_wallclock[symbol] = received_at
+            accepted_at_ms = received_at * 1000.0
+            if (
+                event_at is not None
+                and 0.0 < event_at <= now_wall
+                and quote_timestamp_quality_allows_hard_readiness(cached_tick)
+            ):
+                with self._authoritative_tick_lock:
+                    self.last_tick_time = max(
+                        self.last_tick_time, min(event_at, received_at)
+                    )
             self._last_quote_ts_ms[symbol] = accepted_at_ms
             bid = _coerce_float(cached_tick.get("bid"))
             ask = _coerce_float(cached_tick.get("ask"))
