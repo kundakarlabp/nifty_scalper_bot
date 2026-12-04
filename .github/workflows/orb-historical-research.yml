@@ -5,21 +5,22 @@ name: ORB historical research
 
 on:
   workflow_dispatch:
+    inputs:
+      study:
+        description: "Select one offline research study"
+        type: choice
+        default: monthly
+        options:
+          - monthly
+          - causal
   issues:
     types: [opened, reopened]
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/orb-historical-research.yml
-      - scripts/research_orb_multiyear.py
-      - src/nifty_scalper_bot/backtesting/strategy_research.py
-      - scripts/external_backtrader_oracle.py
 
 permissions:
   contents: read
 
 concurrency:
-  # Research jobs use isolated runner temp paths. Keep routine pushes together,
+  # Research jobs use isolated runner temp paths. Group manual runs by ref,
   # while each explicit issue-triggered study gets its own lane.
   group: orb-historical-research-${{ github.event_name }}-${{ github.event.issue.number || github.ref }}
   cancel-in-progress: false
@@ -27,7 +28,7 @@ concurrency:
 jobs:
   monthly-options-study:
     if: >-
-      github.event_name != 'issues' ||
+      (github.event_name == 'workflow_dispatch' && inputs.study == 'monthly') ||
       (github.event.issue.user.login == github.repository_owner &&
       (startsWith(github.event.issue.title, '[ORB Research]') ||
       (startsWith(github.event.issue.title, '[Backtest] ORB') &&
@@ -488,7 +489,7 @@ jobs:
   causal-orb-gate-study:
     # Research only: six predeclared counterfactuals on identical historical
     # option contracts. Never runs on live hosts or modifies settings.
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && inputs.study == 'causal'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:

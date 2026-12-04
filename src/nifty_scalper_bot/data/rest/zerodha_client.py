@@ -9,6 +9,7 @@ Runtime role:
   cached margin payloads as fresh broker evidence.
 - get_day_trades returns uncached REST fills; strict get_orders rejects
   incomplete responses instead of interpreting them as flat.
+- Placement POSTs are single-shot; unknown responses require reconciliation.
 - Provides broker data to owner modules.
 - Must not own live contract selection."""
 
@@ -65,6 +66,8 @@ from nifty_scalper_bot.utils.errors import (
     BrokerError,
     ConfigurationError,
     OrderPlacementError,
+    OrderSubmissionRejected,
+    OrderSubmissionUncertain,
     WebSocketError,
 )
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
@@ -779,9 +782,8 @@ class ZerodhaKiteClient(BaseBrokerClient):
             }
             params["order_type"] = mapping.get(ot_str, ot_str)
 
-        # 2. Generate Safe Unique Tag (Idempotency Key)
-        # [FIX] Use client_order_id if provided by OrderManager to ensure Retries don't duplicate
-        client_id = kwargs.get("client_order_id") or kwargs.get("tag")
+        # 2. Correlation tag only: Kite does not document tag-based deduplication.
+        client_id = params.pop("client_order_id", None) or kwargs.get("tag")
 
         if client_id:
             # Use the deterministic ID provided by the caller
@@ -811,14 +813,19 @@ class ZerodhaKiteClient(BaseBrokerClient):
                     data=clean_params,
                     expect_order_response=True,
                     operation_label="orders.place",
+                    with_retry=False,
                 )
             )
 
-            data = response.get("data", {})
-            order_id = data.get("order_id")
-            if not order_id:
-                raise OrderPlacementError(
-                    "Order placement acknowledged without order_id"
+            data = response.get("data")
+            order_id = data.get("order_id") if isinstance(data, Mapping) else None
+            if (
+                response.get("status") != "success"
+                or type(order_id) not in (str, int)
+                or str(order_id).strip().lower() in {"", "0", "none", "null"}
+            ):
+                raise OrderSubmissionUncertain(
+                    "order_submission_unconfirmed: missing valid order_id"
                 )
             return {
                 "order_id": order_id,
@@ -830,15 +837,10 @@ class ZerodhaKiteClient(BaseBrokerClient):
                 "raw_response": response,
             }
 
-        except Exception as e:
-            # [FIX] Add specific logging for 405 errors
-            if "405" in str(e):
-                self._logger.critical(
-                    f"🛑 Zerodha 405 Error (Bad URL/Method). URL: /orders/{variety}, Method: POST"
-                )
-
-            # [FIX] Fail Fast Logic
-            raise OrderPlacementError(f"Order placement failed: {e}")
+        except (OrderSubmissionRejected, OrderSubmissionUncertain):
+            raise
+        except Exception as exc:
+            raise OrderSubmissionUncertain("order_submission_unconfirmed") from exc
 
     def _normalize_order_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Return Kite-compatible order parameters for a single broker call."""
@@ -2971,8 +2973,24 @@ class ZerodhaKiteClient(BaseBrokerClient):
             error_text=message,
         ):
             self._mark_authentication_invalid(message)
-        if status in {400, 404} and expect_order_response:
-            error: Exception = OrderPlacementError(message)
+        if (
+            expect_order_response
+            and status in {400, 401, 403, 404}
+            and payload
+            and payload.get("status") == "error"
+            and payload.get("error_type")
+            in {
+                "InputException",
+                "OrderException",
+                "MarginException",
+                "HoldingException",
+                "TokenException",
+                "PermissionException",
+            }
+        ):
+            error: Exception = OrderSubmissionRejected(message)
+        elif status in {400, 404} and expect_order_response:
+            error = OrderPlacementError(message)
         elif status == 429:
             error = BrokerError("Zerodha rate limit exceeded")
         else:

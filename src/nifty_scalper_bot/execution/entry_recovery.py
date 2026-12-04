@@ -9,6 +9,7 @@ Responsibilities:
 Boundaries: Wrap existing OrderManager operations; no new independent entry route.
 Safety: Never retry ambiguous broker outcomes before reconciliation. Terminal
 zero-fill cancellation is released only after confirmed flat broker exposure.
+- Ambiguous live submissions can clear only on exact fresh terminal no-fill proof.
 """
 
 from __future__ import annotations
@@ -17,12 +18,17 @@ import math
 import os
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
 from nifty_scalper_bot.execution.broker_recovery import (
     RecoveryAction,
     RecoveryDecision,
     decide_recovery,
+)
+from nifty_scalper_bot.execution.position_snapshot import (
+    PositionSnapshot,
+    decode_position_snapshot,
 )
 from nifty_scalper_bot.utils.lot_size import resolve_lot_size
 
@@ -474,27 +480,103 @@ def _broker_orders(manager: Any) -> list[Mapping[str, Any]] | None:
         fn = getattr(broker, name, None) if broker is not None else None
         if callable(fn):
             try:
-                rows = fn() or []
+                rows = (
+                    fn(allow_cache_fallback=False)
+                    if _manager_live_mode(manager)
+                    else fn()
+                )
             except Exception:
                 return None
-            return [row for row in rows if isinstance(row, Mapping)]
+            if not isinstance(rows, (list, tuple)) or any(
+                not isinstance(row, Mapping) for row in rows
+            ):
+                return None
+            return list(rows)
     return None
 
 
-def _broker_positions(manager: Any) -> list[Mapping[str, Any]] | None:
+def _broker_positions(manager: Any) -> PositionSnapshot | None:
     broker = getattr(manager, "_broker", None)
     fn = getattr(broker, "get_positions", None) if broker is not None else None
     if not callable(fn):
         return None
     try:
-        payload = fn() or []
+        return decode_position_snapshot(fn())
     except Exception:
         return None
-    if isinstance(payload, Mapping):
-        payload = (
-            payload.get("net") or payload.get("day") or payload.get("positions") or []
+
+
+def pending_entry_is_terminal_unfilled(
+    manager: Any,
+    pending: Mapping[str, Any],
+    *,
+    now: float,
+) -> bool:
+    """Match exact same-day terminal zero-fill evidence from Kite."""
+    broker = getattr(manager, "_broker", None)
+    if broker is None:
+        return False
+    try:
+        submitted_at = float(pending["submitted_at"])
+        ist = timezone(timedelta(hours=5, minutes=30))
+        if (
+            now - submitted_at < 30
+            or datetime.fromtimestamp(now, ist).date()
+            != datetime.fromtimestamp(submitted_at, ist).date()
+        ):
+            return False
+        tag = pending["client_order_id"]
+        symbol = pending["symbol"]
+        product = str(pending["product"]).strip().upper()
+        side = str(pending["side"]).strip().upper()
+        if not tag or not symbol or not product or side not in {"BUY", "SELL"}:
+            return False
+        orders = broker.get_orders(allow_cache_fallback=False)
+        if not isinstance(orders, (list, tuple)) or any(
+            not isinstance(row, Mapping) for row in orders
+        ):
+            return False
+        matches = [row for row in orders if row.get("tag") == tag]
+        if len(matches) != 1:
+            return False
+        row = matches[0]
+        observed = row.get("order_timestamp")
+        if not isinstance(observed, str):
+            return False
+        order_time = datetime.fromisoformat(observed)
+        if order_time.tzinfo is None:
+            order_time = order_time.replace(tzinfo=ist)
+        if not submitted_at - 2 <= order_time.timestamp() <= now:
+            return False
+        if (
+            not str(row.get("order_id") or "").strip()
+            or row.get("exchange") != "NFO"
+            or _symbol_key(row.get("tradingsymbol")) != _symbol_key(symbol)
+            or row.get("product") != product
+            or row.get("transaction_type") != side
+            or float(row["quantity"]) != float(pending["quantity"])
+            or row.get("status") not in {"CANCELLED", "REJECTED", "EXPIRED"}
+            or type(row.get("filled_quantity")) is bool
+            or float(row["filled_quantity"]) != 0
+        ):
+            return False
+        # An unrelated working order or malformed position for this contract
+        # must not be used to resolve the hold.
+        if any(
+            other is not row
+            and _symbol_key(other.get("tradingsymbol") or other.get("symbol"))
+            == _symbol_key(symbol)
+            and other.get("status")
+            not in {"CANCELLED", "REJECTED", "EXPIRED", "COMPLETE"}
+            for other in orders
+        ):
+            return False
+        quantity: int = decode_position_snapshot(broker.get_positions()).quantity_for(
+            symbol, product=product
         )
-    return [row for row in payload if isinstance(row, Mapping)]
+        return quantity == 0
+    except Exception:  # broker or evidence failure must leave the durable hold
+        return False
 
 
 def _reconcile_intent(
@@ -540,6 +622,24 @@ def _reconcile_intent(
         }
         candidates.discard("")
         if wanted & candidates:
+            if _manager_live_mode(manager):
+                product = str(getattr(plan, "product", "") or "").strip().upper()
+                side = str(getattr(plan, "side", "") or "").strip().upper()
+                try:
+                    exact_geometry = (
+                        order.get("exchange") == "NFO"
+                        and str(order.get("product") or "").upper() == product
+                        and str(order.get("transaction_type") or "").upper() == side
+                        and float(order["quantity"]) == float(plan.quantity)
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    exact_geometry = False
+                if not exact_geometry:
+                    return (
+                        "unknown",
+                        None,
+                        {"reason": "matching_order_geometry_unverified"},
+                    )
             oid = str(order.get("order_id") or order.get("id") or "")
             if oid:
                 return "order_found", oid, {"order": dict(order)}
@@ -554,24 +654,13 @@ def _reconcile_intent(
     positions = _broker_positions(manager)
     if positions is None:
         return "unknown", None, {"reason": "positions_unavailable"}
-    for position in positions:
-        if (
-            _symbol_key(position.get("tradingsymbol") or position.get("symbol"))
-            != wanted_symbol
-        ):
-            continue
-        try:
-            qty = abs(
-                int(
-                    float(
-                        position.get("quantity", position.get("net_quantity", 0)) or 0
-                    )
-                )
+    for position in positions.rows:
+        if _symbol_key(position.symbol) == wanted_symbol and position.quantity != 0:
+            return (
+                "exposure_found",
+                None,
+                {"position": dict(position.raw), "quantity": abs(position.quantity)},
             )
-        except (TypeError, ValueError):
-            return "unknown", None, {"reason": "position_quantity_invalid"}
-        if qty > 0:
-            return "exposure_found", None, {"position": dict(position), "quantity": qty}
     return "absent", None, {}
 
 
@@ -653,6 +742,11 @@ def _recover_submit(original: Callable[..., Any], manager: Any, plan: Any) -> An
         bool(getattr(result, "accepted", False))
         or not bool(getattr(result, "broker_attempted", False))
         or getattr(manager, "_entry_recovery_active", False)
+        or getattr(result, "reason", None)
+        in {
+            "uncertain_order_reconciliation_pending",
+            "uncertain_entry_reconciliation_required",
+        }
     ):
         return result
     decision = decide_recovery(_failure_text(manager, result))
@@ -688,7 +782,9 @@ def _recover_submit(original: Callable[..., Any], manager: Any, plan: Any) -> An
                     details={"entry_recovery": {"outcome": state, **evidence}},
                     broker_attempted=True,
                 )
-            if state != "absent":
+            if state != "absent" or _manager_live_mode(manager):
+                # A fresh empty book is still not proof an ambiguous POST
+                # will never appear. Never turn that observation into a new LIVE order.
                 return _result_like(
                     result,
                     accepted=False,
@@ -852,21 +948,11 @@ def _broker_position_quantity(manager: Any, symbol: str) -> int | None:
     positions = _broker_positions(manager)
     if positions is None:
         return None
-    wanted = _symbol_key(symbol)
-    for position in positions:
-        if (
-            _symbol_key(position.get("tradingsymbol") or position.get("symbol"))
-            != wanted
-        ):
-            continue
-        value = position.get("quantity", position.get("net_quantity"))
-        if value in (None, ""):
-            return None
-        try:
-            return abs(int(float(value)))
-        except (TypeError, ValueError):
-            return None
-    return 0
+    try:
+        quantity: int = positions.quantity_for(symbol)
+        return abs(quantity)
+    except ValueError:
+        return None
 
 
 def _protection_verified(

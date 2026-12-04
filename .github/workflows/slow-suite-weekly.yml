@@ -1,9 +1,10 @@
+# File purpose: Run the optional slow and integration tests on demand.
+# Key responsibilities: Validate the test marker excluded from normal CI.
+# Operational constraints: Manual only; never a merge or deployment proof job.
 name: slow-suite-weekly
 # Item 7: the default suite runs -m "not slow"; this job exercises the
-# slow/integration marker set weekly so regressions there are not invisible.
+# slow/integration marker set on demand without scheduled compute.
 on:
-  schedule:
-    - cron: "30 3 * * 0"  # Sundays 03:30 UTC (09:00 IST)
   workflow_dispatch: {}
 jobs:
   slow-tests:

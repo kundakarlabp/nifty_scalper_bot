@@ -1,4 +1,9 @@
-"""Typed exception hierarchy for the Nifty scalper bot."""
+"""Typed failure hierarchy for the NIFTY scalper.
+
+Responsibilities: Distinguish explicit rejection from unknown broker outcomes
+so order owners can keep the reconciliation hold without re-sending requests.
+These exceptions classify failures only; they do not perform recovery.
+"""
 
 from __future__ import annotations
 
@@ -31,6 +36,14 @@ class OrderPlacementError(BrokerError):
     """Raised when order placement fails after retries or validation."""
 
 
+class OrderSubmissionUncertain(OrderPlacementError):
+    """The order may have reached the broker; do not submit it again."""
+
+
+class OrderSubmissionRejected(OrderPlacementError):
+    """A structured broker response explicitly declined the placement."""
+
+
 class DataStaleError(BotError):
     """Raised when market data is considered stale."""
 
@@ -47,6 +60,8 @@ __all__ = [
     "BrokerAuthenticationError",
     "BrokerBalanceUnavailableError",
     "OrderPlacementError",
+    "OrderSubmissionRejected",
+    "OrderSubmissionUncertain",
     "DataStaleError",
     "WebSocketError",
 ]
