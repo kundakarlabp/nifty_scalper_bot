@@ -2,6 +2,7 @@
 
 Runtime role:
 - WebSocket token transport: set_tokens/subscribe/unsubscribe/reconnect replay.
+- Serialize subscription writes and recheck current token intent before dispatch.
 - Preserve KiteTicker host-local naive event time as an aware instant at ingress.
 - Consumes clean token sets from MDM; ignores data callbacks from retired sessions.
 - Detects silent or stale subscribed streams; pong alone cannot restore readiness.
@@ -123,6 +124,8 @@ class WebSocketManager:
         self._api_key = api_key.strip()
         self._access_token = access_token.strip()
         self._tokens: set[int] = {int(token) for token in (tokens or [])}
+        self._token_intent_lock = threading.RLock()
+        self._subscription_lock = threading.Lock()
         self._on_tick_callback = on_tick_callback or on_tick
         self._on_error_callback = on_error
         self._on_order_update_callback: OrderUpdateCallback | None = None
@@ -397,24 +400,23 @@ class WebSocketManager:
             self._logger.error("Failure in set_tokens normalization: %s", e)
             return False
 
-        if new_tokens == self._tokens:
-            return False
+        with self._token_intent_lock:
+            old_tokens = self._tokens
+            if new_tokens == old_tokens:
+                return False
+            to_add = sorted(new_tokens - old_tokens)
+            to_remove = sorted(old_tokens - new_tokens)
+            self._tokens = new_tokens
+            ticker = self._ticker
 
-        old_tokens = set(self._tokens)
-        to_add = sorted(new_tokens - old_tokens)
-        to_remove = sorted(old_tokens - new_tokens)
-
-        ticker = self._ticker
-        connected = ticker is not None and self._connected.is_set()
-        if connected and to_remove:
-            with suppress(Exception):
-                self._schedule_blocking(lambda: ticker.unsubscribe(to_remove))
-        if connected and ticker is not None and to_add:
-            with suppress(Exception):
-                self._schedule_blocking(lambda: self._subscribe_full(ticker, to_add))
-                self._log_ws_subscriptions(to_add)
-
-        self._tokens = new_tokens
+        if ticker is not None and (
+            self._connected.is_set() or self._state == ConnectionState.CONNECTING
+        ):
+            self._schedule_blocking(
+                lambda: self._apply_subscription_delta(
+                    ticker, add=to_add, remove=to_remove
+                )
+            )
         self._logger.info(
             "ws_tokens_reconciled total=%d added=%d removed=%d",
             len(self._tokens),
@@ -422,6 +424,41 @@ class WebSocketManager:
             len(to_remove),
         )
         return True
+
+    def _apply_subscription_delta(
+        self,
+        ticker: Any,
+        *,
+        add: Sequence[int] = (),
+        remove: Sequence[int] = (),
+        full_only: Sequence[int] = (),
+    ) -> None:
+        """Apply still-relevant commands serially to the current ticker."""
+        with self._subscription_lock:
+            active_ticker = self._ticker
+            if (
+                ticker is not active_ticker
+                or active_ticker is None
+                or self._shutdown
+                or self._manual_disconnect
+                or not self._connected.is_set()
+            ):
+                return
+            try:
+                wanted = sorted(set(add) & self._tokens)
+                if wanted:
+                    self._subscribe_full(active_ticker, wanted)
+                    self._log_ws_subscriptions(wanted)
+                mode_tokens = sorted(set(full_only) & self._tokens)
+                if mode_tokens:
+                    active_ticker.set_mode(active_ticker.MODE_FULL, mode_tokens)
+                obsolete = sorted(set(remove) - self._tokens)
+                if obsolete:
+                    active_ticker.unsubscribe(obsolete)
+            except Exception as exc:
+                self._logger.error(
+                    "WebSocket subscription dispatch failed: %s", exc, exc_info=True
+                )
 
     @staticmethod
     def _subscribe_full(ticker: Any, tokens: Sequence[int]) -> None:
@@ -437,13 +474,15 @@ class WebSocketManager:
         """Add transport tokens. Args: tokens. Returns: changed flag. Raises: none."""
 
         incoming = {int(token) for token in tokens if int(token) > 0}
-        return self.set_tokens(sorted(self._tokens | incoming))
+        with self._token_intent_lock:
+            return self.set_tokens(sorted(self._tokens | incoming))
 
     def remove_tokens(self, tokens: Sequence[int]) -> bool:
         """Remove transport tokens. Args: tokens. Returns: changed flag. Raises: none."""
 
         outgoing = {int(token) for token in tokens if int(token) > 0}
-        return self.set_tokens(sorted(self._tokens - outgoing))
+        with self._token_intent_lock:
+            return self.set_tokens(sorted(self._tokens - outgoing))
 
     def subscribe_tokens(self, tokens: Sequence[int], mode: str = "full") -> None:
         """Compatibility wrapper for transport token additions. Args: tokens/mode. Returns: none. Raises: none."""
@@ -458,7 +497,9 @@ class WebSocketManager:
         if ticker is None or not self._connected.is_set() or not wanted:
             return False
         with suppress(Exception):
-            self._schedule_blocking(lambda: ticker.set_mode(ticker.MODE_FULL, wanted))
+            self._schedule_blocking(
+                lambda: self._apply_subscription_delta(ticker, full_only=wanted)
+            )
             return True
         return False
 
@@ -475,13 +516,16 @@ class WebSocketManager:
             if not requested:
                 return
             # New tokens are additions, not a replacement of existing intent.
-            existing = sorted(requested & self._tokens)
-            missing = sorted(requested - self._tokens)
-            if missing:
-                self.add_tokens(missing)
+            with self._token_intent_lock:
+                existing = sorted(requested & self._tokens)
+                missing = sorted(requested - self._tokens)
+                if missing:
+                    self.add_tokens(missing)
             ticker = self._ticker
             if existing and ticker is not None and self._connected.is_set():
-                self._schedule_blocking(lambda: self._subscribe_full(ticker, existing))
+                self._schedule_blocking(
+                    lambda: self._apply_subscription_delta(ticker, add=existing)
+                )
         except Exception as e:
             self._logger.error("WebSocket resubscribe failed: %s", e, exc_info=True)
 
@@ -889,31 +933,34 @@ class WebSocketManager:
         """Args: ws/response; Returns: none; Raises: none."""
 
         try:
-            if (
-                ws is None
-                or ws is not self._ticker
-                or self._shutdown
-                or self._manual_disconnect
-            ):
-                return
-            del response
-            self._last_pong_mono = time.monotonic()
-            self._state = ConnectionState.CONNECTING
-            self._logger.info(
-                "WEBSOCKET_RECONNECTED tokens=%d",
-                len(self._tokens),
-            )
-            if self._tokens:
-                token_list = sorted(self._tokens)
-                self._subscribe_full(ws, token_list)
-                self._log_ws_subscriptions(token_list)
+            with self._subscription_lock:
+                if (
+                    ws is None
+                    or ws is not self._ticker
+                    or self._shutdown
+                    or self._manual_disconnect
+                ):
+                    return
+                del response
+                self._last_pong_mono = time.monotonic()
+                self._state = ConnectionState.CONNECTING
                 self._logger.info(
-                    "WS_REPLAY_SUBSCRIPTIONS total=%d",
-                    len(token_list),
+                    "WEBSOCKET_RECONNECTED tokens=%d",
+                    len(self._tokens),
                 )
-            self._connected.set()
-            self._state = ConnectionState.CONNECTED
-            self._stream_health = "healthy"
+                if self._tokens:
+                    token_list = sorted(self._tokens)
+                    self._subscribe_full(ws, token_list)
+                    self._log_ws_subscriptions(token_list)
+                    self._logger.info(
+                        "WS_REPLAY_SUBSCRIPTIONS total=%d",
+                        len(token_list),
+                    )
+                if ws is not self._ticker or self._shutdown or self._manual_disconnect:
+                    return
+                self._connected.set()
+                self._state = ConnectionState.CONNECTED
+                self._stream_health = "healthy"
             if self._on_connect_callback is not None:
                 self._on_connect_callback()
         except Exception as e:
@@ -1160,9 +1207,7 @@ class WebSocketManager:
         payload = sorted(self._tokens)
         for idx in range(0, len(payload), 200):
             batch = payload[idx : idx + 200]
-            await asyncio.to_thread(ticker.subscribe, batch)
-            await asyncio.to_thread(ticker.set_mode, ticker.MODE_FULL, batch)
-            self._log_ws_subscriptions(batch)
+            await asyncio.to_thread(self._apply_subscription_delta, ticker, add=batch)
 
     def _log_ws_subscriptions(self, tokens: Sequence[int]) -> None:
         """Emit symbol/token subscription logs once per token. Args: tokens. Returns: none. Raises: none."""
