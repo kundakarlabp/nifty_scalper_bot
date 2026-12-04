@@ -1005,7 +1005,12 @@ def test_spot_basis_and_delta_provenance_required() -> None:
     result = assess_option_cost_risk(quote, **inputs)
     assert result["model_only"] is True
     assert result["observed_basis_points"] == 15
-    assert result["pricing_scenarios"]["stalled_time_stop"]["net_reward"] < 0
+    stalled = result["pricing_scenarios"]["stalled_time_stop"]
+    # ₹100 ask, two ₹1 fallback haircuts, 25 bps slippage and ₹0.20 spread.
+    assert stalled["exit_bid"] == pytest.approx(97.555)
+    assert stalled["net_reward"] < 0
+    assert result["vwap_limited_target_price_model"] == pytest.approx(110.7719)
+    assert result["stop_price_model"] == pytest.approx(95.3)
 
 
 def test_authenticated_history_recovery_preserves_open_anchor() -> None:

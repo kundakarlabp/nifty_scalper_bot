@@ -27,7 +27,7 @@ write-verified through PositionManager's same-day risk circuit before LIVE
 emission; only a proven manager non-forward or pre-broker capacity rejection
 releases a reservation.
 assess_option_cost_risk models the bid-price stop trigger separately from
-an adverse stop liquidation fill.
+an adverse stop liquidation fill and preserves decay in the stalled-exit diagnostic.
 Safety: LIVE requires an explicit pilot opt-in, attested reversal and quote
 provenance; isolated replay uses identical entry proofs with a simulated broker.
 Broker-stop, order affordability and capital gates remain authoritative.
@@ -757,9 +757,16 @@ def assess_option_cost_risk(
     ).total
     loss = (paid - stop_fill) * quantity + stop_cost
 
-    def modeled_exit(gain: float) -> dict[str, float]:
-        capped = min(max(0.0, gain), config.gross_target_r * premium_stop_points)
-        exit_bid = (ask + capped) * (1.0 - slippage) - spread
+    def modeled_exit(gain: float, *, stalled: bool = False) -> dict[str, float]:
+        # Targets cap upside; a stalled trade must retain negative premium drift.
+        change = (
+            gain
+            if stalled
+            else min(max(0.0, gain), config.gross_target_r * premium_stop_points)
+        )
+        exit_bid = (ask + change) * (1.0 - slippage) - spread
+        if stalled:
+            exit_bid = max(0.0, exit_bid)
         fees = estimate_round_trip_cost(
             entry_price=paid,
             exit_price=max(exit_bid, 0.01),
@@ -780,7 +787,7 @@ def assess_option_cost_risk(
         ),
         "at_vwap_fixed_basis": modeled_exit(nominal_gain),
         "at_vwap_adverse_basis_iv": modeled_exit(reachable_gain),
-        "stalled_time_stop": modeled_exit(-theta_loss - iv_penalty),
+        "stalled_time_stop": modeled_exit(-theta_loss - iv_penalty, stalled=True),
     }
     # Use the achievable 80%-of-VWAP exit *under stress*, not an optimistic
     # full-VWAP target, to admit research opportunities.
