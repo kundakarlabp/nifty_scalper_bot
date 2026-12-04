@@ -1,6 +1,6 @@
 """Typed failure hierarchy for the NIFTY scalper.
 
-Broker placement distinguishes an explicit rejection from an unknown outcome
+Responsibilities: Broker placement distinguishes an explicit rejection from an unknown outcome
 so order owners can keep the reconciliation hold without re-sending requests.
 These exceptions classify failures only; they do not perform recovery.
 """
