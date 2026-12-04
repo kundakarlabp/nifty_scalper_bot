@@ -18,7 +18,7 @@ Operational constraints:
     - Skip downstream partial-fill/bracket reconciliation for regressive
       broker statuses without new fills; use preserved order status for
       late cumulative-fill reconciliation.
-- Exposes the durable unresolved placement gate without retrying broker writes.
+- Reattaches exactly matched delayed fills to canonical position and bracket owners.
 """
 
 from __future__ import annotations
@@ -41,7 +41,9 @@ from nifty_scalper_bot.execution.entry_geometry import (
 from nifty_scalper_bot.execution.entry_recovery import (
     _finalize_partial_entry,
     _recover_submit,
+    pending_entry_is_settled,
     pending_entry_is_terminal_unfilled,
+    pending_entry_order_evidence,
 )
 from nifty_scalper_bot.execution.entry_recovery import (
     current_entry_blocker as _current_entry_blocker,
@@ -51,6 +53,7 @@ from nifty_scalper_bot.execution.native_entry_gate import (
     block_result,
     configure_provider,
 )
+from nifty_scalper_bot.execution.position_snapshot import decode_position_snapshot
 from nifty_scalper_bot.execution.readiness import resolve_quote_bid_ask_spread
 from nifty_scalper_bot.risk.cost_model import (
     estimate_protective_stop_limit_loss,
@@ -1069,6 +1072,9 @@ def _cached_quote(provider: Any, symbol: str) -> Mapping[str, Any] | None:
 class RuntimeOrderManager(_core.OrderManager):
     """Production order manager with native recovery and entry gating."""
 
+    _entry_submission_active_tag: str | None
+    _entry_submission_owner_thread: int | None
+
     def _extract_quote_diagnostics(self, quote: Mapping[str, Any]) -> dict[str, Any]:
         """Extend core diagnostics with existing Zerodha FULL depth fields."""
         diagnostics = dict(_core.OrderManager._extract_quote_diagnostics(self, quote))
@@ -1336,6 +1342,157 @@ class RuntimeOrderManager(_core.OrderManager):
                 )
         return remaining
 
+    def _recover_delayed_entry_from_orders(self, orders: object) -> str | None:
+        """Apply fresh Kite evidence to the exact saved intent, never re-submit it."""
+        ledger = self._entry_submission_ledger
+        with self._lock:
+            pending = ledger.get("pending")
+            if (
+                self._entry_submission_ledger_corrupt
+                or not isinstance(pending, Mapping)
+                or pending.get("client_order_id") == self._entry_submission_active_tag
+            ):
+                return None
+        now = time.time()
+        evidence = pending_entry_order_evidence(pending, orders, now=now)
+        if evidence is None or not isinstance(orders, (list, tuple)):
+            return None
+        row, filled = evidence
+        oid = str(row["order_id"])
+        symbol = str(pending["symbol"])
+        product = str(pending["product"])
+        bracket_manager = self._bracket_manager
+        local = self._positions.get_position(symbol)
+        managed_bracket = bool(
+            bracket_manager is not None and bracket_manager.is_symbol_managed(symbol)
+        )
+        if (
+            not managed_bracket
+            and not bool(getattr(local, "quantity", 0))
+            and not self._positions.get_pending_orders(symbol)
+            and pending_entry_is_settled(
+                self._broker, pending, list(orders), row, filled, now=now
+            )
+        ):
+            with self._lock:
+                if ledger.get("pending") is pending:
+                    try:
+                        ledger.delete("pending")
+                    except OSError:
+                        self._logger.critical("ENTRY_SUBMISSION_HOLD_CLEAR_FAILED")
+                    else:
+                        blocker = getattr(self, "_entry_lifecycle_blocker", None)
+                        if isinstance(blocker, Mapping):
+                            detail = blocker.get("details")
+                            if (
+                                isinstance(detail, Mapping)
+                                and detail.get("order_id") == oid
+                            ):
+                                self._entry_lifecycle_blocker = None
+                        self._logger.info("DELAYED_ENTRY_SETTLED order_id=%s", oid)
+            return None
+        if not filled or bracket_manager is None:
+            return None
+
+        average = _positive_float(row.get("average_price"))
+        try:
+            broker_quantity: int = decode_position_snapshot(
+                self._broker.get_positions()
+            ).quantity_for(symbol, product=product)
+        except Exception:  # broker state unverified
+            return None
+        side = str(pending["side"])
+        if average is None or broker_quantity != (filled if side == "BUY" else -filled):
+            return None
+
+        with self._lock:
+            if ledger.get("pending") is not pending:
+                return None
+            if managed_bracket and bracket_manager.get_bracket(oid) is None:
+                # Never attach a second bracket over the existing orphan/stop.
+                return None
+            if (
+                getattr(local, "quantity", 0)
+                and getattr(local, "order_id", None) != oid
+            ):
+                return None
+            order = self._orders.get(oid)
+            if order is None:
+                template = pending.get("order_template")
+                if not isinstance(template, Mapping):
+                    return None  # older write-ahead holds lack original stop geometry
+                if any(
+                    other is not row
+                    and _core.normalize_symbol(
+                        str(other.get("symbol") or other.get("tradingsymbol") or "")
+                    )
+                    == symbol
+                    and other.get("status")
+                    not in {"COMPLETE", "CANCELLED", "REJECTED", "EXPIRED"}
+                    for other in orders
+                ):
+                    return None
+                try:
+                    order = self._order_from_dict(
+                        {
+                            **template,
+                            "order_id": oid,
+                            "filled_quantity": 0,
+                            "applied_filled_quantity": 0,
+                            "status": _core.OrderStatus.PENDING.value,
+                        }
+                    )
+                except ValueError:
+                    return None
+                if (
+                    order.symbol != symbol
+                    or order.product != product
+                    or order.side != side
+                    or order.quantity != pending["quantity"]
+                    or order.intent != "ENTRY"
+                    or not order.stop_loss
+                    or not order.take_profit
+                ):
+                    return None
+                if row.get("order_type") != order.order_type.value.upper() or (
+                    order.order_type == _core.OrderType.LIMIT
+                    and (
+                        (_positive_float(row.get("price")) or 0.0) <= 0
+                        or abs(float(row["price"]) - order.price) > 0.011
+                    )
+                ):
+                    return None
+                order.trade_provenance["entry_open_reprice_restored"] = True
+                order.exchange_order_id = row.get("exchange_order_id")
+                self._positions.add_pending_order(
+                    order_id=oid,
+                    symbol=symbol,
+                    side=side,
+                    qty=order.quantity,
+                    price=order.price,
+                    order_type=order.order_type,
+                    intent=order.intent,
+                    bracket_id=order.bracket_id,
+                    signal_id=order.signal_id,
+                )
+                self._register_order(order)
+                self._logger.info("DELAYED_ENTRY_REATTACHED order_id=%s", oid)
+            if (
+                order.symbol != symbol
+                or order.product != product
+                or order.side != side
+                or order.quantity != pending["quantity"]
+                or order.intent != "ENTRY"
+            ):
+                return None
+
+        update = dict(row)
+        if row.get("status") == "OPEN" and 0 < filled < order.quantity:
+            update["status"] = _core.OrderStatus.PARTIALLY_FILLED.name
+        self._apply_broker_order_update(update)
+        self.save_orders()  # persist managed remainder-cancel/protection state
+        return oid
+
     def _pending_entry_submission_blocker(
         self,
         *,
@@ -1355,6 +1512,9 @@ class RuntimeOrderManager(_core.OrderManager):
             now = time.time()
             last_read = getattr(self, "_entry_submission_last_evidence_at", 0.0)
             probe = reconcile and now - last_read >= 30
+            probe = probe and (
+                pending.get("client_order_id") != self._entry_submission_active_tag
+            )
             if probe:
                 self._entry_submission_last_evidence_at = now
         if probe and pending_entry_is_terminal_unfilled(self, pending, now=now):
@@ -1536,8 +1696,18 @@ class RuntimeOrderManager(_core.OrderManager):
         # Keep setup freshness exact and call-scoped. Core still receives the
         # unchanged order kwargs; the structural stop guard can recover the
         # strategy setup only while this specific signal is under risk review.
-        with order_setup_context(cleaned_kwargs.get("signal_id")):
-            result = super().place_order(*args, **cleaned_kwargs)
+        original_submission = getattr(self, "_entry_submission_active_tag", None)
+        try:
+            with order_setup_context(cleaned_kwargs.get("signal_id")):
+                result = super().place_order(*args, **cleaned_kwargs)
+        finally:
+            if (
+                original_submission is None
+                and self._entry_submission_owner_thread == threading.get_ident()
+            ):
+                with self._lock:
+                    self._entry_submission_active_tag = None
+                    self._entry_submission_owner_thread = None
         # A non-empty native placement result is positive broker evidence that the
         # order endpoint accepted a real runtime request.  This is telemetry only:
         # it never arms trading and never substitutes for readiness/risk gates.
