@@ -9907,7 +9907,8 @@ class MarketDataManager:
         token_value = cached_tick.get("instrument_token") or cached_tick.get("token")
         token_int = int(token_value) if token_value is not None else None
         now_wall = time.time()
-        received_at = min(self._tick_wallclock(cached_tick) or now_wall, now_wall)
+        original_receipt = self._tick_wallclock(cached_tick) or now_wall
+        received_at = min(original_receipt, now_wall)
         event_at = self._tick_event_wallclock(cached_tick)
         with self._lock:
             generation = cached_tick.get("_mdm_subscription_generation")
@@ -9951,6 +9952,7 @@ class MarketDataManager:
             if (
                 event_at is not None
                 and 0.0 < event_at <= now_wall
+                and 0.0 < original_receipt <= now_wall
                 and quote_timestamp_quality_allows_hard_readiness(cached_tick)
             ):
                 with self._authoritative_tick_lock:
@@ -10590,9 +10592,21 @@ class MarketDataManager:
                     valid_market_time = quote_timestamp_quality_allows_hard_readiness(
                         tick
                     )
-                    if token_int is not None and valid_market_time:
+                    receipt_age = time.time() - self._tick_received_at_epoch(tick)
+                    receipt_mono = now_mono - receipt_age
+                    if (
+                        token_int is not None
+                        and valid_market_time
+                        and receipt_age >= 0.0
+                        and receipt_mono > 0.0
+                    ):
                         self._confirmed_subscriptions.add(token_int)
-                        self._last_valid_live_tick_mono[canonical_symbol] = now_mono
+                        self._last_valid_live_tick_mono[canonical_symbol] = max(
+                            receipt_mono,
+                            self._last_valid_live_tick_mono.get(
+                                canonical_symbol, 0.0
+                            ),
+                        )
                         self._symbol_first_tick_generation[canonical_symbol] = (
                             self._symbol_subscription_generation.get(
                                 canonical_symbol, self._subscription_generation
