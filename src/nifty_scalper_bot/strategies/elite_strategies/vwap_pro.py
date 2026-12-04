@@ -19,7 +19,6 @@ import os
 from typing import Any, Mapping
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
-from nifty_scalper_bot.data.normalizers import is_observed_completed_row
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteSignal, EliteStrategy
 from nifty_scalper_bot.strategies.elite_strategies.config_models import VWAPProStrategyConfig
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
@@ -314,6 +313,8 @@ class VWAPProStrategy(EliteStrategy):
         already observable before process restart; it does not create a new
         trigger, relax a structural prerequisite, or borrow state from another strike.
         """
+        from nifty_scalper_bot.data.normalizers import is_observed_completed_row
+
         if session_scope == "unknown" or vwap <= 0 or observation_anchor in (None, ""):
             return None
         try:
@@ -448,6 +449,9 @@ class VWAPProStrategy(EliteStrategy):
         position: Any | None = None,
     ) -> EliteSignal | None:
         """Args: symbol, indicators, current_price, position. Returns: EliteSignal|None. Raises: Exception."""
+        # Keep the data package out of strategy/config bootstrap.
+        from nifty_scalper_bot.data.normalizers import is_observed_completed_row
+
         del position
         try:
             self._no_vote("stale_or_invalid_data")

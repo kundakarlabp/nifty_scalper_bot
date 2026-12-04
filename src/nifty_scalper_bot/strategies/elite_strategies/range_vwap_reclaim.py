@@ -50,7 +50,6 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_entry_enabled,
     range_vwap_local_trend_enabled,
 )
-from nifty_scalper_bot.data.normalizers import is_observed_completed_row
 from nifty_scalper_bot.instruments.active_contracts import (
     canonical_nifty_future_symbol,
     canonical_nifty_option_symbol,
@@ -133,6 +132,9 @@ def _verified_completed_bars(
     A partial 40-bar tail must never masquerade as an anchored session VWAP.
     Timestamps are canonical start-of-bar, with availability at the bar end.
     """
+    # Keep the data package out of strategy/config bootstrap.
+    from nifty_scalper_bot.data.normalizers import is_observed_completed_row
+
     if not isinstance(observed, Sequence) or isinstance(observed, (str, bytes)):
         return [], "missing_completed_futures_bars"
     decoded: dict[datetime, dict[str, Any]] = {}
@@ -205,6 +207,8 @@ def _restore_authenticated_session_bars(
     and publication time; a provider that omits provenance cannot restore
     the 09:15 anchor. The normal structural checker enforces continuity.
     """
+    from nifty_scalper_bot.data.normalizers import is_observed_completed_row
+
     if not isinstance(recovered, Sequence) or isinstance(recovered, (str, bytes)):
         return live_bars, "local_history_recovery_unavailable"
     live = list(live_bars) if isinstance(live_bars, Sequence) else []
