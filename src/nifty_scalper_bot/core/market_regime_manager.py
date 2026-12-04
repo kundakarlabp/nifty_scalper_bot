@@ -6,6 +6,7 @@ completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and futures volume
 anchored to that same bar. Diagnostics preserve volume alignment, bar-open/
 evaluation epochs, structural selection policy and multi-horizon evidence.
+Missing and recovered volume evidence have independent log throttles.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 
@@ -964,7 +965,7 @@ class MarketRegimeManager:
             )
             log_throttled(
                 logger,
-                f"regime_input_verification:{self._indicator_symbol}",
+                f"regime_input_verification:{self._indicator_symbol}:{volume_alignment}",
                 (
                     "REGIME_INPUT_VERIFICATION symbol=%s regime=%s reason=%s "
                     "adx_available=%s ema_pair_available=%s atr_available=%s "

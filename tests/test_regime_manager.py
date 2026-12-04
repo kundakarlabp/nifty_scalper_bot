@@ -509,6 +509,7 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
 
     from nifty_scalper_bot.core import market_regime_manager as regime_module
     from nifty_scalper_bot.strategies.indicators import IndicatorEngine
+    from nifty_scalper_bot.utils.log_throttle import LogThrottle
 
     start = datetime(2026, 11, 27, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
     now = start + timedelta(minutes=65, seconds=20)
@@ -539,10 +540,23 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
             return future
 
     engine = IndicatorEngine()
+    future_rows = rows[:-2]
+    alignment_log = []
+    throttle = LogThrottle()
+
+    def capture_diagnostic(_logger, key, _message, *args, **kwargs):
+        extra = kwargs["extra"]
+        if extra["event"] == "REGIME_INPUT_VERIFICATION" and throttle.should_log(
+            key, kwargs["interval_sec"]
+        ):
+            alignment_log.append(
+                (extra["completed_bar_timestamp"], extra["volume_alignment"])
+            )
+
     monkeypatch.setattr(
         engine,
         "get_history",
-        lambda symbol, **kwargs: rows if symbol == future else rows[:-1],
+        lambda symbol, **kwargs: future_rows if symbol == future else rows[:-1],
     )
     monkeypatch.setattr(regime_module, "datetime", FixedDatetime)
     monkeypatch.setattr(regime_module.time, "time", lambda: now.timestamp())
@@ -552,6 +566,17 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
         datahub=Hub(),
         regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
     )
+    monkeypatch.setattr(regime_module, "log_throttled", capture_diagnostic)
+    await manager.refresh_from_indicators()
+    snapshot = manager.get_raw_snapshot()
+    assert snapshot is not None
+    assert snapshot.adjustments.get("volume_ratio") is None
+
+    # Same-minute recovery after a late futures close must not be hidden by
+    # the earlier mismatch; the newer futures row still cannot substitute.
+    future_rows = rows
+    now += timedelta(seconds=1)
+    await manager.refresh_from_indicators()
     await manager.refresh_from_indicators()
     snapshot = manager.get_raw_snapshot()
     assert snapshot is not None
@@ -560,6 +585,8 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
         == rows[-2]["timestamp"].timestamp()
     )
     assert snapshot.adjustments["volume_ratio"] == 2.0
+    spot_bar = rows[-2]["timestamp"].timestamp()
+    assert alignment_log == [(spot_bar, "future_bar_mismatch"), (spot_bar, "aligned")]
 
     # The aligned bar becomes unavailable; a later futures bar cannot stand in.
     rows[-2]["volume"] = 0.0
