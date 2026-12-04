@@ -146,8 +146,12 @@ def test_replay_regime_policy_preserves_captured_and_explicit_profiles() -> None
         )
 
 
-@pytest.mark.parametrize("range_vwap", [False, True])
-def test_recorded_feed_bootstraps_real_production_owners(tmp_path, range_vwap):
+@pytest.mark.parametrize(
+    ("range_vwap", "retest_only"), [(False, False), (True, False), (False, True)]
+)
+def test_recorded_feed_bootstraps_real_production_owners(
+    tmp_path, range_vwap, retest_only
+):
     import json
     import os
     import subprocess
@@ -264,6 +268,7 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path, range_vwap):
     }
     env.update(
         REPLAY_ISOLATED_PROCESS="true",
+        VWAP_RESEARCH_RETEST_REBREAK_ONLY="true",  # baseline must ignore inheritance
         EXECUTION_MODE="LIVE_SIMULATION",
         ENABLE_LIVE="false",
         ENABLE_LIVE_TRADING="false",
@@ -282,6 +287,7 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path, range_vwap):
             "--output",
             str(tmp_path / "run"),
             *(["--range-vwap"] if range_vwap else []),
+            *(["--vwap-retest-rebreak-only"] if retest_only else []),
         ],
         cwd=tmp_path,
         env=env,
@@ -295,6 +301,7 @@ def test_recorded_feed_bootstraps_real_production_owners(tmp_path, range_vwap):
     )
     report = json.loads((tmp_path / "run/report.json").read_text())
     assert report["range_vwap_research_enabled"] is range_vwap
+    assert report["vwap_retest_rebreak_only"] is retest_only
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
     assert report["strategy_mode_profile"]["live_effective"] is True
     assert report["regime_profile"] == "baseline"
