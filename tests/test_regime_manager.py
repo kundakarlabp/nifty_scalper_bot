@@ -567,7 +567,18 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
         regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
     )
     monkeypatch.setattr(regime_module, "log_throttled", capture_diagnostic)
+    # Within the close-publication window no provisional classification may
+    # become executable or consume a directional confirmation.
+    now = start + timedelta(minutes=64, milliseconds=200)
     await manager.refresh_from_indicators()
+    assert manager.get_raw_snapshot() is None
+    assert not manager.can_trade()
+    assert "regime_volume_alignment_pending" in manager.evaluate_trade().reasons
+
+    # Optional volume cannot block forever if the futures close never arrives.
+    now = start + timedelta(minutes=65, seconds=20)
+    await manager.refresh_from_indicators()
+    assert "regime_volume_alignment_pending" not in manager.evaluate_trade().reasons
     snapshot = manager.get_raw_snapshot()
     assert snapshot is not None
     assert snapshot.adjustments.get("volume_ratio") is None
@@ -595,6 +606,84 @@ async def test_regime_volume_uses_the_spot_bar_not_newer_futures_history(
     snapshot = manager.get_raw_snapshot()
     assert snapshot is not None
     assert snapshot.adjustments.get("volume_ratio") is None
+
+
+@pytest.mark.asyncio
+async def test_paired_close_wait_preserves_confirmed_range(monkeypatch) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.core import market_regime_manager as regime_module
+
+    now = datetime(2026, 12, 4, 10, 0, 0, 200000, tzinfo=ZoneInfo("Asia/Kolkata"))
+    future = "NFO:NIFTY26DECFUT"
+    future_ready = True
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    class Hub:
+        def get_active_futures_symbol(self):
+            return future
+
+    class Indicators:
+        def get_completed_regime_inputs(self, symbol, *, now):
+            bar = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+            if symbol == future:
+                if not future_ready:
+                    bar -= timedelta(minutes=1)
+                return {
+                    "completed_bar_timestamp": bar.timestamp(),
+                    "volume_spike_ratio": 1.0,
+                }
+            return {
+                "completed_bar_timestamp": bar.timestamp(),
+                "verified_completed_bars": 40.0,
+                "price": 25000.0,
+                "close": 25000.0,
+                "price_series": [25000.0] * 16,
+                "adx": 10.0,
+                "atr": 4.0,
+                "ema_fast": 25000.0,
+                "ema_slow": 25000.0,
+            }
+
+    monkeypatch.setattr(regime_module, "datetime", FixedDatetime)
+    monkeypatch.setattr(regime_module.time, "time", lambda: now.timestamp())
+    manager = MarketRegimeManager(
+        MarketRegimeDetector(),
+        indicators=Indicators(),
+        datahub=Hub(),
+        regime_settings={
+            "symbol": "NSE:NIFTY",
+            "require_completed_evidence": True,
+            "transition_confirmations": 2,
+        },
+    )
+    await manager.refresh_from_indicators()
+    now += timedelta(minutes=1)
+    await manager.refresh_from_indicators()
+    previous = manager.get_raw_snapshot()
+    assert previous is not None
+    assert manager.can_trade()
+
+    # Spot closes first: keep the preceding confirmation and block entries.
+    now += timedelta(minutes=1)
+    future_ready = False
+    await manager.refresh_from_indicators()
+    assert manager.get_raw_snapshot() is previous
+    assert not manager.can_trade()
+    assert "regime_volume_alignment_pending" in manager.evaluate_trade().reasons
+
+    # Futures closes within the same minute; the previous adjacent RANGE
+    # observation must carry forward without another two-bar warmup.
+    now += timedelta(milliseconds=600)
+    future_ready = True
+    await manager.refresh_from_indicators()
+    assert manager.can_trade()
+    assert manager.get_raw_snapshot() is not previous
 
 
 def test_shared_price_path_keeps_flat_and_directional_evidence_distinct():

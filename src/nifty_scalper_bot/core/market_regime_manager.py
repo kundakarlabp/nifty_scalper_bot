@@ -7,6 +7,8 @@ path uses the indicator owner's completed spot snapshot and futures volume
 anchored to that same bar. Diagnostics preserve volume alignment, bar-open/
 evaluation epochs, structural selection policy and multi-horizon evidence.
 Missing and recovered volume evidence have independent log throttles.
+A bounded close-alignment window defers provisional classification and entry
+without consuming directional confirmation; missing volume beyond it remains optional.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 
@@ -49,6 +51,9 @@ from nifty_scalper_bot.utils.env import coalesce_bool, coalesce_float, coalesce_
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 
 logger = get_logger(__name__)
+
+# The observed spot/futures close publication race is sub-two-second.
+_VOLUME_ALIGNMENT_GRACE_SECONDS = 2.0
 
 
 @dataclass(slots=True)
@@ -116,6 +121,7 @@ class MarketRegimeManager:
     _indicator_symbol: str = field(init=False, repr=False, default="NIFTY")
     _last_indicator_refresh: float = field(init=False, repr=False, default=0.0)
     _last_intrabar_shock_at: float = field(init=False, repr=False, default=0.0)
+    _pending_volume_bar: float | None = field(init=False, default=None, repr=False)
 
     # ✅ FIXED: Missing field that caused the crash
     _refresh_task_started: bool = field(init=False, default=False, repr=False)
@@ -817,6 +823,19 @@ class MarketRegimeManager:
                             volume_alignment = "future_contract_changed"
                         elif future_data.get("completed_bar_timestamp") != spot_bar:
                             volume_alignment = "future_bar_mismatch"
+                            if (
+                                now.timestamp() - spot_bar
+                                < 60 + _VOLUME_ALIGNMENT_GRACE_SECONDS
+                            ):
+                                # The two completed-bar callbacks can arrive in
+                                # either order. Do not publish a different regime
+                                # from incomplete paired evidence or reset hysteresis.
+                                with self._lock:
+                                    self._pending_volume_bar = float(spot_bar)
+                                logger.debug(
+                                    "REGIME_VOLUME_ALIGNMENT_PENDING bar=%s", spot_bar
+                                )
+                                return
                         elif (
                             isinstance(ratio, (int, float))
                             and not isinstance(ratio, bool)
@@ -957,6 +976,15 @@ class MarketRegimeManager:
                 )
                 return
 
+            with self._lock:
+                pending_bar = self._pending_volume_bar
+                if (
+                    pending_bar is not None
+                    and self._raw_current is snapshot
+                    and completed_bar_timestamp >= pending_bar
+                ):
+                    self._pending_volume_bar = None
+
             stable_snapshot = self.get_latest_snapshot()
             history_momentum = (
                 (price_series[-1] - price_series[0]) / abs(price_series[0])
@@ -1073,9 +1101,21 @@ class MarketRegimeManager:
         while True:
             try:
                 try:
+                    timeout = self._indicator_update_interval
+                    with self._lock:
+                        pending_bar = self._pending_volume_bar
+                    if pending_bar is not None:
+                        remaining = (
+                            pending_bar
+                            + 60
+                            + _VOLUME_ALIGNMENT_GRACE_SECONDS
+                            - time.time()
+                        )
+                        if remaining > 0:
+                            timeout = min(timeout, remaining)
                     await asyncio.wait_for(
                         self._refresh_requested.wait(),
-                        timeout=self._indicator_update_interval,
+                        timeout=timeout,
                     )
                 except asyncio.TimeoutError:
                     pass
@@ -1133,6 +1173,7 @@ class MarketRegimeManager:
                     self._indicator_settings.get("require_completed_evidence") is True
                 )
                 bypass = self._bypass and not strict
+                volume_alignment_pending = self._pending_volume_bar is not None
             if bypass:
                 bypass_reasons = ("bypass_enabled",)
                 decision = RegimeDecision(
@@ -1157,6 +1198,9 @@ class MarketRegimeManager:
             reasons: list[str] = []
             allowed = True
             now = time.time()
+            if strict and volume_alignment_pending:
+                allowed = False
+                reasons.append("regime_volume_alignment_pending")
             if raw_snapshot is None:
                 # Check for auto-bypass when regime data is unavailable
                 # This provides graceful degradation during API outages
