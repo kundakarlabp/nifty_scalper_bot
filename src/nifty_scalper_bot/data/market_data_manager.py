@@ -10439,7 +10439,8 @@ class MarketDataManager:
                             "coalesced": int(self._tick_coalesced_total),
                             "legacy_queue_dropped": int(self._tick_queue_dropped),
                             **{
-                                "coalesced_priority:" + bucket: int(
+                                "coalesced_priority:"
+                                + bucket: int(
                                     self._tick_coalesced_by_priority.get(bucket, 0)
                                 )
                                 for bucket in (
@@ -10604,9 +10605,7 @@ class MarketDataManager:
                         self._confirmed_subscriptions.add(token_int)
                         self._last_valid_live_tick_mono[canonical_symbol] = max(
                             receipt_mono,
-                            self._last_valid_live_tick_mono.get(
-                                canonical_symbol, 0.0
-                            ),
+                            self._last_valid_live_tick_mono.get(canonical_symbol, 0.0),
                         )
                         self._symbol_first_tick_generation[canonical_symbol] = (
                             self._symbol_subscription_generation.get(
