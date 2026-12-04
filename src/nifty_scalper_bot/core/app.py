@@ -112,6 +112,7 @@ from nifty_scalper_bot.execution.quote_readiness import resolve_tick_age_seconds
 from nifty_scalper_bot.execution.readiness import (
     evaluate_quote_readiness,
     normalize_readiness_blockers,
+    quote_timestamp_quality_allows_hard_readiness,
 )
 from nifty_scalper_bot.utils.log_throttle import log_on_change
 from nifty_scalper_bot.utils.market_hours import (
@@ -9797,16 +9798,20 @@ async def _recompute_and_push_runtime_readiness(
         age_limit = max_age_s or _tick_age_threshold()
         ltp = float(getattr(snap, "ltp", 0.0) or 0.0)
         age = resolve_tick_age_seconds(snap)
-        if ltp <= 0:
+        if (
+            not math.isfinite(ltp)
+            or ltp <= 0
+            or not quote_timestamp_quality_allows_hard_readiness(snap)
+        ):
             return False
         if age is not None:
-            return float(age) <= age_limit
+            return 0 <= age <= age_limit
         last_tick_ts = getattr(mdm, "_last_tick_ts", {}) if mdm is not None else {}
         ts = last_tick_ts.get(sym) if isinstance(last_tick_ts, dict) else None
         dt = pd.to_datetime(ts, utc=True, errors="coerce")
         if pd.isna(dt):
             return False
-        return (pd.Timestamp.utcnow() - dt).total_seconds() <= age_limit
+        return 0 <= (pd.Timestamp.utcnow() - dt).total_seconds() <= age_limit
 
     def _snapshot_value(snap: Any, key: str, default: Any = None) -> Any:
         if isinstance(snap, Mapping):
@@ -9853,6 +9858,9 @@ async def _recompute_and_push_runtime_readiness(
             return True
         if not sym or mdm is None:
             return False
+        snap = _snapshot(sym)
+        if snap is not None and not quote_timestamp_quality_allows_hard_readiness(snap):
+            return False
         limit = _tick_age_threshold()
         for attr in ("_last_tick_ts", "_last_tick_snapshot"):
             cache = getattr(mdm, attr, {})
@@ -9861,7 +9869,7 @@ async def _recompute_and_push_runtime_readiness(
                 dt = pd.to_datetime(ts, utc=True, errors="coerce")
                 if (
                     not pd.isna(dt)
-                    and (pd.Timestamp.utcnow() - dt).total_seconds() <= limit
+                    and 0 <= (pd.Timestamp.utcnow() - dt).total_seconds() <= limit
                 ):
                     return True
         return False
