@@ -18,6 +18,7 @@ Operational constraints:
     - Skip downstream partial-fill/bracket reconciliation for regressive
       broker statuses without new fills; use preserved order status for
       late cumulative-fill reconciliation.
+- Exposes the durable unresolved placement gate without retrying broker writes.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from nifty_scalper_bot.execution.entry_geometry import (
 from nifty_scalper_bot.execution.entry_recovery import (
     _finalize_partial_entry,
     _recover_submit,
+    pending_entry_is_terminal_unfilled,
 )
 from nifty_scalper_bot.execution.entry_recovery import (
     current_entry_blocker as _current_entry_blocker,
@@ -1334,9 +1336,43 @@ class RuntimeOrderManager(_core.OrderManager):
                 )
         return remaining
 
+    def _pending_entry_submission_blocker(
+        self,
+        *,
+        reconcile: bool,
+    ) -> Mapping[str, Any] | None:
+        ledger = getattr(self, "_entry_submission_ledger", None)
+        if getattr(self, "_entry_submission_ledger_corrupt", False):
+            return {"block_reason": "uncertain_entry_ledger_unreadable"}
+        if ledger is None or not ledger.snapshot():
+            return None
+        with self._lock:
+            if not ledger.snapshot():
+                return None
+            pending = ledger.get("pending")
+            if not isinstance(pending, Mapping):
+                return {"block_reason": "uncertain_entry_ledger_unreadable"}
+            now = time.time()
+            last_read = getattr(self, "_entry_submission_last_evidence_at", 0.0)
+            probe = reconcile and now - last_read >= 30
+            if probe:
+                self._entry_submission_last_evidence_at = now
+        if probe and pending_entry_is_terminal_unfilled(self, pending, now=now):
+            with self._lock:
+                if ledger.get("pending") is pending:
+                    try:
+                        ledger.delete("pending")
+                    except OSError:
+                        self._logger.critical("ENTRY_SUBMISSION_HOLD_CLEAR_FAILED")
+                    else:
+                        return None
+        return {"block_reason": "uncertain_entry_reconciliation_required"}
+
     def read_entry_diagnostics(self) -> dict[str, Any]:
         """Report local gate evidence without broker I/O, refresh, or latch reset."""
-        latch = _current_entry_blocker(self)
+        latch = self._pending_entry_submission_blocker(
+            reconcile=False
+        ) or _current_entry_blocker(self)
         reason = None
         if isinstance(latch, Mapping):
             reason = latch.get("block_reason") or "entry_reconciliation_pending"
@@ -1359,6 +1395,9 @@ class RuntimeOrderManager(_core.OrderManager):
         }
 
     def current_entry_blocker(self) -> Mapping[str, Any] | None:
+        pending = self._pending_entry_submission_blocker(reconcile=True)
+        if pending is not None:
+            return pending
         blocker = _current_entry_blocker(self)
         if not isinstance(blocker, Mapping):
             return None
