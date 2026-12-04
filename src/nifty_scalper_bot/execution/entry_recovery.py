@@ -514,6 +514,8 @@ def pending_entry_is_terminal_unfilled(
 ) -> bool:
     """Match exact same-day terminal zero-fill evidence from Kite."""
     broker = getattr(manager, "_broker", None)
+    if broker is None:
+        return False
     try:
         submitted_at = float(pending["submitted_at"])
         ist = timezone(timedelta(hours=5, minutes=30))
@@ -569,13 +571,10 @@ def pending_entry_is_terminal_unfilled(
             for other in orders
         ):
             return False
-        return (
-            decode_position_snapshot(broker.get_positions()).quantity_for(
-                symbol,
-                product=product,
-            )
-            == 0
+        quantity: int = decode_position_snapshot(broker.get_positions()).quantity_for(
+            symbol, product=product
         )
+        return quantity == 0
     except Exception:  # broker or evidence failure must leave the durable hold
         return False
 
@@ -950,7 +949,8 @@ def _broker_position_quantity(manager: Any, symbol: str) -> int | None:
     if positions is None:
         return None
     try:
-        return abs(positions.quantity_for(symbol))
+        quantity: int = positions.quantity_for(symbol)
+        return abs(quantity)
     except ValueError:
         return None
 
