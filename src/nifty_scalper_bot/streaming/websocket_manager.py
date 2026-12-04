@@ -436,7 +436,8 @@ class WebSocketManager:
         """Apply still-relevant commands serially to the current ticker."""
         with self._subscription_lock:
             if (
-                ticker is not self._ticker
+                ticker is None
+                or ticker is not self._ticker
                 or self._shutdown
                 or self._manual_disconnect
                 or not self._connected.is_set()
