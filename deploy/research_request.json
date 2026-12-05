@@ -1,7 +1,11 @@
 {
-  "id": "research-20261126-paired-adaptive-20261205-01",
+  "id": "research-20261203-paired-directional-volatile-0708-20261205",
   "days": 1,
   "mode": "runtime",
-  "session_date": "2026-11-26",
-  "profile": "paired_adaptive"
+  "session_date": "2026-12-03",
+  "profile": "paired_directional_volatile",
+  "epoch_indexes": [
+    7,
+    8
+  ]
 }
