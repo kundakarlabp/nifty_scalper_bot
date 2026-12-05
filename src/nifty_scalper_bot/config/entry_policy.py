@@ -38,6 +38,7 @@ rather than silently honoured, and every gate states which policy it enforces.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -64,6 +65,8 @@ def _env_float(name: str, default: float | None) -> float | None:
         return default
     try:
         value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("non-finite entry policy value")
     except (TypeError, ValueError):
         LOGGER.warning(
             "ENTRY_POLICY_INVALID_VALUE setting=%s value=%s using_default=%s",
