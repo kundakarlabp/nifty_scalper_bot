@@ -9,7 +9,9 @@ from nifty_scalper_bot.ops.research_jobs import validate_request
 
 
 def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
-    from nifty_scalper_bot.infra.market_research_report import runtime_research_log_lines
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
     from nifty_scalper_bot.ops.research_jobs import read_status, write_json
 
     sha = "a" * 64

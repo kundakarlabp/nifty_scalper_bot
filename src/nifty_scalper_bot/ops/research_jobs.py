@@ -423,9 +423,7 @@ def _launch_systemd_worker(
 
 
 @lru_cache(maxsize=16)
-def _read_vwap_arm_summary(
-    path: Path, _mtime_ns: int, size: int
-) -> dict[str, Any]:
+def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, Any]:
     """Read one retained report once per file version; never export raw rows."""
     if not 0 < size <= 2 * 1024 * 1024:
         return {}
