@@ -3,7 +3,8 @@
 Responsibilities: Replay prespecified stop-retention alternatives and sustained
 adverse order flow using same-tick, depth-verified full-lot bid observations;
 measure held-window executable bid excursions and compare a quote peak with
-actual broker exit without claiming hypothetical fills. Missing or incomplete evidence remains unmeasured.
+actual broker exit without claiming hypothetical fills. Missing or incomplete
+evidence remains unmeasured.
 Safety: Pure research; no live order authority, lookahead or assumed stop fills.
 """
 
