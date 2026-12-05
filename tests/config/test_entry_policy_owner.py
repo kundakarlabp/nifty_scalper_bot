@@ -104,6 +104,37 @@ def test_invalid_values_fall_back_to_defaults_without_raising(
     assert policy.evaluation_max_spread_pct == 1.5
 
 
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "1e999"])
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "MIN_OPTION_PREMIUM",
+        "EVALUATION_MIN_OPTION_PREMIUM",
+        "EXECUTION_MIN_OPTION_PREMIUM",
+        "MAX_OPTION_PREMIUM",
+        "MAX_OPTION_SPREAD_PCT_FOR_EVAL",
+        "LIVE_CANDIDATE_MAX_SPREAD_PCT",
+        "EXECUTION_MAX_OPTION_SPREAD_PCT",
+        "ORDER_MAX_SPREAD_PCT",
+        "SPREAD_MAX_PCT",
+    ],
+)
+def test_nonfinite_values_use_existing_invalid_value_fallback(
+    monkeypatch: pytest.MonkeyPatch, setting: str, raw: str
+) -> None:
+    baseline = resolve_entry_policy()
+    monkeypatch.setenv(setting, raw)
+    assert resolve_entry_policy() == baseline
+
+
+def test_nonfinite_canonical_override_preserves_valid_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MAX_OPTION_SPREAD_PCT", "inf")
+    monkeypatch.setenv("LIVE_CANDIDATE_MAX_SPREAD_PCT", "0.55")
+    assert resolve_entry_policy().execution_max_spread_pct == 0.55
+
+
 def test_quality_spread_limit_follows_execution_policy_not_a_ten_percent_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
