@@ -199,10 +199,11 @@ def audit_session(
         if not isinstance(symbol, str):
             missing_symbol += 1
             continue
-        symbol_ticks[symbol] += 1
         in_market = 9 * 60 + 15 <= t.hour * 60 + t.minute < 15 * 60 + 30
-        if in_market:
-            symbol_minutes[symbol].add(t.strftime("%H:%M"))
+        if observation_only:
+            symbol_ticks[symbol] += 1
+            if in_market:
+                symbol_minutes[symbol].add(t.strftime("%H:%M"))
         role = next((k for k, v in active.items() if v == symbol), None)
         if role is None and symbol == "NSE:NIFTY":
             role = "SPOT"
@@ -326,14 +327,18 @@ def audit_session(
         "recording_runs": len(run_ids),
         "observation_only": observation_only,
         "upstream_issues": dict(upstream_issues or {}),
-        "symbol_quote_update_coverage": {
-            symbol: {
-                "observed_ticks": count,
-                "observed_market_minutes": len(symbol_minutes[symbol]),
-                "observed_minute_labels_ist": sorted(symbol_minutes[symbol]),
+        "symbol_quote_update_coverage": (
+            {
+                symbol: {
+                    "observed_ticks": count,
+                    "observed_market_minutes": len(symbol_minutes[symbol]),
+                    "observed_minute_labels_ist": sorted(symbol_minutes[symbol]),
+                }
+                for symbol, count in sorted(symbol_ticks.items())
             }
-            for symbol, count in sorted(symbol_ticks.items())
-        },
+            if observation_only
+            else {}
+        ),
         "basket_versions": len(basket_versions),
         "basket_segments": len(basket_segments),
         "basket_segments_with_quote_context": verified_segments,
