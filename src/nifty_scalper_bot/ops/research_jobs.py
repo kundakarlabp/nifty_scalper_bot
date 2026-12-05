@@ -447,7 +447,7 @@ def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, A
     counts = rejections.get("VWAPPro", {})
     if not isinstance(counts, dict):
         return {}
-    reasons = [
+    reasons: list[dict[str, Any]] = [
         {"reason": key, "count": value}
         for key, value in counts.items()
         if isinstance(key, str)
