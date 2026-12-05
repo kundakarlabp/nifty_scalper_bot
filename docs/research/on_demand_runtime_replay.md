@@ -304,3 +304,13 @@ Compare strategy-attributed completed orders, after-cost P&L and drawdown, with
 unresolved or incomplete epochs excluded explicitly. Repeat at 10 and 50 bps
 only when 25 bps evidence merits follow-up; validate on untouched later epochs.
 Do not replace the active paired exit research request. No live promotion.
+
+For the existing remote worker, use a new, date-pinned runtime request with
+profile `paired_directional_volatile` and one or two original intact
+`epoch_indexes` (25 bps per side). The paired CLI option
+`--compare-directional-volatile --regime-profile captured --stress-bps 25`
+uses the same integrity/fill checks and captures both arms' net equity P&L,
+fees, drawdown, entry counts and divergence. These are whole-engine policy
+results, not isolated VWAP trade attribution. Zero entries in both arms is
+not evidence of a benefit. Leave the existing request unchanged until terminal
+results have been preserved. Do not retry whole-day timeouts blindly.

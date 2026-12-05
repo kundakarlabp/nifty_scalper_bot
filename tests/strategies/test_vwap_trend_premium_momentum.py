@@ -873,7 +873,7 @@ def test_strict_continuation_retest_rebreak_is_eligible(monkeypatch):
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
-def test_directional_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
+def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
     for name, value in _ISOLATED_REPLAY_FLAGS.items():
         monkeypatch.setenv(name, value)
     for name in ("PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE"):

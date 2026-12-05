@@ -4,8 +4,8 @@ Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
-run_recorded_replays supports captured-config, paired exits and paired local-range
-research on the host's existing tape;
+run_recorded_replays supports captured-config, paired exits, local-range and
+directional VOLATILE VWAP research on the host's existing tape;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
@@ -90,7 +90,12 @@ def validate_request(
     profile = payload.get("profile", "paired_adaptive")
     if mode not in {"all", "components", "runtime", "epoch_audit"}:
         raise ValueError("unsupported research mode")
-    if profile not in {"paired_adaptive", "captured_baseline", "paired_local_range"}:
+    if profile not in {
+        "paired_adaptive",
+        "captured_baseline",
+        "paired_local_range",
+        "paired_directional_volatile",
+    }:
         raise ValueError("unsupported research replay profile")
     if profile != "paired_adaptive" and mode != "runtime":
         raise ValueError("captured_baseline_requires_runtime_mode")
@@ -139,11 +144,20 @@ def validate_request(
         pinned is None or mode != "runtime" or "epoch_indexes" not in payload
     ):
         raise ValueError("local_range_requires_pinned_epoch_selection")
+    if profile == "paired_directional_volatile" and (
+        pinned is None or mode != "runtime" or "epoch_indexes" not in payload
+    ):
+        raise ValueError("directional_volatile_requires_pinned_epoch_selection")
     if "epoch_indexes" in payload:
         if (
             pinned is None
             or mode != "runtime"
-            or profile not in {"captured_baseline", "paired_local_range"}
+            or profile
+            not in {
+                "captured_baseline",
+                "paired_local_range",
+                "paired_directional_volatile",
+            }
         ):
             raise ValueError("epoch_selection_requires_pinned_captured_baseline")
         if (
@@ -1072,6 +1086,9 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                     report["deferred_epoch"] = epoch_index
                     break
                 local_range = request.get("profile") == "paired_local_range"
+                directional_volatile = (
+                    request.get("profile") == "paired_directional_volatile"
+                )
                 comparison_args = (
                     [
                         "--compare-local-range",
@@ -1081,6 +1098,14 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         "25",
                     ]
                     if local_range
+                    else [
+                        "--compare-directional-volatile",
+                        "--regime-profile",
+                        "captured",
+                        "--stress-bps",
+                        "25",
+                    ]
+                    if directional_volatile
                     else [
                         "--compare-adaptive",
                         "--regime-profile",
@@ -1143,12 +1168,12 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                     "comparison_state": payload.get("state"),
                                     **(
                                         {
-                                            "profile": "paired_local_range",
+                                            "profile": request.get("profile"),
                                             "archive_sha256": payload.get(
                                                 "archive_sha256"
                                             ),
                                         }
-                                        if local_range
+                                        if local_range or directional_volatile
                                         else {}
                                     ),
                                     "error_code": payload.get("blocker")

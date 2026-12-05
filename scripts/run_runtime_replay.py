@@ -4,8 +4,8 @@
 Responsibilities: Preflight recorded quote/depth integrity and compare matched
 adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
 run_paired_replays shares one captured or explicitly selected classifier policy
-across both isolated exit arms, or compares coordinated local-range entry policy
-with the session-VWAP control on the same verified tape. Single runs opt into Range VWAP
+across both isolated exit arms, or compares a single entry-policy ablation
+with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation. The coordinated
 local-center range ablation requires the V2 classifier and Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
@@ -102,23 +102,33 @@ def compare_paired_reports(
     expected_sha: str,
     slippage_bps: float,
     local_range: bool = False,
+    directional_volatile: bool = False,
 ) -> dict[str, object]:
     """Compare matched tape/policy arms; never infer profitable live fills."""
-    other = "candidate" if local_range else "adaptive"
+    entry_policy = local_range or directional_volatile
+    other = "candidate" if entry_policy else "adaptive"
     result: dict[str, object] = {
         "state": "UNRESOLVED",
         "evidence": "RESEARCH_CANDIDATE_MODELED_BROKER_NOT_EXCHANGE_FILLED",
         "slippage_bps_per_side": slippage_bps,
         "baseline_policy": (
-            "session_range_vwap"
+            "vwap_trend_only"
+            if directional_volatile
+            else "session_range_vwap"
             if local_range
             else "adaptive_disabled_research_control"
         ),
         f"{other}_policy": (
-            "coordinated_local_range" if local_range else "adaptive_enabled"
+            "directional_volatile_vwap"
+            if directional_volatile
+            else "coordinated_local_range"
+            if local_range
+            else "adaptive_enabled"
         ),
         "net_delta_semantics": (
-            "local_range_minus_session_range"
+            "directional_volatile_minus_trend_only"
+            if directional_volatile
+            else "local_range_minus_session_range"
             if local_range
             else "adaptive_minus_legacy_control"
         ),
@@ -149,7 +159,7 @@ def compare_paired_reports(
     ):
         result["blocker"] = "paired_replay_input_parity_mismatch"
         return result
-    if local_range:
+    if entry_policy:
         result.update(
             archive_sha256=expected_sha,
             observed_selected_context_available=True,
@@ -157,12 +167,7 @@ def compare_paired_reports(
             events_processed=baseline.get("events_processed"),
         )
         if not (
-            baseline.get("regime_profile") == "structural_v2"
-            and baseline.get("range_vwap_local_replay") is False
-            and adaptive.get("range_vwap_local_replay") is True
-            and baseline.get("range_vwap_research_enabled") is True
-            and adaptive.get("range_vwap_research_enabled") is True
-            and baseline.get("vwap_retest_rebreak_only") is False
+            baseline.get("vwap_retest_rebreak_only") is False
             and adaptive.get("vwap_retest_rebreak_only") is False
             and isinstance(baseline.get("adaptive_profit_lock_enabled"), bool)
             and baseline.get("adaptive_profit_lock_enabled")
@@ -178,6 +183,27 @@ def compare_paired_reports(
         ):
             result["blocker"] = "paired_replay_range_policy_or_input_mismatch"
             return result
+        if local_range and not (
+            baseline.get("regime_profile") == "structural_v2"
+            and baseline.get("range_vwap_local_replay") is False
+            and adaptive.get("range_vwap_local_replay") is True
+            and baseline.get("range_vwap_research_enabled") is True
+            and adaptive.get("range_vwap_research_enabled") is True
+        ):
+            result["blocker"] = "paired_replay_range_policy_or_input_mismatch"
+            return result
+        if directional_volatile and not (
+            baseline.get("vwap_directional_volatile_replay") is False
+            and adaptive.get("vwap_directional_volatile_replay") is True
+            and baseline.get("regime_profile_source") == "captured_effective"
+            and all(
+                row.get(key) is False
+                for row in (baseline, adaptive)
+                for key in ("range_vwap_local_replay", "range_vwap_research_enabled")
+            )
+        ):
+            result["blocker"] = "paired_replay_vwap_policy_or_input_mismatch"
+            return result
     if baseline.get("positions") or adaptive.get("positions"):
         result["blocker"] = "paired_replay_open_position"
         return result
@@ -190,7 +216,7 @@ def compare_paired_reports(
     result["baseline_entry_count"] = len(lhs)
     result[f"{other}_entry_count"] = len(rhs)
     result["entry_parity"] = lhs == rhs
-    if not local_range and (not lhs or lhs != rhs):
+    if not entry_policy and (not lhs or lhs != rhs):
         result["blocker"] = "paired_replay_entry_divergence_or_no_fills"
         return result
     try:
@@ -211,7 +237,7 @@ def compare_paired_reports(
     except (KeyError, TypeError, ValueError):
         result["blocker"] = "paired_replay_account_metrics_invalid"
         return result
-    if local_range and not (lhs or rhs):
+    if entry_policy and not (lhs or rhs):
         if any(value != 0.0 for value in (bn, an, bf, af, bd, ad)):
             result["blocker"] = "paired_replay_no_entries_account_mismatch"
             return result
@@ -250,6 +276,7 @@ def run_paired_replays(
     budget_seconds: float = 1500.0,
     regime_profile: str = "baseline",
     local_range: bool = False,
+    directional_volatile: bool = False,
 ) -> dict[str, object]:
     """Run two isolated production-composition workers per slippage scenario."""
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
@@ -264,6 +291,9 @@ def run_paired_replays(
         raise ValueError("paired_replay_invalid_budget")
     if regime_profile not in {"baseline", "structural_v2", "captured"}:
         raise ValueError("paired_replay_invalid_regime_profile")
+    entry_policy = local_range or directional_volatile
+    if directional_volatile and (local_range or regime_profile != "captured"):
+        raise ValueError("paired_replay_vwap_requires_captured_regime")
     if local_range and regime_profile != "structural_v2":
         raise ValueError("paired_replay_local_range_requires_structural_v2")
     deadline = time.monotonic() + budget_seconds
@@ -271,7 +301,9 @@ def run_paired_replays(
     fidelity = write_capture_preflight(session, output)
     result: dict[str, object] = {
         "scope": (
-            "offline_paired_runtime_local_range_comparison"
+            "offline_paired_runtime_directional_volatile_comparison"
+            if directional_volatile
+            else "offline_paired_runtime_local_range_comparison"
             if local_range
             else "offline_paired_runtime_adaptive_exit_comparison"
         ),
@@ -285,7 +317,7 @@ def run_paired_replays(
             "Modeled fills are not Zerodha order confirmations",
             (
                 "Full-engine entry policy comparison, not strategy-attributed P&L"
-                if local_range
+                if entry_policy
                 else "Only identical filled-entry paths are compared"
             ),
             "Exchange SL-LIMIT gap/queue/modification parity unverified",
@@ -304,7 +336,13 @@ def run_paired_replays(
     fingerprint = archive_fingerprint(session)
     result["archive_sha256"] = fingerprint
     statuses: list[dict[str, object]] = []
-    other = "local-range" if local_range else "adaptive"
+    other = (
+        "directional-volatile"
+        if directional_volatile
+        else "local-range"
+        if local_range
+        else "adaptive"
+    )
     for bps in stress_bps:
         reports: dict[str, dict[str, object]] = {}
         for name, enabled in (("baseline", False), (other, True)):
@@ -332,7 +370,7 @@ def run_paired_replays(
                 BROKER_API_SECRET="offline_replay",
                 BROKER_ACCESS_TOKEN="offline_replay",
             )
-            if not local_range:
+            if not entry_policy:
                 env["ADAPTIVE_PROFIT_LOCK_ENABLED"] = "true" if enabled else "false"
             command = [
                 sys.executable,
@@ -350,6 +388,8 @@ def run_paired_replays(
                 command.append("--range-vwap")
                 if enabled:
                     command.append("--range-vwap-local")
+            if directional_volatile and enabled:
+                command.append("--vwap-directional-volatile")
             try:
                 process = subprocess.run(
                     command,
@@ -410,6 +450,7 @@ def run_paired_replays(
             expected_sha=fingerprint,
             slippage_bps=bps,
             local_range=local_range,
+            directional_volatile=directional_volatile,
         )
         statuses.append(candidate)
     result["stress"] = statuses
@@ -419,7 +460,7 @@ def run_paired_replays(
         and len(statuses) == len(stress_bps)
         and all(
             row["state"] == "MODELED_PAIRED_COMPARISON"
-            or (local_range and row["state"] == "MODELED_NO_ENTRIES")
+            or (entry_policy and row["state"] == "MODELED_NO_ENTRIES")
             for row in statuses
         )
         else "BLOCKED"
@@ -445,6 +486,7 @@ def main() -> int:
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-adaptive", action="store_true")
     comparison.add_argument("--compare-local-range", action="store_true")
+    comparison.add_argument("--compare-directional-volatile", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
     parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
@@ -461,7 +503,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.range_vwap_local and not args.range_vwap:
         parser.error("--range-vwap-local requires --range-vwap")
-    paired = args.compare_adaptive or args.compare_local_range
+    paired = (
+        args.compare_adaptive
+        or args.compare_local_range
+        or args.compare_directional_volatile
+    )
     if paired and args.range_vwap:
         parser.error("--range-vwap is for a single recorded-session run")
     if paired and args.vwap_retest_rebreak_only:
@@ -479,6 +525,7 @@ def main() -> int:
                 budget_seconds=args.budget_seconds,
                 regime_profile=args.regime_profile,
                 local_range=args.compare_local_range,
+                directional_volatile=args.compare_directional_volatile,
             )
         except (ValueError, OSError) as exc:
             args.output.mkdir(parents=True, exist_ok=True)
