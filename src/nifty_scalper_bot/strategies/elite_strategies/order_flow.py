@@ -8,6 +8,7 @@ no-broker/no-network replay uses the live context policy on its recorded clock.
 Observability: _should_log_context_evidence emits one per-symbol evidence
 snapshot every five minutes, or a material state change at most once per
 minute. Numeric tick, OFI and depth churn do not cause additional INFO logs.
+Expose elapsed monotonic holdoff time beside its effective configured duration.
 Safety: logging cadence does not change context votes or signal metadata.
 """
 
@@ -442,6 +443,7 @@ class OrderFlowStrategy(EliteStrategy):
             # reversal. Keep the existing context authority, but avoid approving
             # a live entry on the first brief positive window after opposition.
             ofi_reversal_holdoff_active = False
+            ofi_reversal_holdoff_elapsed_seconds: float | None = None
             research_holdoff_active = False
             # Experimental adaptive window, OFF by default. Never discount a
             # recent reversal without completed sustained OFI AND strong depth.
@@ -482,7 +484,8 @@ class OrderFlowStrategy(EliteStrategy):
                         or last_adverse is None
                         or last_adverse[0] != version
                     ):
-                        self._last_live_adverse_ofi[symbol] = (version, now)
+                        last_adverse = (version, now)
+                        self._last_live_adverse_ofi[symbol] = last_adverse
                 else:
                     research_holdoff_active = bool(
                         last_adverse is not None
@@ -500,6 +503,8 @@ class OrderFlowStrategy(EliteStrategy):
                         and side_aligns
                     ):
                         context_alignment_source = None
+                if last_adverse is not None:
+                    ofi_reversal_holdoff_elapsed_seconds = now - last_adverse[1]
             alignment_candidate_source = context_alignment_source
             # A single order-book imbalance plus the last tick can flip on
             # one quote update. In LIVE mode require two distinct, fresh
@@ -663,6 +668,9 @@ class OrderFlowStrategy(EliteStrategy):
                 "range_research_holdoff_active": research_holdoff_active,
                 "ofi_reversal_holdoff_evaluated": holdoff_evaluated,
                 "ofi_reversal_holdoff_seconds": ofi_reversal_holdoff_seconds,
+                "ofi_reversal_holdoff_elapsed_seconds": (
+                    ofi_reversal_holdoff_elapsed_seconds
+                ),
                 "effective_context_conflict": effective_context_conflict,
                 "context_role": "confirmation",
                 "vote_timestamp": time.time(),
