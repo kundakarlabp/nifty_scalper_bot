@@ -3,6 +3,7 @@
 Strategies own setup semantics; StrategyManager owns arbitration; Runner owns
 structural execution validation; execution owners remain unchanged. This module
 owns only the shared, bounded lifecycle record keyed by structural setup identity.
+Snapshot terminal reasons count retained unique setups, not evaluation attempts.
 """
 
 from __future__ import annotations
@@ -222,11 +223,17 @@ class SetupLifecycleRegistry:
                 for item in self._records.values()
                 if SetupStage(item.stage) not in _TERMINAL
             ]
-            terminal = Counter(
-                item.stage
-                for item in self._records.values()
-                if SetupStage(item.stage) in _TERMINAL
-            )
+            terminal: Counter[str] = Counter()
+            terminal_reasons: dict[str, Counter[str]] = {}
+            for item in self._records.values():
+                stage = SetupStage(item.stage)
+                if stage not in _TERMINAL:
+                    continue
+                terminal[item.stage] += 1
+                if stage is not SetupStage.BROKER_ACCEPTED:
+                    terminal_reasons.setdefault(item.stage, Counter())[
+                        item.reason or "unspecified"
+                    ] += 1
             last_transition_ts = dict(self._last_transition_ts)
             # Each lifecycle key is one underlying strategy setup, regardless
             # of repeated option evaluations or manager veto observations.
@@ -250,6 +257,9 @@ class SetupLifecycleRegistry:
                 },
                 "active": active,
                 "terminal_counts": dict(terminal),
+                "retained_terminal_nonaccepted_counts_by_stage_reason": {
+                    stage: dict(counts) for stage, counts in terminal_reasons.items()
+                },
                 "transition_counts": dict(self._transition_counts),
                 "last_transition_ts": last_transition_ts,
                 "last_transition_age_sec": {
