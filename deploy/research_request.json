@@ -1,7 +1,7 @@
 {
-  "id": "research-20261204-captured-baseline-all-epochs-01",
+  "id": "research-20261126-paired-adaptive-20261205-01",
   "days": 1,
   "mode": "runtime",
-  "session_date": "2026-12-04",
-  "profile": "captured_baseline"
+  "session_date": "2026-11-26",
+  "profile": "paired_adaptive"
 }
