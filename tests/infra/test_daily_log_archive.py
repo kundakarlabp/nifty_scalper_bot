@@ -488,6 +488,50 @@ def test_broker_evidence_uses_existing_private_archive_and_no_second_final_read(
     )
 
 
+def test_quiet_final_archive_retains_in_session_broker_observation(monkeypatch):
+    journal = ["engine log"]
+    calls = []
+    monkeypatch.setattr(
+        "nifty_scalper_bot.infra.daily_log_archive.is_exchange_holiday", lambda _: False
+    )
+    monkeypatch.setattr(
+        "nifty_scalper_bot.infra.daily_log_archive.LOGGER.info",
+        lambda message, value: journal.append(message % value),
+    )
+
+    def transport(_url, payload, _timeout):
+        calls.append(payload)
+        return {"ok": True}
+
+    def read_logs(_start, _end):
+        return "\n".join(journal)
+
+    observed_at = "2026-09-24T09:55:00+00:00"
+    live = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        transport=transport,
+        log_reader=read_logs,
+        broker_report=lambda: {
+            "v": 1,
+            "status": "observed",
+            "observed_at": observed_at,
+            "nonflat_positions": 1,
+            "positions_without_exact_broker_stop": 1,
+        },
+    )
+    live.archive_once(datetime(2026, 9, 24, 15, 25, tzinfo=IST))
+    quiet = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        transport=transport,
+        log_reader=read_logs,
+    )
+    quiet.archive_once(datetime(2026, 9, 24, 16, 0, tzinfo=IST))
+    assert calls[-1]["finalized"] is True
+    assert calls[-1]["log_text"].count("BROKER_RECONCILIATION ") == 1
+    assert observed_at in calls[-1]["log_text"]
+    assert '"positions_without_exact_broker_stop":1' in calls[-1]["log_text"]
+
+
 def test_offmarket_restart_publishes_only_replay_summary(monkeypatch) -> None:
     from nifty_scalper_bot.ops import research_jobs
 

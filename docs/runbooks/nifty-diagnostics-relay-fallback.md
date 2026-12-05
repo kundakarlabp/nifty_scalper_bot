@@ -106,7 +106,9 @@ a tightened policy requires explicit safe cutover validation.
 
 The existing market-day archive job reads Kite Connect day orders, day trades
 and net positions on Lightsail, using the running bot's existing session. It
-includes a `BROKER_RECONCILIATION` record (aggregate counts only). Scheduled
+includes timestamped `BROKER_RECONCILIATION` observations (aggregate counts
+only). In-session observations are retained in the existing service journal so
+quiet-mode finalization cannot erase them. Scheduled
 GitHub runners neither log into Kite nor receive broker credentials. The
 existing Kite Connect session renewal still applies.
 
@@ -114,13 +116,17 @@ Read the latest private archive for the session:
 
 ```sql
 select trading_date, captured_at, build_sha,
-       substring(log_text from 'BROKER_RECONCILIATION ([^\n]+)') as reconciliation
+       (select substring(line from 'BROKER_RECONCILIATION ([^\n]+)')
+        from regexp_split_to_table(log_text, E'\\n') with ordinality as t(line, n)
+        where line like '%BROKER_RECONCILIATION %'
+        order by n desc limit 1) as reconciliation
 from public.nifty_daily_market_logs
 where trading_date = (now() at time zone 'Asia/Kolkata')::date;
 ```
 
 Use the embedded UTC `observed_at` for evidence freshness, not the archive
-timestamp. A missing, unavailable or stale report does not prove a flat
+timestamp. The latest retained in-session sample need not be a market-close
+or current broker read. A missing, unavailable or stale report does not prove a flat
 account. The scope is NIFTY options only (not holdings or GTT). A fill without a
 matching local entry/exit order ID may be manual/external or a delayed/missing
 journal entry. The broker's three reads are not atomic; differing order and
