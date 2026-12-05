@@ -462,6 +462,8 @@ def _storage_mdm() -> MarketDataManager:
     mdm._spot_ready_logged = False
     mdm.update_hydration_status = lambda *_a, **_k: None
     # tick ingestion support
+    mdm._authoritative_tick_lock = threading.Lock()
+    mdm.last_tick_time = 0.0
     mdm._symbol_by_token = {}
     mdm._token_to_symbol = {}
     mdm._symbol_to_token = {}
