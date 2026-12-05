@@ -252,3 +252,31 @@ closed. Existing authenticated daily-log archival exports only bounded scalar
 results, including archive digest, event count, candidate metrics and blockers.
 Raw quote tapes remain on the production host; no new network service or cloud
 credential is required. This is modeled research, not a live-promotion gate.
+
+
+## Late off-market replay visibility and executable excursions
+
+A quiet process without an in-memory finalized archive publishes only the
+bounded `RESEARCH_RUNTIME_STATUS` / `RESEARCH_RUNTIME_SESSION` records through
+the existing archive ingest receiver. The receiver updates the newest finalized
+archive inside the requested date range, preserving its original journal,
+market-session timestamps, startup audit and build SHA. Its existing summary
+JSONB retains at most eight job reports (`runtime_research_reports`); each has
+a separate observation time and original request ID. Missing archives and
+concurrent updates are explicit failures; no replacement log is fabricated.
+The receiver must be deployed before relying on this compatible sender path.
+
+```sql
+select trading_date, summary->'runtime_research_reports' as runtime_research_reports
+from public.nifty_daily_market_logs
+where summary ? 'runtime_research_reports'
+order by trading_date desc limit 7;
+```
+
+Completed-trade research retains the existing LTP/fill-derived excursion metrics
+separately from sampled full-quantity bid MFE/MAE. Per-sample quantity and age
+proof is preserved in the existing outcome JSON. The shadow comparison excludes
+quotes outside the held interval and refuses partial-quantity, out-of-order or
+insufficiently covered paths. Observed bid extrema are not guaranteed fills or
+complete exchange-stream extrema; historical rows without proof remain unverified.
+No live stop, risk or entry policy changes are made.

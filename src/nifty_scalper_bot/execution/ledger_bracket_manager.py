@@ -11,7 +11,8 @@ Responsibilities:
   then update the active bracket without a second entry activation.
 - Keep trading ledger persistence distinct from the live protective mechanism.
 - Attribute broker-realized net P&L separately from observed full-lot option
-  bid peaks; quote-to-fill gaps are research proxies, never missed fills.
+  bid excursions; quote-to-fill gaps are research proxies, never missed fills.
+  Retain per-sample depth and age proof for independent exit research.
 - Preserve the optional-trailing owner, evaluation count and bounded skip
   reasons at confirmed closure without granting them trading authority.
 
@@ -881,7 +882,8 @@ class LedgerBracketManager(CanonicalBracketManager):
         )
         shadow = {"ready": False, "reason": "missing_verified_executable_path"}
         if (
-            side == "BUY"
+            ledger_complete
+            and side == "BUY"
             and initial_risk > 0
             and entry > 0
             and quantity > 0
@@ -1132,13 +1134,23 @@ class LedgerBracketManager(CanonicalBracketManager):
                 "last_sample_epoch": (
                     quality_path[-1].get("ts") if quality_path else None
                 ),
-                # Preserve the compact source path for later chronology checks.
-                # This is a sampled bid path, not tick-complete orderbook data.
+                # Retain the existing first six fields for historical readers.
+                # Proof fields allow independent full-quantity and freshness checks.
+                "sample_fields": [
+                    "ts", "bid", "ask", "source", "virtual_stop", "exchange_stop",
+                    "full_lot_bid_proven", "top_bid_qty", "required_qty",
+                    "quote_age_ms", "market_age_ms",
+                ],
                 "samples": [
                     [
                         item.get("ts"), item.get("bid"), item.get("ask"),
                         item.get("source"), item.get("virtual_stop"),
                         item.get("exchange_stop"),
+                        item.get("full_lot_bid_proven"),
+                        item.get("top_bid_qty"),
+                        item.get("required_qty"),
+                        item.get("quote_age_ms"),
+                        item.get("market_age_ms"),
                     ]
                     for item in quality_path
                     if isinstance(item, Mapping)

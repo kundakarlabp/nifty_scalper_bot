@@ -91,6 +91,101 @@ function cleanStartupAudit(raw: unknown): Record<string, unknown> | null {
   return safe
 }
 
+// Status-only publication must not recreate or rewrite a historical journal.
+async function publishRuntimeResearch(
+  body: Record<string, unknown>, url: string, key: string,
+): Promise<Response> {
+  const lines = body.runtime_research_lines
+  if (!Array.isArray(lines) || lines.length < 1 || lines.length > 65 ||
+      lines.some(line => typeof line !== 'string') ||
+      JSON.stringify(lines).length > 262144) {
+    return json({ ok: false, error: 'invalid_runtime_research_lines' }, 400)
+  }
+  const records: Record<string, unknown>[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const marker = i === 0 ? 'RESEARCH_RUNTIME_STATUS ' : 'RESEARCH_RUNTIME_SESSION '
+    const line = lines[i] as string
+    if (!line.startsWith(marker)) {
+      return json({ ok: false, error: 'invalid_runtime_research_marker' }, 400)
+    }
+    let row: unknown
+    try { row = JSON.parse(line.slice(marker.length)) } catch {
+      return json({ ok: false, error: 'invalid_runtime_research_json' }, 400)
+    }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      return json({ ok: false, error: 'invalid_runtime_research_record' }, 400)
+    }
+    const record = row as Record<string, unknown>
+    if (record.promotion_eligible !== false) {
+      return json({ ok: false, error: 'invalid_runtime_research_promotion' }, 400)
+    }
+    records.push(record)
+  }
+  const { id, start, end } = records[0]
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) ||
+      typeof start !== 'string' || typeof end !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(start) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(end) || start > end ||
+      records.some(record => record.id !== id)) {
+    return json({ ok: false, error: 'invalid_runtime_research_scope' }, 400)
+  }
+  const endpoint = `${url}/rest/v1/nifty_daily_market_logs`
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    apikey: key,
+  }
+  if (key.startsWith('eyJ')) headers.authorization = `Bearer ${key}`
+  // Select only metadata for a finalized archive inside the requested dates.
+  // No raw logs, tape, or result contents are returned to the caller.
+  const lookup = new URLSearchParams({
+    select: 'trading_date,summary,updated_at',
+    finalized: 'eq.true',
+    order: 'trading_date.desc',
+    limit: '1',
+  })
+  lookup.append('trading_date', `gte.${start}`)
+  lookup.append('trading_date', `lte.${end}`)
+  const read = await fetch(`${endpoint}?${lookup}`, { headers })
+  if (!read.ok) return json({ ok: false, error: 'runtime_research_archive_read_failed' }, 502)
+  const [archive] = await read.json()
+  if (!archive) return json({ ok: false, error: 'runtime_research_archive_missing' }, 404)
+  const summary = archive.summary ?? {}
+  if (typeof summary !== 'object' || Array.isArray(summary) ||
+      typeof archive.updated_at !== 'string') {
+    return json({ ok: false, error: 'runtime_research_archive_metadata_invalid' }, 409)
+  }
+  const previous = Array.isArray(summary.runtime_research_reports)
+    ? summary.runtime_research_reports : []
+  const existing = previous.find((item: { id?: string }) => item?.id === id)
+  if (existing && JSON.stringify(existing.lines) === JSON.stringify(lines)) {
+    return json({ ok: true, research_only: true, trading_date: archive.trading_date })
+  }
+  const reports = previous.filter((item: { id?: string }) => item?.id !== id).slice(-7)
+  const observedAt = new Date().toISOString()
+  reports.push({ id, observed_at: observedAt, lines })
+  const match = new URLSearchParams({
+    trading_date: `eq.${archive.trading_date}`,
+    finalized: 'eq.true',
+    updated_at: `eq.${archive.updated_at}`,
+    select: 'trading_date',
+  })
+  // Compare-and-swap: a concurrent archive writer must not lose its summary.
+  const written = await fetch(`${endpoint}?${match}`, {
+    method: 'PATCH',
+    headers: { ...headers, prefer: 'return=representation' },
+    body: JSON.stringify({
+      summary: { ...summary, runtime_research_reports: reports },
+      updated_at: observedAt,
+    }),
+  })
+  if (!written.ok) return json({ ok: false, error: 'runtime_research_archive_write_failed' }, 502)
+  const rows = await written.json()
+  if (!Array.isArray(rows) || rows.length !== 1) {
+    return json({ ok: false, error: 'runtime_research_archive_changed' }, 409)
+  }
+  return json({ ok: true, research_only: true, trading_date: archive.trading_date })
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method !== 'POST') return json({ ok: false, error: 'method_not_allowed' }, 405)
   if (!ALLOWED_IPS.has(clientIp(req))) return json({ ok: false, error: 'forbidden_source' }, 403)
@@ -101,15 +196,18 @@ Deno.serve(async (req: Request) => {
   let body: Record<string, unknown>
   try { body = await req.json() } catch { return json({ ok: false, error: 'invalid_json' }, 400) }
 
+  const url = Deno.env.get('SUPABASE_URL') ?? ''
+  const key = adminKey()
+  if (!url || !key) return json({ ok: false, error: 'server_configuration_missing' }, 500)
+  if (body.runtime_research_lines !== undefined) {
+    return publishRuntimeResearch(body, url, key)
+  }
+
   const tradingDate = String(body.trading_date ?? '')
   const logText = String(body.log_text ?? '')
   if (!/^\d{4}-\d{2}-\d{2}$/.test(tradingDate) || !logText) {
     return json({ ok: false, error: 'invalid_archive_payload' }, 400)
   }
-
-  const url = Deno.env.get('SUPABASE_URL') ?? ''
-  const key = adminKey()
-  if (!url || !key) return json({ ok: false, error: 'server_configuration_missing' }, 500)
 
   // Older senders omit the new summary. Do not clear previous evidence.
   const candidateAudit = body.startup_audit
