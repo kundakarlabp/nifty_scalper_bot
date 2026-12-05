@@ -114,23 +114,25 @@ def compare_paired_reports(
         "baseline_policy": (
             "vwap_trend_only"
             if directional_volatile
-            else "session_range_vwap"
-            if local_range
-            else "adaptive_disabled_research_control"
+            else (
+                "session_range_vwap"
+                if local_range
+                else "adaptive_disabled_research_control"
+            )
         ),
         f"{other}_policy": (
             "directional_volatile_vwap"
             if directional_volatile
-            else "coordinated_local_range"
-            if local_range
-            else "adaptive_enabled"
+            else "coordinated_local_range" if local_range else "adaptive_enabled"
         ),
         "net_delta_semantics": (
             "directional_volatile_minus_trend_only"
             if directional_volatile
-            else "local_range_minus_session_range"
-            if local_range
-            else "adaptive_minus_legacy_control"
+            else (
+                "local_range_minus_session_range"
+                if local_range
+                else "adaptive_minus_legacy_control"
+            )
         ),
         "baseline_net": None,
         f"{other}_net": None,
@@ -303,9 +305,11 @@ def run_paired_replays(
         "scope": (
             "offline_paired_runtime_directional_volatile_comparison"
             if directional_volatile
-            else "offline_paired_runtime_local_range_comparison"
-            if local_range
-            else "offline_paired_runtime_adaptive_exit_comparison"
+            else (
+                "offline_paired_runtime_local_range_comparison"
+                if local_range
+                else "offline_paired_runtime_adaptive_exit_comparison"
+            )
         ),
         "session": session.name,
         "state": "BLOCKED",
@@ -339,9 +343,7 @@ def run_paired_replays(
     other = (
         "directional-volatile"
         if directional_volatile
-        else "local-range"
-        if local_range
-        else "adaptive"
+        else "local-range" if local_range else "adaptive"
     )
     for bps in stress_bps:
         reports: dict[str, dict[str, object]] = {}

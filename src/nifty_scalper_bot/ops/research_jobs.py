@@ -1098,23 +1098,25 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         "25",
                     ]
                     if local_range
-                    else [
-                        "--compare-directional-volatile",
-                        "--regime-profile",
-                        "captured",
-                        "--stress-bps",
-                        "25",
-                    ]
-                    if directional_volatile
-                    else [
-                        "--compare-adaptive",
-                        "--regime-profile",
-                        "captured",
-                        "--stress-bps",
-                        "10",
-                        "25",
-                        "50",
-                    ]
+                    else (
+                        [
+                            "--compare-directional-volatile",
+                            "--regime-profile",
+                            "captured",
+                            "--stress-bps",
+                            "25",
+                        ]
+                        if directional_volatile
+                        else [
+                            "--compare-adaptive",
+                            "--regime-profile",
+                            "captured",
+                            "--stress-bps",
+                            "10",
+                            "25",
+                            "50",
+                        ]
+                    )
                 )
                 with (run_directory / "worker.log").open("w") as log:
                     try:
