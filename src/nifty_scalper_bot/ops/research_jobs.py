@@ -10,6 +10,7 @@ marks unverifiable epochs unavailable and can replay independently verified epoc
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
 Original epoch identities survive gap exclusions in reports and deferred work.
+read_status recovers bounded VWAP gate counters from retained paired reports.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -27,6 +28,7 @@ import time
 import uuid
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -420,11 +422,134 @@ def _launch_systemd_worker(
         raise OSError("research_systemd_launch_failed")
 
 
+@lru_cache(maxsize=16)
+def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, Any]:
+    """Read one retained report once per file version; never export raw rows."""
+    if not 0 < size <= 2 * 1024 * 1024:
+        return {}
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(size + 1)
+        if len(raw) != size:
+            return {}
+        report = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(report, dict):
+        return {}
+    runner = report.get("runner_status")
+    if not isinstance(runner, dict):
+        return {}
+    evaluations = runner.get("completed_strategy_evaluations_total")
+    rejections = runner.get("no_vote_reason_counts_by_strategy_total")
+    if not isinstance(evaluations, dict) or not isinstance(rejections, dict):
+        return {}
+    counts = rejections.get("VWAPPro", {})
+    if not isinstance(counts, dict):
+        return {}
+    reasons: list[dict[str, Any]] = [
+        {"reason": key, "count": value}
+        for key, value in counts.items()
+        if isinstance(key, str)
+        and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", key)
+        and type(value) is int
+        and 0 <= value <= 2**31 - 1
+    ]
+    reasons.sort(key=lambda item: (-item["count"], item["reason"]))
+    summary = {
+        "vwap_evaluations": evaluations.get("VWAPPro", 0),
+        "vwap_regime_ineligible": counts.get("strategy_regime_ineligible", 0),
+        "vwap_rejection_reasons": reasons[:8],
+        "phase9_evaluations": runner.get("phase9_evaluation_count"),
+        "generated_candidates": runner.get("candidate_generated_count"),
+        "approved_candidates": runner.get("approved_candidate_count"),
+    }
+    return {
+        "archive_sha256": report.get("archive_sha256"),
+        "events_processed": report.get("events_processed"),
+        "slippage_bps_per_side": report.get("slippage_bps_per_side"),
+        "vwap_directional_volatile_replay": report.get(
+            "vwap_directional_volatile_replay"
+        ),
+        "regime_profile": report.get("regime_profile"),
+        "regime_profile_source": report.get("regime_profile_source"),
+        "diagnostics": summary,
+    }
+
+
 def read_status(root: Path) -> dict[str, Any]:
     try:
-        return json.loads((root / "data/research/latest.json").read_text())
+        status = json.loads((root / "data/research/latest.json").read_text())
     except (OSError, ValueError):
         return {"state": "not_requested", "backtest_completed": False}
+    if not isinstance(status, dict):
+        return {"state": "not_requested", "backtest_completed": False}
+    # Only a terminal, pinned paired VWAP request has these exact arm paths.
+    # Recover existing evidence without touching the tape or starting a worker.
+    if (
+        status.get("state") != "completed"
+        or status.get("profile") != "paired_directional_volatile"
+        or not isinstance(status.get("id"), str)
+        or re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", status["id"]) is None
+    ):
+        return status
+    replay = status.get("runtime_replay")
+    sessions = replay.get("sessions") if isinstance(replay, dict) else None
+    if not isinstance(sessions, list):
+        return status
+    for session in sessions[:2]:
+        if not isinstance(session, dict) or session.get("state") != "completed":
+            continue
+        day, index = session.get("date"), session.get("epoch_index")
+        if (
+            not isinstance(day, str)
+            or re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) is None
+            or type(index) is not int
+            or not 1 <= index <= _MAX_REPLAY_EPOCHS
+        ):
+            continue
+        stress = session.get("stress")
+        if not isinstance(stress, list):
+            continue
+        for scenario in stress[:1]:
+            if not isinstance(scenario, dict):
+                continue
+            if scenario.get("slippage_bps_per_side") != 25:
+                continue
+            directory = (
+                root
+                / "data/research"
+                / status["id"]
+                / "runtime"
+                / day
+                / f"result-epoch-{index:02d}"
+            )
+            for arm, enabled in (("baseline", False), ("directional-volatile", True)):
+                key = "candidate" if enabled else "baseline"
+                path = directory / f"{arm}-25bps" / "report.json"
+                try:
+                    metadata = path.stat()
+                    summary = _read_vwap_arm_summary(
+                        path, metadata.st_mtime_ns, metadata.st_size
+                    )
+                except OSError:
+                    summary = {}
+                digest = scenario.get("archive_sha256")
+                if (
+                    isinstance(digest, str)
+                    and re.fullmatch(r"[a-f0-9]{64}", digest)
+                    and summary.get("archive_sha256") == digest
+                    and summary.get("events_processed")
+                    == scenario.get("events_processed")
+                    and summary.get("slippage_bps_per_side") == 25
+                    and summary.get("vwap_directional_volatile_replay") is enabled
+                    and summary.get("regime_profile_source") == "captured_effective"
+                ):
+                    scenario[f"{key}_gate_diagnostics"] = summary["diagnostics"]
+                    scenario[f"{key}_gate_diagnostics_state"] = "retained_report"
+                else:
+                    scenario[f"{key}_gate_diagnostics_state"] = "unavailable"
+    return status
 
 
 def start_job(
