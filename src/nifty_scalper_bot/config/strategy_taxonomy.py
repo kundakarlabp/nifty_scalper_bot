@@ -133,8 +133,7 @@ def _isolated_broker_replay() -> bool:
 def range_vwap_entry_enabled() -> bool:
     """Keep real-broker authorization separate from an explicit replay trial."""
     return range_vwap_live_enabled() or (
-        _isolated_broker_replay()
-        and os.getenv("ENABLE_RANGE_VWAP_REPLAY") == "true"
+        _isolated_broker_replay() and os.getenv("ENABLE_RANGE_VWAP_REPLAY") == "true"
     )
 
 
