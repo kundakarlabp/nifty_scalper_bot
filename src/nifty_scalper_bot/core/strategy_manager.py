@@ -5298,6 +5298,12 @@ class StrategyManager(_BaseStrategyManager):
                     "ofi_reversal_holdoff_active": bool(
                         (evidence.metadata or {}).get("ofi_reversal_holdoff_active")
                     ),
+                    "ofi_reversal_holdoff_elapsed_seconds": (evidence.metadata or {}).get(
+                        "ofi_reversal_holdoff_elapsed_seconds"
+                    ),
+                    "ofi_reversal_holdoff_seconds": (evidence.metadata or {}).get(
+                        "ofi_reversal_holdoff_seconds"
+                    ),
                     "alignment_block_reason": (evidence.metadata or {}).get(
                         "context_alignment_block_reason"
                     ),
