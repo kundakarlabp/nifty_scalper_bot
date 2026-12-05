@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from nifty_scalper_bot.infra import broker_reconciliation as audit
 
 SYMBOL = "NIFTY26D0825600CE"
@@ -57,7 +59,12 @@ def test_partial_fills_reconcile_by_order_with_exact_resident_protection(
             {"entry_order_id": "private-entry", "exit_order_id": None},
         ],
     )
-    entry = row(order_id="private-entry", filled_quantity=65, status="COMPLETE")
+    entry = row(
+        order_id="private-entry",
+        filled_quantity=65,
+        status="COMPLETE",
+        transaction_type="BUY",
+    )
     stop = row(
         order_id="private-stop",
         filled_quantity=0,
@@ -72,8 +79,18 @@ def test_partial_fills_reconcile_by_order_with_exact_resident_protection(
     broker = Broker(
         [entry, stop],
         [
-            row(trade_id="private-trade-1", order_id="private-entry", quantity=25),
-            row(trade_id="private-trade-2", order_id="private-entry", quantity=40),
+            row(
+                trade_id="private-trade-1",
+                order_id="private-entry",
+                quantity=25,
+                transaction_type="BUY",
+            ),
+            row(
+                trade_id="private-trade-2",
+                order_id="private-entry",
+                quantity=40,
+                transaction_type="BUY",
+            ),
         ],
         [row(quantity=65)],
     )
@@ -102,6 +119,38 @@ def test_partial_fills_reconcile_by_order_with_exact_resident_protection(
     result = audit.read_broker_reconciliation(ctx)
     assert result["status"] == "inconsistent"
     assert result["positions_without_exact_broker_stop"] == 1
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"tradingsymbol": "NIFTY26D0825650CE"},
+        {"product": "NRML"},
+        {"transaction_type": "SELL"},
+        {"transaction_type": None},
+        {"product": None},
+    ],
+)
+def test_matching_fill_quantity_cannot_hide_identity_mismatch(override):
+    order = row(
+        order_id="private-entry",
+        filled_quantity=65,
+        status="COMPLETE",
+        transaction_type="BUY",
+    )
+    fill = row(
+        trade_id="private-fill",
+        order_id="private-entry",
+        quantity=65,
+        transaction_type="BUY",
+    )
+    fill.update(override)
+    result = audit.read_broker_reconciliation(
+        SimpleNamespace(broker_client=Broker([order], [fill]))
+    )
+    assert result["status"] == "inconsistent"
+    assert result["fills"] == 1
+    assert "private-" not in str(result)
 
 
 def test_distinct_non_nifty_symbol_is_ignored():
