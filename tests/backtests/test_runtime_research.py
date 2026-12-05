@@ -147,16 +147,17 @@ def test_replay_regime_policy_preserves_captured_and_explicit_profiles() -> None
 
 
 @pytest.mark.parametrize(
-    ("range_vwap", "retest_only", "local_range"),
+    ("range_vwap", "retest_only", "local_range", "directional_volatile"),
     [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (True, False, True),
+        (False, False, False, False),
+        (True, False, False, False),
+        (False, True, False, False),
+        (True, False, True, False),
+        (False, False, False, True),
     ],
 )
 def test_recorded_feed_bootstraps_real_production_owners(
-    tmp_path, range_vwap, retest_only, local_range
+    tmp_path, range_vwap, retest_only, local_range, directional_volatile
 ):
     import json
     import os
@@ -276,6 +277,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
         REPLAY_ISOLATED_PROCESS="true",
         VWAP_RESEARCH_RETEST_REBREAK_ONLY="true",  # baseline must ignore inheritance
         RANGE_VWAP_LOCAL_REPLAY="true",
+        VWAP_DIRECTIONAL_VOLATILE_REPLAY="true",
         EXECUTION_MODE="LIVE_SIMULATION",
         ENABLE_LIVE="false",
         ENABLE_LIVE_TRADING="false",
@@ -300,6 +302,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
                 else []
             ),
             *(["--vwap-retest-rebreak-only"] if retest_only else []),
+            *(["--vwap-directional-volatile"] if directional_volatile else []),
         ],
         cwd=tmp_path,
         env=env,
@@ -314,6 +317,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
     report = json.loads((tmp_path / "run/report.json").read_text())
     assert report["range_vwap_research_enabled"] is range_vwap
     assert report["vwap_retest_rebreak_only"] is retest_only
+    assert report["vwap_directional_volatile_replay"] is directional_volatile
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
     assert report["strategy_mode_profile"]["live_effective"] is True
     assert report["range_vwap_local_replay"] is local_range

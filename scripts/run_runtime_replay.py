@@ -6,7 +6,7 @@ adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
 run_paired_replays shares one captured or explicitly selected classifier policy
 across both isolated exit arms, or compares coordinated local-range entry policy
 with the session-VWAP control on the same verified tape. Single runs opt into Range VWAP
-or the VWAP Pro retest-and-rebreak continuation ablation. The coordinated
+or a VWAP Pro continuation/directional VOLATILE ablation. The coordinated
 local-center range ablation requires the V2 classifier and Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
@@ -448,6 +448,7 @@ def main() -> int:
     parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
     parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
+    parser.add_argument("--vwap-directional-volatile", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
         "--regime-profile",
@@ -465,6 +466,10 @@ def main() -> int:
         parser.error("--range-vwap is for a single recorded-session run")
     if paired and args.vwap_retest_rebreak_only:
         parser.error("--vwap-retest-rebreak-only is for a single recorded-session run")
+    if args.vwap_directional_volatile and (
+        paired or args.range_vwap or args.vwap_retest_rebreak_only
+    ):
+        parser.error("--vwap-directional-volatile requires an isolated single ablation")
     if paired:
         try:
             report = run_paired_replays(
@@ -508,6 +513,7 @@ def main() -> int:
             range_vwap=args.range_vwap,
             vwap_retest_rebreak_only=args.vwap_retest_rebreak_only,
             range_vwap_local=args.range_vwap_local,
+            vwap_directional_volatile=args.vwap_directional_volatile,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

@@ -10,7 +10,8 @@ arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk g
 live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
 Isolated no-network/no-broker replay uses the same LIVE entry policy and may
-opt into the existing research-only continuation ablation.
+opt into research-only continuation or directional VOLATILE eligibility.
+The neutral-slope exception remains TREND-only.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import os
 from typing import Any, Mapping
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
+from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteSignal, EliteStrategy
 from nifty_scalper_bot.strategies.elite_strategies.config_models import VWAPProStrategyConfig
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
@@ -982,6 +984,9 @@ class VWAPProStrategy(EliteStrategy):
             trend_momentum_regime = normalize_regime(
                 indicators.get("regime") or indicators.get("market_regime")
             )
+            trend_regime_eligible = strategy_regime_eligible(
+                "VWAPPro", trend_momentum_regime, symbol=symbol, context=indicators
+            )
             live_neutral_slope_candidate = bool(
                 is_live
                 and self._live_neutral_slope_enabled
@@ -1012,7 +1017,9 @@ class VWAPProStrategy(EliteStrategy):
             trend_momentum_retest_confirmed: bool | None = None
             trend_momentum_prior_session_vwap: float | None = None
             if premium_momentum_required:
-                if trend_momentum_regime != MarketRegime.TREND:
+                if not trend_regime_eligible or (
+                    trend_momentum_regime != MarketRegime.TREND and not slope_support
+                ):
                     self._no_vote("trend_momentum_regime_not_trend")
                     return None
                 if explicit_underlying_direction != contract_side:
@@ -1273,7 +1280,7 @@ class VWAPProStrategy(EliteStrategy):
             # OFI remains a separate context vote and cannot waive this proof.
             continuation_proof = None
             if self._strict_continuation_enabled and setup_type == "vwap_continuation":
-                if trend_momentum_regime != MarketRegime.TREND:
+                if not trend_regime_eligible:
                     self._no_vote("vwap_quality_regime_not_trend")
                     return None
                 if not strong_fresh_trend_context:
