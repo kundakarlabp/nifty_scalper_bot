@@ -8,6 +8,7 @@ strategy_regime_eligible maps structural entry triggers to the canonical market
 regime without replacing strategy-owned setup checks or OrderFlow context.
 Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
 with explicit rollback switches and no change to strategy-owned proofs.
+Isolated broker-free replay follows the same ORB RANGE rollback policy.
 Safety: Canonical role mapping is authoritative across builder and manager.
 """
 
@@ -107,14 +108,11 @@ def range_vwap_live_enabled() -> bool:
     )
 
 
-def range_vwap_entry_enabled() -> bool:
-    """Keep real-broker authorization separate from an explicit replay trial."""
-    if range_vwap_live_enabled():
-        return True
+def _isolated_broker_replay() -> bool:
+    """Prove the existing broker-free runtime replay environment."""
     return (
         os.getenv("EXECUTION_MODE") == "LIVE_SIMULATION"
         and os.getenv("REPLAY_ISOLATED_PROCESS") == "true"
-        and os.getenv("ENABLE_RANGE_VWAP_REPLAY") == "true"
         and os.getenv("BROKER_SIMULATION") == "true"
         and all(
             os.getenv(key) == "false"
@@ -129,6 +127,13 @@ def range_vwap_entry_enabled() -> bool:
                 "SHADOW_MODE",
             )
         )
+    )
+
+
+def range_vwap_entry_enabled() -> bool:
+    """Keep real-broker authorization separate from an explicit replay trial."""
+    return range_vwap_live_enabled() or (
+        _isolated_broker_replay() and os.getenv("ENABLE_RANGE_VWAP_REPLAY") == "true"
     )
 
 
@@ -186,7 +191,7 @@ def strategy_regime_eligible(name: str | None, regime: object) -> bool:
         return range_vwap_local_trend_enabled()
     if key == "orb_pro" and state is MarketRegime.RANGE:
         mode = os.getenv("EXECUTION_MODE", "SHADOW").strip().upper()
-        if mode == "LIVE":
+        if mode == "LIVE" or _isolated_broker_replay():
             return os.getenv(
                 "ORB_LIVE_ALLOW_RANGE_TRANSITION", "true"
             ).strip().lower() in {"1", "true", "yes", "on"}

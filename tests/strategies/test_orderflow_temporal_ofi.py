@@ -383,11 +383,13 @@ def test_duplicate_adverse_book_does_not_restart_reversal_holdoff(
     first = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
     assert first is not None
     assert first.metadata["effective_context_conflict"] is True
+    assert first.metadata["ofi_reversal_holdoff_elapsed_seconds"] == 0.0
 
     clock[0] = 101.0
     duplicate = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
     assert duplicate is not None
     assert duplicate.metadata["effective_context_conflict"] is True
+    assert duplicate.metadata["ofi_reversal_holdoff_elapsed_seconds"] == 1.0
 
     clock[0] = 115.1
     indicators["quote_update_version"] = 4
@@ -396,6 +398,9 @@ def test_duplicate_adverse_book_does_not_restart_reversal_holdoff(
     recovered = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
     assert recovered is not None
     assert recovered.metadata["ofi_reversal_holdoff_active"] is False
+    assert recovered.metadata["ofi_reversal_holdoff_elapsed_seconds"] == pytest.approx(
+        15.1
+    )
     assert recovered.metadata["effective_context_alignment"] is True
 
     # A distinct later adverse book still starts the full holdoff.
@@ -413,6 +418,8 @@ def test_duplicate_adverse_book_does_not_restart_reversal_holdoff(
     held = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
     assert held is not None
     assert held.metadata["ofi_reversal_holdoff_active"] is True
+    assert held.metadata["ofi_reversal_holdoff_elapsed_seconds"] == 1.0
+    assert held.metadata["ofi_reversal_holdoff_seconds"] == 15.0
     assert held.metadata["effective_context_alignment"] is False
 
 

@@ -369,6 +369,38 @@ def test_orb_range_live_default_and_rollback(monkeypatch) -> None:
     assert not strategy_regime_eligible("ORBPro", "RANGE")
 
 
+def test_orb_range_replay_matches_live_without_broker_authority(monkeypatch) -> None:
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+
+    flags = {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "BROKER_SIMULATION": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+        "ENABLE_LIVE": "false",
+        "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+    }
+    for key, value in flags.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("ENABLE_RANGE_VWAP_REPLAY", "false")
+    monkeypatch.delenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", raising=False)
+    assert strategy_regime_eligible("ORBPro", "RANGE")
+    assert not strategy_regime_eligible("ORBPro", "LOW_ACTIVITY")
+    for key, value in flags.items():
+        if key == "EXECUTION_MODE":
+            continue
+        with monkeypatch.context() as scoped:
+            scoped.setenv(key, "false" if value == "true" else "true")
+            assert not strategy_regime_eligible("ORBPro", "RANGE")
+    monkeypatch.setenv("ORB_LIVE_ALLOW_RANGE_TRANSITION", "false")
+    assert not strategy_regime_eligible("ORBPro", "RANGE")
+
+
 def test_nested_range_pilot_requires_arming_and_local_proof(monkeypatch) -> None:
     from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 
