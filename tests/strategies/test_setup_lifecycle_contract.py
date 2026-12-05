@@ -69,6 +69,19 @@ def test_setup_lifecycle_terminal_rejection_is_counted() -> None:
     snapshot = registry.snapshot()
     assert snapshot["terminal_counts"][SetupStage.CONTRACT_REJECTED.value] == 1
     assert snapshot["transition_counts"][SetupStage.CONTRACT_REJECTED.value] == 1
+    assert snapshot["retained_terminal_nonaccepted_counts_by_stage_reason"] == {
+        "CONTRACT_REJECTED": {"setup_contract_not_passed": 1}
+    }
+    registry.transition(
+        SetupStage.CONTRACT_REJECTED,
+        strategy="VWAPPro",
+        setup_id="vwap:PE:anchor",
+        side="PE",
+        reason="late_repeat",
+    )
+    assert registry.snapshot()[
+        "retained_terminal_nonaccepted_counts_by_stage_reason"
+    ] == {"CONTRACT_REJECTED": {"setup_contract_not_passed": 1}}
 
 
 def test_native_strategy_sources_cover_direct_and_terminal_lifecycle_paths() -> None:
@@ -138,6 +151,9 @@ def test_option_rotation_expires_only_abandoned_active_option_setups() -> None:
     assert status["terminal_counts"][SetupStage.EXPIRED.value] == 1
     assert status["terminal_counts"][SetupStage.BROKER_ACCEPTED.value] == 1
     assert status["transition_counts"][SetupStage.EXPIRED.value] == 1
+    assert status["retained_terminal_nonaccepted_counts_by_stage_reason"] == {
+        "EXPIRED": {"selected_option_contract_rotated": 1}
+    }
 
 
 def test_option_rotation_retains_context_and_selected_lifecycle() -> None:
