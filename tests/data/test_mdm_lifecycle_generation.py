@@ -533,3 +533,30 @@ def test_verified_event_can_replace_newer_synthetic_cache_time() -> None:
     )
     older = {**verified, "timestamp": now - 0.2}
     assert not mdm._should_replace_cached_tick(symbol, verified, older, now_wall=now)
+
+
+def test_delayed_current_generation_tick_does_not_prove_fresh_receipt() -> None:
+    mdm = MarketDataManager(kite=None, websocket=_FakeWebSocket())
+    symbol = "NFO:NIFTY26JUN24000CE"
+    token = 24000
+    _subscribe(mdm, symbol, token)
+    now = time.time()
+    mdm._emit_tick(
+        symbol,
+        {
+            "symbol": symbol,
+            "instrument_token": token,
+            "ltp": 100.0,
+            "timestamp": now - 15.0,
+            "received_at": now - 15.0,
+            "timestamp_quality": "exchange",
+        },
+        source="ws",
+    )
+
+    readiness = mdm.classify_live_tick_readiness(symbol, token, max_age_s=5.0)
+    assert not readiness["ready"]
+    assert readiness["reason"] == "tick_stale"
+    assert readiness["tick_age_s"] >= 14.0
+    _ws_tick(mdm, symbol, token, ltp=101.0)
+    assert mdm.classify_live_tick_readiness(symbol, token, max_age_s=5.0)["ready"]

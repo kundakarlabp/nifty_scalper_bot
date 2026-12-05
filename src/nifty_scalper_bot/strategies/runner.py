@@ -19,6 +19,8 @@ Runtime role:
 - Reads MDM-finalized candles for LIVE indicator history (no coalesced-tick OHLCV);
   untrusted cumulative observations remain excluded; intrabar triggers reuse
   the already-resolved interval volume rather than subtracting a second delta.
+- Missing in-session completed minutes request canonical recovery, never a
+  competing disk-cache history owner.
 - Binds worker-liveness and stall-disarming methods from runner_liveness.
 - Delegates position sizing and ATR-based trailing to execution owners.
 - ENGINE_SUMMARY reports actual interval option-evaluation regime vetoes
@@ -6808,12 +6810,24 @@ class StrategyRunner:
             0.0,
             (incoming_bar.timestamp - previous_bar.timestamp).total_seconds(),
         )
-        if gap_seconds <= 180.0:
+        if gap_seconds <= 60.0:
             return repaired
-        # Iterate observed cache rows rather than every elapsed wall-clock
-        # minute (overnight/weekend gaps may be thousands of minutes).
+        # Prefer the same finalized CandleEngine that owns live indicators.
+        # Disk-cache recovery is retained only for unbound/offline callers.
+        engine = getattr(self, "_candle_engines", {}).get(symbol)
+        get_tail = getattr(engine, "get_completed_tail", None)
+        limit = min(375, max(8, int(gap_seconds // 60) + 1))
+        if callable(get_tail):
+            rows = get_tail(limit)
+        elif getattr(self, "_market_data", None) is not None or getattr(
+            self, "_data_hub", None
+        ) is not None:
+            rows = self._get_mdm_bars(symbol, limit)
+        else:
+            rows = self._load_history_cache(symbol)
+        # Iterate observed rows, not every elapsed overnight/weekend minute.
         cache_by_minute: dict[datetime, dict[str, Any]] = {}
-        for row in self._load_history_cache(symbol):
+        for row in rows:
             row_ts = row.get("timestamp")
             if (
                 not isinstance(row_ts, datetime)
@@ -6865,15 +6879,28 @@ class StrategyRunner:
                         "count": len(repaired),
                     },
                 )
-            if (
-                self._main_loop
-                and self._main_loop.is_running()
-                and symbol not in self._gap_repair_inflight
-            ):
-                self._gap_repair_inflight.add(symbol)
-                self._request_mdm_hydration(
-                    symbol, self._required_bars_for_symbol(symbol)
-                )
+        previous = previous_bar.timestamp.astimezone(ZoneInfo("Asia/Kolkata"))
+        incoming = incoming_bar.timestamp.astimezone(ZoneInfo("Asia/Kolkata"))
+        missing = max(0, int(gap_seconds // 60) - 1)
+        if (
+            len(repaired) < missing
+            and previous.date() == incoming.date()
+            and not _should_skip_live_nifty_candle(symbol, previous_bar.timestamp)
+            and not _should_skip_live_nifty_candle(symbol, incoming_bar.timestamp)
+            and getattr(self, "_main_loop", None) is not None
+            and self._main_loop.is_running()
+        ):
+            required = self._required_bars_for_symbol(symbol)
+            # The canonical ensurer deduplicates and clears its own inflight
+            # state. Recovery forces gap repair even when counts look warm.
+            self._schedule_runtime_history_ensure(
+                symbol,
+                role=self._history_role_for_symbol(symbol),
+                phase="recovery",
+                reason="recovery_gap_fill",
+                required_bars=required,
+                target_bars=max(required, limit),
+            )
         return repaired
 
     async def _refresh_gap_history_async(self, symbol: str) -> None:

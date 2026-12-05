@@ -321,3 +321,65 @@ def test_pull_quote_returns_retained_ws_after_rest_rejection(monkeypatch) -> Non
     assert mdm._last_quote_ts_ms[SYMBOL] == stamp
     monkeypatch.setattr(mdm, "_normalize_tick", lambda *_args: None)
     assert mdm.pull_quote(SYMBOL) == before
+
+
+def test_raw_batch_does_not_renew_accepted_market_data_age() -> None:
+    mdm = MarketDataManager(kite=None)
+    assert mdm.data_age_ms() == 1_000_000_000
+    assert mdm.is_data_stale()
+    mdm.update_authoritative_ticks([{"instrument_token": 999, "last_price": 0}])
+    assert mdm.data_age_ms() == 1_000_000_000
+
+    now = time.time()
+    assert mdm._store_tick(
+        SYMBOL,
+        {
+            "ltp": 100.0,
+            "timestamp": now - 90.0,
+            "received_at": now,
+            "source": "ws",
+            "timestamp_quality": "exchange",
+        },
+    )
+    mdm.update_authoritative_ticks([{"instrument_token": 999, "last_price": 99}])
+
+    assert mdm.data_age_ms() >= 89_000
+    assert mdm.symbol_data_age_ms(SYMBOL) >= 89_000
+    assert mdm.is_data_stale()
+
+
+def test_queue_processing_does_not_renew_original_receipt_age() -> None:
+    mdm = MarketDataManager(kite=None)
+    now = time.time()
+    assert mdm._store_tick(
+        SYMBOL,
+        {
+            "ltp": 100.0,
+            "bid": 99.9,
+            "ask": 100.1,
+            "timestamp": now - 12.0,
+            "received_at": now - 10.0,
+            "source": "ws",
+            "timestamp_quality": "exchange",
+        },
+    )
+    assert mdm.quote_age_ms(SYMBOL) >= 9_000
+    assert mdm.symbol_data_age_ms(SYMBOL) >= 11_000
+
+
+def test_receipt_only_quote_does_not_supply_market_freshness() -> None:
+    mdm = MarketDataManager(kite=None)
+    now = time.time()
+    assert mdm._store_tick(
+        SYMBOL,
+        {
+            "ltp": 100.0,
+            "timestamp": now,
+            "received_at": now,
+            "source": "ws",
+            "timestamp_quality": "received_at",
+            "source_timestamp_valid": False,
+        },
+    )
+    assert mdm.data_age_ms() == 1_000_000_000
+    assert mdm.symbol_data_age_ms(SYMBOL) == 1_000_000_000

@@ -298,3 +298,40 @@ def test_failed_audit_does_not_generate_fictitious_price_or_execution(tmp_path):
     assert report["promotion_eligible"] is False
     assert report["account_pnl"] is None
     assert "price" not in json.dumps(report)
+
+
+def test_observation_only_inventory_keeps_restart_epochs_and_loss_explicit(
+    tmp_path,
+):
+    counters = {"dropped": 0, "coalesced": 0, "legacy_queue_dropped": 0}
+    now = datetime(2026, 10, 21, 10, 0, tzinfo=IST)
+    first = ReplayArchive(tmp_path, upstream_provider=lambda: dict(counters))
+    first.record("snapshot", _snapshot(), now)
+    for symbol in (CE, PE, FUT, "NSE:NIFTY 50"):
+        first.record("tick", _tick(symbol), now + timedelta(seconds=1))
+    first.close()
+    second = ReplayArchive(tmp_path, upstream_provider=lambda: dict(counters))
+    second.record("snapshot", _snapshot(), now + timedelta(minutes=1))
+    for symbol in (CE, PE, FUT, "NSE:NIFTY 50"):
+        second.record("tick", _tick(symbol), now + timedelta(minutes=1, seconds=1))
+    counters["coalesced"] = 1
+    second.close()
+
+    path = tmp_path / "2026-10-21.jsonl"
+    with pytest.raises(ValueError, match="replay_multiple_runs_unrestored_state"):
+        audit_session(path)
+
+    report = audit_session(path, observation_only=True)
+    assert report["recording_runs"] == 2
+    assert report["basket_segments"] == 2
+    assert report["writer_integrity_verified"]
+    assert not report["archive_integrity_verified"]
+    assert set(report["upstream_issues"].values()) == {"replay_capture_upstream_loss"}
+    assert report["roles"]["CE"]["observed_market_minutes"] == 2
+    assert report["symbol_quote_update_coverage"][CE] == {
+        "observed_ticks": 2,
+        "observed_market_minutes": 2,
+        "observed_minute_labels_ist": ["10:00", "10:01"],
+    }
+    assert not report["promotion_eligible"]
+    assert not report["full_session_selected_coverage_proven"]

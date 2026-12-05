@@ -308,10 +308,40 @@ def test_session_storage_flags_upstream_loss_and_reports_queue_lag(tmp_path):
         "coalesced": 1,
         "legacy_queue_dropped": 0,
     }
+    assert quality["upstream_coalesced_by_priority"] == {}
+    assert quality["upstream_coalesced_unattributed"] == 1
     assert quality["observed_loss_free"] is False
     assert "upstream_drop_or_coalescing" in quality["warnings"]
     assert quality["max_writer_queue_pending"] >= 1
     assert quality["max_writer_lag_ms"] >= 0
+
+
+def test_session_storage_attributes_observed_coalescing_by_role(tmp_path):
+    from nifty_scalper_bot.infra.market_research_report import capture_storage_status
+
+    counters = {
+        "dropped": 0,
+        "coalesced": 0,
+        "legacy_queue_dropped": 0,
+        "coalesced_priority:selected_option": 0,
+        "coalesced_priority:context_or_far": 0,
+    }
+    folder = tmp_path / "replay_archive"
+    archive = ReplayArchive(folder, upstream_provider=lambda: dict(counters))
+    archive.record("snapshot", {"basket": {}}, DECISION)
+    archive.record("tick", {"symbol": CONTRACT, "ltp": 100}, DECISION)
+    counters["coalesced"] = 3
+    counters["coalesced_priority:selected_option"] = 1
+    counters["coalesced_priority:context_or_far"] = 2
+    archive.close()
+
+    quality = capture_storage_status(DECISION.date(), directory=folder)
+    assert quality["upstream_coalesced_by_priority"] == {
+        "selected_option": 1,
+        "context_or_far": 2,
+    }
+    assert quality["upstream_coalesced_unattributed"] == 0
+    assert quality["observed_loss_free"] is False
 
 
 def test_postmarket_emits_a_persisted_fidelity_failure_without_fabricating_quotes(

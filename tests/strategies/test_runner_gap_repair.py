@@ -309,3 +309,49 @@ def test_completed_underlying_refresh_precedes_bracket_statistics(monkeypatch) -
     assert observed == [symbol]
     runner._ingest_bar(symbol, _bar(minute, 24_000.0))
     assert observed == [symbol]
+
+
+def test_missing_single_minute_requests_canonical_recovery_without_disk_cache() -> None:
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    symbol = "NFO:NIFTY26JUNFUT"
+    runner._main_loop = SimpleNamespace(is_running=lambda: True)
+    runner._candle_engines = {
+        symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+    }
+    runner._load_history_cache = lambda _s: (_ for _ in ()).throw(
+        AssertionError("live gap recovery must not read the disk cache")
+    )
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._history_role_for_symbol = lambda _s: "futures_context"
+    calls = []
+    runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append((a, k))
+    previous = _bar(datetime(2026, 12, 4, 4, 0, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(previous.timestamp + timedelta(minutes=2), 102.0)
+
+    assert runner._repair_candle_gap(symbol, previous, incoming) == []
+    assert len(calls) == 1
+    assert calls[0][0] == (symbol,)
+    assert calls[0][1]["phase"] == "recovery"
+    assert calls[0][1]["reason"] == "recovery_gap_fill"
+    assert calls[0][1]["required_bars"] == 40
+
+
+def test_overnight_gap_does_not_request_intraday_recovery() -> None:
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    symbol = "NFO:NIFTY26JUNFUT"
+    runner._main_loop = SimpleNamespace(is_running=lambda: True)
+    runner._candle_engines = {
+        symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+    }
+
+    def unexpected_recovery(*args, **kwargs):
+        raise AssertionError("overnight closure is not an intraday gap")
+
+    runner._schedule_runtime_history_ensure = unexpected_recovery
+    previous = _bar(datetime(2026, 12, 3, 9, 59, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(datetime(2026, 12, 4, 3, 45, tzinfo=timezone.utc), 102.0)
+    assert runner._repair_candle_gap(symbol, previous, incoming) == []
