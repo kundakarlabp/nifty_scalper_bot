@@ -1336,7 +1336,7 @@ def research_report_log_lines(report: Mapping[str, Any]) -> list[str]:
 
 
 def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
-    """Export only bounded scalar replay results over the existing log archive."""
+    """Export bounded scalar replay results and retained VWAP gate counters."""
     if status.get("mode") != "runtime":
         return []
 
@@ -1354,6 +1354,43 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 )
             ):
                 selected[key] = value
+        return selected
+
+    def stress_fields(item: Mapping[str, Any]) -> dict[str, Any]:
+        selected = fields(
+            item,
+            tuple(
+                key
+                for key in (
+                    "baseline_gate_diagnostics_state",
+                    "candidate_gate_diagnostics_state",
+                )
+                if key in item
+            ),
+        )
+        for arm in ("baseline", "candidate"):
+            key = f"{arm}_gate_diagnostics"
+            diagnostics = item.get(key)
+            if not isinstance(diagnostics, Mapping):
+                continue
+            counts = fields(
+                diagnostics,
+                (
+                    "vwap_evaluations",
+                    "vwap_regime_ineligible",
+                    "phase9_evaluations",
+                    "generated_candidates",
+                    "approved_candidates",
+                ),
+            )
+            reasons = diagnostics.get("vwap_rejection_reasons")
+            if isinstance(reasons, list):
+                counts["vwap_rejection_reasons"] = [
+                    fields(reason, ("reason", "count"))
+                    for reason in reasons[:8]
+                    if isinstance(reason, Mapping)
+                ]
+            selected[key] = counts
         return selected
 
     header = fields(
@@ -1441,35 +1478,38 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
         stress = session.get("stress")
         if isinstance(stress, list):
             row["stress"] = [
-                fields(
-                    item,
-                    (
-                        "state",
-                        "slippage_bps_per_side",
-                        "baseline_entry_count",
-                        "adaptive_entry_count",
-                        "candidate_entry_count",
-                        "comparison_scope",
-                        "archive_sha256",
-                        "events_processed",
-                        "observed_selected_context_available",
-                        "entry_parity",
-                        "regime_profile",
-                        "regime_profile_source",
-                        "baseline_net",
-                        "adaptive_net",
-                        "candidate_net",
-                        "net_delta",
-                        "net_delta_semantics",
-                        "baseline_fees",
-                        "adaptive_fees",
-                        "candidate_fees",
-                        "baseline_drawdown",
-                        "adaptive_drawdown",
-                        "candidate_drawdown",
-                        "blocker",
+                {
+                    **stress_fields(item),
+                    **fields(
+                        item,
+                        (
+                            "state",
+                            "slippage_bps_per_side",
+                            "baseline_entry_count",
+                            "adaptive_entry_count",
+                            "candidate_entry_count",
+                            "comparison_scope",
+                            "archive_sha256",
+                            "events_processed",
+                            "observed_selected_context_available",
+                            "entry_parity",
+                            "regime_profile",
+                            "regime_profile_source",
+                            "baseline_net",
+                            "adaptive_net",
+                            "candidate_net",
+                            "net_delta",
+                            "net_delta_semantics",
+                            "baseline_fees",
+                            "adaptive_fees",
+                            "candidate_fees",
+                            "baseline_drawdown",
+                            "adaptive_drawdown",
+                            "candidate_drawdown",
+                            "blocker",
+                        ),
                     ),
-                )
+                }
                 for item in stress[:5]
                 if isinstance(item, Mapping)
             ]

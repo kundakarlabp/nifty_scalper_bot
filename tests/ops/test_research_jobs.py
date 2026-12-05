@@ -8,6 +8,86 @@ import pytest
 from nifty_scalper_bot.ops.research_jobs import validate_request
 
 
+def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
+    from nifty_scalper_bot.infra.market_research_report import runtime_research_log_lines
+    from nifty_scalper_bot.ops.research_jobs import read_status, write_json
+
+    sha = "a" * 64
+    request = {
+        "id": "paired-vwap-test",
+        "mode": "runtime",
+        "state": "completed",
+        "profile": "paired_directional_volatile",
+        "runtime_replay": {
+            "sessions": [
+                {
+                    "date": "2026-12-03",
+                    "epoch_index": 7,
+                    "state": "completed",
+                    "stress": [
+                        {
+                            "state": "MODELED_NO_ENTRIES",
+                            "archive_sha256": sha,
+                            "events_processed": 100,
+                            "slippage_bps_per_side": 25,
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    root = tmp_path / "data/research"
+    write_json(root / "latest.json", request)
+    directory = root / request["id"] / "runtime/2026-12-03/result-epoch-07"
+
+    for arm, enabled in (("baseline", False), ("directional-volatile", True)):
+        write_json(
+            directory / f"{arm}-25bps/report.json",
+            {
+                "archive_sha256": sha,
+                "events_processed": 100,
+                "slippage_bps_per_side": 25,
+                "vwap_directional_volatile_replay": enabled,
+                "regime_profile_source": "captured_effective",
+                "runner_status": {
+                    "completed_strategy_evaluations_total": {"VWAPPro": 4},
+                    "no_vote_reason_counts_by_strategy_total": {
+                        "VWAPPro": {
+                            "strategy_regime_ineligible": 12,
+                            "vwap_quality_retest_missing": 3,
+                            "/private/SECRET": 100,
+                        }
+                    },
+                    "phase9_evaluation_count": 30,
+                    "candidate_generated_count": 0,
+                    "approved_candidate_count": 0,
+                    "private": "SECRET",
+                },
+            },
+        )
+    status = read_status(tmp_path)
+    _, row = runtime_research_log_lines(status)
+    result = json.loads(row.split(" ", 1)[1])["stress"][0]
+    for arm in ("baseline", "candidate"):
+        assert result[f"{arm}_gate_diagnostics_state"] == "retained_report"
+        diagnostics = result[f"{arm}_gate_diagnostics"]
+        assert diagnostics["vwap_evaluations"] == 4
+        assert diagnostics["vwap_regime_ineligible"] == 12
+        assert diagnostics["vwap_rejection_reasons"][0] == {
+            "reason": "strategy_regime_ineligible",
+            "count": 12,
+        }
+    assert "SECRET" not in row
+    assert json.loads((root / "latest.json").read_text()) == request
+
+    candidate = directory / "directional-volatile-25bps/report.json"
+    candidate.unlink()
+    _, row = runtime_research_log_lines(read_status(tmp_path))
+    result = json.loads(row.split(" ", 1)[1])["stress"][0]
+    assert result["candidate_gate_diagnostics_state"] == "unavailable"
+    assert "candidate_gate_diagnostics" not in result
+
+
 def test_research_request_uses_completed_dates_and_no_user_command():
     request = validate_request({"id": "request-1", "days": 30}, today=date(2026, 10, 2))
     assert request["end"] == "2026-10-01"

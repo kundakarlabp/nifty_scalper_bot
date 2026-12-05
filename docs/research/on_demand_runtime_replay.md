@@ -314,3 +314,14 @@ fees, drawdown, entry counts and divergence. These are whole-engine policy
 results, not isolated VWAP trade attribution. Zero entries in both arms is
 not evidence of a benefit. Leave the existing request unchanged until terminal
 results have been preserved. Do not retry whole-day timeouts blindly.
+
+Retained completed directional-VOLATILE paired reports already contain the
+canonical runner and strategy-manager counters. The existing status reader
+recovers bounded VWAP invocation/rejection counts and final runner counters
+from the two original 25-bps arm reports when their digest, event count,
+slippage, captured regime provenance and arm flag match. It exports at most
+eight reason counts per arm, without raw reports, symbols or quote data.
+Missing or mismatched local reports are explicitly unavailable. These are
+repeated evaluation counts, not unique opportunities or a chronological trace;
+if pre-manager decisions are not captured, the earliest event-level blocker
+remains unverified. No tape rerun, manifest change or live admission change.
