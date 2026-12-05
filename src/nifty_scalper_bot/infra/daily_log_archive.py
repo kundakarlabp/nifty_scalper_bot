@@ -10,8 +10,8 @@ Responsibilities:
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
-- Optionally append the host broker audit's sanitized counts, without
-  changing the archive schedule or the trading session window.
+- Preserve sanitized broker audit observations in the existing session journal
+  so a quiet-mode final archive retains in-session evidence.
 - archive_interval_seconds enforces a minimum reporting interval.
 
 Boundaries: Observability only; the local journal/engine remain authoritative.
@@ -233,13 +233,13 @@ class DailyLogArchiver:
         if self._broker_report is not None and not is_exchange_holiday(session_date):
             try:
                 report = self._broker_report()
+                encoded = json.dumps(report, separators=(",", ":"), allow_nan=False)
+                # The quiet-mode archiver has no broker callback. Retain this
+                # already-sanitized observation in the existing service journal.
+                # The embedded observed_at remains the evidence clock.
+                LOGGER.info("BROKER_RECONCILIATION %s", encoded)
                 prefix = f"[{current.strftime('%Y-%m-%d %H:%M:%S')} IST] "
-                text += (
-                    "\n"
-                    + prefix
-                    + "BROKER_RECONCILIATION "
-                    + json.dumps(report, separators=(",", ":"), allow_nan=False)
-                )
+                text += "\n" + prefix + "BROKER_RECONCILIATION " + encoded
             except Exception as exc:  # diagnostics cannot interrupt log archival
                 LOGGER.warning(
                     "BROKER_RECONCILIATION_ARCHIVE_FAILED error_type=%s",
