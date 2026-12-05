@@ -8,13 +8,15 @@ strategy_regime_eligible maps structural entry triggers to the canonical market
 regime without replacing strategy-owned setup checks or OrderFlow context.
 Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
 with explicit rollback switches and no change to strategy-owned proofs.
-Isolated broker-free replay follows the same ORB RANGE rollback policy.
+Isolated broker-free replay follows the same ORB RANGE rollback policy and
+may explicitly trial VWAP in confirmed directional VOLATILE context.
 Safety: Canonical role mapping is authoritative across builder and manager.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
@@ -167,7 +169,13 @@ def canonical_signal_family(
     return taxon.signal_family if taxon is not None else default
 
 
-def strategy_regime_eligible(name: str | None, regime: object) -> bool:
+def strategy_regime_eligible(
+    name: str | None,
+    regime: object,
+    *,
+    symbol: str = "",
+    context: Mapping[str, object] | None = None,
+) -> bool:
     """Route structural triggers; strategy-owned setup gates remain binding."""
     key = normalize_strategy_name(name)
     state = normalize_regime(regime)
@@ -187,6 +195,40 @@ def strategy_regime_eligible(name: str | None, regime: object) -> bool:
             MarketRegime.EVENT,
         },
     }
+    if key == "vwap_pro" and state is MarketRegime.VOLATILE:
+        # One evidence-bound trial shared by manager and native continuation.
+        # Context-free callers and all live modes retain the TREND-only rule.
+        if (
+            not _isolated_broker_replay()
+            or os.getenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY") != "true"
+            or context is None
+        ):
+            return False
+        side = symbol.upper()[-2:]
+        confidence = context.get("underlying_direction_confidence")
+        age = context.get("context_age_seconds")
+        return (
+            side in {"CE", "PE"}
+            and all(
+                normalize_regime(context.get(field)) is MarketRegime.VOLATILE
+                for field in ("regime", "regime_stable", "regime_raw")
+            )
+            and context.get("regime_gate_allowed") is True
+            and context.get("regime_transition_pending") is False
+            and context.get("regime_evidence_status") == "manager_allowed"
+            and context.get("context_fresh") is True
+            and context.get("direction_transition") is False
+            and context.get("direction_resolution_reason") == "spot_futures_agree"
+            and context.get("underlying_direction_bias") == side
+            and context.get("underlying_direction_state")
+            == ("CONFIRMED_BULL" if side == "CE" else "CONFIRMED_BEAR")
+            and isinstance(confidence, (int, float))
+            and not isinstance(confidence, bool)
+            and 0.80 <= confidence <= 1.0
+            and isinstance(age, (int, float))
+            and not isinstance(age, bool)
+            and 0.0 <= age <= 2.0
+        )
     if key == "range_vwap_reclaim" and state is MarketRegime.TREND:
         return range_vwap_local_trend_enabled()
     if key == "orb_pro" and state is MarketRegime.RANGE:

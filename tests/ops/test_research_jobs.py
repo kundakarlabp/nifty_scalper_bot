@@ -919,7 +919,24 @@ def test_runtime_mode_is_bounded_and_requires_no_operator_login(tmp_path, monkey
         validate_request({"id": "bad", "mode": "shell"})
 
 
-def test_paired_local_range_request_reuses_verified_epoch_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("profile", "flag", "error"),
+    [
+        (
+            "paired_local_range",
+            "--compare-local-range",
+            "local_range_requires_pinned_epoch_selection",
+        ),
+        (
+            "paired_directional_volatile",
+            "--compare-directional-volatile",
+            "directional_volatile_requires_pinned_epoch_selection",
+        ),
+    ],
+)
+def test_paired_entry_request_reuses_verified_epoch_worker(
+    tmp_path, monkeypatch, profile, flag, error
+):
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -933,11 +950,11 @@ def test_paired_local_range_request_reuses_verified_epoch_worker(tmp_path, monke
         "mode": "runtime",
         "days": 1,
         "session_date": "2026-09-30",
-        "profile": "paired_local_range",
+        "profile": profile,
         "epoch_indexes": [2],
     }
     request = validate_request(payload, today=date(2026, 10, 1))
-    with pytest.raises(ValueError, match="local_range_requires_pinned_epoch_selection"):
+    with pytest.raises(ValueError, match=error):
         validate_request(
             {key: val for key, val in payload.items() if key != "epoch_indexes"},
             today=date(2026, 10, 1),
@@ -960,7 +977,7 @@ def test_paired_local_range_request_reuses_verified_epoch_worker(tmp_path, monke
     )
 
     def compare(command, *, env, **_kwargs):
-        assert "--compare-local-range" in command
+        assert flag in command
         assert "--compare-adaptive" not in command
         assert command[command.index("--stress-bps") + 1] == "25"
         assert command[command.index("--session") + 1] == str(shard)
@@ -990,7 +1007,7 @@ def test_paired_local_range_request_reuses_verified_epoch_worker(tmp_path, monke
     report = run_recorded_replays(tmp_path, request)
     assert report["requested_epochs_fully_processed"] is True
     header, row = runtime_research_log_lines({**request, "runtime_replay": report})
-    assert json.loads(header.split(" ", 1)[1])["profile"] == "paired_local_range"
+    assert json.loads(header.split(" ", 1)[1])["profile"] == profile
     exported = json.loads(row.split(" ", 1)[1])
     assert exported["epoch_index"] == 2
     assert exported["archive_sha256"] == "verified_sha"

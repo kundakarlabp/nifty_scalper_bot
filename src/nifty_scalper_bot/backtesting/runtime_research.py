@@ -4,8 +4,7 @@ Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
-arm reuse the simulated strategy and
-broker path. Drive regime
+or directional VOLATILE arms reuse the simulated strategy and broker path. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Resolve captured regime selection or explicit baseline/V2 ablations in
 run_runtime_session; label unrecorded policy provenance.
@@ -345,6 +344,7 @@ def run_runtime_session(
     range_vwap: bool = False,
     vwap_retest_rebreak_only: bool = False,
     range_vwap_local: bool = False,
+    vwap_directional_volatile: bool = False,
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
@@ -392,6 +392,9 @@ def run_runtime_session(
         "BROKER_SIMULATION": "true",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",
+        "VWAP_DIRECTIONAL_VOLATILE_REPLAY": (
+            "true" if vwap_directional_volatile else "false"
+        ),
         "VWAP_RESEARCH_RETEST_REBREAK_ONLY": (
             "true" if vwap_retest_rebreak_only else "false"
         ),
@@ -730,6 +733,7 @@ def run_runtime_session(
                 "strategy_mode_profile": profile,
                 "range_vwap_research_enabled": range_vwap,
                 "vwap_retest_rebreak_only": vwap_retest_rebreak_only,
+                "vwap_directional_volatile_replay": vwap_directional_volatile,
                 "range_vwap_local_replay": range_vwap_local,
                 "positions": to_json_safe(broker.get_positions()),
                 "runner_status": to_json_safe(ctx.strategy_runner.get_status()),

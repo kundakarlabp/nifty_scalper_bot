@@ -401,6 +401,86 @@ def test_orb_range_replay_matches_live_without_broker_authority(monkeypatch) -> 
     assert not strategy_regime_eligible("ORBPro", "RANGE")
 
 
+def test_vwap_volatile_trial_requires_isolation_and_confirmed_context(monkeypatch):
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+
+    flags = {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "BROKER_SIMULATION": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+        "ENABLE_LIVE": "false",
+        "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+    }
+    for key, value in flags.items():
+        monkeypatch.setenv(key, value)
+    symbol = "NFO:NIFTY26D0825650CE"
+    context = {
+        "regime": "VOLATILE",
+        "regime_stable": "VOLATILE",
+        "regime_raw": "VOLATILE",
+        "regime_gate_allowed": True,
+        "regime_transition_pending": False,
+        "regime_evidence_status": "manager_allowed",
+        "context_fresh": True,
+        "direction_transition": False,
+        "direction_resolution_reason": "spot_futures_agree",
+        "underlying_direction_bias": "CE",
+        "underlying_direction_state": "CONFIRMED_BULL",
+        "underlying_direction_confidence": 0.8,
+        "context_age_seconds": 2.0,
+    }
+
+    def eligible(evidence):
+        return strategy_regime_eligible(
+            "VWAPPro", "VOLATILE", symbol=symbol, context=evidence
+        )
+
+    monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "false")
+    assert not eligible(context)
+    monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "true")
+    assert eligible(context)
+    assert not strategy_regime_eligible("VWAPPro", "VOLATILE")
+    for key, value in flags.items():
+        with monkeypatch.context() as scoped:
+            scoped.setenv(key, "false" if value == "true" else "LIVE")
+            assert not eligible(context)
+    for key, value in {
+        "regime": "TREND",
+        "regime_stable": "UNKNOWN",
+        "regime_raw": "RANGE",
+        "regime_gate_allowed": False,
+        "regime_transition_pending": True,
+        "regime_evidence_status": "transition_pending",
+        "context_fresh": False,
+        "direction_transition": True,
+        "direction_resolution_reason": "single_fresh_underlying_source",
+        "underlying_direction_bias": "PE",
+        "underlying_direction_state": "TRANSITION",
+        "underlying_direction_confidence": 0.79,
+        "context_age_seconds": 2.01,
+    }.items():
+        assert not eligible({**context, key: value})
+        assert not eligible({k: v for k, v in context.items() if k != key})
+    assert strategy_regime_eligible(
+        "VWAPPro",
+        "VOLATILE",
+        symbol=symbol[:-2] + "PE",
+        context={
+            **context,
+            "underlying_direction_bias": "PE",
+            "underlying_direction_state": "CONFIRMED_BEAR",
+        },
+    )
+    assert strategy_regime_eligible("VWAPPro", "TREND")
+    assert not strategy_regime_eligible("VWAPPro", "RANGE", context=context)
+
+
 def test_nested_range_pilot_requires_arming_and_local_proof(monkeypatch) -> None:
     from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 

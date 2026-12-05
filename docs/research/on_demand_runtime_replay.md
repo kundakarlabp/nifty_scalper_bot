@@ -280,3 +280,37 @@ quotes outside the held interval and refuses partial-quantity, out-of-order or
 insufficiently covered paths. Observed bid extrema are not guaranteed fills or
 complete exchange-stream extrema; historical rows without proof remain unverified.
 No live stop, risk or entry policy changes are made.
+
+
+### Directional VOLATILE VWAP eligibility trial (offline only)
+
+Use the existing isolated worker on one independently verified original epoch,
+with separate empty output directories and the same captured configuration:
+
+```sh
+python scripts/run_runtime_replay.py --session "$TAPE" --output "$CONTROL" --regime-profile captured --slippage-bps 25
+python scripts/run_runtime_replay.py --session "$TAPE" --output "$CANDIDATE" --regime-profile captured --slippage-bps 25 --vwap-directional-volatile
+```
+
+Run inside the existing no-network/no-broker research environment. The opt-in
+changes only VWAP regime eligibility with raw, stable and effective VOLATILE,
+canonical regime permission, no transition, fresh agreeing spot/futures CE/PE,
+confidence at least 0.80 and context age at most two seconds. Manager and native
+VWAP use the same taxonomy predicate. Strict continuation, finalized-bar,
+volume, geometry, direction, net-RR, OFI, affordability, stops and risk remain
+binding; the neutral-slope exception stays TREND-only. Default runs override
+any inherited flag to false; the candidate cannot change LIVE/PAPER/SHADOW.
+Compare strategy-attributed completed orders, after-cost P&L and drawdown, with
+unresolved or incomplete epochs excluded explicitly. Repeat at 10 and 50 bps
+only when 25 bps evidence merits follow-up; validate on untouched later epochs.
+Do not replace the active paired exit research request. No live promotion.
+
+For the existing remote worker, use a new, date-pinned runtime request with
+profile `paired_directional_volatile` and one or two original intact
+`epoch_indexes` (25 bps per side). The paired CLI option
+`--compare-directional-volatile --regime-profile captured --stress-bps 25`
+uses the same integrity/fill checks and captures both arms' net equity P&L,
+fees, drawdown, entry counts and divergence. These are whole-engine policy
+results, not isolated VWAP trade attribution. Zero entries in both arms is
+not evidence of a benefit. Leave the existing request unchanged until terminal
+results have been preserved. Do not retry whole-day timeouts blindly.

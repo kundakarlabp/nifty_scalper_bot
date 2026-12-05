@@ -872,6 +872,57 @@ def test_strict_continuation_retest_rebreak_is_eligible(monkeypatch):
     assert signal.metadata["vwap_finalized_bar_required"] is True
 
 
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
+    for name, value in _ISOLATED_REPLAY_FLAGS.items():
+        monkeypatch.setenv(name, value)
+    for name in ("PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE"):
+        monkeypatch.setenv(name, "false")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    kwargs = {
+        "side": side,
+        "enabled": False,
+        "execution_mode": "LIVE_SIMULATION",
+        "regime": "VOLATILE",
+        "regime_stable": "VOLATILE",
+        "regime_raw": "VOLATILE",
+        "regime_gate_allowed": True,
+        "regime_transition_pending": False,
+        "regime_evidence_status": "manager_allowed",
+        "context_fresh": True,
+        "direction_transition": False,
+        "direction_resolution_reason": "spot_futures_agree",
+        "underlying_direction_state": (
+            "CONFIRMED_BULL" if side == "CE" else "CONFIRMED_BEAR"
+        ),
+        "low": 100.0,
+        "prior_high": 102.0,
+    }
+    monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "false")
+    strategy, baseline = _evaluate(monkeypatch, **kwargs)
+    assert baseline is None
+    assert strategy.last_no_vote_reason == "vwap_quality_regime_not_trend"
+
+    monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "true")
+    _, candidate = _evaluate(monkeypatch, **kwargs)
+    assert candidate is not None
+    assert candidate.metadata["vwap_continuation_proof"] == "retest_rebreak"
+    assert candidate.metadata["trend_momentum_regime"] == "VOLATILE"
+
+    for changes in (
+        {"prior_high": 105.0},
+        {"is_complete": False},
+        {"regime_stable": "UNKNOWN"},
+        {"context_age_seconds": 3.0},
+        {"underlying_direction_confidence": 0.79},
+        {"direction_resolution_reason": "single_fresh_underlying_source"},
+        {"futures_vwap_slope": 0.0},
+        {"execution_mode": "LIVE"},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**kwargs, **changes})
+        assert rejected is None
+
+
 def test_strict_continuation_rejects_no_breakout(monkeypatch):
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     strategy, signal = _evaluate(

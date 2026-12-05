@@ -10,6 +10,7 @@ Runtime role:
 - Raw regime safety denials block option signals even in adaptive mode;
   adaptive weighting is applied only after the canonical regime gate passes.
   Preserve one gate decision's raw/stable evidence through final admission.
+  Pass that context to the isolated directional VOLATILE VWAP trial only.
   Share shadow metadata extraction across allowed and denied contexts.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
@@ -4009,11 +4010,23 @@ class StrategyManager(_BaseStrategyManager):
                 symbol_is_option
                 and indicators.get("regime") is not None
                 and (
-                    not strategy_regime_eligible(strategy_name, indicators.get("regime"))
-                    or (stable_regime_name is not None and not strategy_regime_eligible(strategy_name, stable_regime_name))
+                    not strategy_regime_eligible(
+                        strategy_name, indicators.get("regime"),
+                        symbol=symbol, context=indicators,
+                    )
+                    or (
+                        stable_regime_name is not None
+                        and not strategy_regime_eligible(
+                            strategy_name, stable_regime_name,
+                            symbol=symbol, context=indicators,
+                        )
+                    )
                     or (
                         raw_regime_name is not None
-                        and not strategy_regime_eligible(strategy_name, raw_regime_name)
+                        and not strategy_regime_eligible(
+                            strategy_name, raw_regime_name,
+                            symbol=symbol, context=indicators,
+                        )
                     )
                 )
             )
