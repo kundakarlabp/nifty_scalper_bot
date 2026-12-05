@@ -2,6 +2,7 @@
 
 Safety: No calls to order mutation, authentication, strategy or risk controls.
 Only aggregate counts and fixed status codes leave the process.
+Order and fill identity must agree on contract, product and transaction side.
 Local terminal lifecycle counts and exact local journal links are reported
 separately from broker exposure; a journal link is not broker fill proof.
 """
@@ -231,6 +232,7 @@ def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
         }
         fill_qty: Counter[str] = Counter()
         trade_ids: set[str] = set()
+        fill_identity_consistent = True
         for row in trades:
             order_id = str(row["order_id"] or "").strip()
             trade_id = str(row["trade_id"] or "").strip()
@@ -238,6 +240,18 @@ def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
             if not order_id or not trade_id or trade_id in trade_ids or not qty:
                 raise ValueError("invalid_trade_identity")
             trade_ids.add(trade_id)
+            order = by_id.get(order_id)
+            product = str(row.get("product") or "").strip().upper()
+            side = str(row.get("transaction_type") or "").strip().upper()
+            if (
+                order is None
+                or _symbol(row) != _symbol(order)
+                or not product
+                or product != str(order.get("product") or "").strip().upper()
+                or side not in {"BUY", "SELL"}
+                or side != str(order.get("transaction_type") or "").strip().upper()
+            ):
+                fill_identity_consistent = False
             fill_qty[order_id] += qty
         states = [map_broker_order_status(row.get("status")).state for row in orders]
         uncovered = _uncovered_positions(
@@ -271,7 +285,9 @@ def read_broker_reconciliation(ctx: Any) -> dict[str, Any]:
         fills_without_ledger = None
 
     consistent = (
-        order_fills == dict(fill_qty) and DomainOrderState.UNKNOWN not in states
+        fill_identity_consistent
+        and order_fills == dict(fill_qty)
+        and DomainOrderState.UNKNOWN not in states
     )
     return {
         **status,
