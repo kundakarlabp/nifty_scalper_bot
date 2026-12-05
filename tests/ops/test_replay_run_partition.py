@@ -231,6 +231,7 @@ def test_gap_reporting_salvages_only_verified_separate_epochs(tmp_path):
     assert list(unavailable) == [affected]
     excluded = unavailable[affected]
     assert excluded["error_code"] == "replay_capture_upstream_loss"
+    assert excluded["epoch_index"] == 1
     assert excluded["first_observed_ts"] < excluded["last_observed_ts"]
     assert archive_fingerprint(path) == before
 
@@ -294,10 +295,19 @@ def test_worker_reports_partial_not_completed_when_an_epoch_is_unavailable(
     [excluded] = [s for s in report["sessions"] if s["state"] == "unavailable"]
     assert excluded["run_id"] == affected
     assert excluded["error_code"] == "replay_capture_upstream_loss"
+    assert excluded["epoch_index"] == 1
+    [completed] = [s for s in report["sessions"] if s["state"] == "completed"]
+    assert completed["epoch_index"] == 2
+    assert completed["run_id"] == unaffected
+    assert (
+        tmp_path / "data/research/gap-fixture/runtime/2026-10-21/result-epoch-02"
+    ).is_dir()
     status, missing, _completed = runtime_research_log_lines(
         {"mode": "runtime", "runtime_replay": report}
     )
     assert json.loads(status.split(" ", 1)[1])["unavailable_sessions"] == 1
+    assert json.loads(missing.split(" ", 1)[1])["epoch_index"] == 1
+    assert json.loads(_completed.split(" ", 1)[1])["epoch_index"] == 2
     assert (
         json.loads(missing.split(" ", 1)[1])["last_observed_ts"]
         == excluded["last_observed_ts"]
@@ -387,3 +397,28 @@ def test_targeted_replay_counts_epochs_before_excluding_gaps(tmp_path, monkeypat
     )
     assert json.loads(header.split(" ", 1)[1])["requested_epoch_indexes"] == [2]
     assert json.loads(row.split(" ", 1)[1])["epoch_index"] == 2
+
+
+def test_deferred_epoch_keeps_original_index_after_gap(tmp_path, monkeypatch):
+    from nifty_scalper_bot.ops import research_jobs
+
+    archive = tmp_path / "replay_archive"
+    archive.mkdir()
+    path = archive / "2026-10-21.jsonl"
+    path.touch()
+    shard = tmp_path / "epoch-02" / path.name
+    monkeypatch.setattr("nifty_scalper_bot.config.paths.get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        research_jobs,
+        "partition_replay_runs",
+        lambda *args, **kwargs: [("second-run", shard)],
+    )
+    clock = iter([0.0, 1.0, 1501.0])
+    monkeypatch.setattr(research_jobs.time, "monotonic", lambda: next(clock))
+    report = research_jobs.run_recorded_replays(
+        tmp_path,
+        {"id": "deferred", "start": "2026-10-21", "end": "2026-10-21"},
+    )
+    assert report["budget_exhausted"] is True
+    assert report["deferred_epoch"] == 2
+    assert report["completed_sessions"] == 0

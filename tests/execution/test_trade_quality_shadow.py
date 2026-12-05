@@ -183,3 +183,64 @@ def test_peak_gap_is_unknown_without_actual_net_or_with_truncated_path() -> None
     )
     assert truncated["ready"] is False
     assert truncated["quote_peak_retention"] is None
+
+
+def test_executable_excursions_exclude_quotes_outside_held_window() -> None:
+    samples = _quotes(150, 99, 104, 108, 96, 102, 150)
+    result = compare_profit_retention(
+        samples,
+        entry=100,
+        initial_stop=95,
+        quantity=65,
+        round_trip_cost=65,
+        entry_at=2.0,
+        exit_at=6.0,
+        realized_net_pnl=65,
+    )
+    proof = result["observed_executable_excursions"]
+    assert proof["sample_count"] == 5
+    assert proof["coverage_ready"] is True
+    assert proof["mfe_points"] == 8
+    assert proof["mae_points"] == 4
+    assert proof["mfe_r"] == 1.6
+    assert proof["mae_r"] == 0.8
+    assert all(policy["sample_count"] == 5 for policy in result["policies"].values())
+
+
+def test_partial_quantity_and_gapped_path_do_not_validate_exit_policies() -> None:
+    samples = _quotes(101, 103, 150, 110, 104, 100)
+    samples[2]["required_qty"] = 1
+    samples[2]["top_bid_qty"] = 1
+    result = compare_profit_retention(
+        samples,
+        entry=100,
+        initial_stop=95,
+        quantity=65,
+        round_trip_cost=65,
+        entry_at=1.0,
+        exit_at=12.0,
+        realized_net_pnl=0,
+    )
+    proof = result["observed_executable_excursions"]
+    assert proof["sample_count"] == 5
+    assert proof["peak_bid"] == 110
+    assert proof["coverage_ready"] is False
+    assert proof["max_gap_seconds"] == 6.0
+    assert result["ready"] is False
+    assert result["policies"] == {}
+
+
+def test_out_of_order_full_lot_quotes_fail_closed() -> None:
+    samples = _quotes(101, 103, 106, 110, 100)
+    samples[3]["ts"] = 2.5
+    result = compare_profit_retention(
+        samples,
+        entry=100,
+        initial_stop=95,
+        quantity=65,
+        round_trip_cost=65,
+        entry_at=1.0,
+        exit_at=5.0,
+    )
+    assert result["ready"] is False
+    assert result["reason"] == "full_lot_bid_path_unverified"

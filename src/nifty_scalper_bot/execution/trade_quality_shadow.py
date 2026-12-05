@@ -2,8 +2,9 @@
 
 Responsibilities: Replay prespecified stop-retention alternatives and sustained
 adverse order flow using same-tick, depth-verified full-lot bid observations;
-compare an observed quote peak with the actual broker exit without claiming
-hypothetical fills. Missing or incomplete evidence remains unmeasured.
+measure held-window executable bid excursions and compare a quote peak with
+actual broker exit without claiming hypothetical fills. Missing or incomplete
+evidence remains unmeasured.
 Safety: Pure research; no live order authority, lookahead or assumed stop fills.
 """
 
@@ -23,7 +24,13 @@ def _number(value: Any) -> float | None:
     return result if math.isfinite(result) else None
 
 
-def _bid_path(samples: Any) -> list[tuple[float, float]]:
+def _bid_path(
+    samples: Any,
+    quantity: int,
+    *,
+    entry_at: float | None = None,
+    exit_at: float | None = None,
+) -> list[tuple[float, float]]:
     """Return only timestamped, full-lot bid proofs from the same market tick.
 
     A cached best bid or favorable option LTP is *not* sufficient evidence for
@@ -31,7 +38,7 @@ def _bid_path(samples: Any) -> list[tuple[float, float]]:
     """
     if not isinstance(samples, Sequence) or isinstance(samples, (str, bytes)):
         return []
-    normalized: dict[float, float] = {}
+    path: list[tuple[float, float]] = []
     for observation in samples:
         if not isinstance(observation, Mapping):
             continue
@@ -54,15 +61,24 @@ def _bid_path(samples: Any) -> list[tuple[float, float]]:
             or top_qty is None
             or required is None
             or required <= 0
-            or top_qty < required
+            or required != quantity
+            or top_qty < quantity
             or quote_age_ms is None
             or not 0 <= quote_age_ms <= 2000.0
             or market_age_ms is None
             or not 0 <= market_age_ms <= 2000.0
         ):
             continue
-        normalized[timestamp] = bid
-    return sorted(normalized.items())
+        if (entry_at is not None and timestamp < entry_at) or (
+            exit_at is not None and timestamp > exit_at
+        ):
+            continue
+        if path and timestamp <= path[-1][0]:
+            if (timestamp, bid) == path[-1]:
+                continue
+            return []
+        path.append((timestamp, bid))
+    return path
 
 
 def replay_stop_retention(
@@ -75,6 +91,8 @@ def replay_stop_retention(
     retention: float = 0.40,
     min_lock_after_1p5_r: float = 0.0,
     min_samples: int = 5,
+    entry_at: float | None = None,
+    exit_at: float | None = None,
 ) -> dict[str, Any]:
     """Replay one research stop policy without lookahead or invented fills.
 
@@ -83,7 +101,7 @@ def replay_stop_retention(
     The tiered live stop algorithm has additional ATR/spacing behavior;
     this approximation is not a byte-for-byte replacement or promotion test.
     """
-    path = _bid_path(samples)
+    path = _bid_path(samples, quantity, entry_at=entry_at, exit_at=exit_at)
     risk = entry - initial_stop
     if (
         risk <= 0
@@ -171,7 +189,17 @@ def compare_profit_retention(
             "policies": {},
             "policy": "research_only",
         }
-    path = _bid_path(samples)
+    start = _number(entry_at)
+    end = _number(exit_at)
+    if start is None or end is None or not 0 < start < end:
+        return {
+            "ready": False,
+            "reason": "trade_window_unverified",
+            "policy": "research_only",
+            "policies": {},
+            "quote_peak_retention": None,
+        }
+    path = _bid_path(samples, quantity, entry_at=start, exit_at=end)
     if not path:
         return {
             "ready": False,
@@ -183,22 +211,36 @@ def compare_profit_retention(
     # Record the best VERIFIED, time-bounded full-size bid. Historical best
     # prices cannot be retroactively filled; do not claim realized lost profit.
     peak_report: dict[str, Any] | None = None
-    start = _number(entry_at)
-    end = _number(exit_at)
+    risk = entry - initial_stop
+    peak_bid = max(bid for _, bid in path)
+    trough_bid = min(bid for _, bid in path)
+    gaps = [path[0][0] - start, end - path[-1][0]]
+    gaps.extend(current[0] - prior[0] for prior, current in zip(path, path[1:]))
+    max_gap = max(gaps)
+    coverage_ready = len(path) >= 5 and max_gap <= 3.0
+    excursions = {
+        "provenance": "sampled_same_tick_full_lot_bid_not_broker_fill",
+        "coverage_ready": coverage_ready,
+        "sample_count": len(path),
+        "max_gap_seconds": round(max_gap, 3),
+        "peak_bid": round(peak_bid, 4),
+        "trough_bid": round(trough_bid, 4),
+        "mfe_points": round(max(0.0, peak_bid - entry), 4),
+        "mae_points": round(max(0.0, entry - trough_bid), 4),
+        "mfe_r": round(max(0.0, peak_bid - entry) / risk, 4) if risk > 0 else None,
+        "mae_r": round(max(0.0, entry - trough_bid) / risk, 4) if risk > 0 else None,
+        "observed_extrema_only": True,
+    }
     actual_net = _number(realized_net_pnl)
     if (
-        start is not None
-        and end is not None
-        and 0 < start < end
-        and actual_net is not None
+        actual_net is not None
         and quantity > 0
         and entry > 0
         and math.isfinite(round_trip_cost)
         and round_trip_cost >= 0
     ):
-        held = [(ts, bid) for ts, bid in path if start <= ts <= end]
-        if held:
-            peak_ts, peak_bid = max(held, key=lambda item: item[1])
+        if path:
+            peak_ts, peak_bid = max(path, key=lambda item: item[1])
             peak_net_proxy = (peak_bid - entry) * quantity - round_trip_cost
             gap = peak_net_proxy - actual_net
             peak_report = {
@@ -219,10 +261,19 @@ def compare_profit_retention(
                 "positive_quoted_profit_given_back_proxy": round(
                     max(0.0, gap) if peak_net_proxy > 0 else 0.0, 2
                 ),
-                "observed_held_full_lot_samples": len(held),
+                "observed_held_full_lot_samples": len(path),
                 "fill_feasibility_not_proven": True,
                 "future_movement_not_substituted": True,
             }
+    if not coverage_ready:
+        return {
+            "ready": False,
+            "reason": "insufficient_executable_bid_coverage",
+            "policy": "research_only",
+            "policies": {},
+            "quote_peak_retention": peak_report,
+            "observed_executable_excursions": excursions,
+        }
     policies = {
         key: replay_stop_retention(
             samples,
@@ -232,6 +283,8 @@ def compare_profit_retention(
             round_trip_cost=round_trip_cost,
             retention=retention,
             min_lock_after_1p5_r=floor,
+            entry_at=start,
+            exit_at=end,
         )
         for key, (retention, floor) in variants.items()
     }
@@ -240,6 +293,7 @@ def compare_profit_retention(
         "policy": "research_only",
         "verified_full_lot_samples": len(path),
         "quote_peak_retention": peak_report,
+        "observed_executable_excursions": excursions,
         "limitations": [
             "sampled_top_of_book_not_guaranteed_broker_fill",
             "historical_stop_modify_latency_not_replayed",

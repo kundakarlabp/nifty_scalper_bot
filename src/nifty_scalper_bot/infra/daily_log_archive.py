@@ -6,7 +6,8 @@ Responsibilities:
 - Include bounded pre-open startup and release evidence without changing the
   trading-session research window or inferring continuous readiness.
 - Archive bounded runtime replay aggregates without copying private tapes;
-  update a finalized archive only when its sanitized runtime results change.
+  update a finalized archive only when its sanitized runtime results change;
+  publish status-only summaries after off-market restarts without rewriting logs.
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
@@ -198,6 +199,25 @@ class DailyLogArchiver:
         if current.weekday() >= 5 or current.time() < _OPEN:
             if self._finalized_payload is not None:
                 return self._refresh_finalized_runtime(current)
+            lines = self._runtime_lines()
+            if lines and lines != self._finalized_runtime_lines:
+                # No frozen session payload survives a process restart. Send
+                # only the bounded replay report, never a replacement journal.
+                header = json.loads(lines[0].split(" ", 1)[1])
+                if all(
+                    isinstance(header.get(key), str)
+                    and re.fullmatch(r"\d{4}-\d{2}-\d{2}", header[key])
+                    for key in ("start", "end")
+                ):
+                    response = self._transport(
+                        self._endpoint_url,
+                        {"runtime_research_lines": list(lines)},
+                        self._timeout_seconds,
+                    )
+                    if response.get("ok") is not True:
+                        raise RuntimeError("runtime research summary rejected")
+                    self._finalized_runtime_lines = lines
+                    return {"archived": True, "research_only": True}
             return {"archived": False, "reason": "outside_session"}
 
         session_date = current.date()

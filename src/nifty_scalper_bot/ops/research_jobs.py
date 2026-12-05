@@ -9,6 +9,7 @@ research on the host's existing tape;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
+Original epoch identities survive gap exclusions in reports and deferred work.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -782,9 +783,9 @@ def partition_replay_runs(
                     if index not in indexed
                 }
             )
-            for index, run_id in wanted.items():
-                if run_id in unavailable:
-                    unavailable[run_id]["epoch_index"] = index
+        for index, run_id in wanted.items():
+            if run_id in unavailable:
+                unavailable[run_id]["epoch_index"] = index
     return list(shards.items())
 
 
@@ -1008,22 +1009,20 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
             for run_id, details in unavailable.items()
         )
         try:
-            for epoch_index, (run_id, epoch_path) in enumerate(epochs, 1):
+            for run_id, epoch_path in epochs:
+                label = epoch_path.parent.name if epoch_path != path else "epoch-01"
+                epoch_index = int(label.removeprefix("epoch-"))
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     report["budget_exhausted"] = True
                     report["deferred_from"] = day
                     report["deferred_epoch"] = epoch_index
                     break
-                label = epoch_path.parent.name if epoch_path != path else "epoch-01"
-                if epoch_indexes is not None:
-                    run_directory = directory / f"result-{label}"
-                else:
-                    run_directory = (
-                        directory
-                        if len(epochs) == 1
-                        else directory / f"result-epoch-{epoch_index:02d}"
-                    )
+                run_directory = (
+                    directory
+                    if epoch_path == path and epoch_indexes is None
+                    else directory / f"result-{label}"
+                )
                 run_directory.mkdir(parents=True, exist_ok=True)
                 # No operator credentials or live broker access cross this boundary.
                 env = {
@@ -1057,10 +1056,13 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         deadline,
                         slippage_scenarios=(25,) if epoch_indexes else (10, 25, 50),
                     )
-                    if epoch_indexes is not None:
-                        baseline["epoch_index"] = int(label.removeprefix("epoch-"))
                     report["sessions"].append(
-                        {"date": day, "run_id": run_id, **baseline}
+                        {
+                            "date": day,
+                            "run_id": run_id,
+                            **baseline,
+                            "epoch_index": epoch_index,
+                        }
                     )
                     continue
                 remaining = deadline - time.monotonic()
@@ -1114,6 +1116,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                             {
                                 "date": day,
                                 "run_id": run_id,
+                                "epoch_index": epoch_index,
                                 "state": "failed",
                                 "error_code": "replay_timeout",
                             }
@@ -1135,14 +1138,12 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                 {
                                     "date": day,
                                     "run_id": run_id,
+                                    "epoch_index": epoch_index,
                                     "state": "completed" if success else "failed",
                                     "comparison_state": payload.get("state"),
                                     **(
                                         {
                                             "profile": "paired_local_range",
-                                            "epoch_index": int(
-                                                label.removeprefix("epoch-")
-                                            ),
                                             "archive_sha256": payload.get(
                                                 "archive_sha256"
                                             ),
@@ -1165,6 +1166,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                 {
                                     "date": day,
                                     "run_id": run_id,
+                                    "epoch_index": epoch_index,
                                     "state": "failed",
                                     "error_code": "replay_worker_exited_without_report",
                                 }

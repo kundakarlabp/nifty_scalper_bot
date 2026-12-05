@@ -530,3 +530,46 @@ def test_quiet_final_archive_retains_in_session_broker_observation(monkeypatch):
     assert calls[-1]["log_text"].count("BROKER_RECONCILIATION ") == 1
     assert observed_at in calls[-1]["log_text"]
     assert '"positions_without_exact_broker_stop":1' in calls[-1]["log_text"]
+
+
+def test_offmarket_restart_publishes_only_replay_summary(monkeypatch) -> None:
+    from nifty_scalper_bot.ops import research_jobs
+
+    status = {
+        "id": "late-replay",
+        "mode": "runtime",
+        "state": "running",
+        "start": "2026-12-04",
+        "end": "2026-12-04",
+    }
+    monkeypatch.setattr(research_jobs, "read_status", lambda _root: status)
+    calls = []
+
+    def fail_read(*_args):
+        raise AssertionError("off-market research must not rebuild the archive")
+
+    def transport(_url, payload, _timeout):
+        calls.append(payload)
+        return {"ok": len(calls) > 1}
+
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        transport=transport,
+        log_reader=fail_read,
+        research_runner=fail_read,
+    )
+    archiver._capture_storage_probe_enabled = True
+    weekend = datetime(2026, 12, 5, 18, 0, tzinfo=IST)
+    with pytest.raises(RuntimeError, match="runtime research summary rejected"):
+        archiver.archive_once(weekend)
+    assert archiver.archive_once(weekend) == {
+        "archived": True,
+        "research_only": True,
+    }
+    assert archiver.archive_once(weekend)["archived"] is False
+    assert calls[0] == calls[1]
+    assert set(calls[1]) == {"runtime_research_lines"}
+    status["state"] = "completed"
+    assert archiver.archive_once(weekend)["archived"] is True
+    assert '"state":"completed"' in calls[-1]["runtime_research_lines"][0]
+    assert len(calls) == 3
