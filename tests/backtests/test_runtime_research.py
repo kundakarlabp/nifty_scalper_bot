@@ -339,6 +339,9 @@ def test_recorded_feed_bootstraps_real_production_owners(
     assert report["runner_status"]["running"] is True
     assert diagnostics["runner_ticks_total"] > 0
     assert diagnostics["readiness_refresh_count"] >= 2
+    assert diagnostics["reconciliation_success_count"] >= 1
+    assert diagnostics["evaluation_ready_count"] == 0
+    assert diagnostics["snapshot_history_rows"] == 0
     assert diagnostics["rebound_generation_count"] > 0
     assert isinstance(diagnostics["readiness_blockers"], list)
     assert json.loads((tmp_path / "run/report.json").read_text())["scope"].startswith(

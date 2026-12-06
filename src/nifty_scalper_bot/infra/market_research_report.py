@@ -1381,6 +1381,10 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     "runner_ticks_window",
                     "runner_ticks_total",
                     "readiness_refresh_count",
+                    "evaluation_ready_count",
+                    "reconciliation_success_count",
+                    "snapshot_history_rows",
+                    "snapshot_import_accepted_rows",
                     "rebound_generation_count",
                     "entry_enqueued_total",
                     "entry_started_total",
@@ -1552,6 +1556,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             ]
         baseline_stress = session.get("slippage_stress")
         if isinstance(baseline_stress, list):
+            row.update(stress_fields(session))
             row["slippage_stress"] = [
                 fields(
                     item,

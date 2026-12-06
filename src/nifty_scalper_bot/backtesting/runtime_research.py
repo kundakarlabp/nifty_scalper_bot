@@ -9,9 +9,10 @@ run_runtime_session also admits an isolated trend-compression arm and checks
 captured portfolio preservation for paired TCB research.
 Drive regime
 refresh from recorded time and authoritative underlying candle completions.
-Register captured contracts through the canonical delivery path and refresh
-readiness on recorded time. Translate delivered generation metadata only for
-verified subscription identities and matching lifecycle transitions.
+Register captured contracts through the canonical delivery path, reconcile the
+simulated broker and finalize due candles on recorded time before readiness.
+Translate delivered generation metadata only for verified subscription
+identities and matching lifecycle transitions.
 Read cumulative completed strategy invocations for economic evidence checks;
 retain final readiness and lifetime delivery/dispatch counters for diagnosis.
 Resolve captured regime selection or explicit baseline/V2 ablations in
@@ -606,22 +607,43 @@ def run_runtime_session(
         ):
             stack.enter_context(patch.object(app, name, lambda *a, **k: []))
 
+        # Drive the canonical candle owner by recorded time, not asyncio sleep.
+        stack.enter_context(
+            patch.object(
+                app.MarketDataManager, "_ensure_candle_flush_task", lambda *a, **k: None
+            )
+        )
+
         async def captured_history_only(ctx: Any, **kwargs: Any) -> dict[str, Any]:
             # Historical-data boundary: missing history stays missing. No REST,
             # no synthetic candles, and no weakening of the readiness decision.
             basket = ctx.active_contract_basket or {}
-            for symbol in basket.get("all_symbols", []):
-                role = "option" if symbol.endswith(("CE", "PE")) else "context"
+            selection = app.get_active_contract_selection(ctx)
+            mdm = ctx.market_data_manager
+            runner = ctx.strategy_runner
+            symbols = dict.fromkeys(
+                mdm._canonical_symbol(symbol)
+                for symbol in (
+                    basket.get("spot_symbol") or "NSE:NIFTY",
+                    selection.futures_symbol,
+                    selection.selected_ce,
+                    selection.selected_pe,
+                    *(basket.get("all_symbols") or []),
+                    *(basket.get("token_by_symbol") or {}),
+                )
+                if symbol
+            )
+            for symbol in symbols:
                 required = (
                     kwargs["option_required_bars"]
-                    if role == "option"
+                    if symbol.endswith(("CE", "PE"))
                     else kwargs["context_required_bars"]
                 )
-                ctx.strategy_runner.sync_history_from_mdm(
+                runner.sync_history_from_mdm(
                     symbol,
                     required_bars=required,
                     reason="captured_history",
-                    role=role,
+                    role=runner._history_role_for_symbol(symbol),
                     request_if_short=False,
                 )
             return {}
@@ -686,15 +708,19 @@ def run_runtime_session(
             regime_completed: dict[str, Any] = {}
             regime_refresh_count = 0
             readiness_refresh_count = 0
+            evaluation_ready_count = 0
+            reconciliation_success_count = 0
+            snapshot_history_rows = 0
+            snapshot_import_accepted_rows = 0
             readiness_interval: int | None = None
+            flush_second: int | None = None
             captured_generations: dict[tuple[str, int], tuple[int, int]] = {}
             rebound_generation_count = 0
             for event in chain((first_event,), events):
                 frozen.move_to(event["available_at"])
                 payload = event["payload"]
-                observed_epoch = int(
-                    datetime.fromisoformat(event["available_at"]).timestamp()
-                )
+                observed_at = datetime.fromisoformat(event["available_at"])
+                observed_epoch = int(observed_at.timestamp())
                 observed_minute = observed_epoch // 60
                 # Match the live rearm cadence without background wall-clock tasks.
                 observed_readiness_interval = observed_epoch // 30
@@ -736,20 +762,25 @@ def run_runtime_session(
                                 )
 
                     loop.run_until_complete(register_captured_symbols())
-                    now = datetime.fromisoformat(event["available_at"])
                     for symbol, bars in payload.get("history", {}).items():
-
                         completed = [
                             bar
                             for bar in bars
                             if datetime.fromisoformat(str(bar["timestamp"]))
                             + timedelta(minutes=1)
-                            <= now
+                            <= observed_at
                         ]
                         if completed:
-                            ctx.market_data_manager.ingest_historical_ohlc(
-                                symbol, completed
-                            )
+                            snapshot_history_rows += len(completed)
+                            imported = mdm.import_historical_ohlc(symbol, completed)
+                            if imported.status not in {
+                                "success_new_bars",
+                                "success_idempotent",
+                            }:
+                                raise ValueError(
+                                    "replay_snapshot_history_import_failed"
+                                )
+                            snapshot_import_accepted_rows += imported.accepted_rows
                             ctx.strategy_runner.sync_history_from_mdm(
                                 symbol,
                                 required_bars=len(completed),
@@ -794,14 +825,25 @@ def run_runtime_session(
                     tick["_volume_delta_normalized"] = True
                     ctx.market_data_manager._process_queued_tick(tick)
                     canonical_symbol = mdm._canonical_symbol(symbol)
-                    if canonical_symbol in regime_symbols:
+                    # Finalize due observed candles after applying this tick.
+                    # No fabricated minutes; retain the canonical backlog guard.
+                    flushed = 0
+                    if observed_epoch != flush_second:
+                        flushed = mdm.flush_due_candles(now=observed_at)
+                        flush_second = observed_epoch
+                    changed_symbols = (
+                        regime_symbols
+                        if flushed
+                        else regime_symbols.intersection({canonical_symbol})
+                    )
+                    for underlying in changed_symbols:
                         completed = mdm.get_candle_engine(
-                            canonical_symbol
+                            underlying
                         ).latest_finalized_minute()
                         if completed is not None and completed != regime_completed.get(
-                            canonical_symbol
+                            underlying
                         ):
-                            regime_completed[canonical_symbol] = completed
+                            regime_completed[underlying] = completed
                             refresh_regime = True
                     if refresh_regime:
                         # Use replay time, never a wall-clock background timer.
@@ -838,6 +880,16 @@ def run_runtime_session(
                     event["kind"] == "snapshot"
                     or observed_readiness_interval != readiness_interval
                 ):
+                    # Reconcile actual simulated broker state before readiness.
+                    # Never assert the broker or execution-ready flags directly.
+                    loop.run_until_complete(
+                        app._reconcile_state(ctx, source="recorded_clock")
+                    )
+                    if (
+                        not ctx.position_reconciliation_failed
+                        and app._reconciliation_is_fresh(ctx)
+                    ):
+                        reconciliation_success_count += 1
                     loop.run_until_complete(
                         app._recompute_and_push_runtime_readiness(
                             ctx, reason="recorded_clock"
@@ -845,6 +897,7 @@ def run_runtime_session(
                     )
                     readiness_interval = observed_readiness_interval
                     readiness_refresh_count += 1
+                    evaluation_ready_count += int(ctx.evaluation_ready)
                     loop.run_until_complete(drain_evaluations())
                 broker.publish_updates()
                 equity = broker.account()["net_equity_pnl"]
@@ -906,6 +959,10 @@ def run_runtime_session(
                 "runner_status": to_json_safe(ctx.strategy_runner.get_status()),
                 "replay_path_diagnostics": {
                     "readiness_refresh_count": readiness_refresh_count,
+                    "evaluation_ready_count": evaluation_ready_count,
+                    "reconciliation_success_count": reconciliation_success_count,
+                    "snapshot_history_rows": snapshot_history_rows,
+                    "snapshot_import_accepted_rows": snapshot_import_accepted_rows,
                     "rebound_generation_count": rebound_generation_count,
                     "runner_ticks_total": (
                         ctx.strategy_runner._runner_tick_received_count

@@ -42,6 +42,32 @@ def test_candle_engine_finalizes_closed_candle() -> None:
     assert engine.last_candle_close.isoformat() == "2026-01-02T14:45:00+05:30"
 
 
+def test_history_completion_uses_recorded_clock() -> None:
+    from freezegun import freeze_time
+
+    now = datetime(2026, 1, 2, 10, 30, tzinfo=IST)
+    frame = pd.DataFrame(
+        [
+            {
+                "timestamp": stamp,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 10,
+            }
+            for stamp in (now - timedelta(minutes=1), now)
+        ]
+    )
+    with freeze_time(now):
+        engine = CandleEngine()
+        engine.import_history(frame, source="historical")
+        assert engine.completed_bar_count() == 1
+        assert engine.latest_finalized_minute() == pd.Timestamp(
+            now - timedelta(minutes=1)
+        )
+
+
 def test_detect_gap_returns_true_for_missing_minute() -> None:
     ts = datetime(2026, 1, 2, 9, 15, tzinfo=timezone.utc)
     df = pd.DataFrame(
