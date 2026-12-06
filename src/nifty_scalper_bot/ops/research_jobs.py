@@ -10,7 +10,8 @@ marks unverifiable epochs unavailable and can replay independently verified epoc
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
 Original epoch identities survive gap exclusions in reports and deferred work.
-read_status recovers bounded VWAP gate counters from retained paired reports.
+read_status recovers bounded VWAP, runner and strategy evaluation evidence
+from retained paired reports. Captured baseline metrics require completed votes.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -456,7 +457,25 @@ def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, A
         and 0 <= value <= 2**31 - 1
     ]
     reasons.sort(key=lambda item: (-item["count"], item["reason"]))
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        completed_strategy_evaluations,
+    )
+
+    total = completed_strategy_evaluations(report)
+    active_symbols = runner.get("active_symbols")
+    state = runner.get("runner_state")
     summary = {
+        "total_strategy_evaluations": total,
+        "strategy_evaluation_proven": bool(total),
+        "runner_ticks_window": runner.get("tick_count"),
+        "runner_running": runner.get("running"),
+        "runner_state": state.rsplit(".", 1)[-1] if isinstance(state, str) else None,
+        "runner_active_symbol_count": (
+            len(active_symbols) if isinstance(active_symbols, list) else None
+        ),
+        "runner_last_tick_age_sec": runner.get("last_tick_age_sec"),
+        "runner_last_eval_age_sec": runner.get("last_eval_age_sec"),
+        "regime_refresh_count": report.get("regime_refresh_count"),
         "vwap_evaluations": evaluations.get("VWAPPro", 0),
         "vwap_regime_ineligible": counts.get("strategy_regime_ineligible", 0),
         "vwap_rejection_reasons": reasons[:8],
@@ -943,6 +962,9 @@ def _run_captured_baseline_stress(
     This never toggles live trailing/strategy settings. Each scenario runs the
     normal isolated production-composition replay, not the paired ablation.
     """
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        completed_strategy_evaluations,
+    )
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
 
     source_sha = archive_fingerprint(epoch_path)
@@ -1040,6 +1062,11 @@ def _run_captured_baseline_stress(
             )
             result["failed_stress_bps"] = bps
             break
+        evaluations = completed_strategy_evaluations(scenario)
+        if not evaluations:
+            result["error_code"] = "replay_strategy_evaluation_unproven"
+            result["failed_stress_bps"] = bps
+            break
         orders = scenario.get("orders")
         account = scenario.get("modeled_account")
         positions = scenario.get("positions")
@@ -1062,6 +1089,7 @@ def _run_captured_baseline_stress(
                 "adaptive_profit_lock_enabled": scenario.get(
                     "adaptive_profit_lock_enabled"
                 ),
+                "strategy_evaluations": evaluations,
                 "order_count": len(orders),
                 "open_position_count": len(positions),
                 "after_cost_modeled_equity_pnl": account.get("net_equity_pnl"),

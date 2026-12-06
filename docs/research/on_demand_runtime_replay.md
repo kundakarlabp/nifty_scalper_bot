@@ -325,3 +325,19 @@ Missing or mismatched local reports are explicitly unavailable. These are
 repeated evaluation counts, not unique opportunities or a chronological trace;
 if pre-manager decisions are not captured, the earliest event-level blocker
 remains unverified. No tape rerun, manifest change or live admission change.
+
+### Evaluation evidence before economic interpretation
+
+The paired and captured-baseline economic summaries require a positive,
+well-formed cumulative completed-strategy invocation count from each arm's
+existing runner status. Missing/zero counters are explicitly unproven, even
+if all recorded events were read or a report lists zero orders. The runner's
+phase9_evaluation_count and tick_count are interval counters reset every 60
+seconds; do not treat their final value as a lifetime total. Retained paired
+reports can republish bounded runner state, last tick/evaluation age, symbol
+count and cumulative completed-strategy totals without rerunning tapes.
+Future isolated reports retain final canonical readiness blockers and existing
+lifetime tick-delivery/dispatch counters. Final snapshots are not chronological
+first-blocker proof. Original archived reports remain unchanged; economic
+claims based on missing evaluation proof must be withheld. No replay request,
+strategy threshold, live execution or readiness rule is changed.
