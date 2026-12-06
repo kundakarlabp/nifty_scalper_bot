@@ -11,7 +11,8 @@ can select the canonical regime under the production v2 policy or an isolated
 replay comparison, preserving independent volatility protection; the isolated
 local-center comparison tests a wider displacement boundary. A separate shadow
 continuation diagnostic distinguishes incomplete evidence from structural ambiguity
-without selecting a regime or authorizing an entry. Completed spot reference prices carry the existing normalized event threshold.
+without selecting a regime or authorizing an entry. Completed spot reference
+prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
 Safety: missing evidence stays UNKNOWN, quiet volume alone never licenses
