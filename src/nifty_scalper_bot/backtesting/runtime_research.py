@@ -401,6 +401,7 @@ def run_runtime_session(
     vwap_retest_rebreak_only: bool = False,
     range_vwap_local: bool = False,
     vwap_directional_volatile: bool = False,
+    trend_compression: bool = False,
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
@@ -447,6 +448,7 @@ def run_runtime_session(
         "ALLOW_NETWORK": "false",
         "BROKER_SIMULATION": "true",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
+        "ENABLE_TREND_COMPRESSION_REPLAY": "true" if trend_compression else "false",
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",
         "VWAP_DIRECTIONAL_VOLATILE_REPLAY": (
             "true" if vwap_directional_volatile else "false"
@@ -829,6 +831,7 @@ def run_runtime_session(
                 "max_equity_drawdown": max_drawdown,
                 "strategy_mode_profile": profile,
                 "range_vwap_research_enabled": range_vwap,
+                "trend_compression_replay": trend_compression,
                 "vwap_retest_rebreak_only": vwap_retest_rebreak_only,
                 "vwap_directional_volatile_replay": vwap_directional_volatile,
                 "range_vwap_local_replay": range_vwap_local,

@@ -35,3 +35,10 @@ Measure unique additional setups, overlap/displacement, completed evaluations,
 net expectancy, drawdown, costs, and execution rejection stage. Require
 chronological holdout and stable parameter sensitivity before any live pilot.
 Measure evaluation duration and no-vote attribution; no new data fetches.
+
+The canonical single-session CLI uses `--trend-compression` with the same
+`--regime-profile captured`, `--slippage-bps 25` and recorded epoch as the
+control. Omit the flag for the control. The runtime explicitly sets the flag
+false for baseline (including archived configuration overrides) and records
+`trend_compression_replay` in the report. Do not change the active host research
+request until focused CI passes and the previous investigation is preserved.

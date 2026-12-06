@@ -502,6 +502,7 @@ def main() -> int:
     comparison.add_argument("--compare-local-range", action="store_true")
     comparison.add_argument("--compare-directional-volatile", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
+    parser.add_argument("--trend-compression", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
     parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
     parser.add_argument("--vwap-directional-volatile", action="store_true")
@@ -522,6 +523,12 @@ def main() -> int:
         or args.compare_local_range
         or args.compare_directional_volatile
     )
+    if paired and args.trend_compression:
+        parser.error("--trend-compression is for a single recorded-session run")
+    if args.trend_compression and (
+        args.vwap_directional_volatile or args.vwap_retest_rebreak_only
+    ):
+        parser.error("--trend-compression requires a single strategy ablation")
     if paired and args.range_vwap:
         parser.error("--range-vwap is for a single recorded-session run")
     if paired and args.vwap_retest_rebreak_only:
@@ -575,6 +582,7 @@ def main() -> int:
             vwap_retest_rebreak_only=args.vwap_retest_rebreak_only,
             range_vwap_local=args.range_vwap_local,
             vwap_directional_volatile=args.vwap_directional_volatile,
+            trend_compression=args.trend_compression,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

@@ -16,6 +16,7 @@ from nifty_scalper_bot.strategies.elite_strategies.config_models import (
     TrendCompressionBreakoutStrategyConfig,
 )
 from nifty_scalper_bot.strategies.elite_strategies.trend_compression_breakout import (
+    TrendCompressionBreakoutStrategy,
     compression_breakout,
 )
 
@@ -88,5 +89,38 @@ def test_only_isolated_replay_loads(monkeypatch):
     assert "TrendCompressionBreakout" in {
         s.name for s in build_elite_strategies(EliteStrategiesSettings(), None)
     }
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(_rows("CE"))
+    )
+    anchor = _rows("CE")[-1]["timestamp"]
+    context = {
+        "futures_symbol": "NFO:NIFTY26DECFUT",
+        "regime": "TREND",
+        "underlying_direction_bias": "CE",
+        "direction_resolution_reason": "spot_futures_agree",
+        "direction_transition": False,
+        "context_fresh": True,
+        "bid": 99.9,
+        "ask": 100.0,
+        "atr": 4.0,
+        "quote_depth_valid": True,
+        "tradable_quote": True,
+        "latest_bar_ts": anchor.timestamp(),
+    }
+    symbol = "NFO:NIFTY26DEC25000CE"
+    signal = strategy._evaluate_signal(symbol, context, 100.0)
+    assert signal is not None
+    assert signal.stop_loss < signal.entry_price < signal.target
+    strategy.notify_entry_accepted("CE", setup_id=signal.metadata["setup_id"])
+    assert strategy._evaluate_signal(symbol, context, 100.0) is None
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     assert not trend_compression_replay_enabled()
+
+
+class _History:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def get_history(self, symbol, count=None, *, field="close"):
+        assert field == "bars"
+        return self.rows[-count:]
