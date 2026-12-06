@@ -21,7 +21,8 @@ Runtime role:
   dispatch/await samples are per batch; individual tick samples remain per tick).
 - Teardown closes tick-drain admission before awaiting its owned task.
 - Restricts replay capture to the exchange session, without gating live quotes;
-  async shutdown settles the normalized writer after owned producers stop.
+  refreshes snapshots after accepted history changes as well as basket changes.
+  Async shutdown settles the normalized writer after owned producers stop.
 - Owns native bounded ingress (including pre-loop buffering); legacy hardening
   must not replace it. Buffers before loop attachment without scheduling against
   a fictitious loop. REST fallback cannot count as WebSocket receipt proof.
@@ -458,7 +459,8 @@ class MarketDataManager:
         self._raw_ingress_count_by_day: dict[str, int] = {}
         self._raw_ingress_capture_errors = 0
         self._raw_ingress_day: str | None = None
-        self._replay_snapshot_key: tuple[str, str] | None = None
+        self._replay_snapshot_key: tuple[str, str, int] | None = None
+        self._replay_history_revision = 0
         self.replay_metadata_provider: Callable[[], dict[str, Any]] | None = None
         self._broker = broker
         self._rest_client = broker
@@ -1209,6 +1211,17 @@ class MarketDataManager:
                 "success_new_bars" if accepted > 0 else "success_idempotent"
             )
             with self._lock:
+                if accepted or any(
+                    int(diag_after.get(metric, 0) or 0)
+                    > int(diag_before.get(metric, 0) or 0)
+                    for metric in (
+                        "history_import_reconciled_total",
+                        "history_current_reconcile_total",
+                    )
+                ):
+                    self._replay_history_revision = (
+                        getattr(self, "_replay_history_revision", 0) + 1
+                    )
                 if status == "success_idempotent" and normalized_rows:
                     self._candle_metrics["history_hydration_idempotent_total"] += 1
                 self._candle_metrics["history_hydration_success_total"] += 1
@@ -10462,9 +10475,11 @@ class MarketDataManager:
                         },
                     )
                 basket = getattr(self, "_active_contract_basket", None)
-                # A versioned active basket is immutable until its next commit.
-                # Keep recording every tick, but avoid serializing the entire
-                # basket/history on each high-frequency tick in that version.
+                # History can hydrate after the first basket snapshot. Read
+                # the revision before collecting bars so a concurrent import
+                # cannot be silently marked as already captured.
+                history_revision = getattr(self, "_replay_history_revision", 0)
+                # Avoid serializing unchanged basket/history on every tick.
                 raw_version = (
                     basket.get("basket_version") or basket.get("version")
                     if isinstance(basket, Mapping)
@@ -10475,6 +10490,7 @@ class MarketDataManager:
                     fast_key = (
                         now.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat(),
                         str(raw_version),
+                        history_revision,
                     )
                     if fast_key == self._replay_snapshot_key:
                         self._replay_archive.record("tick", tick, now)
@@ -10489,13 +10505,14 @@ class MarketDataManager:
                         or basket_payload.get("version")
                         or basket_payload
                     ),
+                    history_revision,
                 )
                 if key != self._replay_snapshot_key:
                     metadata = provider()
                     symbols = list((basket_payload.get("token_by_symbol") or {}).keys())
                     symbols += list(basket_payload.get("option_symbols") or [])
                     symbols += [
-                        "NSE:NIFTY 50",
+                        str(basket_payload.get("spot_symbol") or "NSE:NIFTY 50"),
                         str(basket_payload.get("futures_symbol") or ""),
                     ]
                     history = {
