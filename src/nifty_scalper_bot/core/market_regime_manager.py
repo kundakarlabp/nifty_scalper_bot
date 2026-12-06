@@ -547,7 +547,9 @@ class MarketRegimeManager:
                     expected_at = evidence_at - 60
                     required = max(2, self.transition_confirmations)
                     for observed in reversed(self._history):
-                        observed_at = observed.adjustments.get("completed_bar_timestamp")
+                        observed_at = observed.adjustments.get(
+                            "completed_bar_timestamp"
+                        )
                         if (
                             observed.symbol != snapshot.symbol
                             or not isinstance(observed_at, (int, float))
