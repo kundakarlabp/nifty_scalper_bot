@@ -1,9 +1,8 @@
-"""Verify the canonical MDM live WebSocket receipt owner.
+"""Purpose: Verify the canonical MDM live WebSocket receipt owner.
 
-The native owner records accepted current-generation receipts using original
-ingress time, even when cache storage rejects an older event. Keep the
-runtime hardening installation entrypoint for compatibility; never wrap the
-tick-processing or snapshot methods or renew stale receipt timestamps.
+Responsibilities: Publish the legacy runtime installation proof only when
+native current-generation receipt accounting is available.
+Safety: Never wrap tick or snapshot methods or renew stale ingress timestamps.
 """
 
 from __future__ import annotations
