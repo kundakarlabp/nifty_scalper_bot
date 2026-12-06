@@ -27,7 +27,13 @@ Recorded replay initializes the actual application composition and uses its mark
 normalization, candle, indicator, strategy, readiness, risk, order and bracket
 owners. The simulation uses the live strategy mode policy. A virtual clock advances
 only after queued decision work drains. Socket access is blocked. Captured baskets
-are installed without fetching new contracts. Missing warm-up stays missing and
+are installed without fetching new contracts; canonical registration establishes
+the DataHub-to-runner delivery edge. Recorded-clock 30-second readiness checks
+reuse the canonical owner rather than waiting for the next basket snapshot.
+Delivered WS generation IDs are process-local: translation requires the current
+desired symbol/token and matching generation transitions. Unsupported lifecycle
+changes or regressing generations fail closed. Original archived records,
+timestamps, prices and depth remain unchanged. Missing warm-up stays missing and
 continues to block readiness. LIMIT execution respects observed top-level size,
 slippage feasibility and cumulative fees. Reports include orders, modeled account
 equity, fees, drawdown, open positions, capture SHA and decision diagnostics.

@@ -226,6 +226,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
             {
                 "symbol": symbol,
                 "instrument_token": token,
+                "_mdm_subscription_generation": 10000,
                 "timestamp": now.isoformat(),
                 "exchange_timestamp": now.isoformat(),
                 "received_at": now.timestamp(),
@@ -249,6 +250,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
             {
                 "symbol": symbol,
                 "instrument_token": token,
+                "_mdm_subscription_generation": 10000,
                 "timestamp": later.isoformat(),
                 "exchange_timestamp": later.isoformat(),
                 "received_at": later.timestamp(),
@@ -334,11 +336,56 @@ def test_recorded_feed_bootstraps_real_production_owners(
     assert report["orders"] == []  # insufficient warmup must not be bypassed
     diagnostics = report["replay_path_diagnostics"]
     assert diagnostics["evaluation_ready"] is False
-    assert isinstance(diagnostics["runner_ticks_total"], int)
+    assert report["runner_status"]["running"] is True
+    assert diagnostics["runner_ticks_total"] > 0
+    assert diagnostics["readiness_refresh_count"] >= 2
+    assert diagnostics["rebound_generation_count"] > 0
     assert isinstance(diagnostics["readiness_blockers"], list)
     assert json.loads((tmp_path / "run/report.json").read_text())["scope"].startswith(
         "production_composition"
     )
+
+
+def test_delivered_generation_translation_preserves_identity_and_lifecycle():
+    from threading import RLock
+
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        _rebind_delivered_generation,
+    )
+
+    symbol = "NFO:NIFTY26O0125000CE"
+    mdm = SimpleNamespace(
+        _canonical_symbol=lambda value: value,
+        _current_symbol_token_locked=lambda value: 102 if value == symbol else None,
+        _desired_tokens={102},
+        _generation_for_raw_ingress=lambda *_: 7,
+        _lock=RLock(),
+    )
+    seen = {}
+    recorded = {
+        "symbol": symbol,
+        "instrument_token": 102,
+        "source": "ws",
+        "_mdm_subscription_generation": 10000,
+    }
+    tick = dict(recorded)
+    assert _rebind_delivered_generation(mdm, tick, seen)
+    assert tick["_mdm_subscription_generation"] == 7
+    assert recorded["_mdm_subscription_generation"] == 10000
+
+    wrong_token = dict(recorded, instrument_token=103)
+    assert not _rebind_delivered_generation(mdm, wrong_token, seen)
+    assert wrong_token["_mdm_subscription_generation"] == 10000
+
+    advanced = dict(recorded, _mdm_subscription_generation=10001)
+    with pytest.raises(ValueError, match="replay_subscription_lifecycle_unrestored"):
+        _rebind_delivered_generation(mdm, advanced, seen)
+
+    mdm._generation_for_raw_ingress = lambda *_: 8
+    assert _rebind_delivered_generation(mdm, advanced, seen)
+    assert advanced["_mdm_subscription_generation"] == 8
+    with pytest.raises(ValueError, match="replay_subscription_generation_regressed"):
+        _rebind_delivered_generation(mdm, dict(recorded), seen)
 
 
 # Quote-level exit research regressions reuse this canonical replay test module.

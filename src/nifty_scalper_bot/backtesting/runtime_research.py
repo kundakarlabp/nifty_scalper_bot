@@ -6,6 +6,9 @@ and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
 or directional VOLATILE arms reuse the simulated strategy and broker path. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
+Register captured contracts through the canonical delivery path and refresh
+readiness on recorded time. Translate delivered generation metadata only for
+verified subscription identities and matching lifecycle transitions.
 Read cumulative completed strategy invocations for economic evidence checks;
 retain final readiness and lifetime delivery/dispatch counters for diagnosis.
 Resolve captured regime selection or explicit baseline/V2 ablations in
@@ -350,6 +353,44 @@ def _resolve_replay_regime_policy(
     raise ValueError("replay_regime_profile_invalid")
 
 
+def _rebind_delivered_generation(
+    mdm: Any,
+    tick: dict[str, Any],
+    seen: dict[tuple[str, int], tuple[int, int]],
+) -> bool:
+    """Translate process-local IDs, never contract identity or quote quality."""
+    recorded = tick.get("_mdm_subscription_generation")
+    if recorded is None or tick.get("source") != "ws":
+        return False
+    if type(recorded) is not int or recorded < 0:
+        raise ValueError("replay_subscription_generation_invalid")
+    try:
+        token = int(tick["instrument_token"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    canonical = mdm._canonical_symbol(str(tick["symbol"]))
+    with mdm._lock:
+        if (
+            token != mdm._current_symbol_token_locked(canonical)
+            or token not in mdm._desired_tokens
+        ):
+            return False
+        local = mdm._generation_for_raw_ingress(canonical, token)
+        identity = (canonical, token)
+        previous = seen.get(identity)
+        if previous is not None:
+            old_recorded, old_local = previous
+            if recorded < old_recorded:
+                raise ValueError("replay_subscription_generation_regressed")
+            if (recorded != old_recorded) != (local != old_local):
+                raise ValueError("replay_subscription_lifecycle_unrestored")
+        seen[identity] = (recorded, local)
+        if recorded == local:
+            return False
+        tick["_mdm_subscription_generation"] = local
+        return True
+
+
 def run_runtime_session(
     path: Path,
     output: Path,
@@ -576,12 +617,19 @@ def run_runtime_session(
             regime_symbols: set[str] = set()
             regime_completed: dict[str, Any] = {}
             regime_refresh_count = 0
+            readiness_refresh_count = 0
+            readiness_interval: int | None = None
+            captured_generations: dict[tuple[str, int], tuple[int, int]] = {}
+            rebound_generation_count = 0
             for event in chain((first_event,), events):
                 frozen.move_to(event["available_at"])
                 payload = event["payload"]
-                observed_minute = (
-                    int(datetime.fromisoformat(event["available_at"]).timestamp()) // 60
+                observed_epoch = int(
+                    datetime.fromisoformat(event["available_at"]).timestamp()
                 )
+                observed_minute = observed_epoch // 60
+                # Match the live rearm cadence without background wall-clock tasks.
+                observed_readiness_interval = observed_epoch // 30
                 refresh_regime = observed_minute != regime_refresh_minute
                 if event["kind"] == "snapshot":
                     if payload.get("initial_positions") and event is first_event:
@@ -593,6 +641,33 @@ def run_runtime_session(
                     ctx.strategy_runner.set_active_trading_universe(basket)
                     if ctx.data_hub:
                         ctx.data_hub.set_active_contract_basket(basket)
+                    token_map = basket.get("token_by_symbol") or {}
+                    if not token_map:
+                        raise ValueError("replay_basket_token_map_missing")
+                    ctx.active_symbol_tokens = dict(token_map)
+
+                    async def register_captured_symbols() -> None:
+                        runner = ctx.strategy_runner
+                        for symbol, token in token_map.items():
+                            normalized = runner._normalize_symbol(symbol)
+                            active = normalized in runner._active_symbols
+                            subscribed = runner.has_datahub_subscription(
+                                symbol, int(token)
+                            )
+                            if not (active and subscribed):
+                                app._register_and_subscribe_live_symbol(
+                                    ctx,
+                                    symbol,
+                                    int(token),
+                                    reason="recorded_basket",
+                                    role=(
+                                        "tradable_option"
+                                        if symbol.endswith(("CE", "PE"))
+                                        else "context"
+                                    ),
+                                )
+
+                    loop.run_until_complete(register_captured_symbols())
                     now = datetime.fromisoformat(event["available_at"])
                     for symbol, bars in payload.get("history", {}).items():
 
@@ -613,9 +688,6 @@ def run_runtime_session(
                                 reason="recorded_warmup",
                                 request_if_short=False,
                             )
-                        ctx.market_data_manager.subscribe(
-                            symbol, ctx.strategy_runner.on_datahub_tick
-                        )
 
                     regime_symbols = {
                         mdm._canonical_symbol(
@@ -644,15 +716,13 @@ def run_runtime_session(
                         ctx.strategy_runner.start()
 
                     loop.run_until_complete(start_runner())
-                    loop.run_until_complete(
-                        app._recompute_and_push_runtime_readiness(
-                            ctx, reason="recorded_snapshot"
-                        )
-                    )
                 else:
                     tick = dict(payload)
                     symbol = str(tick["symbol"])
-                    # Archive boundary is the normalized, delivered observation.
+                    # Delivered observations have already passed the captured
+                    # process's admission checks. Only translate its local ID.
+                    if _rebind_delivered_generation(mdm, tick, captured_generations):
+                        rebound_generation_count += 1
                     tick["_volume_delta_normalized"] = True
                     ctx.market_data_manager._process_queued_tick(tick)
                     canonical_symbol = mdm._canonical_symbol(symbol)
@@ -696,6 +766,18 @@ def run_runtime_session(
                     raise RuntimeError("replay_evaluation_drain_timeout")
 
                 loop.run_until_complete(drain_evaluations())
+                if (
+                    event["kind"] == "snapshot"
+                    or observed_readiness_interval != readiness_interval
+                ):
+                    loop.run_until_complete(
+                        app._recompute_and_push_runtime_readiness(
+                            ctx, reason="recorded_clock"
+                        )
+                    )
+                    readiness_interval = observed_readiness_interval
+                    readiness_refresh_count += 1
+                    loop.run_until_complete(drain_evaluations())
                 broker.publish_updates()
                 equity = broker.account()["net_equity_pnl"]
                 equity_peak = max(equity_peak, equity)
@@ -753,6 +835,8 @@ def run_runtime_session(
                 "positions": to_json_safe(broker.get_positions()),
                 "runner_status": to_json_safe(ctx.strategy_runner.get_status()),
                 "replay_path_diagnostics": {
+                    "readiness_refresh_count": readiness_refresh_count,
+                    "rebound_generation_count": rebound_generation_count,
                     "runner_ticks_total": (
                         ctx.strategy_runner._runner_tick_received_count
                     ),
