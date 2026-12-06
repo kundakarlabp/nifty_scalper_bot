@@ -114,6 +114,55 @@ def test_reconciled_history_import_updates_projection_to_rest_value() -> None:
     assert mdm.get_ohlc_bars(SYMBOL)[-1]["close"] == 1.5
 
 
+def test_replay_snapshot_refreshes_on_history_change_without_basket_rotation(
+    monkeypatch,
+) -> None:
+    mdm = _mdm()
+    mdm._replay_capture_lock = __import__("threading").Lock()
+    mdm._replay_snapshot_key = None
+    mdm._active_contract_basket = {
+        "basket_version": "v1",
+        "spot_symbol": SYMBOL,
+        "token_by_symbol": {SYMBOL: 1},
+    }
+    mdm.replay_metadata_provider = lambda: {}
+    snapshots = []
+    events = []
+
+    def record(kind, payload, _at):
+        events.append(kind)
+        if kind == "snapshot":
+            snapshots.append(payload["history"][SYMBOL])
+
+    mdm._replay_archive = SimpleNamespace(record=record)
+    monkeypatch.setenv("REPLAY_CAPTURE_ENABLED", "true")
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setattr(mdm_module, "get_market_session_state", lambda _now: "open")
+
+    tick = {"symbol": SYMBOL}
+    mdm._capture_replay_tick(tick)
+    assert snapshots == [[]]
+
+    assert mdm.import_historical_ohlc(SYMBOL, [_bar()]).accepted_rows == 1
+    mdm._capture_replay_tick(tick)
+    assert len(snapshots) == 2
+    assert snapshots[-1][-1]["close"] == 2.0
+
+    assert mdm.import_historical_ohlc(SYMBOL, [_bar()]).success
+    mdm._capture_replay_tick(tick)
+    assert len(snapshots) == 2
+
+    assert mdm.import_historical_ohlc(SYMBOL, [_bar(close=1.5)]).success
+    mdm._capture_replay_tick(tick)
+    assert len(snapshots) == 3
+    assert snapshots[-1][-1]["close"] == 1.5
+
+    mdm._capture_replay_tick(tick)
+    assert events == [
+        "snapshot", "tick", "snapshot", "tick", "tick", "snapshot", "tick", "tick"
+    ]
+
+
 def test_projection_divergence_detects_equal_length_ohlcv_mismatch() -> None:
     mdm = _mdm()
 
