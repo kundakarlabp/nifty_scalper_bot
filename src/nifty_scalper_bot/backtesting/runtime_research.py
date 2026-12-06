@@ -649,9 +649,8 @@ def run_runtime_session(
                     async def register_captured_symbols() -> None:
                         runner = ctx.strategy_runner
                         for symbol, token in token_map.items():
-                            active = (
-                                runner._normalize_symbol(symbol) in runner._active_symbols
-                            )
+                            normalized = runner._normalize_symbol(symbol)
+                            active = normalized in runner._active_symbols
                             subscribed = runner.has_datahub_subscription(
                                 symbol, int(token)
                             )
