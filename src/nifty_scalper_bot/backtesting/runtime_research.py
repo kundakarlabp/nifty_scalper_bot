@@ -649,13 +649,13 @@ def run_runtime_session(
                     async def register_captured_symbols() -> None:
                         runner = ctx.strategy_runner
                         for symbol, token in token_map.items():
-                            if (
-                                runner._normalize_symbol(symbol)
-                                not in runner._active_symbols
-                                or not runner.has_datahub_subscription(
-                                    symbol, int(token)
-                                )
-                            ):
+                            active = (
+                                runner._normalize_symbol(symbol) in runner._active_symbols
+                            )
+                            subscribed = runner.has_datahub_subscription(
+                                symbol, int(token)
+                            )
+                            if not (active and subscribed):
                                 app._register_and_subscribe_live_symbol(
                                     ctx,
                                     symbol,
