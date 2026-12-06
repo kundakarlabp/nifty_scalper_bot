@@ -332,6 +332,10 @@ def test_recorded_feed_bootstraps_real_production_owners(
     assert report["runtime_owners"]["strategy_runner"] == "StrategyRunner"
     assert report["live_equivalent"] is False
     assert report["orders"] == []  # insufficient warmup must not be bypassed
+    diagnostics = report["replay_path_diagnostics"]
+    assert diagnostics["evaluation_ready"] is False
+    assert isinstance(diagnostics["runner_ticks_total"], int)
+    assert isinstance(diagnostics["readiness_blockers"], list)
     assert json.loads((tmp_path / "run/report.json").read_text())["scope"].startswith(
         "production_composition"
     )
@@ -519,6 +523,7 @@ def _paired_report(*, net=200.0, price=102.0, symbol="NFO:NIFTY26OCT23100CE"):
         "events_processed": 12,
         "snapshots_processed": 1,
         "captured_revision": "run_sha",
+        "runner_status": {"completed_strategy_evaluations_total": {"VWAPPro": 4}},
         "regime_profile": "structural_v2",
         "regime_profile_source": "captured_effective",
         "positions": [],
@@ -543,6 +548,24 @@ def _paired_fidelity():
         "observed_selected_context_available": True,
         "capture_sha256": "verified_sha",
     }
+
+
+@pytest.mark.parametrize("counts", [{}, {"VWAPPro": 0}, {"VWAPPro": True}, None])
+def test_paired_replay_refuses_unproven_strategy_evaluation(counts):
+    baseline = _paired_report()
+    candidate = _paired_report(net=260)
+    candidate["runner_status"] = {"completed_strategy_evaluations_total": counts}
+    comparison = worker.compare_paired_reports(
+        baseline,
+        candidate,
+        _paired_fidelity(),
+        expected_sha="verified_sha",
+        slippage_bps=25,
+    )
+    assert comparison["state"] == "UNRESOLVED"
+    assert comparison["blocker"] == "paired_replay_strategy_evaluation_unproven"
+    assert comparison["net_delta"] is None
+    assert comparison["baseline_strategy_evaluations"] == 4
 
 
 def test_paired_adaptive_runtime_comparison_uses_identical_completed_entries():

@@ -10,7 +10,8 @@ or a VWAP Pro continuation/directional VOLATILE ablation. The coordinated
 local-center range ablation requires the V2 classifier and Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
-Safety: Reject unresolved orders and incomplete evidence; exit comparisons also
+Safety: Require completed strategy invocations in both arms. Reject unresolved
+orders and incomplete evidence; exit comparisons also
 reject divergent entries, while entry-policy comparisons label divergence;
 never load broker credentials or claim modeled improvement is live profitability.
 """
@@ -206,6 +207,17 @@ def compare_paired_reports(
         ):
             result["blocker"] = "paired_replay_vwap_policy_or_input_mismatch"
             return result
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        completed_strategy_evaluations,
+    )
+
+    base_evals = completed_strategy_evaluations(baseline)
+    alt_evals = completed_strategy_evaluations(adaptive)
+    result["baseline_strategy_evaluations"] = base_evals
+    result[f"{other}_strategy_evaluations"] = alt_evals
+    if not base_evals or not alt_evals:
+        result["blocker"] = "paired_replay_strategy_evaluation_unproven"
+        return result
     if baseline.get("positions") or adaptive.get("positions"):
         result["blocker"] = "paired_replay_open_position"
         return result

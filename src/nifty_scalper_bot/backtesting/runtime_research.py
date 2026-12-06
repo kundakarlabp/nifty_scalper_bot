@@ -6,6 +6,8 @@ and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
 or directional VOLATILE arms reuse the simulated strategy and broker path. Drive regime
 refresh from recorded time and authoritative underlying candle completions.
+Read cumulative completed strategy invocations for economic evidence checks;
+retain final readiness and lifetime delivery/dispatch counters for diagnosis.
 Resolve captured regime selection or explicit baseline/V2 ablations in
 run_runtime_session; label unrecorded policy provenance.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
@@ -29,6 +31,19 @@ from typing import Any, Mapping
 from unittest.mock import patch
 
 from nifty_scalper_bot.storage.replay_archive import archive_fingerprint, iter_session
+
+
+def completed_strategy_evaluations(report: Mapping[str, Any]) -> int | None:
+    """Return cumulative completed invocations; never infer them from ticks."""
+    runner = report.get("runner_status")
+    if not isinstance(runner, Mapping):
+        return None
+    counts = runner.get("completed_strategy_evaluations_total")
+    if not isinstance(counts, Mapping) or any(
+        type(value) is not int or value < 0 for value in counts.values()
+    ):
+        return None
+    return sum(counts.values())
 
 
 def validate_snapshot(snapshot: Mapping[str, Any]) -> None:
@@ -737,6 +752,23 @@ def run_runtime_session(
                 "range_vwap_local_replay": range_vwap_local,
                 "positions": to_json_safe(broker.get_positions()),
                 "runner_status": to_json_safe(ctx.strategy_runner.get_status()),
+                "replay_path_diagnostics": {
+                    "runner_ticks_total": (
+                        ctx.strategy_runner._runner_tick_received_count
+                    ),
+                    "entry_enqueued_total": (
+                        ctx.strategy_runner._entry_eval_enqueue_count
+                    ),
+                    "entry_started_total": (
+                        ctx.strategy_runner._entry_eval_started_count
+                    ),
+                    "entry_completed_total": (
+                        ctx.strategy_runner._entry_eval_completed_count
+                    ),
+                    "data_hard_ready": ctx.data_hard_ready,
+                    "evaluation_ready": ctx.evaluation_ready,
+                    "readiness_blockers": list(ctx.readiness_blockers),
+                },
                 "limitations": [
                     "Simulated fills, not exchange execution",
                     "Initial decision/cooldown/risk state is not restored",

@@ -88,6 +88,9 @@ def test_baseline_stresses_original_policy_and_checks_same_archive(
                         command[command.index("--slippage-bps") + 1]
                     ),
                     "orders": [{"status": "COMPLETE"}],
+                    "runner_status": {
+                        "completed_strategy_evaluations_total": {"VWAPPro": 1},
+                    },
                     "positions": [],
                     "modeled_account": {
                         "net_equity_pnl": -53,
@@ -126,6 +129,44 @@ def test_baseline_stresses_original_policy_and_checks_same_archive(
     assert all(
         not row["exchange_stop_execution_proven"] for row in report["slippage_stress"]
     )
+
+
+def test_baseline_rejects_zero_strategy_evaluations(tmp_path: Path, monkeypatch):
+    tape = tmp_path / "2026-11-04.jsonl"
+    tape.write_text("fixture")
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_archive.archive_fingerprint",
+        lambda _: "source-sha",
+    )
+
+    def worker(command, **_kwargs):
+        output = Path(command[command.index("--output") + 1])
+        output.joinpath("report.json").write_text(
+            json.dumps(
+                {
+                    "archive_sha256": "source-sha",
+                    "slippage_bps_per_side": 10,
+                    "runner_status": {"completed_strategy_evaluations_total": {}},
+                    "orders": [],
+                    "positions": [],
+                    "modeled_account": {"net_equity_pnl": 0, "fees": 0},
+                }
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("nifty_scalper_bot.ops.research_jobs.subprocess.run", worker)
+    report = _run_captured_baseline_stress(
+        tmp_path,
+        tape,
+        tmp_path / "output",
+        {},
+        Path("python"),
+        deadline=__import__("time").monotonic() + 1000,
+    )
+    assert report["state"] == "failed"
+    assert report["error_code"] == "replay_strategy_evaluation_unproven"
+    assert report["slippage_stress"] == []
 
 
 def test_baseline_rejects_unmatched_replay_sha(tmp_path: Path, monkeypatch):
