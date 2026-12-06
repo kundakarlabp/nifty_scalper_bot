@@ -511,8 +511,7 @@ def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, A
             summary["readiness_blockers"] = [
                 item
                 for item in blockers
-                if isinstance(item, str)
-                and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", item)
+                if isinstance(item, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", item)
             ][:12]
     summary["tcb_evaluations"] = evaluations.get("TrendCompressionBreakout", 0)
     return {
