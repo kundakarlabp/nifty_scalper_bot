@@ -169,3 +169,26 @@ options are both accepted by the canonical syntax validator. This does not
 infer expiry or authorize execution: the active basket, broker instrument row,
 quote and original risk gates remain authoritative. Both canonical and
 strategy-level denials reuse the same atomic basket observation and actual lot.
+
+
+## Shadow structural continuation (no live admission change)
+
+For a raw UNKNOWN observation in the intermediate ADX interval, the detector
+records a separate shadow status and CE/PE candidate when the existing
+30-bar structure has efficiency at least 0.35, displacement at least 3 ATR,
+at most two center crossings and matching EMA direction. It requires fresh
+completed evidence and valid price/ATR/ADX/EMA inputs below the volatility
+threshold. The canonical manager confirms the diagnostic using its existing
+bounded history and distinct adjacent same-side candles (at least two, or
+the stronger configured transition count). Duplicate timestamps, gaps and
+opposite evidence cannot supply another confirmation.
+
+`shadow_continuation_status`, `shadow_continuation_side` and
+`shadow_continuation_confirmed` are appended to the existing regime log.
+Missing essential inputs, incomplete structural evidence, ambiguous structure
+and EMA conflict remain distinct. The original regime and confidence,
+live eligibility, independent event/volatility veto, sizing, freshness and
+strategy/execution checks are unchanged. This is a research hypothesis:
+December 3–4 yielded two candidate minutes and one adjacent same-side pair
+before verifying EMA values or quote paths. Do not promote without valid
+paired executable-cost replay and independent holdout evidence.
