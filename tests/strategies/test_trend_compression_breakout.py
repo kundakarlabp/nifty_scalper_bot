@@ -45,6 +45,8 @@ def _rows(side):
                 high=high,
                 low=low,
                 volume=volume,
+                is_complete=True,
+                is_provisional=False,
             )
         )
     return rows
@@ -103,15 +105,49 @@ def test_only_isolated_replay_loads(monkeypatch):
         "bid": 99.9,
         "ask": 100.0,
         "atr": 4.0,
-        "quote_depth_valid": True,
+        "depth_available": True,
+        "futures_ltp": 118.0,
         "tradable_quote": True,
         "latest_bar_ts": anchor.timestamp(),
+        "decision_at": (anchor + timedelta(minutes=1, seconds=2)).timestamp(),
     }
     symbol = "NFO:NIFTY26DEC25000CE"
     signal = strategy._evaluate_signal(symbol, context, 100.0)
     assert signal is not None
     assert signal.stop_loss is not None and signal.target is not None
     assert signal.stop_loss < signal.entry_price < signal.target
+    # Public generation must consume the actual prepared depth field.
+    assert strategy.generate_signal(symbol, context, 100.0) is not None
+    assert signal.metadata["depth_valid"] is True
+    forming = dict(context, latest_bar_ts=(anchor + timedelta(minutes=1)).timestamp())
+    assert strategy._evaluate_signal(symbol, forming, 100.0) is not None
+    stale = dict(context, decision_at=(anchor + timedelta(minutes=2)).timestamp())
+    assert strategy._evaluate_signal(symbol, stale, 100.0) is None
+    future_anchor = dict(
+        context, latest_bar_ts=(anchor + timedelta(minutes=2)).timestamp()
+    )
+    assert strategy._evaluate_signal(symbol, future_anchor, 100.0) is None
+    for missing_depth in (False, None):
+        assert (
+            strategy._evaluate_signal(
+                symbol, dict(context, depth_available=missing_depth), 100.0
+            )
+            is None
+        )
+    for invalid_price in (116.0, 120.0, None):
+        assert (
+            strategy._evaluate_signal(
+                symbol, dict(context, futures_ltp=invalid_price), 100.0
+            )
+            is None
+        )
+    rows = _rows("CE")
+    for complete in (False, None):
+        rows[-1]["is_complete"] = complete
+        incomplete = TrendCompressionBreakoutStrategy(
+            TrendCompressionBreakoutStrategyConfig(), _History(rows)
+        )
+        assert incomplete._evaluate_signal(symbol, context, 100.0) is None
     strategy.notify_entry_accepted("CE", setup_id=signal.metadata["setup_id"])
     assert strategy._evaluate_signal(symbol, context, 100.0) is None
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")

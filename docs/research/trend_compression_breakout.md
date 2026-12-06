@@ -56,3 +56,15 @@ are mandatory. Identical filled-entry overlap is not signal overlap; net P&L
 per completed entry is a modeled portfolio statistic, not TCB-attributed
 expectancy. Individual profitable additional setups and signal-level overlap
 require the retained detailed decisions and matched executable paths.
+
+
+### Causal entry contract
+
+Use the runner's prepared `depth_available` and fresh `futures_ltp` rather
+than requiring an unpopulated depth alias. The breakout must be the most
+recent explicitly completed futures minute available at decision time. A
+forming option minute cannot authorize a forming futures candle. Stale
+option anchors, missing depth, failed breakouts and current quotes beyond
+the existing maximum breakout penetration cannot emit a trigger. Final
+quote, cost, sizing, reconciliation and protective stops remain with the
+existing owners. These are engineering corrections, not calibrated alpha.

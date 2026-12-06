@@ -2,6 +2,7 @@
 
 Responsibilities: Use bounded indicator history, canonical direction and regime,
 and existing EliteSignal/manager/runner risk and execution contracts.
+Require current completed futures evidence and the prepared option depth field.
 Safety: No broker access, second classifier, subscriptions or exit owner.
 The hypothesis and initial parameters are unvalidated.
 """
@@ -9,7 +10,7 @@ The hypothesis and initial parameters are unvalidated.
 from __future__ import annotations
 
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -120,7 +121,8 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
             "underlying_direction_bias",
             "futures_symbol",
             "spread_pct",
-            "quote_depth_valid",
+            "depth_available",
+            "futures_ltp",
             "tradable_quote",
         ]
 
@@ -162,19 +164,39 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         if (
             bid is None
             or ask is None
-            or not 0 < bid <= ask
+            or not 0 < bid < ask
             or option_atr is None
             or option_atr <= 0
             or not math.isfinite(current_price)
             or current_price <= 0.05
-            or indicators.get("quote_depth_valid") is not True
+            or indicators.get("depth_available") is not True
             or indicators.get("tradable_quote") is not True
         ):
             return None
 
         self._no_vote("trend_compression_completed_history_unverified")
-        anchor = _coerce_datetime(indicators.get("latest_bar_ts"))
-        if anchor is None or self._indicator_engine is None:
+        # Futures and option bars are timestamped by minute start. A forming
+        # option candle cannot authorize a forming futures breakout; a stale
+        # option anchor cannot authorize a historical breakout at today's quote.
+        raw_decision = indicators.get("decision_at")
+        decision_at = (
+            _coerce_datetime(raw_decision)
+            if raw_decision is not None
+            else datetime.now(timezone.utc)
+        )
+        option_anchor = _coerce_datetime(indicators.get("latest_bar_ts"))
+        if (
+            decision_at is None
+            or option_anchor is None
+            or self._indicator_engine is None
+        ):
+            return None
+        minute = decision_at.replace(second=0, microsecond=0)
+        anchor = minute - timedelta(minutes=1)
+        if not anchor <= option_anchor <= minute:
+            return None
+        local = anchor.astimezone(_IST)
+        if not 9 * 60 + 15 <= local.hour * 60 + local.minute < 15 * 60 + 30:
             return None
         n = self._cfg.compression_bars
         if not 3 <= n <= 6:
@@ -185,7 +207,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         rows: list[dict[str, Any]] = []
         history = self._indicator_engine.get_history(future, count=24, field="bars")
         for raw in history or ():
-            if not isinstance(raw, Mapping):
+            if not isinstance(raw, Mapping) or raw.get("is_complete") is not True:
                 continue
             stamp = _coerce_datetime(raw.get("timestamp"))
             if stamp is None or stamp > anchor:
@@ -206,9 +228,25 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         if not rows or rows[-1]["timestamp"] != anchor:
             return None
         rows = rows[-(16 + n) :]
+        first = rows[0]["timestamp"].astimezone(_IST)
+        if first.hour * 60 + first.minute < 9 * 60 + 15:
+            return None
         self._no_vote("trend_compression_structure_not_confirmed")
         evidence = compression_breakout(rows, side, self._cfg)
         if evidence is None:
+            return None
+        # Reject a failed breakout or chase beyond the existing penetration cap
+        # using the canonical fresh futures quote, not a historical close.
+        self._no_vote("trend_compression_breakout_no_longer_executable")
+        futures_price = _safe_float(indicators.get("futures_ltp"))
+        boundary = evidence["compression_high" if side == "CE" else "compression_low"]
+        sign = 1 if side == "CE" else -1
+        if futures_price is None:
+            return None
+        live_penetration = (
+            sign * (futures_price - boundary) / evidence["underlying_atr"]
+        )
+        if not 0 < live_penetration <= self._cfg.max_breakout_atr:
             return None
         setup_id = f"tcb:{future}:{side}:{anchor.isoformat()}"
         if self._last_accepted_setup.get(side) == setup_id:
@@ -243,6 +281,13 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
                 "contract_side": side,
                 "underlying_symbol": future,
                 "setup_candle_timestamp": anchor.timestamp(),
+                "latest_bar_ts": anchor.timestamp(),
+                "underlying_entry": futures_price,
+                "underlying_current_penetration_atr": live_penetration,
+                "context_fresh": True,
+                "direction_bias": side,
+                "invalidation_level": stop,
+                "depth_valid": True,
                 "premium_stop_distance": distance,
                 "premium_target_rr": 2.0,
                 "invalidation_level_domain": "option_premium",
