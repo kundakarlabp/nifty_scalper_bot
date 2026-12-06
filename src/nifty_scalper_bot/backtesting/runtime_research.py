@@ -460,6 +460,8 @@ def run_runtime_session(
         ):
             raise ValueError("replay_captured_portfolio_ablation_conflict")
         captured_profile = snapshot.get("strategy_profile")
+        if not isinstance(captured_profile, dict):
+            raise ValueError("replay_captured_strategy_profile_missing")
         expected_roles = _captured_strategy_roles(captured_profile)
         policy_env = captured_profile.get("decision_environment")
         if not isinstance(policy_env, dict) or any(
