@@ -11,8 +11,12 @@ The live market-data owner records delivered normalized observations under the
 persistent data directory (`replay_archive`). Capture is enabled by default;
 `REPLAY_CAPTURE_ENABLED=false` disables it. Snapshots preserve contract catalog,
 basket identity, finalized warm-up candles, effective decision settings, runner
-configuration, initial balance and release identity. Tick records preserve depth,
-OI, source and timestamps as delivered. Writer queue and session size are bounded.
+configuration, initial balance and release identity. A new snapshot is emitted
+before the next captured tick when canonical historical imports add or reconcile
+candles, even without a basket rotation. Unchanged history and basket versions
+retain the tick-only fast path. This improves future recordings; it cannot
+recover missing history from older archives. Tick records preserve depth, OI,
+source and timestamps as delivered. Writer queue and session size are bounded.
 Capture failure never stops trading, but invalidates replay evidence. `/status`
 exposes pending, written, dropped and failed capture counts. Archive files contain
 market data and decision settings, not broker credentials.
