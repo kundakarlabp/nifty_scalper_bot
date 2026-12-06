@@ -568,9 +568,10 @@ def test_shadow_continuation_confirms_distinct_adjacent_same_side_only(side) -> 
         "CE" if side == 1 else "PE"
     )
     assert first.adjustments["shadow_continuation_confirmed"] is False
-    assert detector.evaluate("NIFTY", inputs).adjustments[
-        "shadow_continuation_confirmed"
-    ] is False
+    assert (
+        detector.evaluate("NIFTY", inputs).adjustments["shadow_continuation_confirmed"]
+        is False
+    )
     second_inputs = dict(
         inputs,
         completed_bar_timestamp=float(stamp + 60),
@@ -588,9 +589,12 @@ def test_shadow_continuation_confirms_distinct_adjacent_same_side_only(side) -> 
         ema_fast=25000.0 - side * 5,
         local_30bar_displacement_atr=-side * 6.68,
     )
-    assert detector.evaluate("NIFTY", opposite).adjustments[
-        "shadow_continuation_confirmed"
-    ] is False
+    assert (
+        detector.evaluate("NIFTY", opposite).adjustments[
+            "shadow_continuation_confirmed"
+        ]
+        is False
+    )
 
 
 @pytest.mark.parametrize(
@@ -608,7 +612,9 @@ def test_shadow_continuation_confirms_distinct_adjacent_same_side_only(side) -> 
         ({"ema_fast": 24995.0}, "structural_direction_conflict"),
     ],
 )
-def test_shadow_continuation_distinguishes_unknown_evidence(overrides, expected) -> None:
+def test_shadow_continuation_distinguishes_unknown_evidence(
+    overrides, expected
+) -> None:
     import time
 
     detector = MarketRegimeDetector(structural_selection=True)
