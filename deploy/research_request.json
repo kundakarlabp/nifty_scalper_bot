@@ -1,11 +1,10 @@
 {
-  "id": "research-20261203-paired-directional-volatile-0708-20261205",
+  "id": "research-20261203-epoch07-replay-readiness-20261206",
   "days": 1,
   "mode": "runtime",
   "session_date": "2026-12-03",
-  "profile": "paired_directional_volatile",
+  "profile": "captured_baseline",
   "epoch_indexes": [
-    7,
-    8
+    7
   ]
 }
