@@ -112,9 +112,9 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         self._cfg = config
         self._last_accepted_setup: dict[str, str] = {}
 
-    def get_required_indicators(self) -> set[str]:
+    def get_required_indicators(self) -> list[str]:
         """Request existing strategy context, not a second data pipeline."""
-        return {
+        return [
             "atr",
             "regime",
             "underlying_direction_bias",
@@ -122,7 +122,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
             "spread_pct",
             "quote_depth_valid",
             "tradable_quote",
-        }
+        ]
 
     def notify_entry_accepted(self, side: str, *, setup_id: str | None = None) -> None:
         """Consume an accepted underlying setup across selected option strikes."""
@@ -131,14 +131,14 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
 
     def _evaluate_signal(
         self,
-        symbol: str,
-        indicators: dict[str, Any],
-        current_price: float,
+        symbol: str = "",
+        indicators: dict[str, Any] | None = None,
+        current_price: float = 0.0,
         position: Any | None = None,
     ) -> EliteSignal | None:
         del position
         self._no_vote("trend_compression_replay_not_enabled")
-        if not trend_compression_replay_enabled():
+        if not trend_compression_replay_enabled() or indicators is None:
             return None
         self._no_vote("trend_compression_direction_or_regime_unverified")
         contract = canonical_nifty_option_symbol(symbol)
