@@ -1248,9 +1248,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                 directional_volatile = (
                     request.get("profile") == "paired_directional_volatile"
                 )
-                trend_compression = (
-                    request.get("profile") == "paired_trend_compression"
-                )
+                trend_compression = request.get("profile") == "paired_trend_compression"
                 comparison_args = (
                     [
                         "--compare-local-range",
