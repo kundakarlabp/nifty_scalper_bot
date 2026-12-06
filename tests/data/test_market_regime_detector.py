@@ -534,3 +534,101 @@ def test_volume_correction_preserves_independent_price_hazards() -> None:
     )
     assert event.regime == "event"
     assert event.reason == "volume_price_spike"
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_shadow_continuation_confirms_distinct_adjacent_same_side_only(side) -> None:
+    import time
+
+    from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
+
+    stamp = int(time.time() // 60) * 60 - 120
+    detector = MarketRegimeDetector(structural_selection=True)
+    manager = MarketRegimeManager(
+        detector,
+        transition_confirmations=2,
+        regime_settings={"symbol": "NIFTY", "require_completed_evidence": True},
+    )
+    inputs = {
+        "adx": 24.9,
+        "atr": 6.0,
+        "price": 25000.0,
+        "price_series": [24998.0, 25000.0],
+        "ema_fast": 25000.0 + side * 5,
+        "ema_slow": 25000.0,
+        "completed_bar_timestamp": float(stamp),
+        "verified_completed_bars": 104.0,
+        "local_30bar_directional_efficiency": 0.388,
+        "local_30bar_displacement_atr": side * 6.16,
+        "local_30bar_center_crossings": 1.0,
+    }
+    first = detector.evaluate("NIFTY", inputs)
+    assert first.regime == "unknown"
+    assert first.adjustments["shadow_continuation_side"] == (
+        "CE" if side == 1 else "PE"
+    )
+    assert first.adjustments["shadow_continuation_confirmed"] is False
+    assert detector.evaluate("NIFTY", inputs).adjustments[
+        "shadow_continuation_confirmed"
+    ] is False
+    second_inputs = dict(
+        inputs,
+        completed_bar_timestamp=float(stamp + 60),
+        local_30bar_directional_efficiency=0.419,
+        local_30bar_displacement_atr=side * 6.68,
+    )
+    second = detector.evaluate("NIFTY", second_inputs)
+    assert second.adjustments["shadow_continuation_confirmed"] is True
+    assert second.regime == "unknown"
+    assert not manager.can_trade()
+    assert "regime_unknown" in manager.get_filter_reasons()
+
+    opposite = dict(
+        second_inputs,
+        ema_fast=25000.0 - side * 5,
+        local_30bar_displacement_atr=-side * 6.68,
+    )
+    assert detector.evaluate("NIFTY", opposite).adjustments[
+        "shadow_continuation_confirmed"
+    ] is False
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"ema_fast": None}, "insufficient_regime_features"),
+        ({"verified_completed_bars": 29.0}, "structural_evidence_incomplete"),
+        ({"completed_bar_timestamp": 60.0}, "structural_evidence_incomplete"),
+        (
+            {"local_30bar_directional_efficiency": 0.34},
+            "directional_structure_ambiguous",
+        ),
+        ({"local_30bar_displacement_atr": 2.9}, "directional_structure_ambiguous"),
+        ({"local_30bar_center_crossings": 3.0}, "directional_structure_ambiguous"),
+        ({"ema_fast": 24995.0}, "structural_direction_conflict"),
+    ],
+)
+def test_shadow_continuation_distinguishes_unknown_evidence(overrides, expected) -> None:
+    import time
+
+    detector = MarketRegimeDetector(structural_selection=True)
+    inputs = {
+        "adx": 24.9,
+        "atr": 6.0,
+        "price": 25000.0,
+        "price_series": [24998.0, 25000.0],
+        "ema_fast": 25005.0,
+        "ema_slow": 25000.0,
+        "completed_bar_timestamp": float(int(time.time() // 60) * 60 - 60),
+        "verified_completed_bars": 104.0,
+        "local_30bar_directional_efficiency": 0.388,
+        "local_30bar_displacement_atr": 6.16,
+        "local_30bar_center_crossings": 1.0,
+    }
+    result = detector.evaluate("NIFTY", dict(inputs, **overrides))
+    assert result.regime == "unknown"
+    assert result.adjustments["shadow_continuation_status"] == expected
+    assert result.adjustments["shadow_continuation_side"] is None
+    shock = detector.evaluate("NIFTY", dict(inputs, atr=40.0))
+    assert shock.regime == "event"
+    assert "shadow_continuation_side" not in shock.adjustments
