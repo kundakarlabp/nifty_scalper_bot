@@ -6,8 +6,8 @@ adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
 run_paired_replays shares one captured or explicitly selected classifier policy
 across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
-or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition. The coordinated
-local-center range ablation requires the V2 classifier and Range VWAP trial.
+or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
+The coordinated local-center range ablation requires the V2 classifier and Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
 Safety: Require completed strategy invocations in both arms. Reject unresolved

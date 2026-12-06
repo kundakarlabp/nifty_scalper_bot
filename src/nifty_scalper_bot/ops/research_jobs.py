@@ -1345,7 +1345,11 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                                 "archive_sha256"
                                             ),
                                         }
-                                        if local_range or directional_volatile or trend_compression
+                                        if (
+                                            local_range
+                                            or directional_volatile
+                                            or trend_compression
+                                        )
                                         else {}
                                     ),
                                     "error_code": payload.get("blocker")
