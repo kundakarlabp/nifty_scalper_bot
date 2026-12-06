@@ -2198,30 +2198,42 @@ def test_replay_capture_skips_repeated_basket_serialization(monkeypatch) -> None
         "token_by_symbol": {"NFO:NIFTY26O1322500CE": 42},
     }
     mdm.replay_metadata_provider = lambda: {"release": "test"}
-    mdm.get_ohlc_bars = lambda _sym, *, limit: []
+    histories: dict = {}
+    mdm.get_ohlc_bars = lambda sym, *, limit: histories.get(sym, [])
     events: list[str] = []
+    snapshots: list[dict] = []
 
     class _Archive:
         def record(self, kind, payload, _at):
             events.append(kind)
+            if kind == "snapshot":
+                snapshots.append(payload)
 
     mdm._replay_archive = _Archive()
     monkeypatch.setenv("REPLAY_CAPTURE_ENABLED", "true")
     monkeypatch.setattr(mdm_module, "get_market_session_state", lambda _now: "open")
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
     assert events == ["snapshot", "tick"]
+    assert snapshots[0]["history"]["NSE:NIFTY"] == []
+
+    # A successful history import changes the revision, not the basket.
+    histories["NSE:NIFTY"] = [{"close": 25000.0}]
+    mdm._replay_history_revision = 1
+    mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
+    assert events == ["snapshot", "tick", "snapshot", "tick"]
+    assert snapshots[1]["history"]["NSE:NIFTY"] == [{"close": 25000.0}]
 
     def _unexpected_serialize(_value):
         raise AssertionError("identical basket must not be reserialized")
 
     monkeypatch.setattr(mdm_module, "to_json_safe", _unexpected_serialize)
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
-    assert events == ["snapshot", "tick", "tick"]
+    assert events == ["snapshot", "tick", "snapshot", "tick", "tick"]
 
     # Off-session observations must not append to the just-closed tape.
     monkeypatch.setattr(mdm_module, "get_market_session_state", lambda _now: "closed")
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
-    assert events == ["snapshot", "tick", "tick"]
+    assert events == ["snapshot", "tick", "snapshot", "tick", "tick"]
 
 
 @pytest.mark.asyncio
