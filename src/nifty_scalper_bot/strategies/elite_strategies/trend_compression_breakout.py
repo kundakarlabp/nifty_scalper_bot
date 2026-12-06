@@ -1,8 +1,8 @@
-"""Replay-only futures-led continuation after a completed local compression.
+"""Purpose: Replay-only futures continuation after completed local compression.
 
-Use bounded existing indicator history, canonical direction and regime, and
-the standard EliteSignal/manager/runner risk and execution contracts. No
-broker access, second regime classifier, new subscriptions or exit owner.
+Responsibilities: Use bounded indicator history, canonical direction and regime,
+and existing EliteSignal/manager/runner risk and execution contracts.
+Safety: No broker access, second classifier, subscriptions or exit owner.
 The hypothesis and initial parameters are unvalidated.
 """
 
@@ -49,9 +49,10 @@ def compression_breakout(
         for left, right in zip(rows, rows[1:])
     ):
         return None
-    if rows[0]["timestamp"].astimezone(_IST).date() != rows[-1][
-        "timestamp"
-    ].astimezone(_IST).date():
+    if (
+        rows[0]["timestamp"].astimezone(_IST).date()
+        != rows[-1]["timestamp"].astimezone(_IST).date()
+    ):
         return None
     prior, compression, breakout = rows[:15], rows[15:-1], rows[-1]
     atr = mean(
@@ -192,9 +193,12 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
             row = normalize_history_row(future, raw)
             if row is None:
                 continue
-            if not row["low"] <= min(row["open"], row["close"]) <= max(
-                row["open"], row["close"]
-            ) <= row["high"]:
+            if not (
+                row["low"]
+                <= min(row["open"], row["close"])
+                <= max(row["open"], row["close"])
+                <= row["high"]
+            ):
                 continue
             row["timestamp"] = stamp
             rows.append(row)

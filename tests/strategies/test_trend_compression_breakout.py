@@ -110,6 +110,7 @@ def test_only_isolated_replay_loads(monkeypatch):
     symbol = "NFO:NIFTY26DEC25000CE"
     signal = strategy._evaluate_signal(symbol, context, 100.0)
     assert signal is not None
+    assert signal.stop_loss is not None and signal.target is not None
     assert signal.stop_loss < signal.entry_price < signal.target
     strategy.notify_entry_accepted("CE", setup_id=signal.metadata["setup_id"])
     assert strategy._evaluate_signal(symbol, context, 100.0) is None

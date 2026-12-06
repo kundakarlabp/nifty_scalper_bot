@@ -179,7 +179,8 @@ def _strategy_runtime_role(
     if field_name == "trend_compression_breakout":
         return (
             "trigger"
-            if strategy_mode == "directional_scalp" and trend_compression_replay_enabled()
+            if strategy_mode == "directional_scalp"
+            and trend_compression_replay_enabled()
             else None
         )
     if field_name == "oi_max_pain" and not _env_true("ENABLE_OI_CONTEXT_PROVIDER"):

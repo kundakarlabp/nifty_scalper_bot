@@ -4077,7 +4077,10 @@ class StrategyManager(_BaseStrategyManager):
                         gate_decision=gate_decision,
                     )
                 continue
-            if strategy_name in {"VWAPPro", "OrderFlow", "TrendCompressionBreakout"} and not symbol_is_option:
+            if (
+                strategy_name in {"VWAPPro", "OrderFlow", "TrendCompressionBreakout"}
+                and not symbol_is_option
+            ):
                 strategy_reasons[strategy_name] = "context_symbol_skipped_for_option_strategy"
                 no_vote_reason_counts["context_symbol_skipped_for_option_strategy"] = (
                     no_vote_reason_counts.get(

@@ -4,7 +4,9 @@ Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
-or directional VOLATILE arms reuse the simulated strategy and broker path. Drive regime
+or directional VOLATILE arms reuse the simulated strategy and broker path.
+run_runtime_session also admits an explicit isolated trend-compression arm.
+Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path and refresh
 readiness on recorded time. Translate delivered generation metadata only for
