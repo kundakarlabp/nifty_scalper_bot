@@ -9,8 +9,10 @@ Volume corroborates activity but cannot establish a price-volatility hazard.
 Intermediate ADX and directional-volatility multi-horizon structural candidates
 can select the canonical regime under the production v2 policy or an isolated
 replay comparison, preserving independent volatility protection; the isolated
-local-center comparison tests a wider displacement boundary.
-completed spot reference prices carry the existing normalized event threshold.
+local-center comparison tests a wider displacement boundary. A separate shadow
+continuation diagnostic distinguishes incomplete evidence from structural ambiguity
+without selecting a regime or authorizing an entry. Completed spot reference
+prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
 Safety: missing evidence stays UNKNOWN, quiet volume alone never licenses
@@ -669,6 +671,49 @@ class MarketRegimeDetector:
                 adjustments["volatility_risk_confidence"] = volatility_risk
                 adjustments["research_baseline_regime"] = baseline_regime
                 adjustments["research_baseline_confidence"] = baseline_confidence
+            # Research-only: large displacement can compensate for moderate
+            # efficiency, but cannot override direction or safety evidence.
+            if regime == "unknown":
+                continuation_side = None
+                if (
+                    adx is None
+                    or effective_atr is None
+                    or price is None
+                    or ema_fast is None
+                    or ema_slow is None
+                ):
+                    continuation_status = "insufficient_regime_features"
+                elif (
+                    verified_bars is None
+                    or verified_bars < 30
+                    or evidence_at is None
+                    or evidence_at % 60 != 0
+                    or not 60 <= time.time() - evidence_at <= 180
+                    or efficiency is None
+                    or not 0 <= efficiency <= 1
+                    or displacement is None
+                    or crossings is None
+                    or crossings < 0
+                    or snapshot is not None
+                ):
+                    continuation_status = "structural_evidence_incomplete"
+                elif (
+                    reason != "range_evidence_unverified"
+                    or not params.adx_chop_threshold < adx < params.adx_trend_threshold
+                    or effective_atr >= params.atr_volatile_threshold
+                    or volatility_risk > 0
+                    or efficiency < 0.35
+                    or abs(displacement) < 3.0
+                    or crossings > 2
+                ):
+                    continuation_status = "directional_structure_ambiguous"
+                elif (ema_fast - ema_slow) * displacement <= 0:
+                    continuation_status = "structural_direction_conflict"
+                else:
+                    continuation_status = "structural_continuation_candidate"
+                    continuation_side = "CE" if displacement > 0 else "PE"
+                adjustments["shadow_continuation_status"] = continuation_status
+                adjustments["shadow_continuation_side"] = continuation_side
             # Evaluation time is not the identity of the underlying evidence.
             for key in (
                 "completed_bar_timestamp",

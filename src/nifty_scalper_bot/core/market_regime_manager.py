@@ -7,6 +7,8 @@ path uses the indicator owner's completed spot snapshot and futures volume
 anchored to that same bar. Diagnostics preserve volume alignment, bar-open/
 evaluation epochs, structural selection policy and multi-horizon evidence.
 Missing and recovered volume evidence have independent log throttles.
+Shadow continuation uses the existing bounded history to prove adjacent same-side
+candidates; this diagnostic never changes the raw or stable entry regime.
 A bounded close-alignment window defers provisional classification and entry
 without consuming directional confirmation; missing volume beyond it remains optional.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
@@ -536,6 +538,42 @@ class MarketRegimeManager:
             ):
                 return previous
 
+            # Confirm the experimental observation from existing history only.
+            # Do not feed it into the authoritative pending-regime state.
+            shadow_side = snapshot.adjustments.get("shadow_continuation_side")
+            if shadow_side in ("CE", "PE"):
+                count = 1
+                if strict and valid_evidence and isinstance(evidence_at, (int, float)):
+                    expected_at = evidence_at - 60
+                    required = max(2, self.transition_confirmations)
+                    for observed in reversed(self._history):
+                        observed_at = observed.adjustments.get(
+                            "completed_bar_timestamp"
+                        )
+                        if (
+                            observed.symbol != snapshot.symbol
+                            or not isinstance(observed_at, (int, float))
+                            or isinstance(observed_at, bool)
+                        ):
+                            break
+                        if observed_at == expected_at + 60:
+                            continue
+                        if (
+                            observed_at != expected_at
+                            or observed.adjustments.get("shadow_continuation_side")
+                            != shadow_side
+                        ):
+                            break
+                        count += 1
+                        if count >= required:
+                            break
+                        expected_at -= 60
+                snapshot.adjustments["shadow_continuation_confirmed"] = (
+                    strict
+                    and valid_evidence
+                    and count >= max(2, self.transition_confirmations)
+                )
+
             self._raw_current = snapshot
             self._history.append(snapshot)
 
@@ -1004,7 +1042,9 @@ class MarketRegimeManager:
                     "shadow_broader_trend_side=%s local_efficiency=%s "
                     "local_displacement_atr=%s local_center_crossings=%s "
                     "broader_efficiency=%s broader_displacement_atr=%s "
-                    "structural_selection_policy=%s volume_alignment=%s"
+                    "structural_selection_policy=%s volume_alignment=%s "
+                    "shadow_continuation_status=%s shadow_continuation_side=%s "
+                    "shadow_continuation_confirmed=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -1034,6 +1074,9 @@ class MarketRegimeManager:
                 snapshot.adjustments.get("broader_60bar_displacement_atr"),
                 snapshot.adjustments.get("structural_selection_policy"),
                 volume_alignment,
+                snapshot.adjustments.get("shadow_continuation_status"),
+                snapshot.adjustments.get("shadow_continuation_side"),
+                snapshot.adjustments.get("shadow_continuation_confirmed"),
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
@@ -1061,6 +1104,15 @@ class MarketRegimeManager:
                     ),
                     "completed_bar_timestamp": completed_bar_timestamp or None,
                     "evaluation_timestamp": snapshot.updated_at,
+                    "shadow_continuation_status": snapshot.adjustments.get(
+                        "shadow_continuation_status"
+                    ),
+                    "shadow_continuation_side": snapshot.adjustments.get(
+                        "shadow_continuation_side"
+                    ),
+                    "shadow_continuation_confirmed": snapshot.adjustments.get(
+                        "shadow_continuation_confirmed"
+                    ),
                 },
             )
             logger.debug(
