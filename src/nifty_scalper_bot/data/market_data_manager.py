@@ -10617,9 +10617,7 @@ class MarketDataManager:
                             self._last_valid_live_tick_mono[canonical_symbol] = (
                                 receipt_mono
                             )
-                            receipts = self._live_ws_receipts_60s.get(
-                                canonical_symbol
-                            )
+                            receipts = self._live_ws_receipts_60s.get(canonical_symbol)
                             if receipts is None:
                                 receipts = deque(maxlen=4096)
                                 self._live_ws_receipts_60s[canonical_symbol] = receipts
