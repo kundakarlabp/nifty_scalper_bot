@@ -8,7 +8,8 @@ import pytest
 from nifty_scalper_bot.ops.research_jobs import validate_request
 
 
-def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
+@pytest.mark.parametrize("tcb", [False, True])
+def test_retained_paired_reports_recover_bounded_gate_counts(tmp_path, tcb):
     from nifty_scalper_bot.infra.market_research_report import (
         runtime_research_log_lines,
     )
@@ -18,14 +19,14 @@ def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
     request = {
         "id": "paired-vwap-test",
         "mode": "runtime",
-        "state": "completed",
-        "profile": "paired_directional_volatile",
+        "state": "blocked" if tcb else "completed",
+        "profile": "paired_trend_compression" if tcb else "paired_directional_volatile",
         "runtime_replay": {
             "sessions": [
                 {
                     "date": "2026-12-03",
                     "epoch_index": 7,
-                    "state": "completed",
+                    "state": "failed" if tcb else "completed",
                     "stress": [
                         {
                             "state": "MODELED_NO_ENTRIES",
@@ -42,14 +43,17 @@ def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
     write_json(root / "latest.json", request)
     directory = root / request["id"] / "runtime/2026-12-03/result-epoch-07"
 
-    for arm, enabled in (("baseline", False), ("directional-volatile", True)):
+    candidate_arm = "trend-compression" if tcb else "directional-volatile"
+    for arm, enabled in (("baseline", False), (candidate_arm, True)):
         write_json(
             directory / f"{arm}-25bps/report.json",
             {
                 "archive_sha256": sha,
                 "events_processed": 100,
                 "slippage_bps_per_side": 25,
-                "vwap_directional_volatile_replay": enabled,
+                "vwap_directional_volatile_replay": enabled and not tcb,
+                "trend_compression_replay": enabled and tcb,
+                "captured_portfolio_preserved": tcb,
                 "regime_profile_source": "captured_effective",
                 "runner_status": {
                     "completed_strategy_evaluations_total": {"VWAPPro": 4},
@@ -70,6 +74,16 @@ def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
                     "approved_candidate_count": 0,
                     "private": "SECRET",
                 },
+                "replay_path_diagnostics": {
+                    "runner_ticks_total": 450,
+                    "entry_enqueued_total": 0,
+                    "entry_started_total": 0,
+                    "entry_completed_total": 0,
+                    "readiness_refresh_count": 20,
+                    "evaluation_ready": False,
+                    "data_hard_ready": True,
+                    "readiness_blockers": ["history_cold", "/private/SECRET"],
+                },
             },
         )
     status = read_status(tmp_path)
@@ -82,6 +96,12 @@ def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
         assert diagnostics["total_strategy_evaluations"] == 4
         assert diagnostics["strategy_evaluation_proven"] is True
         assert diagnostics["runner_ticks_window"] == 0
+        assert diagnostics["runner_ticks_total"] == 450
+        assert diagnostics["entry_enqueued_total"] == 0
+        assert diagnostics["entry_started_total"] == 0
+        assert diagnostics["entry_completed_total"] == 0
+        assert diagnostics["evaluation_ready"] is False
+        assert diagnostics["readiness_blockers"] == ["history_cold"]
         assert diagnostics["runner_state"] == "EXECUTION_ENABLED"
         assert diagnostics["runner_active_symbol_count"] == 1
         assert diagnostics["runner_last_tick_age_sec"] == 0.2
@@ -94,7 +114,7 @@ def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
     assert "SECRET" not in row
     assert json.loads((root / "latest.json").read_text()) == request
 
-    candidate = directory / "directional-volatile-25bps/report.json"
+    candidate = directory / f"{candidate_arm}-25bps/report.json"
     candidate.unlink()
     _, row = runtime_research_log_lines(read_status(tmp_path))
     result = json.loads(row.split(" ", 1)[1])["stress"][0]

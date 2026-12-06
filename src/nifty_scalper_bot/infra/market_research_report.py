@@ -13,8 +13,8 @@ Independent rolling-VWAP reclaims are separate from session-VWAP excursions.
 Range markouts consume causal catalog lots scoped to the observed contract phase.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
-Runtime worker summaries expose allowlisted paired-exit and local-range
-aggregates and tape digests, never raw tapes or fills.
+Runtime worker summaries expose allowlisted paired metrics, retained readiness
+and evaluation counters and tape digests, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1379,6 +1379,15 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     "total_strategy_evaluations",
                     "strategy_evaluation_proven",
                     "runner_ticks_window",
+                    "runner_ticks_total",
+                    "readiness_refresh_count",
+                    "rebound_generation_count",
+                    "entry_enqueued_total",
+                    "entry_started_total",
+                    "entry_completed_total",
+                    "data_hard_ready",
+                    "evaluation_ready",
+                    "tcb_evaluations",
                     "runner_running",
                     "runner_state",
                     "runner_active_symbol_count",
@@ -1392,6 +1401,14 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     "approved_candidates",
                 ),
             )
+            blockers = diagnostics.get("readiness_blockers")
+            if isinstance(blockers, list):
+                counts["readiness_blockers"] = [
+                    item
+                    for item in blockers[:12]
+                    if isinstance(item, str)
+                    and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", item)
+                ]
             reasons = diagnostics.get("vwap_rejection_reasons")
             if isinstance(reasons, list):
                 counts["vwap_rejection_reasons"] = [
