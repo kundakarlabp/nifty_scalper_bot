@@ -458,7 +458,8 @@ class MarketDataManager:
         self._raw_ingress_count_by_day: dict[str, int] = {}
         self._raw_ingress_capture_errors = 0
         self._raw_ingress_day: str | None = None
-        self._replay_snapshot_key: tuple[str, str] | None = None
+        self._replay_snapshot_key: tuple[str, str, int] | None = None
+        self._replay_history_revision = 0
         self.replay_metadata_provider: Callable[[], dict[str, Any]] | None = None
         self._broker = broker
         self._rest_client = broker
@@ -1208,7 +1209,16 @@ class MarketDataManager:
             status: Literal["success_new_bars", "success_idempotent"] = (
                 "success_new_bars" if accepted > 0 else "success_idempotent"
             )
+            reconciled = int(
+                diag_after.get("history_import_reconciled_total", 0) or 0
+            ) > int(diag_before.get("history_import_reconciled_total", 0) or 0)
             with self._lock:
+                if accepted or reconciled:
+                    # A basket can remain unchanged while REST hydration adds
+                    # or corrects finalized history. Refresh its next snapshot.
+                    self._replay_history_revision = (
+                        getattr(self, "_replay_history_revision", 0) + 1
+                    )
                 if status == "success_idempotent" and normalized_rows:
                     self._candle_metrics["history_hydration_idempotent_total"] += 1
                 self._candle_metrics["history_hydration_success_total"] += 1
@@ -10462,9 +10472,10 @@ class MarketDataManager:
                         },
                     )
                 basket = getattr(self, "_active_contract_basket", None)
-                # A versioned active basket is immutable until its next commit.
-                # Keep recording every tick, but avoid serializing the entire
-                # basket/history on each high-frequency tick in that version.
+                # Capture each basket and its latest accepted history revision.
+                # Read the revision before copying so a concurrent import
+                # causes a refresh on the next tick, not a lost invalidation.
+                history_revision = getattr(self, "_replay_history_revision", 0)
                 raw_version = (
                     basket.get("basket_version") or basket.get("version")
                     if isinstance(basket, Mapping)
@@ -10475,6 +10486,7 @@ class MarketDataManager:
                     fast_key = (
                         now.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat(),
                         str(raw_version),
+                        history_revision,
                     )
                     if fast_key == self._replay_snapshot_key:
                         self._replay_archive.record("tick", tick, now)
@@ -10489,18 +10501,24 @@ class MarketDataManager:
                         or basket_payload.get("version")
                         or basket_payload
                     ),
+                    history_revision,
                 )
                 if key != self._replay_snapshot_key:
                     metadata = provider()
                     symbols = list((basket_payload.get("token_by_symbol") or {}).keys())
                     symbols += list(basket_payload.get("option_symbols") or [])
+                    symbols += list(basket_payload.get("all_symbols") or [])
                     symbols += [
-                        "NSE:NIFTY 50",
+                        "NSE:NIFTY",
                         str(basket_payload.get("futures_symbol") or ""),
+                        str(basket_payload.get("selected_ce") or ""),
+                        str(basket_payload.get("selected_pe") or ""),
                     ]
                     history = {
                         sym: self.get_ohlc_bars(sym, limit=500)
-                        for sym in dict.fromkeys(symbols)
+                        for sym in dict.fromkeys(
+                            shared_canonical_symbol(item) for item in symbols if item
+                        )
                         if sym
                     }
                     self._replay_archive.record(

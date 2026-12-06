@@ -94,7 +94,10 @@ def test_idempotent_import_is_distinguishable_from_failure() -> None:
     row = _bar()
 
     assert mdm.ingest_historical_ohlc(SYMBOL, [row]) == 1
+    revision = mdm._replay_history_revision
+    assert revision == 1
     assert mdm.ingest_historical_ohlc(SYMBOL, [row]) == 0
+    assert mdm._replay_history_revision == revision
 
     assert mdm._last_history_import_result["status"] == "success_idempotent"
     assert mdm._candle_metrics["history_hydration_success_total"] == 2
@@ -109,8 +112,10 @@ def test_reconciled_history_import_updates_projection_to_rest_value() -> None:
     mdm = _mdm()
 
     assert mdm.ingest_historical_ohlc(SYMBOL, [_bar()]) == 1
+    revision = mdm._replay_history_revision
     mdm.ingest_historical_ohlc(SYMBOL, [_bar(close=1.5)])
 
+    assert mdm._replay_history_revision == revision + 1
     assert mdm.get_ohlc_bars(SYMBOL)[-1]["close"] == 1.5
 
 
