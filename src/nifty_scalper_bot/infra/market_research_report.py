@@ -1336,7 +1336,7 @@ def research_report_log_lines(report: Mapping[str, Any]) -> list[str]:
 
 
 def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
-    """Export bounded scalar replay results and retained VWAP gate counters."""
+    """Export bounded replay results, TCB metrics and retained VWAP gate counters."""
     if status.get("mode") != "runtime":
         return []
 
@@ -1500,6 +1500,14 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                             "baseline_strategy_evaluations",
                             "adaptive_strategy_evaluations",
                             "candidate_strategy_evaluations",
+                            "tcb_completed_strategy_evaluations",
+                            "captured_portfolio_preserved",
+                            "identical_filled_entries",
+                            "candidate_only_filled_entries",
+                            "baseline_only_filled_entries",
+                            "baseline_net_per_completed_entry",
+                            "candidate_net_per_completed_entry",
+                            "fill_overlap_definition",
                             "comparison_scope",
                             "archive_sha256",
                             "events_processed",

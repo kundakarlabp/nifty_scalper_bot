@@ -79,6 +79,11 @@ namespace_packages = true
 show_error_codes = true
 warn_unused_configs = true
 
+# Resolve the actual base-strategy type rather than treating it as Any.
+[[tool.mypy.overrides]]
+module = "nifty_scalper_bot.strategies.elite_strategies.base_elite"
+follow_imports = "silent"
+
 [tool.coverage.run]
 source = ["src/nifty_scalper_bot"]
 

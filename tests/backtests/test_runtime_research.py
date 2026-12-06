@@ -1090,3 +1090,64 @@ def test_paired_timeout_identifies_policy_and_stress(monkeypatch, tmp_path):
     assert report["state"] == "BLOCKED"
     assert report["blocker"] == "paired_replay_worker_timeout"
     assert report["failed_scenario"] == {"policy": "baseline", "slippage_bps": 25}
+
+
+def test_tcb_pair_requires_candidate_evaluations():
+    baseline = _paired_report()
+    candidate = _paired_report(net=260)
+    for row, enabled in ((baseline, False), (candidate, True)):
+        row.update(
+            trend_compression_replay=enabled,
+            captured_portfolio_preserved=True,
+            vwap_directional_volatile_replay=False,
+            range_vwap_research_enabled=True,
+            range_vwap_local_replay=False,
+            vwap_retest_rebreak_only=False,
+            adaptive_profit_lock_enabled=True,
+            adaptive_policy_source="captured_effective",
+            slippage_bps_per_side=25,
+        )
+    fidelity = {**_paired_fidelity(), "event_count": 12, "snapshot_count": 1}
+
+    def compare():
+        return worker.compare_paired_reports(
+            baseline,
+            candidate,
+            fidelity,
+            expected_sha="verified_sha",
+            slippage_bps=25,
+            trend_compression=True,
+        )
+
+    candidate["captured_portfolio_preserved"] = False
+    assert compare()["blocker"] == "paired_replay_tcb_policy_or_input_mismatch"
+    candidate["captured_portfolio_preserved"] = True
+    assert compare()["blocker"] == "paired_replay_tcb_evaluation_unproven"
+    candidate["runner_status"]["completed_strategy_evaluations_total"][
+        "TrendCompressionBreakout"
+    ] = 3
+    row = compare()
+    assert row["state"] == "MODELED_PAIRED_COMPARISON"
+    assert row["net_delta"] == 60
+    assert row["tcb_completed_strategy_evaluations"] == 3
+    assert row["identical_filled_entries"] == 1
+    assert row["candidate_only_filled_entries"] == 0
+    assert row["promotion_eligible"] is False
+
+
+def test_captured_tcb_portfolio_roles_reject_missing_or_invalid_catalog():
+    from nifty_scalper_bot.backtesting.runtime_research import _captured_strategy_roles
+
+    profile = {
+        "strategies": {
+            "active": ["VWAPPro", "RangeVWAPReclaim", "OrderFlow"],
+            "trigger_capable": ["VWAPPro", "RangeVWAPReclaim"],
+            "context_only": ["OrderFlow"],
+        }
+    }
+    assert _captured_strategy_roles(profile) == profile["strategies"]
+    with pytest.raises(ValueError, match="replay_captured_strategy_profile_missing"):
+        _captured_strategy_roles({})
+    profile["strategies"]["context_only"].append("VWAPPro")
+    with pytest.raises(ValueError, match="replay_captured_strategy_roles_invalid"):
+        _captured_strategy_roles(profile)

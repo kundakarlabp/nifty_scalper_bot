@@ -4034,7 +4034,7 @@ class StrategyManager(_BaseStrategyManager):
                 symbol_is_option
                 and indicators.get("underlying_direction_state")
                 == UnderlyingDirectionState.NEUTRAL.value
-                and strategy_name in {"SMC", "VWAPPro", "ORBPro"}
+                and strategy_name in {"SMC", "VWAPPro", "ORBPro", "TrendCompressionBreakout"}
             )
             if regime_blocked or direction_blocked:
                 stage = "regime" if regime_blocked else "underlying_direction"
@@ -4077,7 +4077,10 @@ class StrategyManager(_BaseStrategyManager):
                         gate_decision=gate_decision,
                     )
                 continue
-            if strategy_name in {"VWAPPro", "OrderFlow"} and not symbol_is_option:
+            if (
+                strategy_name in {"VWAPPro", "OrderFlow", "TrendCompressionBreakout"}
+                and not symbol_is_option
+            ):
                 strategy_reasons[strategy_name] = "context_symbol_skipped_for_option_strategy"
                 no_vote_reason_counts["context_symbol_skipped_for_option_strategy"] = (
                     no_vote_reason_counts.get(
@@ -4416,6 +4419,8 @@ class StrategyManager(_BaseStrategyManager):
                 if strategy_key == "range_vwap_reclaim"
                 else "opening_breakout"
                 if strategy_key == "orb_pro"
+                else "trend_compression_breakout"
+                if strategy_key == "trend_compression_breakout"
                 else "liquidity_sweep_reclaim"
                 if strategy_key == "smc_lite"
                 else "trend_pullback_retest"

@@ -4,6 +4,7 @@ Responsibilities: Bind enabled configurations to authoritative trigger/context
 roles and opt-in research extensions without proliferating parallel builders.
 Report effective guarded regime routes in the production strategy profile.
 Safety: RangeVWAPReclaim triggers only in the LIVE pilot or isolated replay.
+TrendCompressionBreakout loads only in explicitly enabled broker-free replay.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_entry_enabled,
     range_vwap_local_trend_enabled,
     strategy_regime_eligible,
+    trend_compression_replay_enabled,
 )
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteStrategy
 from nifty_scalper_bot.strategies.elite_strategies.bb_squeeze import BBSqueezeStrategy
@@ -42,6 +44,9 @@ from nifty_scalper_bot.strategies.elite_strategies.rsi_divergence import (
     RSIDivergenceStrategy,
 )
 from nifty_scalper_bot.strategies.elite_strategies.smc_liquidity import SMCStrategy
+from nifty_scalper_bot.strategies.elite_strategies.trend_compression_breakout import (
+    TrendCompressionBreakoutStrategy,
+)
 from nifty_scalper_bot.strategies.elite_strategies.vwap_pro import VWAPProStrategy
 from nifty_scalper_bot.strategies.elite_tuesday_gamma_buyer import (
     EliteTuesdayGammaBuyer,
@@ -73,6 +78,11 @@ STRATEGY_CATALOG: dict[str, tuple[str, Type[EliteStrategy], str]] = {
     "bb_squeeze": ("bb_squeeze", BBSqueezeStrategy, "BB Volatility Squeeze"),
     "rsi_div": ("rsi_divergence", RSIDivergenceStrategy, "RSI Divergence"),
     "orb": ("orb_pro", ORBProStrategy, "Opening Range Breakout"),
+    "trend_compression_breakout": (
+        "trend_compression_breakout",
+        TrendCompressionBreakoutStrategy,
+        "Trend Compression Breakout Research",
+    ),
 }
 
 _EXPERIMENTAL_CONTEXT_FLAGS = {
@@ -91,6 +101,7 @@ _POLICY_ENV_PREFIXES = (
     "ORDERFLOW_",
     "RANGE_VWAP_",
     "ENABLE_RANGE_VWAP_",
+    "ENABLE_TREND_COMPRESSION_",
     "ENABLE_OI_",
     "ENABLE_BB_",
     "ENABLE_CPR_",
@@ -165,6 +176,13 @@ def _strategy_runtime_role(
     allow_expiry_gamma: bool,
 ) -> str | None:
     """Return canonical runtime role for a strategy field, or None when inactive."""
+    if field_name == "trend_compression_breakout":
+        return (
+            "trigger"
+            if strategy_mode == "directional_scalp"
+            and trend_compression_replay_enabled()
+            else None
+        )
     if field_name == "oi_max_pain" and not _env_true("ENABLE_OI_CONTEXT_PROVIDER"):
         return None
     if field_name == "range_vwap" and range_vwap_entry_enabled():

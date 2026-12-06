@@ -10,6 +10,7 @@ Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
 with explicit rollback switches and no change to strategy-owned proofs.
 Isolated broker-free replay follows the same ORB RANGE rollback policy and
 may explicitly trial VWAP in confirmed directional VOLATILE context.
+Trend compression is a TREND-only, isolated broker-free replay trigger.
 Safety: Canonical role mapping is authoritative across builder and manager.
 """
 
@@ -40,6 +41,7 @@ _ALIASES: dict[str, str] = {
     "range_vwap": "range_vwap_reclaim",
     "range_vwap_reclaim": "range_vwap_reclaim",
     "rangevwapreclaim": "range_vwap_reclaim",
+    "trendcompressionbreakout": "trend_compression_breakout",
     "orbpro": "orb_pro",
     "orb_pro": "orb_pro",
     "orb": "orb_pro",
@@ -68,6 +70,9 @@ _TAXONOMY: dict[str, StrategyTaxon] = {
         "range_vwap_reclaim", "context", "range_reversion_research"
     ),
     "orb_pro": StrategyTaxon("orb_pro", "trigger", "opening_breakout"),
+    "trend_compression_breakout": StrategyTaxon(
+        "trend_compression_breakout", "trigger", "opening_breakout"
+    ),
     "gamma_scalping": StrategyTaxon("gamma_scalping", "trigger", "expiry_trigger"),
     "tuesday_gamma_buyer": StrategyTaxon(
         "tuesday_gamma_buyer", "trigger", "expiry_trigger"
@@ -132,6 +137,14 @@ def _isolated_broker_replay() -> bool:
     )
 
 
+def trend_compression_replay_enabled() -> bool:
+    """Require the existing fully isolated replay contract, never live orders."""
+    return (
+        _isolated_broker_replay()
+        and os.getenv("ENABLE_TREND_COMPRESSION_REPLAY") == "true"
+    )
+
+
 def range_vwap_entry_enabled() -> bool:
     """Keep real-broker authorization separate from an explicit replay trial."""
     return range_vwap_live_enabled() or (
@@ -179,6 +192,8 @@ def strategy_regime_eligible(
     """Route structural triggers; strategy-owned setup gates remain binding."""
     key = normalize_strategy_name(name)
     state = normalize_regime(regime)
+    if key == "trend_compression_breakout":
+        return trend_compression_replay_enabled() and state is MarketRegime.TREND
     eligible = {
         "range_vwap_reclaim": {MarketRegime.RANGE},
         "vwap_pro": {MarketRegime.TREND},
@@ -258,5 +273,6 @@ __all__ = [
     "range_vwap_local_replay_enabled",
     "range_vwap_local_trend_enabled",
     "strategy_taxon",
+    "trend_compression_replay_enabled",
     "strategy_regime_eligible",
 ]

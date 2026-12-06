@@ -4,7 +4,10 @@ Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
-or directional VOLATILE arms reuse the simulated strategy and broker path. Drive regime
+or directional VOLATILE arms reuse the simulated strategy and broker path.
+run_runtime_session also admits an isolated trend-compression arm and checks
+captured portfolio preservation for paired TCB research.
+Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path and refresh
 readiness on recorded time. Translate delivered generation metadata only for
@@ -88,6 +91,7 @@ def validate_replay_epochs(path: Path) -> tuple[int, dict[str, Any], int]:
         "initial_balance",
         "quote_stale_threshold_ms",
         "code_revision",
+        "strategy_profile",
     )
     for event in iter_session(path):
         count += 1
@@ -391,6 +395,29 @@ def _rebind_delivered_generation(
         return True
 
 
+def _captured_strategy_roles(profile: Any) -> dict[str, list[str]]:
+    """Read the recorded production role catalog without inferring defaults."""
+    strategies = profile.get("strategies") if isinstance(profile, dict) else None
+    if not isinstance(strategies, dict):
+        raise ValueError("replay_captured_strategy_profile_missing")
+    roles: dict[str, list[str]] = {}
+    for key in ("active", "trigger_capable", "context_only"):
+        names = strategies.get(key)
+        if (
+            not isinstance(names, list)
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("replay_captured_strategy_roles_invalid")
+        roles[key] = list(names)
+    active = set(roles["active"])
+    triggers = set(roles["trigger_capable"])
+    context = set(roles["context_only"])
+    if active != triggers | context or triggers & context:
+        raise ValueError("replay_captured_strategy_roles_invalid")
+    return roles
+
+
 def run_runtime_session(
     path: Path,
     output: Path,
@@ -401,6 +428,8 @@ def run_runtime_session(
     vwap_retest_rebreak_only: bool = False,
     range_vwap_local: bool = False,
     vwap_directional_volatile: bool = False,
+    trend_compression: bool = False,
+    preserve_captured_portfolio: bool = False,
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
@@ -421,6 +450,38 @@ def run_runtime_session(
     output.mkdir(parents=True, exist_ok=True)
     broker = ArchivedBroker(snapshot)
     configuration = snapshot.get("configuration", {})
+    expected_roles: dict[str, list[str]] | None = None
+    if preserve_captured_portfolio:
+        if (
+            regime_profile != "captured"
+            or vwap_directional_volatile
+            or vwap_retest_rebreak_only
+            or range_vwap_local
+        ):
+            raise ValueError("replay_captured_portfolio_ablation_conflict")
+        captured_profile = snapshot.get("strategy_profile")
+        if not isinstance(captured_profile, dict):
+            raise ValueError("replay_captured_strategy_profile_missing")
+        expected_roles = _captured_strategy_roles(captured_profile)
+        policy_env = captured_profile.get("decision_environment")
+        if not isinstance(policy_env, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in policy_env.items()
+        ):
+            raise ValueError("replay_captured_strategy_environment_missing")
+        if any(
+            key in configuration and configuration[key] != value
+            for key, value in policy_env.items()
+        ):
+            raise ValueError("replay_captured_strategy_environment_conflict")
+        # The recorded profile supplies material strategy policy flags omitted
+        # by the general capture_environment prefix list. Broker/network
+        # overrides below are still authoritative.
+        configuration = {**policy_env, **configuration}
+        range_vwap = "RangeVWAPReclaim" in expected_roles["trigger_capable"]
+        if trend_compression:
+            for key in ("active", "trigger_capable"):
+                expected_roles[key].append("TrendCompressionBreakout")
     effective_regime, regime_source = _resolve_replay_regime_policy(
         configuration, regime_profile
     )
@@ -447,6 +508,7 @@ def run_runtime_session(
         "ALLOW_NETWORK": "false",
         "BROKER_SIMULATION": "true",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
+        "ENABLE_TREND_COMPRESSION_REPLAY": "true" if trend_compression else "false",
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",
         "VWAP_DIRECTIONAL_VOLATILE_REPLAY": (
             "true" if vwap_directional_volatile else "false"
@@ -602,6 +664,12 @@ def run_runtime_session(
                 return app.initialize_components(settings)
 
             ctx = loop.run_until_complete(initialize())
+            if expected_roles is not None:
+                effective_roles = _captured_strategy_roles(
+                    getattr(ctx.strategy_runner, "_strategy_profile", None)
+                )
+                if effective_roles != expected_roles:
+                    raise RuntimeError("replay_captured_portfolio_mismatch")
             if range_vwap and not ctx.strategy_manager.can_evaluate_verified_reversal():
                 raise RuntimeError("replay_range_vwap_policy_unavailable")
             broker.paper = ctx.paper_engine
@@ -829,6 +897,8 @@ def run_runtime_session(
                 "max_equity_drawdown": max_drawdown,
                 "strategy_mode_profile": profile,
                 "range_vwap_research_enabled": range_vwap,
+                "trend_compression_replay": trend_compression,
+                "captured_portfolio_preserved": expected_roles is not None,
                 "vwap_retest_rebreak_only": vwap_retest_rebreak_only,
                 "vwap_directional_volatile_replay": vwap_directional_volatile,
                 "range_vwap_local_replay": range_vwap_local,

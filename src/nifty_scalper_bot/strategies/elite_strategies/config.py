@@ -20,6 +20,7 @@ from .config_models import (
     RSIDivergenceStrategyConfig,
     SMCStrategyConfig,
     StraddleThetaStrategyConfig,
+    TrendCompressionBreakoutStrategyConfig,
     TuesdayGammaBuyerStrategyConfig,
     VWAPProStrategyConfig,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "RangeVWAPReclaimStrategyConfig",
     "SMCStrategyConfig",
     "StraddleThetaStrategyConfig",
+    "TrendCompressionBreakoutStrategyConfig",
     "TuesdayGammaBuyerStrategyConfig",
     "VWAPProStrategyConfig",
 ]
