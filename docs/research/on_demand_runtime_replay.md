@@ -30,6 +30,12 @@ only after queued decision work drains. Socket access is blocked. Captured baske
 are installed without fetching new contracts; canonical registration establishes
 the DataHub-to-runner delivery edge. Recorded-clock 30-second readiness checks
 reuse the canonical owner rather than waiting for the next basket snapshot.
+The isolated worker runs canonical reconciliation against the simulated broker
+before each readiness check and drives the existing idle-candle flush owner
+from recorded time, not real asyncio timer time. Captured history is imported
+only when its minute has closed; explicit import failures stop the replay.
+The history sync includes captured token identities and canonical selected
+roles. Missing tape history still blocks readiness.
 Delivered WS generation IDs are process-local: translation requires the current
 desired symbol/token and matching generation transitions. Unsupported lifecycle
 changes or regressing generations fail closed. Original archived records,

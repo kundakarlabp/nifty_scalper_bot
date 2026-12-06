@@ -493,6 +493,10 @@ def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, A
     if isinstance(path_diagnostics, dict):
         for key in (
             "readiness_refresh_count",
+            "evaluation_ready_count",
+            "reconciliation_success_count",
+            "snapshot_history_rows",
+            "snapshot_import_accepted_rows",
             "rebound_generation_count",
             "runner_ticks_total",
             "entry_enqueued_total",

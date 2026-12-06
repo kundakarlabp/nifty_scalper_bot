@@ -7,6 +7,7 @@ get_history_correction_revision (monotonic, only real REST overlap corrections).
 Boundaries: MarketDataManager owns feed subscriptions and historical fetch policy;
 DataHub only reads bars; do not create a parallel trading-bar authority.
 Safety: Never use an incomplete, future-dated or conflicting bar as confirmed.
+Use the runtime datetime clock for completion and future-date checks.
 """
 
 from __future__ import annotations
@@ -72,7 +73,7 @@ def _future_grace_seconds() -> float:
 def _is_future_timestamp(ts: pd.Timestamp, *, now: pd.Timestamp | None = None) -> bool:
     if pd.isna(ts):
         return False
-    now_ts = now or pd.Timestamp.now(tz=IST)
+    now_ts = now or pd.Timestamp(datetime.now(IST))
     return is_future_market_timestamp(
         ts, now=now_ts, grace_seconds=_future_grace_seconds()
     )
@@ -479,7 +480,7 @@ class CandleEngine:
         try:
             incoming = _normalize_history_frame(frame, symbol=symbol)
             if incoming and source in _HISTORY_RECONCILABLE_SOURCES:
-                current_exchange_minute = pd.Timestamp.now(tz=IST).floor("min")
+                current_exchange_minute = pd.Timestamp(datetime.now(IST)).floor("min")
                 completed_incoming = [
                     row
                     for row in incoming
@@ -753,7 +754,7 @@ class CandleEngine:
                 },
             )
             return None
-        now_ist = pd.Timestamp.now(tz=IST)
+        now_ist = pd.Timestamp(datetime.now(IST))
         if _is_future_timestamp(timestamp, now=now_ist):
             future_by_sec = future_delta_seconds(timestamp, now=now_ist)
             log_throttled(
@@ -900,7 +901,7 @@ class CandleEngine:
         incoming_ts = _to_ist_timestamp(candle.get("timestamp"))
         if pd.isna(incoming_ts):
             raise DataIntegrityError("candle timestamp is invalid")
-        now_ist = pd.Timestamp.now(tz=IST)
+        now_ist = pd.Timestamp(datetime.now(IST))
         symbol = self.symbol or "symbol_unset"
         if _is_future_timestamp(incoming_ts, now=now_ist):
             future_by_sec = future_delta_seconds(incoming_ts, now=now_ist)
