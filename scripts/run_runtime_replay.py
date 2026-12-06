@@ -6,7 +6,7 @@ adaptive-versus-disabled-legacy exit policies with realistic modeled fills.
 run_paired_replays shares one captured or explicitly selected classifier policy
 across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
-or a VWAP Pro continuation/directional VOLATILE ablation. The coordinated
+or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition. The coordinated
 local-center range ablation requires the V2 classifier and Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
@@ -104,16 +104,19 @@ def compare_paired_reports(
     slippage_bps: float,
     local_range: bool = False,
     directional_volatile: bool = False,
+    trend_compression: bool = False,
 ) -> dict[str, object]:
     """Compare matched tape/policy arms; never infer profitable live fills."""
-    entry_policy = local_range or directional_volatile
+    entry_policy = local_range or directional_volatile or trend_compression
     other = "candidate" if entry_policy else "adaptive"
     result: dict[str, object] = {
         "state": "UNRESOLVED",
         "evidence": "RESEARCH_CANDIDATE_MODELED_BROKER_NOT_EXCHANGE_FILLED",
         "slippage_bps_per_side": slippage_bps,
         "baseline_policy": (
-            "vwap_trend_only"
+            "replay_baseline_portfolio"
+            if trend_compression
+            else "vwap_trend_only"
             if directional_volatile
             else (
                 "session_range_vwap"
@@ -122,12 +125,16 @@ def compare_paired_reports(
             )
         ),
         f"{other}_policy": (
-            "directional_volatile_vwap"
+            "replay_baseline_plus_tcb"
+            if trend_compression
+            else "directional_volatile_vwap"
             if directional_volatile
             else "coordinated_local_range" if local_range else "adaptive_enabled"
         ),
         "net_delta_semantics": (
-            "directional_volatile_minus_trend_only"
+            "tcb_added_minus_baseline"
+            if trend_compression
+            else "directional_volatile_minus_trend_only"
             if directional_volatile
             else (
                 "local_range_minus_session_range"
@@ -207,6 +214,23 @@ def compare_paired_reports(
         ):
             result["blocker"] = "paired_replay_vwap_policy_or_input_mismatch"
             return result
+    if trend_compression and not (
+        baseline.get("trend_compression_replay") is False
+        and adaptive.get("trend_compression_replay") is True
+        and baseline.get("regime_profile_source") == "captured_effective"
+        and all(
+            row.get(key) is False
+            for row in (baseline, adaptive)
+            for key in (
+                "range_vwap_local_replay",
+                "vwap_directional_volatile_replay",
+            )
+        )
+        and baseline.get("range_vwap_research_enabled")
+        == adaptive.get("range_vwap_research_enabled")
+    ):
+        result["blocker"] = "paired_replay_tcb_policy_or_input_mismatch"
+        return result
     from nifty_scalper_bot.backtesting.runtime_research import (
         completed_strategy_evaluations,
     )
@@ -218,6 +242,20 @@ def compare_paired_reports(
     if not base_evals or not alt_evals:
         result["blocker"] = "paired_replay_strategy_evaluation_unproven"
         return result
+    if trend_compression:
+        runner = adaptive.get("runner_status")
+        counts = (
+            runner.get("completed_strategy_evaluations_total")
+            if isinstance(runner, dict)
+            else None
+        )
+        tcb_evals = (
+            counts.get("TrendCompressionBreakout") if isinstance(counts, dict) else None
+        )
+        result["tcb_completed_strategy_evaluations"] = tcb_evals
+        if type(tcb_evals) is not int or tcb_evals <= 0:
+            result["blocker"] = "paired_replay_tcb_evaluation_unproven"
+            return result
     if baseline.get("positions") or adaptive.get("positions"):
         result["blocker"] = "paired_replay_open_position"
         return result
@@ -230,6 +268,16 @@ def compare_paired_reports(
     result["baseline_entry_count"] = len(lhs)
     result[f"{other}_entry_count"] = len(rhs)
     result["entry_parity"] = lhs == rhs
+    if trend_compression:
+        from collections import Counter
+
+        matched = sum((Counter(lhs) & Counter(rhs)).values())
+        result.update(
+            identical_filled_entries=matched,
+            candidate_only_filled_entries=len(rhs) - matched,
+            baseline_only_filled_entries=len(lhs) - matched,
+            fill_overlap_definition="identical_symbol_quantity_price_timestamp",
+        )
     if not entry_policy and (not lhs or lhs != rhs):
         result["blocker"] = "paired_replay_entry_divergence_or_no_fills"
         return result
@@ -251,6 +299,13 @@ def compare_paired_reports(
     except (KeyError, TypeError, ValueError):
         result["blocker"] = "paired_replay_account_metrics_invalid"
         return result
+    if trend_compression:
+        result["baseline_net_per_completed_entry"] = (
+            round(bn / len(lhs), 2) if lhs else None
+        )
+        result["candidate_net_per_completed_entry"] = (
+            round(an / len(rhs), 2) if rhs else None
+        )
     if entry_policy and not (lhs or rhs):
         if any(value != 0.0 for value in (bn, an, bf, af, bd, ad)):
             result["blocker"] = "paired_replay_no_entries_account_mismatch"
@@ -291,6 +346,7 @@ def run_paired_replays(
     regime_profile: str = "baseline",
     local_range: bool = False,
     directional_volatile: bool = False,
+    trend_compression: bool = False,
 ) -> dict[str, object]:
     """Run two isolated production-composition workers per slippage scenario."""
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
@@ -305,7 +361,11 @@ def run_paired_replays(
         raise ValueError("paired_replay_invalid_budget")
     if regime_profile not in {"baseline", "structural_v2", "captured"}:
         raise ValueError("paired_replay_invalid_regime_profile")
-    entry_policy = local_range or directional_volatile
+    entry_policy = local_range or directional_volatile or trend_compression
+    if trend_compression and (
+        local_range or directional_volatile or regime_profile != "captured"
+    ):
+        raise ValueError("paired_replay_tcb_requires_captured_regime")
     if directional_volatile and (local_range or regime_profile != "captured"):
         raise ValueError("paired_replay_vwap_requires_captured_regime")
     if local_range and regime_profile != "structural_v2":
@@ -315,7 +375,9 @@ def run_paired_replays(
     fidelity = write_capture_preflight(session, output)
     result: dict[str, object] = {
         "scope": (
-            "offline_paired_runtime_directional_volatile_comparison"
+            "offline_paired_runtime_trend_compression_comparison"
+            if trend_compression
+            else "offline_paired_runtime_directional_volatile_comparison"
             if directional_volatile
             else (
                 "offline_paired_runtime_local_range_comparison"
@@ -353,7 +415,9 @@ def run_paired_replays(
     result["archive_sha256"] = fingerprint
     statuses: list[dict[str, object]] = []
     other = (
-        "directional-volatile"
+        "trend-compression"
+        if trend_compression
+        else "directional-volatile"
         if directional_volatile
         else "local-range" if local_range else "adaptive"
     )
@@ -404,6 +468,8 @@ def run_paired_replays(
                     command.append("--range-vwap-local")
             if directional_volatile and enabled:
                 command.append("--vwap-directional-volatile")
+            if trend_compression and enabled:
+                command.append("--trend-compression")
             try:
                 process = subprocess.run(
                     command,
@@ -465,6 +531,7 @@ def run_paired_replays(
             slippage_bps=bps,
             local_range=local_range,
             directional_volatile=directional_volatile,
+            trend_compression=trend_compression,
         )
         statuses.append(candidate)
     result["stress"] = statuses
@@ -501,6 +568,7 @@ def main() -> int:
     comparison.add_argument("--compare-adaptive", action="store_true")
     comparison.add_argument("--compare-local-range", action="store_true")
     comparison.add_argument("--compare-directional-volatile", action="store_true")
+    comparison.add_argument("--compare-trend-compression", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--trend-compression", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
@@ -522,6 +590,7 @@ def main() -> int:
         args.compare_adaptive
         or args.compare_local_range
         or args.compare_directional_volatile
+        or args.compare_trend_compression
     )
     if paired and args.trend_compression:
         parser.error("--trend-compression is for a single recorded-session run")
@@ -547,6 +616,7 @@ def main() -> int:
                 regime_profile=args.regime_profile,
                 local_range=args.compare_local_range,
                 directional_volatile=args.compare_directional_volatile,
+                trend_compression=args.compare_trend_compression,
             )
         except (ValueError, OSError) as exc:
             args.output.mkdir(parents=True, exist_ok=True)

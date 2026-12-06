@@ -42,3 +42,16 @@ control. Omit the flag for the control. The runtime explicitly sets the flag
 false for baseline (including archived configuration overrides) and records
 `trend_compression_replay` in the report. Do not change the active host research
 request until focused CI passes and the previous investigation is preserved.
+
+
+For a matched comparison use the existing paired worker with
+`--compare-trend-compression --regime-profile captured --stress-bps 25`.
+The host request profile is `paired_trend_compression`, pinned to the
+original session date and epoch indexes. Both arms use the existing replay
+baseline (including its disabled-by-default Range VWAP replay switch).
+This does not establish equivalence to any captured live Range VWAP pilot.
+Positive completed TCB invocations and positive total evaluations in both arms
+are mandatory. Identical filled-entry overlap is not signal overlap; net P&L
+per completed entry is a modeled portfolio statistic, not TCB-attributed
+expectancy. Individual profitable additional setups and signal-level overlap
+require the retained detailed decisions and matched executable paths.

@@ -5,7 +5,7 @@ replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
 run_recorded_replays supports captured-config, paired exits, local-range and
-directional VOLATILE VWAP research on the host's existing tape;
+directional VOLATILE VWAP and TCB research on the host's existing tape;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
@@ -98,6 +98,7 @@ def validate_request(
         "captured_baseline",
         "paired_local_range",
         "paired_directional_volatile",
+        "paired_trend_compression",
     }:
         raise ValueError("unsupported research replay profile")
     if profile != "paired_adaptive" and mode != "runtime":
@@ -151,6 +152,10 @@ def validate_request(
         pinned is None or mode != "runtime" or "epoch_indexes" not in payload
     ):
         raise ValueError("directional_volatile_requires_pinned_epoch_selection")
+    if profile == "paired_trend_compression" and (
+        pinned is None or mode != "runtime" or "epoch_indexes" not in payload
+    ):
+        raise ValueError("trend_compression_requires_pinned_epoch_selection")
     if "epoch_indexes" in payload:
         if (
             pinned is None
@@ -160,6 +165,7 @@ def validate_request(
                 "captured_baseline",
                 "paired_local_range",
                 "paired_directional_volatile",
+                "paired_trend_compression",
             }
         ):
             raise ValueError("epoch_selection_requires_pinned_captured_baseline")
@@ -1242,6 +1248,9 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                 directional_volatile = (
                     request.get("profile") == "paired_directional_volatile"
                 )
+                trend_compression = (
+                    request.get("profile") == "paired_trend_compression"
+                )
                 comparison_args = (
                     [
                         "--compare-local-range",
@@ -1271,6 +1280,14 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         ]
                     )
                 )
+                if trend_compression:
+                    comparison_args = [
+                        "--compare-trend-compression",
+                        "--regime-profile",
+                        "captured",
+                        "--stress-bps",
+                        "25",
+                    ]
                 with (run_directory / "worker.log").open("w") as log:
                     try:
                         result = subprocess.run(
@@ -1328,7 +1345,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                                 "archive_sha256"
                                             ),
                                         }
-                                        if local_range or directional_volatile
+                                        if local_range or directional_volatile or trend_compression
                                         else {}
                                     ),
                                     "error_code": payload.get("blocker")
