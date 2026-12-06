@@ -11,7 +11,8 @@ Runtime role:
   cannot demote a validated exchange-time quote to an unverified arrival.
 - Preserves queued subscription generation through final normalization and cache writes.
 - Accepted market time and original receipt time bound quote freshness; raw
-  transport batches cannot renew authoritative feed age.
+  transport batches cannot renew authoritative feed age. Current-generation WS
+  receipt counts survive cache rejection and expire on original ingress time.
 - Rejects wrong-token and retired-generation queued ticks before candle mutation;
   preserves original ingress receipt time through normalized quote delivery.
 - Verifies reconnect from fresh current-generation required-symbol WS receipts;
@@ -430,6 +431,8 @@ class MarketDataManager:
 
     _native_tick_ingress_owner = True
 
+    _native_live_ws_receipt_owner = True
+
     def __init__(
         self,
         broker: Any = None,
@@ -527,6 +530,7 @@ class MarketDataManager:
         self._last_raw_ws_receive_by_token: dict[int, dict[str, Any] | float] = {}
         self._last_raw_ws_receive_by_symbol: dict[str, dict[str, Any] | float] = {}
         self._last_valid_live_tick_mono: dict[str, float] = {}
+        self._live_ws_receipts_60s: dict[str, deque[float]] = {}
         self._required_symbol_since_mono: dict[str, float] = {}
         self._required_symbol_missing_grace_sec = self._parse_float_env(
             "MDM_REQUIRED_SYMBOL_MISSING_GRACE_SECONDS", default=15.0, minimum=0.0
@@ -2847,6 +2851,7 @@ class MarketDataManager:
         self._suspended_context_symbol_until.pop(canonical, None)
         self._symbols_with_tick.discard(canonical)
         self._last_valid_live_tick_mono.pop(canonical, None)
+        self._live_ws_receipts_60s.pop(canonical, None)
         self._required_symbol_since_mono.pop(canonical, None)
 
     def _resolve_symbol_for_token(self, token: int) -> str | None:
@@ -3972,6 +3977,7 @@ class MarketDataManager:
         self._symbol_token_generation[canonical] = (token_int, generation)
         self._symbol_first_tick_generation.pop(canonical, None)
         self._last_valid_live_tick_mono.pop(canonical, None)
+        self._live_ws_receipts_60s.pop(canonical, None)
         self._last_tick_ts.pop(canonical, None)
         self._last_tick_snapshot.pop(canonical, None)
         self._last_cumulative_volume_by_symbol.pop(canonical, None)
@@ -9791,6 +9797,7 @@ class MarketDataManager:
             self._suspended_context_symbol_until.pop(normalized, None)
             self._symbols_with_tick.discard(normalized)
             self._last_valid_live_tick_mono.pop(normalized, None)
+            self._live_ws_receipts_60s.pop(normalized, None)
             self._symbol_first_tick_generation.pop(normalized, None)
             self._required_symbol_since_mono.pop(normalized, None)
         if normalized is not None:
@@ -10603,10 +10610,22 @@ class MarketDataManager:
                         and receipt_mono > 0.0
                     ):
                         self._confirmed_subscriptions.add(token_int)
-                        self._last_valid_live_tick_mono[canonical_symbol] = max(
-                            receipt_mono,
-                            self._last_valid_live_tick_mono.get(canonical_symbol, 0.0),
+                        previous_receipt = self._last_valid_live_tick_mono.get(
+                            canonical_symbol, 0.0
                         )
+                        if receipt_mono > previous_receipt:
+                            self._last_valid_live_tick_mono[canonical_symbol] = (
+                                receipt_mono
+                            )
+                            receipts = self._live_ws_receipts_60s.get(
+                                canonical_symbol
+                            )
+                            if receipts is None:
+                                receipts = deque(maxlen=4096)
+                                self._live_ws_receipts_60s[canonical_symbol] = receipts
+                            receipts.append(receipt_mono)
+                            while receipts and receipts[0] < now_mono - 60.0:
+                                receipts.popleft()
                         self._symbol_first_tick_generation[canonical_symbol] = (
                             self._symbol_subscription_generation.get(
                                 canonical_symbol, self._subscription_generation
@@ -11739,6 +11758,7 @@ class MarketDataManager:
                     )
                     self._symbol_first_tick_generation.pop(canonical, None)
                     self._last_valid_live_tick_mono.pop(canonical, None)
+                    self._live_ws_receipts_60s.pop(canonical, None)
                     self._last_tick_ts.pop(canonical, None)
                     self._last_tick_snapshot.pop(canonical, None)
                     self._last_cumulative_volume_by_symbol.pop(canonical, None)
@@ -13110,6 +13130,12 @@ class MarketDataManager:
                 if str(row.get("source") or source).lower() == "ws"
                 and (self._tick_wallclock(row) or 0.0) >= recent_cutoff
             )
+            receipts = self._live_ws_receipts_60s.get(canonical)
+            if receipts is not None:
+                cutoff = time.monotonic() - 60.0
+                while receipts and receipts[0] < cutoff:
+                    receipts.popleft()
+                real_ticks = max(real_ticks, len(receipts))
             bars = self.get_ohlc_bars(canonical, limit=1)
         if ltp is None:
             latest_bar = bars[-1] if bars else {}
