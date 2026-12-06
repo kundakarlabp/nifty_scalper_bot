@@ -10,8 +10,8 @@ marks unverifiable epochs unavailable and can replay independently verified epoc
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
 Original epoch identities survive gap exclusions in reports and deferred work.
-read_status recovers bounded VWAP, runner and strategy evaluation evidence
-from retained paired reports. Captured baseline metrics require completed votes.
+read_status recovers bounded readiness and evaluation evidence from terminal
+paired VWAP and TCB reports. Baseline metrics require completed votes.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -489,7 +489,34 @@ def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, A
         "generated_candidates": runner.get("candidate_generated_count"),
         "approved_candidates": runner.get("approved_candidate_count"),
     }
+    path_diagnostics = report.get("replay_path_diagnostics")
+    if isinstance(path_diagnostics, dict):
+        for key in (
+            "readiness_refresh_count",
+            "rebound_generation_count",
+            "runner_ticks_total",
+            "entry_enqueued_total",
+            "entry_started_total",
+            "entry_completed_total",
+        ):
+            value = path_diagnostics.get(key)
+            if type(value) is int and 0 <= value <= 2**63 - 1:
+                summary[key] = value
+        for key in ("data_hard_ready", "evaluation_ready"):
+            value = path_diagnostics.get(key)
+            if isinstance(value, bool):
+                summary[key] = value
+        blockers = path_diagnostics.get("readiness_blockers")
+        if isinstance(blockers, list):
+            summary["readiness_blockers"] = [
+                item
+                for item in blockers
+                if isinstance(item, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", item)
+            ][:12]
+    summary["tcb_evaluations"] = evaluations.get("TrendCompressionBreakout", 0)
     return {
+        "trend_compression_replay": report.get("trend_compression_replay"),
+        "captured_portfolio_preserved": report.get("captured_portfolio_preserved"),
         "archive_sha256": report.get("archive_sha256"),
         "events_processed": report.get("events_processed"),
         "slippage_bps_per_side": report.get("slippage_bps_per_side"),
@@ -509,11 +536,11 @@ def read_status(root: Path) -> dict[str, Any]:
         return {"state": "not_requested", "backtest_completed": False}
     if not isinstance(status, dict):
         return {"state": "not_requested", "backtest_completed": False}
-    # Only a terminal, pinned paired VWAP request has these exact arm paths.
     # Recover existing evidence without touching the tape or starting a worker.
+    tcb = status.get("profile") == "paired_trend_compression"
     if (
-        status.get("state") != "completed"
-        or status.get("profile") != "paired_directional_volatile"
+        status.get("state") not in ({"completed", "blocked"} if tcb else {"completed"})
+        or (not tcb and status.get("profile") != "paired_directional_volatile")
         or not isinstance(status.get("id"), str)
         or re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", status["id"]) is None
     ):
@@ -523,7 +550,9 @@ def read_status(root: Path) -> dict[str, Any]:
     if not isinstance(sessions, list):
         return status
     for session in sessions[:2]:
-        if not isinstance(session, dict) or session.get("state") != "completed":
+        if not isinstance(session, dict) or session.get("state") not in (
+            {"completed", "failed"} if tcb else {"completed"}
+        ):
             continue
         day, index = session.get("date"), session.get("epoch_index")
         if (
@@ -549,7 +578,8 @@ def read_status(root: Path) -> dict[str, Any]:
                 / day
                 / f"result-epoch-{index:02d}"
             )
-            for arm, enabled in (("baseline", False), ("directional-volatile", True)):
+            candidate = "trend-compression" if tcb else "directional-volatile"
+            for arm, enabled in (("baseline", False), (candidate, True)):
                 key = "candidate" if enabled else "baseline"
                 path = directory / f"{arm}-25bps" / "report.json"
                 try:
@@ -567,7 +597,12 @@ def read_status(root: Path) -> dict[str, Any]:
                     and summary.get("events_processed")
                     == scenario.get("events_processed")
                     and summary.get("slippage_bps_per_side") == 25
-                    and summary.get("vwap_directional_volatile_replay") is enabled
+                    and (
+                        summary.get("trend_compression_replay") is enabled
+                        and summary.get("captured_portfolio_preserved") is True
+                        if tcb
+                        else summary.get("vwap_directional_volatile_replay") is enabled
+                    )
                     and summary.get("regime_profile_source") == "captured_effective"
                 ):
                     scenario[f"{key}_gate_diagnostics"] = summary["diagnostics"]
