@@ -3,6 +3,7 @@
 Responsibilities: Maintain inherited dataclass configs and the aggregate
 EliteStrategiesSettings registry. RangeVWAPReclaimStrategyConfig carries
 prespecified, unvalidated research thresholds; they do not authorize trades.
+TrendCompressionBreakoutStrategyConfig defines one isolated replay hypothesis.
 Safety: Existing SMC, VWAPPro, ORB and broker-risk configurations are unchanged.
 """
 
@@ -165,6 +166,19 @@ class ORBProStrategyConfig(EliteStrategyConfig):
 
 
 @dataclass(slots=True)
+class TrendCompressionBreakoutStrategyConfig(EliteStrategyConfig):
+    """Prespecified, uncalibrated continuation research parameters."""
+
+    compression_bars: int = 4
+    max_width_atr: float = 1.5
+    min_impulse_atr: float = 1.0
+    min_breakout_atr: float = 0.10
+    max_breakout_atr: float = 0.75
+    min_body_fraction: float = 0.50
+    min_volume_ratio: float = 1.20
+
+
+@dataclass(slots=True)
 class StraddleThetaStrategyConfig(EliteStrategyConfig):
     """Legacy theta settings retained until a canonical multi-leg contract exists."""
 
@@ -200,6 +214,9 @@ class EliteStrategiesSettings:
         default_factory=RSIDivergenceStrategyConfig
     )
     orb: ORBProStrategyConfig = field(default_factory=ORBProStrategyConfig)
+    trend_compression_breakout: TrendCompressionBreakoutStrategyConfig = field(
+        default_factory=TrendCompressionBreakoutStrategyConfig
+    )
     # Parse compatibility only; the single-leg placeholder runtime was retired.
     straddle: StraddleThetaStrategyConfig = field(
         default_factory=StraddleThetaStrategyConfig
@@ -226,6 +243,7 @@ __all__ = [
     "BBSqueezeStrategyConfig",
     "RSIDivergenceStrategyConfig",
     "ORBProStrategyConfig",
+    "TrendCompressionBreakoutStrategyConfig",
     "StraddleThetaStrategyConfig",
     "EliteStrategiesSettings",
 ]

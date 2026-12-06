@@ -1,0 +1,37 @@
+# Trend compression breakout — isolated replay hypothesis
+
+Research candidate only. The strategy is absent from live, paper and normal
+shadow modes; the explicit ENABLE_TREND_COMPRESSION_REPLAY=true flag is effective
+only in the existing broker-isolated runtime replay. Existing strategy
+configuration, risk, order and exit policies are unchanged.
+
+## Prespecified initial hypothesis
+
+Use the canonical confirmed TREND and agreeing spot/futures direction.
+Use 15 preceding completed futures minutes to freeze 14 true ranges,
+then four completed compression minutes and a distinct breakout minute.
+Width <= 1.5 ATR; prior five-minute impulse >= 1 ATR; retain at least half
+the impulse; breakout penetration 0.10–0.75 ATR; directional body fraction
+>= 0.50; traded volume >= 1.20 times prior-window mean.
+Require the same completed option/futures bar identity and valid option
+depth. No VWAP distance requirement; no incomplete candles. These values
+are engineering research priors, not empirically optimized thresholds.
+
+The trigger shares ORB's evidence family to prevent treating two closely
+related breakouts as independent confirmation. The ordinary manager
+confirmation, option selection, quote, net economics, risk, sizing and
+broker simulation gates remain authoritative. The provisional premium stop
+is 0.75 option ATR capped at 8% of ask; gross target 2R. This is a testable
+risk geometry, not a validated reachable target or guarantee of loss.
+
+## Evidence and acceptance
+
+Gao et al., J Financial Economics 2018 (market intraday momentum) and
+Baltussen et al., J Financial Economics 2021 (hedging demand and intraday
+momentum) support a general persistence mechanism, not this exact setup.
+Compare baseline versus baseline plus TCB on identical intact recorded
+epochs, executable ask/bid, actual fees and 25 bps per-side slippage stress.
+Measure unique additional setups, overlap/displacement, completed evaluations,
+net expectancy, drawdown, costs, and execution rejection stage. Require
+chronological holdout and stable parameter sensitivity before any live pilot.
+Measure evaluation duration and no-vote attribution; no new data fetches.
