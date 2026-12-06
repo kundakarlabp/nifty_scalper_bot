@@ -336,6 +336,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
     assert report["orders"] == []  # insufficient warmup must not be bypassed
     diagnostics = report["replay_path_diagnostics"]
     assert diagnostics["evaluation_ready"] is False
+    assert report["runner_status"]["running"] is True
     assert diagnostics["runner_ticks_total"] > 0
     assert diagnostics["readiness_refresh_count"] >= 2
     assert diagnostics["rebound_generation_count"] > 0
