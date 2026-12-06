@@ -1,10 +1,11 @@
 {
-  "id": "research-20261203-epoch07-replay-readiness-20261206",
+  "id": "research-20261203-paired-tcb-0708-20261206",
   "days": 1,
   "mode": "runtime",
   "session_date": "2026-12-03",
-  "profile": "captured_baseline",
+  "profile": "paired_trend_compression",
   "epoch_indexes": [
-    7
+    7,
+    8
   ]
 }

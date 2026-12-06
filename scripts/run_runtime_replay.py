@@ -224,6 +224,8 @@ def compare_paired_reports(
     if trend_compression and not (
         baseline.get("trend_compression_replay") is False
         and adaptive.get("trend_compression_replay") is True
+        and baseline.get("captured_portfolio_preserved") is True
+        and adaptive.get("captured_portfolio_preserved") is True
         and baseline.get("regime_profile_source") == "captured_effective"
         and all(
             row.get(key) is False
@@ -250,6 +252,7 @@ def compare_paired_reports(
         result["blocker"] = "paired_replay_strategy_evaluation_unproven"
         return result
     if trend_compression:
+        result["captured_portfolio_preserved"] = True
         runner = adaptive.get("runner_status")
         counts = (
             runner.get("completed_strategy_evaluations_total")
@@ -317,6 +320,14 @@ def compare_paired_reports(
         if any(value != 0.0 for value in (bn, an, bf, af, bd, ad)):
             result["blocker"] = "paired_replay_no_entries_account_mismatch"
             return result
+        if trend_compression:
+            result.update(
+                net_delta=0.0,
+                baseline_fees=0.0,
+                candidate_fees=0.0,
+                baseline_drawdown=0.0,
+                candidate_drawdown=0.0,
+            )
         result.update(
             state="MODELED_NO_ENTRIES",
             baseline_net=0.0,
@@ -479,8 +490,10 @@ def run_paired_replays(
                     command.append("--range-vwap-local")
             if directional_volatile and enabled:
                 command.append("--vwap-directional-volatile")
-            if trend_compression and enabled:
-                command.append("--trend-compression")
+            if trend_compression:
+                command.append("--preserve-captured-portfolio")
+                if enabled:
+                    command.append("--trend-compression")
             try:
                 process = subprocess.run(
                     command,
@@ -582,6 +595,7 @@ def main() -> int:
     comparison.add_argument("--compare-trend-compression", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--trend-compression", action="store_true")
+    parser.add_argument("--preserve-captured-portfolio", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
     parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
     parser.add_argument("--vwap-directional-volatile", action="store_true")
@@ -664,6 +678,7 @@ def main() -> int:
             range_vwap_local=args.range_vwap_local,
             vwap_directional_volatile=args.vwap_directional_volatile,
             trend_compression=args.trend_compression,
+            preserve_captured_portfolio=args.preserve_captured_portfolio,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

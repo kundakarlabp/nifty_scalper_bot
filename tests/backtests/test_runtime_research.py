@@ -1098,8 +1098,9 @@ def test_tcb_pair_requires_candidate_evaluations():
     for row, enabled in ((baseline, False), (candidate, True)):
         row.update(
             trend_compression_replay=enabled,
+            captured_portfolio_preserved=True,
             vwap_directional_volatile_replay=False,
-            range_vwap_research_enabled=False,
+            range_vwap_research_enabled=True,
             range_vwap_local_replay=False,
             vwap_retest_rebreak_only=False,
             adaptive_profit_lock_enabled=True,
@@ -1118,6 +1119,9 @@ def test_tcb_pair_requires_candidate_evaluations():
             trend_compression=True,
         )
 
+    candidate["captured_portfolio_preserved"] = False
+    assert compare()["blocker"] == "paired_replay_tcb_policy_or_input_mismatch"
+    candidate["captured_portfolio_preserved"] = True
     assert compare()["blocker"] == "paired_replay_tcb_evaluation_unproven"
     candidate["runner_status"]["completed_strategy_evaluations_total"][
         "TrendCompressionBreakout"
@@ -1129,3 +1133,21 @@ def test_tcb_pair_requires_candidate_evaluations():
     assert row["identical_filled_entries"] == 1
     assert row["candidate_only_filled_entries"] == 0
     assert row["promotion_eligible"] is False
+
+
+def test_captured_tcb_portfolio_roles_reject_missing_or_invalid_catalog():
+    from nifty_scalper_bot.backtesting.runtime_research import _captured_strategy_roles
+
+    profile = {
+        "strategies": {
+            "active": ["VWAPPro", "RangeVWAPReclaim", "OrderFlow"],
+            "trigger_capable": ["VWAPPro", "RangeVWAPReclaim"],
+            "context_only": ["OrderFlow"],
+        }
+    }
+    assert _captured_strategy_roles(profile) == profile["strategies"]
+    with pytest.raises(ValueError, match="replay_captured_strategy_profile_missing"):
+        _captured_strategy_roles({})
+    profile["strategies"]["context_only"].append("VWAPPro")
+    with pytest.raises(ValueError, match="replay_captured_strategy_roles_invalid"):
+        _captured_strategy_roles(profile)
