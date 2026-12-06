@@ -410,9 +410,10 @@ def _captured_strategy_roles(profile: Any) -> dict[str, list[str]]:
         ):
             raise ValueError("replay_captured_strategy_roles_invalid")
         roles[key] = list(names)
-    if set(roles["active"]) != set(roles["trigger_capable"]) | set(
-        roles["context_only"]
-    ) or set(roles["trigger_capable"]) & set(roles["context_only"]):
+    active = set(roles["active"])
+    triggers = set(roles["trigger_capable"])
+    context = set(roles["context_only"])
+    if active != triggers | context or triggers & context:
         raise ValueError("replay_captured_strategy_roles_invalid")
     return roles
 
@@ -896,9 +897,6 @@ def run_runtime_session(
                 "range_vwap_research_enabled": range_vwap,
                 "trend_compression_replay": trend_compression,
                 "captured_portfolio_preserved": expected_roles is not None,
-                "captured_portfolio_strategy_count": (
-                    len(expected_roles["active"]) if expected_roles is not None else None
-                ),
                 "vwap_retest_rebreak_only": vwap_retest_rebreak_only,
                 "vwap_directional_volatile_replay": vwap_directional_volatile,
                 "range_vwap_local_replay": range_vwap_local,
