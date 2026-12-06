@@ -1107,6 +1107,19 @@ def _run_captured_baseline_stress(
             )
             result["failed_stress_bps"] = bps
             break
+        # Keep readiness evidence even when no strategy invocation completed.
+        # This is the existing bounded report reader, not a second replay.
+        report_path = directory / "report.json"
+        try:
+            metadata = report_path.stat()
+            summary = _read_vwap_arm_summary(
+                report_path, metadata.st_mtime_ns, metadata.st_size
+            )
+        except OSError:
+            summary = {}
+        if summary.get("diagnostics") is not None:
+            result["baseline_gate_diagnostics"] = summary["diagnostics"]
+            result["baseline_gate_diagnostics_state"] = "retained_report"
         evaluations = completed_strategy_evaluations(scenario)
         if not evaluations:
             result["error_code"] = "replay_strategy_evaluation_unproven"

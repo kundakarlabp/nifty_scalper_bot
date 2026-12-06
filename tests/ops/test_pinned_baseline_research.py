@@ -146,7 +146,17 @@ def test_baseline_rejects_zero_strategy_evaluations(tmp_path: Path, monkeypatch)
                 {
                     "archive_sha256": "source-sha",
                     "slippage_bps_per_side": 10,
-                    "runner_status": {"completed_strategy_evaluations_total": {}},
+                    "runner_status": {
+                        "completed_strategy_evaluations_total": {},
+                        "no_vote_reason_counts_by_strategy_total": {},
+                    },
+                    "replay_path_diagnostics": {
+                        "evaluation_ready_count": 0,
+                        "reconciliation_success_count": 2,
+                        "snapshot_history_rows": 12,
+                        "snapshot_import_accepted_rows": 12,
+                        "readiness_blockers": ["spot_history_cold"],
+                    },
                     "orders": [],
                     "positions": [],
                     "modeled_account": {"net_equity_pnl": 0, "fees": 0},
@@ -167,6 +177,18 @@ def test_baseline_rejects_zero_strategy_evaluations(tmp_path: Path, monkeypatch)
     assert report["state"] == "failed"
     assert report["error_code"] == "replay_strategy_evaluation_unproven"
     assert report["slippage_stress"] == []
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    _, line = runtime_research_log_lines(
+        {"id": "test", "mode": "runtime", "runtime_replay": {"sessions": [report]}}
+    )
+    diagnostics = json.loads(line.split(" ", 1)[1])["baseline_gate_diagnostics"]
+    assert diagnostics["total_strategy_evaluations"] == 0
+    assert diagnostics["reconciliation_success_count"] == 2
+    assert diagnostics["snapshot_import_accepted_rows"] == 12
+    assert diagnostics["readiness_blockers"] == ["spot_history_cold"]
 
 
 def test_baseline_rejects_unmatched_replay_sha(tmp_path: Path, monkeypatch):

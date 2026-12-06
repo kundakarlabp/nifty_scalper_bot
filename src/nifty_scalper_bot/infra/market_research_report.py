@@ -1556,6 +1556,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             ]
         baseline_stress = session.get("slippage_stress")
         if isinstance(baseline_stress, list):
+            row.update(stress_fields(session))
             row["slippage_stress"] = [
                 fields(
                     item,

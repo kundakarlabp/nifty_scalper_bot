@@ -10,8 +10,9 @@ captured portfolio preservation for paired TCB research.
 Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path, reconcile the
-simulated broker and finalize due candles on recorded time before readiness. Translate delivered generation metadata only for
-verified subscription identities and matching lifecycle transitions.
+simulated broker and finalize due candles on recorded time before readiness.
+Translate delivered generation metadata only for verified subscription
+identities and matching lifecycle transitions.
 Read cumulative completed strategy invocations for economic evidence checks;
 retain final readiness and lifetime delivery/dispatch counters for diagnosis.
 Resolve captured regime selection or explicit baseline/V2 ablations in
