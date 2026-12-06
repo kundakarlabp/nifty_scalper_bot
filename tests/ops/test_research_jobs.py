@@ -61,6 +61,11 @@ def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
                         }
                     },
                     "phase9_evaluation_count": 30,
+                    "tick_count": 0,
+                    "running": True,
+                    "runner_state": "RunnerState.EXECUTION_ENABLED",
+                    "active_symbols": ["NFO:PRIVATE_SYMBOL"],
+                    "last_tick_age_sec": 0.2,
                     "candidate_generated_count": 0,
                     "approved_candidate_count": 0,
                     "private": "SECRET",
@@ -74,6 +79,13 @@ def test_retained_paired_vwap_reports_recover_bounded_gate_counts(tmp_path):
         assert result[f"{arm}_gate_diagnostics_state"] == "retained_report"
         diagnostics = result[f"{arm}_gate_diagnostics"]
         assert diagnostics["vwap_evaluations"] == 4
+        assert diagnostics["total_strategy_evaluations"] == 4
+        assert diagnostics["strategy_evaluation_proven"] is True
+        assert diagnostics["runner_ticks_window"] == 0
+        assert diagnostics["runner_state"] == "EXECUTION_ENABLED"
+        assert diagnostics["runner_active_symbol_count"] == 1
+        assert diagnostics["runner_last_tick_age_sec"] == 0.2
+        assert "PRIVATE_SYMBOL" not in row
         assert diagnostics["vwap_regime_ineligible"] == 12
         assert diagnostics["vwap_rejection_reasons"][0] == {
             "reason": "strategy_regime_ineligible",

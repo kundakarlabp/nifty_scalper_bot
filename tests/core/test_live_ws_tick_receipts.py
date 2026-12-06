@@ -53,7 +53,13 @@ def _activate_selected_pe(mdm: MarketDataManager, symbol: str) -> None:
 
 
 def _emit_live_tick(
-    mdm: MarketDataManager, symbol: str, token: int, *, ltp: float, source: str = "ws"
+    mdm: MarketDataManager,
+    symbol: str,
+    token: int,
+    *,
+    ltp: float,
+    source: str = "ws",
+    received_at: float | None = None,
 ) -> None:
     exchange_ts = datetime.now(timezone.utc).timestamp()
     mdm._emit_tick(  # noqa: SLF001
@@ -66,6 +72,7 @@ def _emit_live_tick(
             "ask": ltp + 0.1,
             "timestamp": exchange_ts,
             "exchange_timestamp": exchange_ts,
+            "received_at": received_at if received_at is not None else exchange_ts,
             "source": source,
             "depth": {
                 "buy": [{"price": ltp - 0.1}],
@@ -86,11 +93,17 @@ def test_cache_rejected_current_generation_ws_ticks_count_for_live_execution() -
     _activate_selected_pe(mdm, symbol)
     _seed_future_cache(mdm, symbol, token)
 
-    _emit_live_tick(mdm, symbol, token, ltp=101.0)
-    _emit_live_tick(mdm, symbol, token, ltp=101.5)
+    now = time.time()
+    _emit_live_tick(mdm, symbol, token, ltp=101.0, received_at=now - 1.0)
+    _emit_live_tick(mdm, symbol, token, ltp=101.5, received_at=now - 0.5)
 
     snapshot = mdm.get_symbol_snapshot(symbol)
-    assert snapshot.real_ticks_last_60s >= 2
+    assert snapshot.real_ticks_last_60s == 2
+
+    # Reconnect invalidates the receipt proof for the previous generation.
+    with mdm._lock:
+        mdm._begin_subscription_generation_locked(symbol, token, reason="test")
+    assert mdm.get_symbol_snapshot(symbol).real_ticks_last_60s == 0
 
 
 def test_poll_ticks_do_not_inflate_genuine_ws_receipt_count() -> None:
@@ -141,3 +154,17 @@ def test_stored_ws_ticks_are_not_double_counted() -> None:
 
     snapshot = mdm.get_symbol_snapshot(symbol)
     assert snapshot.real_ticks_last_60s == 2
+
+
+def test_delayed_old_ws_receipt_does_not_renew_live_proof() -> None:
+    """Processing a delayed packet cannot move its ingress receipt into the window."""
+    apply_patch()
+    mdm = MarketDataManager(DummyBroker(), websocket=None)
+    symbol = "NFO:NIFTY26AUG25000PE"
+    token = 123
+    mdm.register_symbol(symbol, token)
+    _activate_selected_pe(mdm, symbol)
+    _seed_future_cache(mdm, symbol, token)
+
+    _emit_live_tick(mdm, symbol, token, ltp=101.0, received_at=time.time() - 61.0)
+    assert mdm.get_symbol_snapshot(symbol).real_ticks_last_60s == 0
