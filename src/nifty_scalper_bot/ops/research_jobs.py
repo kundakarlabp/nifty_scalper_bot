@@ -920,7 +920,12 @@ def partition_replay_runs(
         for index, run_id in indexed.items()
         if epoch_indexes is None or index in epoch_indexes
     }
-    if len(spans) == 1 and wanted and not skipped:
+    if (
+        len(spans) == 1
+        and wanted
+        and not skipped
+        and (epoch_indexes is None or len(wanted) == len(epoch_indexes))
+    ):
         if archive_fingerprint(path) != source_sha:
             raise ValueError("replay_archive_changed_during_partition")
         return [(next(iter(spans)), path)]
