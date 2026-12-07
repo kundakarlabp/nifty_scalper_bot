@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import types
+from datetime import datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import pytest
 
 from nifty_scalper_bot.core.app import (
     _reconciliation_sleep_seconds,
@@ -76,3 +80,21 @@ def test_reconciliation_stays_rapid_for_exposure_pending_orders_or_uncertainty()
     assert _reconciliation_sleep_seconds(
         _ctx_for(failed=True), market_open=True
     ) == 15.0
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected"),
+    [
+        ((2026, 12, 7, 9, 13, 0), 120.0),
+        ((2026, 12, 7, 9, 14, 35), 25.0),
+        ((2026, 12, 7, 9, 14, 59), 1.0),
+        ((2026, 12, 7, 9, 15, 0), 0.0),
+        ((2026, 12, 7, 15, 31, 0), 120.0),
+        ((2026, 12, 6, 9, 14, 35), 120.0),
+    ],
+)
+def test_offmarket_reconcile_wakes_at_open(moment, expected):
+    ist = ZoneInfo("Asia/Kolkata")
+    with patch("nifty_scalper_bot.core.app.datetime") as clock:
+        clock.now.return_value = datetime(*moment, tzinfo=ist)
+        assert _reconciliation_sleep_seconds(_ctx([]), market_open=False) == expected
