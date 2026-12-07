@@ -9325,6 +9325,17 @@ class MarketDataManager:
         elif raw_delta == 0:
             state = "duplicate"
             reason = "duplicate_cumulative"
+            # Zero-delta observations still advance the ordering watermark.
+            # Missing metadata must not erase an already observed watermark.
+            self._volume_baseline_by_identity[identity] = {
+                "cumulative": cumulative,
+                "timestamp": incoming_ts if incoming_ts is not None else previous_ts,
+                "sequence": (
+                    incoming_sequence
+                    if incoming_sequence is not None
+                    else previous_sequence
+                ),
+            }
         elif raw_delta < 0:
             rollback_abs = abs(raw_delta)
             reset_evidence = self._volume_reset_evidence(
