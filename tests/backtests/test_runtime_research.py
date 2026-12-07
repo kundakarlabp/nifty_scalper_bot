@@ -1169,7 +1169,9 @@ def test_vwap_adaptive_distance_pair_requires_matching_policy_and_vwap_evaluatio
         )
 
     candidate["vwap_adaptive_continuation_distance_replay"] = False
-    assert compare()["blocker"] == "paired_replay_vwap_distance_policy_or_input_mismatch"
+    assert compare()["blocker"] == (
+        "paired_replay_vwap_distance_policy_or_input_mismatch"
+    )
     candidate["vwap_adaptive_continuation_distance_replay"] = True
     candidate["runner_status"]["completed_strategy_evaluations_total"] = {"SMC": 5}
     assert compare()["blocker"] == "paired_replay_vwap_evaluation_unproven"
