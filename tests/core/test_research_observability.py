@@ -153,6 +153,10 @@ def test_rejections_are_exact_contract_minute_samples_not_fake_setups(caplog) ->
         )
     assert a is not None and b is None and c is not None
     assert "setup_id" not in a
+    assert "context_fresh" not in a["context"]
+    assert "direction_transition" not in a["context"]
+    assert "underlying_direction_state" not in a["context"]
+    assert "regime_transition_pending" not in a["context"]
     assert a["decision_at"] == at.isoformat()
     assert caplog.text.count("RESEARCH_STRATEGY_REJECTION") == 2
     assert (
@@ -184,6 +188,10 @@ def test_rejection_stores_trend_evidence_without_depth_or_secrets(caplog) -> Non
                 "ask": 28.35,
                 "selected_ce": CE,
                 "quote_update_version": 1177,
+                "underlying_direction_state": "CONFIRMED_BULL",
+                "direction_transition": False,
+                "context_fresh": True,
+                "regime_transition_pending": False,
                 "depth": {"full_book": "never_archive_in_journal"},
                 "api_secret": "NOT_FOR_RESEARCH",
             },
@@ -193,6 +201,10 @@ def test_rejection_stores_trend_evidence_without_depth_or_secrets(caplog) -> Non
     assert row["context"]["ltp"] == 28.35
     assert row["context"]["vwap"] == 20.39
     assert row["context"]["selected_ce"] == CE
+    assert row["context"]["underlying_direction_state"] == "CONFIRMED_BULL"
+    assert row["context"]["direction_transition"] is False
+    assert row["context"]["context_fresh"] is True
+    assert row["context"]["regime_transition_pending"] is False
     assert "atr" not in row["context"]
     assert "depth" not in row["context"]
     assert "api_secret" not in row["context"]
