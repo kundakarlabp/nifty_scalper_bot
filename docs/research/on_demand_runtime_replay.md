@@ -353,3 +353,24 @@ lifetime tick-delivery/dispatch counters. Final snapshots are not chronological
 first-blocker proof. Original archived reports remain unchanged; economic
 claims based on missing evaluation proof must be withheld. No replay request,
 strategy threshold, live execution or readiness rule is changed.
+
+### Adaptive VWAP continuation-distance trial (isolated only)
+
+The strict continuation proof independently caps extension at the base ATR limit,
+even when the existing outer context-adaptive limit admits the premium. Test only
+this mismatch using the original completed-bar, thesis-age, direction, volume,
+and risk requirements. Above the base limit, require a two-sided executable quote
+with bid at or above the completed candle high, and ask within both the existing
+adaptive ATR ceiling and percentage band. The trial does not change the general
+distance limit or relax the prior-candle structural requirements.
+
+Use the existing paired worker with `--compare-vwap-adaptive-distance
+--regime-profile captured --stress-bps 25` on a verified original epoch. Both
+arms preserve the captured strategy portfolio and adaptive exit policy; only the
+candidate enables `--vwap-adaptive-continuation-distance`. The existing host
+request profile is `paired_vwap_adaptive_distance`, with one completed pinned
+date and one or two original epoch indexes. Strict continuation must be enabled.
+The flag is ignored outside the isolated no-network/no-broker replay, and baseline
+runs explicitly disable inherited flags. The comparison requires completed VWAP
+evaluations in both arms, matching tape provenance, resolved orders and flat
+end positions. No automatic promotion or profitability claim is authorized.

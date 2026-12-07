@@ -11,7 +11,8 @@ live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
 Isolated no-network/no-broker replay uses the same LIVE entry policy and may
 opt into research-only continuation or directional VOLATILE eligibility.
-The neutral-slope exception remains TREND-only.
+The neutral-slope exception remains TREND-only. An isolated continuation-distance
+trial reuses the existing adaptive ceiling and requires an executable breakout.
 """
 from __future__ import annotations
 
@@ -230,6 +231,13 @@ class VWAPProStrategy(EliteStrategy):
         self._research_retest_rebreak_only = bool(
             (execution_mode == "SHADOW" or isolated_replay)
             and str(os.getenv("VWAP_RESEARCH_RETEST_REBREAK_ONLY", "false"))
+            .strip().lower() in {"1", "true", "yes", "on"}
+        )
+
+        # One-variable replay trial, never enabled in real-money or paper modes.
+        self._research_adaptive_continuation_distance = bool(
+            isolated_replay
+            and str(os.getenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "false"))
             .strip().lower() in {"1", "true", "yes", "on"}
         )
 
@@ -1316,6 +1324,23 @@ class VWAPProStrategy(EliteStrategy):
                         and prior_volume > 0
                     )
                     close_location = (close - current_low) / (current_high - current_low)
+                    continuation_distance_limit = self._quality_max_distance_atr
+                    if (
+                        self._research_adaptive_continuation_distance
+                        and trend_momentum_regime == MarketRegime.TREND
+                        and vwap_source in {"exchange_vwap", "session_vwap"}
+                        and distance_atr > continuation_distance_limit
+                    ):
+                        bid = _optional_float(indicators.get("bid"))
+                        ask = _optional_float(indicators.get("ask"))
+                        # Do not admit an extension that is only affordable at LTP.
+                        if (
+                            bid is not None and ask is not None
+                            and current_high <= bid < ask
+                            and 0 < ask - vwap <= effective_quality_max_distance_atr * atr_safe
+                            and (ask - vwap) / vwap <= allowed_distance
+                        ):
+                            continuation_distance_limit = effective_quality_max_distance_atr
                     fresh_breakout = (
                         current_ts.date() == anchor_ts.date()
                         and 0.0 <= thesis_age <= 180.0
@@ -1325,7 +1350,7 @@ class VWAPProStrategy(EliteStrategy):
                         and close_location >= 0.70
                         and option_volume_ratio is not None
                         and option_volume_ratio >= 1.0
-                        and distance_atr <= self._quality_max_distance_atr
+                        and distance_atr <= continuation_distance_limit
                     )
                     prior_vwap_getter = getattr(
                         self._indicator_engine, "get_session_vwap_at", None
@@ -1543,6 +1568,7 @@ class VWAPProStrategy(EliteStrategy):
                 "setup_type": setup_type,
                 "vwap_strict_continuation_enabled": self._strict_continuation_enabled,
                 "vwap_research_retest_rebreak_only": self._research_retest_rebreak_only,
+                "vwap_adaptive_continuation_distance_replay": self._research_adaptive_continuation_distance,
                 "vwap_continuation_proof": continuation_proof,
                 "setup_name": setup_type,
                 "vwap_event_subtype": setup_type,

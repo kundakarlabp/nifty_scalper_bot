@@ -277,6 +277,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
     }
     env.update(
         REPLAY_ISOLATED_PROCESS="true",
+        VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY="true",
         VWAP_RESEARCH_RETEST_REBREAK_ONLY="true",  # baseline must ignore inheritance
         RANGE_VWAP_LOCAL_REPLAY="true",
         VWAP_DIRECTIONAL_VOLATILE_REPLAY="true",
@@ -318,6 +319,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
     )
     report = json.loads((tmp_path / "run/report.json").read_text())
     assert report["range_vwap_research_enabled"] is range_vwap
+    assert report["vwap_adaptive_continuation_distance_replay"] is False
     assert report["vwap_retest_rebreak_only"] is retest_only
     assert report["vwap_directional_volatile_replay"] is directional_volatile
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
@@ -1136,6 +1138,48 @@ def test_tcb_pair_requires_candidate_evaluations():
     assert row["identical_filled_entries"] == 1
     assert row["candidate_only_filled_entries"] == 0
     assert row["promotion_eligible"] is False
+
+
+def test_vwap_adaptive_distance_pair_requires_matching_policy_and_vwap_evaluations():
+    baseline = _paired_report()
+    candidate = _paired_report(net=260)
+    for row, enabled in ((baseline, False), (candidate, True)):
+        row.update(
+            vwap_adaptive_continuation_distance_replay=enabled,
+            captured_portfolio_preserved=True,
+            trend_compression_replay=False,
+            vwap_directional_volatile_replay=False,
+            range_vwap_research_enabled=True,
+            range_vwap_local_replay=False,
+            vwap_retest_rebreak_only=False,
+            adaptive_profit_lock_enabled=True,
+            adaptive_policy_source="captured_effective",
+            slippage_bps_per_side=25,
+        )
+    fidelity = {**_paired_fidelity(), "event_count": 12, "snapshot_count": 1}
+
+    def compare():
+        return worker.compare_paired_reports(
+            baseline,
+            candidate,
+            fidelity,
+            expected_sha="verified_sha",
+            slippage_bps=25,
+            adaptive_continuation_distance=True,
+        )
+
+    candidate["vwap_adaptive_continuation_distance_replay"] = False
+    assert compare()["blocker"] == (
+        "paired_replay_vwap_distance_policy_or_input_mismatch"
+    )
+    candidate["vwap_adaptive_continuation_distance_replay"] = True
+    candidate["runner_status"]["completed_strategy_evaluations_total"] = {"SMC": 5}
+    assert compare()["blocker"] == "paired_replay_vwap_evaluation_unproven"
+    candidate["runner_status"]["completed_strategy_evaluations_total"]["VWAPPro"] = 4
+    result = compare()
+    assert result["state"] == "MODELED_PAIRED_COMPARISON"
+    assert result["net_delta"] == 60
+    assert result["promotion_eligible"] is False
 
 
 def test_captured_tcb_portfolio_roles_reject_missing_or_invalid_catalog():
