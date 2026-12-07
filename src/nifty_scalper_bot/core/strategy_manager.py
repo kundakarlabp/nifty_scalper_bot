@@ -37,6 +37,7 @@ Direction-authority invariant:
 - Direction, freshness age and source are one atomic observation.
   Expose source freshness independently of executable directional availability;
   discard option-local confidence aliases before reconstructing underlying proof.
+  Never reclassify a source's explicit unresolved decision from a reduced snapshot.
 - Fresh spot/futures disagreement fails closed; source order never breaks ties.
 - The final option combiner gate independently revalidates direction alignment.
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
@@ -3628,10 +3629,13 @@ class StrategyManager(_BaseStrategyManager):
                 if direction_valid:
                     bias = ctx.get("direction_bias") or ctx.get("underlying_direction_bias")
                     confidence = ctx.get("underlying_direction_confidence") or 0.0
+                elif "direction_context_reasons" in ctx:
+                    # The source classifier already evaluated the full evidence.
+                    # The retained snapshot omits some location anchors; deriving
+                    # again could manufacture a bias from a rejected source.
+                    return None
                 else:
-                    # Re-derive only from raw source evidence. Removing previously
-                    # derived fields prevents a stale/self-referential bias from
-                    # being accepted as independent fallback evidence.
+                    # Compatibility for raw, not-yet-classified context only.
                     raw_ctx = dict(ctx)
                     for key in (
                         "direction_bias",
