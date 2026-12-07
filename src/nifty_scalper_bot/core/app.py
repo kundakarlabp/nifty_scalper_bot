@@ -6,7 +6,7 @@ Runtime role:
 - Owns the startup sequence: broker auth, instrument load, subsystem bring-up,
   the data-hydration/readiness pipeline, and the live-arming gate.
 - Owns and stops periodic readiness and broker reconciliation tasks before
-  tearing down the runner and market data.
+  tearing down the runner and market data; off-market reconciliation sleep\n  is capped at the next NSE opening boundary.
 - Recovers failed broker auth/funds through fresh authenticated margins, while
   requiring independent post-recovery position reconciliation before rearming.
 - Retries deferred symbols through the same history/admission gate after basket removal.
@@ -15887,9 +15887,11 @@ async def _refresh_live_readiness_after_reconcile(ctx: BotContext) -> None:
 
 
 def _reconciliation_sleep_seconds(ctx: BotContext, *, market_open: bool) -> float:
-    """Use a relaxed cadence only for a proven flat, settled live state."""
+    """Keep off-market sleep bounded by the next NSE opening boundary."""
     if not market_open:
-        return 120.0
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        until_open = (_next_nse_open_after(now_ist) - now_ist).total_seconds()
+        return min(120.0, max(0.0, until_open))
     if (
         bool(getattr(ctx, "position_reconciliation_failed", False))
         or bool(getattr(ctx, "unresolved_reconciliation_symbols", set()))
