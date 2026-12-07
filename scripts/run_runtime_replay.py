@@ -7,6 +7,7 @@ run_paired_replays shares one captured or explicitly selected classifier policy
 across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
+The VWAP adaptive-distance pair preserves the captured strategy portfolio.
 The coordinated local-center range ablation requires the V2 classifier and
 Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
@@ -106,9 +107,15 @@ def compare_paired_reports(
     local_range: bool = False,
     directional_volatile: bool = False,
     trend_compression: bool = False,
+    adaptive_continuation_distance: bool = False,
 ) -> dict[str, object]:
     """Compare matched tape/policy arms; never infer profitable live fills."""
-    entry_policy = local_range or directional_volatile or trend_compression
+    entry_policy = (
+        local_range
+        or directional_volatile
+        or trend_compression
+        or adaptive_continuation_distance
+    )
     other = "candidate" if entry_policy else "adaptive"
     result: dict[str, object] = {
         "state": "UNRESOLVED",
@@ -221,6 +228,43 @@ def compare_paired_reports(
         ):
             result["blocker"] = "paired_replay_vwap_policy_or_input_mismatch"
             return result
+    if adaptive_continuation_distance:
+        result.update(
+            baseline_policy="base_continuation_distance",
+            candidate_policy="context_adaptive_continuation_distance",
+            net_delta_semantics="adaptive_continuation_distance_minus_base",
+        )
+        if not (
+            baseline.get("vwap_adaptive_continuation_distance_replay") is False
+            and adaptive.get("vwap_adaptive_continuation_distance_replay") is True
+            and baseline.get("captured_portfolio_preserved") is True
+            and adaptive.get("captured_portfolio_preserved") is True
+            and baseline.get("regime_profile_source") == "captured_effective"
+            and baseline.get("range_vwap_research_enabled")
+            == adaptive.get("range_vwap_research_enabled")
+            and all(
+                row.get(key) is False
+                for row in (baseline, adaptive)
+                for key in (
+                    "range_vwap_local_replay",
+                    "vwap_directional_volatile_replay",
+                    "trend_compression_replay",
+                )
+            )
+        ):
+            result["blocker"] = "paired_replay_vwap_distance_policy_or_input_mismatch"
+            return result
+        for row in (baseline, adaptive):
+            runner = row.get("runner_status")
+            counts = (
+                runner.get("completed_strategy_evaluations_total")
+                if isinstance(runner, dict)
+                else None
+            )
+            vwap_evals = counts.get("VWAPPro") if isinstance(counts, dict) else None
+            if type(vwap_evals) is not int or vwap_evals <= 0:
+                result["blocker"] = "paired_replay_vwap_evaluation_unproven"
+                return result
     if trend_compression and not (
         baseline.get("trend_compression_replay") is False
         and adaptive.get("trend_compression_replay") is True
@@ -365,6 +409,7 @@ def run_paired_replays(
     local_range: bool = False,
     directional_volatile: bool = False,
     trend_compression: bool = False,
+    adaptive_continuation_distance: bool = False,
 ) -> dict[str, object]:
     """Run two isolated production-composition workers per slippage scenario."""
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
@@ -379,7 +424,19 @@ def run_paired_replays(
         raise ValueError("paired_replay_invalid_budget")
     if regime_profile not in {"baseline", "structural_v2", "captured"}:
         raise ValueError("paired_replay_invalid_regime_profile")
-    entry_policy = local_range or directional_volatile or trend_compression
+    entry_policy = (
+        local_range
+        or directional_volatile
+        or trend_compression
+        or adaptive_continuation_distance
+    )
+    if adaptive_continuation_distance and (
+        local_range
+        or directional_volatile
+        or trend_compression
+        or regime_profile != "captured"
+    ):
+        raise ValueError("paired_replay_vwap_distance_requires_captured_regime")
     if trend_compression and (
         local_range or directional_volatile or regime_profile != "captured"
     ):
@@ -422,6 +479,8 @@ def run_paired_replays(
             "A single session cannot supply chronological out-of-sample evidence",
         ],
     }
+    if adaptive_continuation_distance:
+        result["scope"] = "offline_paired_runtime_vwap_distance_comparison"
     output_file = output / "paired-comparison.json"
     if not (
         fidelity.get("archive_integrity_verified") is True
@@ -443,6 +502,8 @@ def run_paired_replays(
             else "local-range" if local_range else "adaptive"
         )
     )
+    if adaptive_continuation_distance:
+        other = "adaptive-continuation-distance"
     for bps in stress_bps:
         reports: dict[str, dict[str, object]] = {}
         for name, enabled in (("baseline", False), (other, True)):
@@ -490,6 +551,10 @@ def run_paired_replays(
                     command.append("--range-vwap-local")
             if directional_volatile and enabled:
                 command.append("--vwap-directional-volatile")
+            if adaptive_continuation_distance:
+                command.append("--preserve-captured-portfolio")
+                if enabled:
+                    command.append("--vwap-adaptive-continuation-distance")
             if trend_compression:
                 command.append("--preserve-captured-portfolio")
                 if enabled:
@@ -556,6 +621,7 @@ def run_paired_replays(
             local_range=local_range,
             directional_volatile=directional_volatile,
             trend_compression=trend_compression,
+            adaptive_continuation_distance=adaptive_continuation_distance,
         )
         statuses.append(candidate)
     result["stress"] = statuses
@@ -593,12 +659,14 @@ def main() -> int:
     comparison.add_argument("--compare-local-range", action="store_true")
     comparison.add_argument("--compare-directional-volatile", action="store_true")
     comparison.add_argument("--compare-trend-compression", action="store_true")
+    comparison.add_argument("--compare-vwap-adaptive-distance", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--trend-compression", action="store_true")
     parser.add_argument("--preserve-captured-portfolio", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
     parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
     parser.add_argument("--vwap-directional-volatile", action="store_true")
+    parser.add_argument("--vwap-adaptive-continuation-distance", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
         "--regime-profile",
@@ -616,7 +684,17 @@ def main() -> int:
         or args.compare_local_range
         or args.compare_directional_volatile
         or args.compare_trend_compression
+        or args.compare_vwap_adaptive_distance
     )
+    if args.vwap_adaptive_continuation_distance and (
+        paired
+        or args.trend_compression
+        or args.range_vwap
+        or args.vwap_directional_volatile
+        or args.vwap_retest_rebreak_only
+        or not args.preserve_captured_portfolio
+    ):
+        parser.error("VWAP adaptive distance requires one captured-portfolio ablation")
     if paired and args.trend_compression:
         parser.error("--trend-compression is for a single recorded-session run")
     if args.trend_compression and (
@@ -642,6 +720,7 @@ def main() -> int:
                 local_range=args.compare_local_range,
                 directional_volatile=args.compare_directional_volatile,
                 trend_compression=args.compare_trend_compression,
+                adaptive_continuation_distance=args.compare_vwap_adaptive_distance,
             )
         except (ValueError, OSError) as exc:
             args.output.mkdir(parents=True, exist_ok=True)
@@ -677,6 +756,7 @@ def main() -> int:
             vwap_retest_rebreak_only=args.vwap_retest_rebreak_only,
             range_vwap_local=args.range_vwap_local,
             vwap_directional_volatile=args.vwap_directional_volatile,
+            vwap_adaptive_continuation_distance=args.vwap_adaptive_continuation_distance,
             trend_compression=args.trend_compression,
             preserve_captured_portfolio=args.preserve_captured_portfolio,
         )
