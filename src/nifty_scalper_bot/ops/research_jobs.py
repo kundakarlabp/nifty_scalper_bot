@@ -1345,7 +1345,10 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         "--stress-bps",
                         "25",
                     ]
-                if request.get("profile") == "paired_vwap_adaptive_distance":
+                adaptive_continuation_distance = (
+                    request.get("profile") == "paired_vwap_adaptive_distance"
+                )
+                if adaptive_continuation_distance:
                     comparison_args = [
                         "--compare-vwap-adaptive-distance",
                         "--regime-profile",
@@ -1414,6 +1417,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                             local_range
                                             or directional_volatile
                                             or trend_compression
+                                            or adaptive_continuation_distance
                                         )
                                         else {}
                                     ),
