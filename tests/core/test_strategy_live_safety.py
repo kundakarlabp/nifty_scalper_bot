@@ -528,6 +528,44 @@ def test_live_single_fresh_futures_direction_is_preserved(monkeypatch) -> None:
     )
 
 
+def test_live_unresolved_source_is_not_rederived_from_reduced_snapshot(
+    monkeypatch,
+) -> None:
+    _live_env(monkeypatch)
+    manager, strategy = _manager_with_strategy(_Engine(5))
+    now = time.time()
+    manager._latest_context_snapshots = {
+        "spot_context": {
+            "timestamp": now - 1.0,
+            "context_snapshot_version": 10,
+            "direction_bias": None,
+            "underlying_direction_bias": None,
+            "direction_context_reasons": ["price_location_conflict"],
+            "close": 101.0,
+            "vwap": 100.0,
+            "ema_fast": 101.0,
+            "ema_slow": 100.0,
+        },
+        "futures_context": {
+            "timestamp": now - 1.0,
+            "context_snapshot_version": 11,
+            "direction_bias": "PE",
+            "underlying_direction_bias": "PE",
+            "underlying_direction_confidence": 0.82,
+        },
+    }
+
+    manager.generate_signal("NFO:NIFTY2662324050CE", 100.0)
+
+    assert strategy.last_indicators is not None
+    assert strategy.last_indicators["underlying_direction_bias"] == "PE"
+    assert strategy.last_indicators["direction_transition"] is False
+    assert (
+        strategy.last_indicators["direction_resolution_reason"]
+        == "single_fresh_underlying_source"
+    )
+
+
 def test_live_fresh_spot_futures_disagreement_remains_fail_closed(
     monkeypatch,
 ) -> None:
