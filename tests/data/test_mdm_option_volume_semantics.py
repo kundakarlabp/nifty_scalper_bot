@@ -411,19 +411,23 @@ def test_direct_rest_quote_plain_volume_uses_daily_cumulative_baseline() -> None
     assert second["volume_cumulative"] == 28_574_325
 
 
-def test_unprepared_rest_queue_cannot_accumulate_daily_volume() -> None:
+@pytest.mark.parametrize("explicit_effective", [False, True])
+def test_unprepared_rest_queue_cannot_accumulate_daily_volume(
+    explicit_effective: bool,
+) -> None:
     mdm = _mdm()
     for second, cumulative in ((1, 28_574_260), (2, 28_574_325)):
-        mdm._process_queued_tick(
-            {
-                "symbol": _SYM,
-                "instrument_token": 1,
-                "last_price": 45.0,
-                "source": "rest",
-                "volume": cumulative,
-                "timestamp": datetime(2026, 1, 1, 9, 15, second, tzinfo=timezone.utc),
-            }
-        )
+        tick = {
+            "symbol": _SYM,
+            "instrument_token": 1,
+            "last_price": 45.0,
+            "source": "rest",
+            "volume": cumulative,
+            "timestamp": datetime(2026, 1, 1, 9, 15, second, tzinfo=timezone.utc),
+        }
+        if explicit_effective:
+            tick["effective_volume_delta"] = 0 if second == 1 else 65
+        mdm._process_queued_tick(tick)
     candle = mdm.get_candle_engine(_SYM).current_candle
     assert candle is not None
     assert candle["volume"] == 65.0
