@@ -15469,8 +15469,9 @@ async def startup_sequence(ctx: BotContext) -> None:
                 from nifty_scalper_bot.utils.market_hours import is_market_open
 
                 while True:
+                    market_open = is_market_open()
                     try:
-                        if is_market_open():
+                        if market_open:
                             await _reconcile_state(ctx, source="periodic_health")
                             await _refresh_live_readiness_after_reconcile(ctx)
                         else:
@@ -15487,12 +15488,8 @@ async def startup_sequence(ctx: BotContext) -> None:
                             "[CRITICAL] unhandled exception", exc_info=True
                         )
                         raise
-                    from nifty_scalper_bot.utils.market_hours import (
-                        is_market_open as _imo,
-                    )
-
                     await asyncio.sleep(
-                        _reconciliation_sleep_seconds(ctx, market_open=_imo())
+                        _reconciliation_sleep_seconds(ctx, market_open=market_open)
                     )
 
             # Retain and supervise the reconciliation task. Fire-and-forget
@@ -15890,6 +15887,8 @@ def _reconciliation_sleep_seconds(ctx: BotContext, *, market_open: bool) -> floa
     """Keep off-market sleep bounded by the next NSE opening boundary."""
     if not market_open:
         now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        if get_market_session_state(now_ist) == "open":
+            return 0.0
         until_open = (_next_nse_open_after(now_ist) - now_ist).total_seconds()
         return min(120.0, max(0.0, until_open))
     if (
