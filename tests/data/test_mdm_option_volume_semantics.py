@@ -421,9 +421,7 @@ def test_unprepared_rest_queue_cannot_accumulate_daily_volume() -> None:
                 "last_price": 45.0,
                 "source": "rest",
                 "volume": cumulative,
-                "timestamp": datetime(
-                    2026, 1, 1, 9, 15, second, tzinfo=timezone.utc
-                ),
+                "timestamp": datetime(2026, 1, 1, 9, 15, second, tzinfo=timezone.utc),
             }
         )
     candle = mdm.get_candle_engine(_SYM).current_candle
