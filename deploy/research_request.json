@@ -1,10 +1,10 @@
 {
-  "id": "research-20261203-epoch07-readiness-20261206-v2",
+  "id": "research-20261204-vwap-readiness-epoch03",
   "days": 1,
   "mode": "runtime",
-  "session_date": "2026-12-03",
+  "session_date": "2026-12-04",
   "profile": "captured_baseline",
   "epoch_indexes": [
-    7
+    3
   ]
 }
