@@ -98,4 +98,3 @@ def test_offmarket_reconcile_wakes_at_open(moment, expected):
     with patch("nifty_scalper_bot.core.app.datetime") as clock:
         clock.now.return_value = datetime(*moment, tzinfo=ist)
         assert _reconciliation_sleep_seconds(_ctx([]), market_open=False) == expected
-
