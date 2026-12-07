@@ -1,10 +1,11 @@
 {
-  "id": "research-20261207-final-epoch-readiness-06",
+  "id": "research-20261207-epoch45-readiness-01",
   "days": 1,
   "mode": "runtime",
   "session_date": "2026-12-07",
   "profile": "captured_baseline",
   "epoch_indexes": [
-    6
+    4,
+    5
   ]
 }
