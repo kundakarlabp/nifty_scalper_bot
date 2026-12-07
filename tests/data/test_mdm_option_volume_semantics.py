@@ -411,6 +411,43 @@ def test_direct_rest_quote_plain_volume_uses_daily_cumulative_baseline() -> None
     assert second["volume_cumulative"] == 28_574_325
 
 
+@pytest.mark.parametrize("explicit_effective", [False, True])
+def test_unprepared_rest_queue_cannot_accumulate_daily_volume(
+    explicit_effective: bool,
+) -> None:
+    mdm = _mdm()
+    for second, cumulative in ((1, 28_574_260), (2, 28_574_325)):
+        tick = {
+            "symbol": _SYM,
+            "instrument_token": 1,
+            "last_price": 45.0,
+            "source": "rest",
+            "volume": cumulative,
+            "timestamp": datetime(2026, 1, 1, 9, 15, second, tzinfo=timezone.utc),
+        }
+        if explicit_effective:
+            tick["effective_volume_delta"] = 0 if second == 1 else 65
+        mdm._process_queued_tick(tick)
+    candle = mdm.get_candle_engine(_SYM).current_candle
+    assert candle is not None
+    assert candle["volume"] == 65.0
+
+
+def test_explicit_zero_cumulative_counter_preserves_reset_evidence() -> None:
+    mdm = _mdm()
+    mdm._normalise_tick_volume_delta(_SYM, _raw(1_000))
+    reset = mdm._normalise_tick_volume_delta(
+        _SYM,
+        {**_raw(0, ts=2), "volume_traded": 1_000, "counter_reset": True},
+    )
+    resumed = mdm._normalise_tick_volume_delta(_SYM, _raw(65, ts=3))
+
+    assert reset["volume_transition"]["state"] == "counter_reset"
+    assert reset["volume_delta"] == 0.0
+    assert reset["volume_cumulative"] == 0.0
+    assert resumed["volume_delta"] == 65.0
+
+
 def test_price_only_tick_never_replays_previous_interval_volume() -> None:
     mdm = _mdm()
     prior = {"volume": 950, "volume_delta": 950}
