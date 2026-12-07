@@ -16,6 +16,7 @@ from nifty_scalper_bot.strategies.elite_strategies.vwap_pro import VWAPProStrate
 def _baseline_vwap_research_profile(monkeypatch):
     """Older momentum/retest fixtures stay isolated from the default-on gate."""
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "false")
+    monkeypatch.setenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "false")
 
 
 def _evaluate(
@@ -1126,6 +1127,53 @@ def test_retest_rebreak_ablation_fails_closed_without_strict_proof(monkeypatch):
     )
     assert signal is None
     assert strategy.last_no_vote_reason == "vwap_research_retest_rebreak_required"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_adaptive_continuation_distance_isolated_trial(monkeypatch, side):
+    for name, value in _ISOLATED_REPLAY_FLAGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setenv("VWAP_QUALITY_MAX_DISTANCE_ATR", "2.0")
+    monkeypatch.setenv("VWAP_TREND_QUALITY_MAX_DISTANCE_ATR", "3.0")
+    monkeypatch.setattr(
+        VWAPProStrategy,
+        "_recover_thesis_anchor_from_history",
+        lambda self, *args, **kwargs: "2026-09-10T09:59:00+05:30",
+    )
+    inputs = dict(
+        side=side,
+        enabled=False,
+        execution_mode="LIVE_SIMULATION",
+        atr=1.2,
+        open=101.0,
+        high=103.2,
+        low=100.5,
+        prior_high=102.0,
+        bid=103.2,
+        ask=103.3,
+    )
+    strategy, baseline = _evaluate(monkeypatch, **inputs)
+    assert baseline is None
+    assert strategy.last_no_vote_reason == "vwap_continuation_quality_unconfirmed"
+    monkeypatch.setenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "true")
+    _, candidate = _evaluate(monkeypatch, **inputs)
+    assert candidate is not None
+    assert candidate.metadata["vwap_continuation_proof"] == "retest_rebreak"
+    assert candidate.metadata["vwap_adaptive_continuation_distance_replay"] is True
+    for changes in (
+        {"bid": 103.1},
+        {"ask": 103.7},
+        {"bid": None},
+        {"prior_high": 103.5},
+        {"context_age_seconds": 3.0},
+        {"is_complete": False},
+        {"execution_mode": "LIVE"},
+        {"execution_mode": "PAPER"},
+        {"execution_mode": "SHADOW"},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
+        assert rejected is None
 
 
 def test_verified_completed_future_volume_replaces_zero_tick_counter(monkeypatch):
