@@ -6,7 +6,8 @@ Runtime role:
 - Owns the startup sequence: broker auth, instrument load, subsystem bring-up,
   the data-hydration/readiness pipeline, and the live-arming gate.
 - Owns and stops periodic readiness and broker reconciliation tasks before
-  tearing down the runner and market data; off-market reconciliation sleep\n  is capped at the next NSE opening boundary.
+  tearing down the runner and market data; off-market reconciliation sleep
+  is capped at the next NSE opening boundary.
 - Recovers failed broker auth/funds through fresh authenticated margins, while
   requiring independent post-recovery position reconciliation before rearming.
 - Retries deferred symbols through the same history/admission gate after basket removal.
@@ -15469,8 +15470,8 @@ async def startup_sequence(ctx: BotContext) -> None:
                 from nifty_scalper_bot.utils.market_hours import is_market_open
 
                 while True:
-                    market_open = is_market_open()
                     try:
+                        market_open = is_market_open()
                         if market_open:
                             await _reconcile_state(ctx, source="periodic_health")
                             await _refresh_live_readiness_after_reconcile(ctx)
