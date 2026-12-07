@@ -13,6 +13,7 @@ Runtime role:
   path (OrderManager) for placement; there is no separate runner executor.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
+  The shared arbiter owns agreement, conflict and pending-reversal decisions.
 - Exposes inspect_recent_canonical_history for a bounded, read-only OHLCV
   check of latest completed MDM, runner and indicator candles after reseeding;
   count-based readiness is not misreported as full content parity.
@@ -131,6 +132,11 @@ from nifty_scalper_bot.core.history_roles import (
 )
 from nifty_scalper_bot.core.message_bus import Message, MessageBus
 from nifty_scalper_bot.core.strategy_manager import StrategyManager, _context_snapshot_fresh
+from nifty_scalper_bot.core.underlying_direction import (
+    UnderlyingDirectionObservation,
+    UnderlyingDirectionState,
+    arbitrate_underlying_direction,
+)
 from nifty_scalper_bot.core.universe_controller import UniverseController
 
 # Assumes you created the data/constants.py file as advised
@@ -11315,7 +11321,7 @@ class StrategyRunner:
         return None, None
 
     def _underlying_context_from_strategy_manager(self) -> dict[str, Any]:
-        """Return spot-first fresh direction context cached by StrategyManager."""
+        """Read fresh manager snapshots through the canonical direction arbiter."""
         manager = getattr(self, "_strategy_manager", None)
         snapshots = (
             getattr(manager, "_latest_context_snapshots", {})
@@ -11351,8 +11357,8 @@ class StrategyRunner:
                 ts = raw_market_ms / 1000.0
             age = now - ts if ts > 0 else max_age + 1.0
             bias = str(
-                payload.get("underlying_direction_bias")
-                or payload.get("direction_bias")
+                payload.get("direction_bias")
+                or payload.get("underlying_direction_bias")
                 or ""
             ).upper()
             return payload, _context_snapshot_fresh(payload, max_age_seconds=max_age, now_ts=now), bias, age
@@ -11388,34 +11394,47 @@ class StrategyRunner:
                 context_age_seconds=None,
                 context_fresh=spot_fresh or fut_fresh,
             )
-        if (
-            spot_fresh
-            and fut_fresh
-            and spot_bias in {"CE", "PE"}
-            and fut_bias in {"CE", "PE"}
-            and spot_bias != fut_bias
-        ):
-            # Both live underlying authorities disagree. The downstream
-            # arbitrator must see the conflict, never a spot-first bias.
-            output["direction_context_conflict"] = True
-            return output
-        if spot_fresh and spot_bias in {"CE", "PE"}:
-            selected_ctx, selected_bias, selected_age = spot_ctx, spot_bias, spot_age
-        elif fut_fresh and fut_bias in {"CE", "PE"}:
-            selected_ctx, selected_bias, selected_age = fut_ctx, fut_bias, fut_age
-        else:
-            return output
-        output["direction_bias"] = selected_bias
-        output["underlying_direction_bias"] = selected_bias
-        output["underlying_direction_confidence"] = selected_ctx.get(
-            "underlying_direction_confidence"
+        def _observation(ctx, fresh, bias, age, source):
+            if not fresh or bias not in {"CE", "PE"} or age > max_age:
+                return None
+            try:
+                return UnderlyingDirectionObservation(
+                    bias=bias,
+                    confidence=ctx.get("underlying_direction_confidence") or 0.0,
+                    age_seconds=age,
+                    source=source,
+                )
+            except ValueError:
+                return None
+
+        resolution = arbitrate_underlying_direction(
+            _observation(spot_ctx, spot_fresh, spot_bias, spot_age, "spot_context"),
+            _observation(fut_ctx, fut_fresh, fut_bias, fut_age, "futures_context"),
+            pending_reversal=bool(
+                (spot_fresh and spot_ctx.get("direction_reversal_candidate"))
+                or (fut_fresh and fut_ctx.get("direction_reversal_candidate"))
+            ),
         )
-        output["direction_confidence"] = output["underlying_direction_confidence"]
-        output["context_age_seconds"] = selected_age
+        if not output:
+            return output
+        output["underlying_direction_state"] = resolution.state.value
+        output["direction_resolution_reason"] = resolution.reason
+        output["direction_transition"] = (
+            resolution.state is UnderlyingDirectionState.TRANSITION
+        )
+        if resolution.conflict:
+            output["direction_context_conflict"] = True
+        observation = resolution.observation
+        if observation is None:
+            return output
+        selected_ctx = fut_ctx if observation.source == "futures_context" else spot_ctx
+        output["direction_bias"] = observation.bias
+        output["underlying_direction_bias"] = observation.bias
+        output["underlying_direction_confidence"] = observation.confidence
+        output["direction_confidence"] = observation.confidence
+        output["context_age_seconds"] = observation.age_seconds
         output["context_fresh"] = True
-        output["direction_context_source"] = selected_ctx.get(
-            "role"
-        ) or selected_ctx.get("context_kind")
+        output["direction_context_source"] = observation.source
         output["direction_context_reasons"] = selected_ctx.get(
             "direction_context_reasons"
         )

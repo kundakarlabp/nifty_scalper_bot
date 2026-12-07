@@ -37,6 +37,9 @@ Direction-authority invariant:
 - Direction, freshness age and source are one atomic observation.
   Expose source freshness independently of executable directional availability;
   discard option-local confidence aliases before reconstructing underlying proof.
+  Never reclassify a source's explicit unresolved decision from a reduced snapshot.
+  Reversal persistence counts distinct increasing market timestamps; only fresh
+  source candidates can assert an underlying reversal transition.
 - Fresh spot/futures disagreement fails closed; source order never breaks ties.
 - The final option combiner gate independently revalidates direction alignment.
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
@@ -1547,7 +1550,7 @@ class StrategyManager(_BaseStrategyManager):
         if (
             bool(indicators.get("direction_transition"))
             and str(indicators.get("direction_resolution_reason") or "")
-            == "fresh_spot_futures_disagreement"
+            in {"fresh_spot_futures_disagreement", "underlying_reversal_pending"}
         ):
             return (
                 "context_direction_transition",
@@ -2430,6 +2433,7 @@ class StrategyManager(_BaseStrategyManager):
             direction=derived_direction,
             confidence=derived_confidence,
             reasons=derived_reasons,
+            market_epoch=market_epoch,
         )
         derived_direction = stabilised["direction"]
         derived_confidence = stabilised["confidence"]
@@ -2471,6 +2475,7 @@ class StrategyManager(_BaseStrategyManager):
             "direction_reversal_candidate": stabilised["reversal_candidate"],
             "direction_reversal_since": stabilised["reversal_since"],
             "direction_reversal_observations": stabilised["reversal_observations"],
+            "direction_reversal_last_observation_at": stabilised["reversal_last_observation_at"],
         }
         self._latest_context_snapshots[role] = snapshot
         direction_available = derived_direction in {"CE", "PE"}
@@ -2499,8 +2504,9 @@ class StrategyManager(_BaseStrategyManager):
         direction: str | None,
         confidence: float,
         reasons: list[str],
+        market_epoch: float | None,
     ) -> dict[str, t.Any]:
-        """Keep each underlying source stable while preserving fail-closed expiry."""
+        """Keep each source stable; count only distinct market-time observations."""
         now_ts = time.time()
         previous = getattr(self, "_latest_context_snapshots", {}).get(role, {})
         if str(previous.get("symbol") or "") != symbol:
@@ -2532,6 +2538,7 @@ class StrategyManager(_BaseStrategyManager):
             "reversal_candidate": None,
             "reversal_since": None,
             "reversal_observations": 0,
+            "reversal_last_observation_at": None,
         }
         if not previous_direction:
             return stable
@@ -2564,10 +2571,21 @@ class StrategyManager(_BaseStrategyManager):
             )
         except (TypeError, ValueError):
             prior_observations = 0
-        reversal_since = prior_since if prior_candidate == candidate else now_ts
-        reversal_observations = (
-            prior_observations + 1 if prior_candidate == candidate else 1
+        previous_observation = _safe_float_value(
+            previous.get("direction_reversal_last_observation_at")
         )
+        observation_is_new = (
+            market_epoch is not None
+            and isfinite(market_epoch)
+            and (previous_observation is None or market_epoch > previous_observation)
+        )
+        same_candidate = prior_candidate == candidate
+        reversal_since = prior_since if same_candidate else market_epoch
+        reversal_observations = prior_observations if same_candidate else 0
+        last_observation = previous_observation if same_candidate else None
+        if observation_is_new:
+            reversal_observations += 1
+            last_observation = market_epoch
         confirm_seconds = max(
             0.0,
             self._env_float("STRATEGY_CONTEXT_REVERSAL_CONFIRM_SECONDS", 15.0),
@@ -2587,7 +2605,10 @@ class StrategyManager(_BaseStrategyManager):
         except (TypeError, ValueError):
             min_observations = 3
         if (
-            now_ts - reversal_since >= confirm_seconds
+            observation_is_new
+            and market_epoch is not None
+            and reversal_since is not None
+            and market_epoch - reversal_since >= confirm_seconds
             and reversal_observations >= min_observations
         ):
             stable["reasons"] = [*reasons, "direction_reversal_confirmed"]
@@ -2601,6 +2622,7 @@ class StrategyManager(_BaseStrategyManager):
             reversal_candidate=candidate,
             reversal_since=reversal_since,
             reversal_observations=reversal_observations,
+            reversal_last_observation_at=last_observation,
         )
         return stable
 
@@ -3628,10 +3650,13 @@ class StrategyManager(_BaseStrategyManager):
                 if direction_valid:
                     bias = ctx.get("direction_bias") or ctx.get("underlying_direction_bias")
                     confidence = ctx.get("underlying_direction_confidence") or 0.0
+                elif "direction_context_reasons" in ctx:
+                    # The source classifier already evaluated the full evidence.
+                    # The retained snapshot omits some location anchors; deriving
+                    # again could manufacture a bias from a rejected source.
+                    return None
                 else:
-                    # Re-derive only from raw source evidence. Removing previously
-                    # derived fields prevents a stale/self-referential bias from
-                    # being accepted as independent fallback evidence.
+                    # Compatibility for raw, not-yet-classified context only.
                     raw_ctx = dict(ctx)
                     for key in (
                         "direction_bias",
@@ -3705,12 +3730,13 @@ class StrategyManager(_BaseStrategyManager):
                 tick_age_s=fut_tick_age_s,
             )
             pending_reversal = bool(
-                spot_ctx.get("direction_reversal_candidate")
-                or fut_ctx.get("direction_reversal_candidate")
+                (spot_fresh and spot_ctx.get("direction_reversal_candidate"))
+                or (fut_fresh and fut_ctx.get("direction_reversal_candidate"))
             )
             resolution = arbitrate_underlying_direction(
                 spot_observation,
                 futures_observation,
+                pending_reversal=pending_reversal,
             )
             indicators["context_snapshot_version"] = max(
                 int(spot_ctx.get("context_snapshot_version") or 0),
@@ -3728,7 +3754,7 @@ class StrategyManager(_BaseStrategyManager):
             context_resolved = False
             context_available = False
             direction_context_source: str | None = None
-            if pending_reversal:
+            if resolution.reason == "underlying_reversal_pending":
                 pending_ages = [
                     obs.age_seconds
                     for obs in (spot_observation, futures_observation)
@@ -3737,9 +3763,9 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["context_fresh"] = bool(pending_ages)
                 if pending_ages:
                     indicators["context_age_seconds"] = max(pending_ages)
-                indicators["underlying_direction_state"] = UnderlyingDirectionState.TRANSITION.value
+                indicators["underlying_direction_state"] = resolution.state.value
                 indicators["direction_transition"] = True
-                indicators["direction_resolution_reason"] = "underlying_reversal_pending"
+                indicators["direction_resolution_reason"] = resolution.reason
                 indicators["direction_context_source"] = "reversal_transition"
                 direction_context_source = "reversal_transition"
                 context_available = True
@@ -5017,19 +5043,19 @@ class StrategyManager(_BaseStrategyManager):
             and indicator_map.get("range_neutral_context_verified") is True
             and normalize_regime(indicator_map.get("regime")) is MarketRegime.RANGE
         )
-        if direction not in {"CE", "PE"} and not neutral_range_reversal:
+        if direction_state == UnderlyingDirectionState.TRANSITION.value:
             _record_no_signal(
-                "context_direction_unavailable",
-                "underlying_direction_unavailable",
+                "context_direction_transition",
+                "underlying_direction_transition",
                 "direction_contract",
                 trigger_vote_count=len(trigger_votes),
                 context_vote_count=len(context_votes),
             )
             return None
-        if direction_state == UnderlyingDirectionState.TRANSITION.value:
+        if direction not in {"CE", "PE"} and not neutral_range_reversal:
             _record_no_signal(
-                "context_direction_transition",
-                "underlying_direction_transition",
+                "context_direction_unavailable",
+                "underlying_direction_unavailable",
                 "direction_contract",
                 trigger_vote_count=len(trigger_votes),
                 context_vote_count=len(context_votes),

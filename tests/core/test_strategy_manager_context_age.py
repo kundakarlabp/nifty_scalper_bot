@@ -252,6 +252,50 @@ def test_source_direction_switch_requires_persistent_contrary_structure(
     assert "direction_reversal_confirmed" in snapshot["direction_context_reasons"]
 
 
+def test_reversal_requires_distinct_increasing_market_times(monkeypatch) -> None:
+    monkeypatch.setenv("STRATEGY_CONTEXT_REVERSAL_CONFIRM_SECONDS", "5")
+    monkeypatch.setenv("STRATEGY_CONTEXT_REVERSAL_MIN_OBSERVATIONS", "3")
+    manager = _direction_manager()
+    role = "futures_context"
+    symbol = "NFO:NIFTY26SEPFUT"
+    manager._latest_context_snapshots[role] = {
+        "symbol": symbol,
+        "direction_bias": "PE",
+        "underlying_direction_confidence": 0.85,
+    }
+
+    for epoch, expected_count, expected_side in (
+        (2001.0, 1, "PE"),
+        (2001.0, 1, "PE"),
+        (2000.0, 1, "PE"),
+        (2003.0, 2, "PE"),
+        (2003.0, 2, "PE"),
+        (2006.0, 0, "CE"),
+    ):
+        result = manager._stabilize_context_direction(
+            symbol=symbol,
+            role=role,
+            direction="CE",
+            confidence=0.85,
+            reasons=[],
+            market_epoch=epoch,
+        )
+        assert result["direction"] == expected_side
+        assert result["reversal_observations"] == expected_count
+        manager._latest_context_snapshots[role] = {
+            "symbol": symbol,
+            "direction_bias": result["direction"],
+            "underlying_direction_confidence": result["confidence"],
+            "direction_last_conclusive_at": result["last_conclusive_at"],
+            "direction_reversal_candidate": result["reversal_candidate"],
+            "direction_reversal_since": result["reversal_since"],
+            "direction_reversal_observations": result["reversal_observations"],
+            "direction_reversal_last_observation_at": result[
+                "reversal_last_observation_at"
+            ],
+        }
+
+
 def test_temporary_direction_tie_expires_fail_closed(monkeypatch) -> None:
     now = [3_000.0]
     monkeypatch.setenv("STRATEGY_CONTEXT_TIE_GRACE_SECONDS", "5")

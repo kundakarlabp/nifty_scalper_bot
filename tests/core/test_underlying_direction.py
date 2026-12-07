@@ -44,6 +44,15 @@ def test_any_fresh_spot_futures_disagreement_is_non_executable_transition() -> N
         assert resolved.reason == "fresh_spot_futures_disagreement"
 
 
+def test_pending_reversal_overrides_even_agreed_old_direction() -> None:
+    spot = _obs("CE", source="spot_context", age=0.2)
+    futures = _obs("CE", source="futures_context", age=0.1)
+    resolved = arbitrate_underlying_direction(spot, futures, pending_reversal=True)
+    assert resolved.executable_bias is None
+    assert resolved.state is UnderlyingDirectionState.TRANSITION
+    assert resolved.reason == "underlying_reversal_pending"
+
+
 def test_single_resolved_source_is_accepted_without_cross_source_age() -> None:
     futures = _obs("PE", source="futures_context", age=1.7, confidence=0.76)
     resolved = arbitrate_underlying_direction(None, futures)

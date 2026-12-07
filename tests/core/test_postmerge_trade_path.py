@@ -251,20 +251,40 @@ def test_countertrend_pe_is_blocked_during_confirmed_bull(monkeypatch) -> None:
     assert decision.blocked_at == "direction_contract"
 
 
-def test_direction_transition_blocks_new_entry(monkeypatch) -> None:
+@pytest.mark.parametrize("bias", ["CE", None])
+def test_direction_transition_blocks_new_entry(monkeypatch, bias) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     manager = _manager()
     ce_trigger = _signal_evidence("VWAPPro")
+    indicators = _live_indicators("CE", transition=True)
+    indicators["direction_bias"] = bias
+    indicators["underlying_direction_bias"] = bias
 
     result = manager._combine_strategy_votes(
         symbol=_CE,
         signals=[ce_trigger],
-        indicators=_live_indicators("CE", transition=True),
+        indicators=indicators,
     )
 
     assert result is None
     decision = manager._last_no_signal_decision_by_symbol[_CE]
     assert decision.reason == "underlying_direction_transition"
+
+
+@pytest.mark.parametrize(
+    "reason", ["fresh_spot_futures_disagreement", "underlying_reversal_pending"]
+)
+def test_canonical_transition_attribution_requires_explicit_transition(reason) -> None:
+    indicators = {
+        "direction_transition": True,
+        "direction_resolution_reason": reason,
+    }
+    assert StrategyManager._canonical_no_signal_root_cause(indicators) == (
+        "context_direction_transition",
+        "underlying_direction_transition",
+    )
+    indicators["direction_transition"] = False
+    assert StrategyManager._canonical_no_signal_root_cause(indicators) is None
 
 
 def test_single_trigger_requires_fresh_independent_context(monkeypatch) -> None:
