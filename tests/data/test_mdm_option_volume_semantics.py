@@ -147,6 +147,32 @@ def test_option_volume_out_of_order_tick_does_not_reset_baseline() -> None:
     assert after["volume_delta"] == 20
 
 
+@pytest.mark.parametrize("ordering_key", ["timestamp", "sequence"])
+def test_duplicate_volume_advances_ordering_watermark(ordering_key: str) -> None:
+    mdm = _mdm()
+    symbol = "NFO:NIFTY26JUN24000CE"
+
+    def tick(cumulative: int, order: int) -> dict:
+        raw = _raw(cumulative, ts=order)
+        if ordering_key == "sequence":
+            raw.pop("timestamp")
+            raw["sequence"] = order
+        return mdm._normalise_tick_volume_delta(symbol, raw)
+
+    tick(1_000, 1)
+    duplicate = tick(1_000, 3)
+    late = tick(1_100, 2)
+    after = tick(1_025, 4)
+
+    assert duplicate["volume_transition"]["state"] == "duplicate"
+    assert duplicate["volume_delta"] == 0
+    assert late["volume_transition"]["state"] == "out_of_order"
+    assert late["volume_delta"] == 0
+    assert late["volume_delta_untrusted"] is True
+    assert after["volume_transition"]["state"] == "accepted"
+    assert after["volume_delta"] == 25
+
+
 def test_counter_reset_requires_explicit_or_session_evidence() -> None:
     mdm = _mdm()
     symbol = "NFO:NIFTY26JUN24000CE"
