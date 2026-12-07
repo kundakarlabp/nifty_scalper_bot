@@ -9222,6 +9222,11 @@ class MarketDataManager:
         ):
             cumulative_raw = payload.get("volume")
         if cumulative_raw is None:
+            if payload.get("volume_delta") is None:
+                explicit_delta = payload.get("effective_volume_delta")
+                if explicit_delta is not None:
+                    payload["volume_delta"] = explicit_delta
+                    payload["volume"] = explicit_delta
             return payload
         transition = {
             "state": "invalid",
