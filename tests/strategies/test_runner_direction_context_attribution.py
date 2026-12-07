@@ -82,6 +82,45 @@ def test_one_valid_underlying_source_can_still_supply_direction(
     assert result["direction_context_source"] == "spot_context"
 
 
+def test_agreement_uses_futures_confidence_and_age(monkeypatch) -> None:
+    runner = _runner_with_context(
+        monkeypatch,
+        spot=_context(
+            role="spot_context",
+            direction_bias="CE",
+            underlying_direction_confidence=0.95,
+        ),
+        futures=_context(
+            role="futures_context",
+            direction_bias="CE",
+            timestamp=999.0,
+            underlying_direction_confidence=0.81,
+        ),
+    )
+    result = runner._underlying_context_from_strategy_manager()
+    assert result["direction_bias"] == "CE"
+    assert result["direction_context_source"] == "futures_context"
+    assert result["underlying_direction_confidence"] == 0.81
+    assert result["context_age_seconds"] == 1.0
+    assert result["direction_resolution_reason"] == "spot_futures_agree"
+
+
+def test_pending_reversal_does_not_authorize_old_agreed_direction(monkeypatch) -> None:
+    runner = _runner_with_context(
+        monkeypatch,
+        spot=_context(role="spot_context", direction_bias="CE"),
+        futures=_context(
+            role="futures_context",
+            direction_bias="CE",
+            direction_reversal_candidate="PE",
+        ),
+    )
+    result = runner._underlying_context_from_strategy_manager()
+    assert result["underlying_direction_bias"] is None
+    assert result["direction_transition"] is True
+    assert result["direction_resolution_reason"] == "underlying_reversal_pending"
+
+
 def test_future_market_clock_rejects_recent_processing_time(monkeypatch) -> None:
     runner = _runner_with_context(
         monkeypatch,
