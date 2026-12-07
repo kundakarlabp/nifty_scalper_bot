@@ -2,7 +2,7 @@
 
 Responsibilities:
 - UnderlyingDirectionObservation binds source, age, confidence and direction.
-- arbitrate_underlying_direction resolves spot/futures observations.
+- arbitrate_underlying_direction resolves spot/futures and pending reversals.
 - UnderlyingDirectionResolution identifies confirmation or transition.
 
 Boundaries: Option price momentum is setup evidence, never direction authority.
@@ -83,6 +83,8 @@ class UnderlyingDirectionResolution:
 def arbitrate_underlying_direction(
     spot: UnderlyingDirectionObservation | None,
     futures: UnderlyingDirectionObservation | None,
+    *,
+    pending_reversal: bool = False,
 ) -> UnderlyingDirectionResolution:
     """Resolve direction while preserving atomic confidence/freshness provenance.
 
@@ -91,6 +93,13 @@ def arbitrate_underlying_direction(
     override. Opposing credible observations are treated as a possible
     transition/reversal and fail closed.
     """
+
+    if pending_reversal:
+        return UnderlyingDirectionResolution(
+            observation=None,
+            state=UnderlyingDirectionState.TRANSITION,
+            reason="underlying_reversal_pending",
+        )
 
     if spot is not None and futures is not None:
         if spot.bias == futures.bias:
