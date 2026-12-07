@@ -103,6 +103,36 @@ def test_single_epoch_reuses_original_verified_archive(tmp_path):
     assert not (tmp_path / "epochs").exists()
 
 
+def test_single_clean_epoch_does_not_hide_missing_requested_epoch(tmp_path):
+    now = datetime.fromisoformat("2026-10-21T10:00:00+05:30")
+    archive = ReplayArchive(
+        tmp_path / "archive",
+        upstream_provider=lambda: {
+            "dropped": 0,
+            "coalesced": 0,
+            "legacy_queue_dropped": 0,
+        },
+    )
+    archive.record("snapshot", _snapshot(), now)
+    archive.close()
+    path = tmp_path / "archive" / "2026-10-21.jsonl"
+    before = archive_fingerprint(path)
+    unavailable = {}
+
+    runs = partition_replay_runs(
+        path, tmp_path / "epochs", unavailable=unavailable, epoch_indexes=[1, 2]
+    )
+
+    assert [run_id for run_id, _ in runs] == [archive.run_id]
+    assert unavailable == {
+        "epoch-02": {
+            "error_code": "replay_epoch_not_recorded",
+            "epoch_index": 2,
+        }
+    }
+    assert archive_fingerprint(path) == before
+
+
 def test_corrupt_archive_is_not_partitioned(tmp_path):
     path = tmp_path / "2026-10-21.jsonl"
     path.write_text('{"bad": true}\n', encoding="utf-8")
