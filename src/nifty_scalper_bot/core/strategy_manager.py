@@ -37,6 +37,7 @@ Direction-authority invariant:
 - Direction, freshness age and source are one atomic observation.
   Expose source freshness independently of executable directional availability;
   discard option-local confidence aliases before reconstructing underlying proof.
+  Never reclassify a source's explicit unresolved decision from a reduced snapshot.
 - Fresh spot/futures disagreement fails closed; source order never breaks ties.
 - The final option combiner gate independently revalidates direction alignment.
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
@@ -1547,7 +1548,7 @@ class StrategyManager(_BaseStrategyManager):
         if (
             bool(indicators.get("direction_transition"))
             and str(indicators.get("direction_resolution_reason") or "")
-            == "fresh_spot_futures_disagreement"
+            in {"fresh_spot_futures_disagreement", "underlying_reversal_pending"}
         ):
             return (
                 "context_direction_transition",
@@ -3628,10 +3629,13 @@ class StrategyManager(_BaseStrategyManager):
                 if direction_valid:
                     bias = ctx.get("direction_bias") or ctx.get("underlying_direction_bias")
                     confidence = ctx.get("underlying_direction_confidence") or 0.0
+                elif "direction_context_reasons" in ctx:
+                    # The source classifier already evaluated the full evidence.
+                    # The retained snapshot omits some location anchors; deriving
+                    # again could manufacture a bias from a rejected source.
+                    return None
                 else:
-                    # Re-derive only from raw source evidence. Removing previously
-                    # derived fields prevents a stale/self-referential bias from
-                    # being accepted as independent fallback evidence.
+                    # Compatibility for raw, not-yet-classified context only.
                     raw_ctx = dict(ctx)
                     for key in (
                         "direction_bias",
@@ -5017,19 +5021,19 @@ class StrategyManager(_BaseStrategyManager):
             and indicator_map.get("range_neutral_context_verified") is True
             and normalize_regime(indicator_map.get("regime")) is MarketRegime.RANGE
         )
-        if direction not in {"CE", "PE"} and not neutral_range_reversal:
+        if direction_state == UnderlyingDirectionState.TRANSITION.value:
             _record_no_signal(
-                "context_direction_unavailable",
-                "underlying_direction_unavailable",
+                "context_direction_transition",
+                "underlying_direction_transition",
                 "direction_contract",
                 trigger_vote_count=len(trigger_votes),
                 context_vote_count=len(context_votes),
             )
             return None
-        if direction_state == UnderlyingDirectionState.TRANSITION.value:
+        if direction not in {"CE", "PE"} and not neutral_range_reversal:
             _record_no_signal(
-                "context_direction_transition",
-                "underlying_direction_transition",
+                "context_direction_unavailable",
+                "underlying_direction_unavailable",
                 "direction_contract",
                 trigger_vote_count=len(trigger_votes),
                 context_vote_count=len(context_votes),
