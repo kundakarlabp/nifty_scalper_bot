@@ -6,7 +6,7 @@ and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
 or directional VOLATILE arms reuse the simulated strategy and broker path.
 run_runtime_session also admits an isolated trend-compression arm and checks
-captured portfolio preservation for paired TCB research.
+captured portfolio preservation for paired TCB and VWAP distance research.
 Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path, reconcile the
@@ -429,6 +429,7 @@ def run_runtime_session(
     vwap_retest_rebreak_only: bool = False,
     range_vwap_local: bool = False,
     vwap_directional_volatile: bool = False,
+    vwap_adaptive_continuation_distance: bool = False,
     trend_compression: bool = False,
     preserve_captured_portfolio: bool = False,
 ) -> dict[str, Any]:
@@ -488,7 +489,11 @@ def run_runtime_session(
     )
     if range_vwap_local and (not range_vwap or effective_regime != "structural_v2"):
         raise ValueError("replay_local_range_requires_range_vwap_and_structural_v2")
-    if vwap_retest_rebreak_only and str(
+    if vwap_adaptive_continuation_distance and (
+        not preserve_captured_portfolio or trend_compression
+    ):
+        raise ValueError("replay_vwap_distance_requires_captured_portfolio")
+    if (vwap_retest_rebreak_only or vwap_adaptive_continuation_distance) and str(
         configuration.get(
             "VWAP_STRICT_CONTINUATION_ENABLED",
             os.getenv("VWAP_STRICT_CONTINUATION_ENABLED", "true"),
@@ -513,6 +518,9 @@ def run_runtime_session(
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",
         "VWAP_DIRECTIONAL_VOLATILE_REPLAY": (
             "true" if vwap_directional_volatile else "false"
+        ),
+        "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
+            "true" if vwap_adaptive_continuation_distance else "false"
         ),
         "VWAP_RESEARCH_RETEST_REBREAK_ONLY": (
             "true" if vwap_retest_rebreak_only else "false"
@@ -952,6 +960,9 @@ def run_runtime_session(
                 "range_vwap_research_enabled": range_vwap,
                 "trend_compression_replay": trend_compression,
                 "captured_portfolio_preserved": expected_roles is not None,
+                "vwap_adaptive_continuation_distance_replay": (
+                    vwap_adaptive_continuation_distance
+                ),
                 "vwap_retest_rebreak_only": vwap_retest_rebreak_only,
                 "vwap_directional_volatile_replay": vwap_directional_volatile,
                 "range_vwap_local_replay": range_vwap_local,
