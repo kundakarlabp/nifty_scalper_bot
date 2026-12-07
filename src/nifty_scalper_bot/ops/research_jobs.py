@@ -5,7 +5,8 @@ replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
 run_recorded_replays supports captured-config, paired exits, local-range and
-directional VOLATILE VWAP, adaptive continuation distance and TCB research on the host's existing tape;
+directional VOLATILE VWAP, adaptive continuation distance and TCB research
+on the host's existing tape;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
