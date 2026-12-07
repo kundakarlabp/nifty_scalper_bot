@@ -9193,17 +9193,34 @@ class MarketDataManager:
 
         Semantics:
         - volume_traded_today / volume_traded / total_traded_volume: exchange cumulative daily volume.
-        - volume_cumulative / cumulative_volume: retained cumulative diagnostic only.
+        - cumulative_volume: raw cumulative alias; volume_cumulative: diagnostic only.
         - volume_delta / effective_volume_delta / volume: accepted tick-to-tick interval delta.
         - candle volume: sum of accepted effective deltas in the candle engine.
         """
         payload = dict(raw)
-        cumulative_raw = (
-            payload.get("volume_traded_today")
-            or payload.get("volume_traded")
-            or payload.get("total_traded_volume")
-            or payload.get("cumulative_volume")
+        cumulative_raw = next(
+            (
+                payload[key]
+                for key in (
+                    "volume_traded_today",
+                    "volume_traded",
+                    "total_traded_volume",
+                    "cumulative_volume",
+                )
+                if payload.get(key) is not None
+            ),
+            None,
         )
+        # REST /quote volume is the daily counter, even when a raw fallback
+        # reaches the queued candle path without prior REST preparation.
+        if (
+            cumulative_raw is None
+            and str(payload.get("source") or "").lower()
+            in {"poll", "rest", "rest_poll", "fallback", "quote", "rest_quote"}
+            and payload.get("volume_delta") is None
+            and payload.get("effective_volume_delta") is None
+        ):
+            cumulative_raw = payload.get("volume")
         if cumulative_raw is None:
             return payload
         transition = {
@@ -14689,12 +14706,7 @@ class MarketDataManager:
         elif has_cumulative or (rest_quote_source and tick.get("volume") is not None):
             # Zerodha REST /quote uses plain "volume" for the daily total.
             # Normalize even when a caller has not run _prepare_rest_tick.
-            cumulative_tick = (
-                tick
-                if has_cumulative
-                else {**tick, "volume_traded_today": tick["volume"]}
-            )
-            derived = self._normalise_tick_volume_delta(symbol, cumulative_tick)
+            derived = self._normalise_tick_volume_delta(symbol, tick)
             for key in (
                 "volume",
                 "volume_delta",
