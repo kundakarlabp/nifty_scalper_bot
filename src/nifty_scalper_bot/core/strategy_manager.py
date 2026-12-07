@@ -3736,6 +3736,7 @@ class StrategyManager(_BaseStrategyManager):
             resolution = arbitrate_underlying_direction(
                 spot_observation,
                 futures_observation,
+                pending_reversal=pending_reversal,
             )
             indicators["context_snapshot_version"] = max(
                 int(spot_ctx.get("context_snapshot_version") or 0),
@@ -3753,7 +3754,7 @@ class StrategyManager(_BaseStrategyManager):
             context_resolved = False
             context_available = False
             direction_context_source: str | None = None
-            if pending_reversal:
+            if resolution.reason == "underlying_reversal_pending":
                 pending_ages = [
                     obs.age_seconds
                     for obs in (spot_observation, futures_observation)
@@ -3762,9 +3763,9 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["context_fresh"] = bool(pending_ages)
                 if pending_ages:
                     indicators["context_age_seconds"] = max(pending_ages)
-                indicators["underlying_direction_state"] = UnderlyingDirectionState.TRANSITION.value
+                indicators["underlying_direction_state"] = resolution.state.value
                 indicators["direction_transition"] = True
-                indicators["direction_resolution_reason"] = "underlying_reversal_pending"
+                indicators["direction_resolution_reason"] = resolution.reason
                 indicators["direction_context_source"] = "reversal_transition"
                 direction_context_source = "reversal_transition"
                 context_available = True
