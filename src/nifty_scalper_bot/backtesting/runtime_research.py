@@ -20,7 +20,8 @@ run_runtime_session; label unrecorded policy provenance.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
-Supports isolated captured-portfolio OFI, opening ADX and futures regime trials.
+Supports isolated captured-portfolio OFI, opening ADX and futures regime trials,
+including a single opening 25-bar futures trend ablation.
 """
 
 from __future__ import annotations
@@ -436,6 +437,7 @@ def run_runtime_session(
     ofi_recovery: bool = False,
     opening_adx_warmup: bool = False,
     futures_led_regime: bool = False,
+    futures_opening_25: bool = False,
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
@@ -531,6 +533,15 @@ def run_runtime_session(
     effective_futures = futures_led_regime or captured_futures
     if effective_futures and range_vwap_local:
         raise ValueError("replay_futures_regime_conflicts_with_local_range_ablation")
+    if futures_opening_25 and (
+        not effective_futures
+        or not preserve_captured_portfolio
+        or opening_adx_warmup
+        or ofi_recovery
+        or trend_compression
+        or vwap_adaptive_continuation_distance
+    ):
+        raise ValueError("replay_futures_opening_25_requires_futures_control")
     adaptive_value, adaptive_source = _resolve_replay_adaptive_policy(configuration)
     overrides = {
         **configuration,
@@ -553,6 +564,7 @@ def run_runtime_session(
         "ORDERFLOW_OFI_RECOVERY_REPLAY": "true" if ofi_recovery else "false",
         "REGIME_OPENING_ADX_WARMUP_REPLAY": ("true" if opening_adx_warmup else "false"),
         "REGIME_FUTURES_LED_REPLAY": "true" if effective_futures else "false",
+        "REGIME_FUTURES_OPENING_25_REPLAY": "true" if futures_opening_25 else "false",
         "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
             "true" if vwap_adaptive_continuation_distance else "false"
         ),
@@ -751,6 +763,7 @@ def run_runtime_session(
             regime_refresh_count = 0
             warmup_refresh_count = 0
             warmup_bar_timestamps: set[float] = set()
+            opening_25_bar_timestamps: set[float] = set()
             readiness_refresh_count = 0
             evaluation_ready_count = 0
             reconciliation_success_count = 0
@@ -900,15 +913,25 @@ def run_runtime_session(
                     broker.paper.process_quote(symbol)
                     broker.publish_updates()
 
-                if opening_adx_warmup and warmup_refresh_count != regime_refresh_count:
+                if (
+                    (opening_adx_warmup or futures_opening_25)
+                    and warmup_refresh_count != regime_refresh_count
+                ):
                     warmup_refresh_count = regime_refresh_count
                     raw = ctx.market_regime_manager.get_raw_snapshot()
-                    if raw is not None and raw.adjustments.get(
-                        "opening_adx_warmup_bars"
-                    ):
+                    if raw is not None:
                         stamp = raw.adjustments.get("completed_bar_timestamp")
+                        bars = raw.adjustments.get("future_verified_completed_bars")
                         if isinstance(stamp, (int, float)):
-                            warmup_bar_timestamps.add(float(stamp))
+                            if raw.adjustments.get("opening_adx_warmup_bars"):
+                                warmup_bar_timestamps.add(float(stamp))
+                            if (
+                                futures_opening_25
+                                and raw.reason == "futures_vwap_structure"
+                                and isinstance(bars, (int, float))
+                                and 25 <= bars < 30
+                            ):
+                                opening_25_bar_timestamps.add(float(stamp))
 
                 # Let production queued callbacks run before advancing the clock.
                 async def drain_evaluations() -> None:
@@ -1015,6 +1038,8 @@ def run_runtime_session(
                     else "captured_policy" if captured_futures else "baseline"
                 ),
                 "opening_adx_warmup_completed_bars": sorted(warmup_bar_timestamps),
+                "futures_opening_25_replay": futures_opening_25,
+                "futures_opening_25_completed_bars": sorted(opening_25_bar_timestamps),
                 "vwap_adaptive_continuation_distance_replay": (
                     vwap_adaptive_continuation_distance
                 ),

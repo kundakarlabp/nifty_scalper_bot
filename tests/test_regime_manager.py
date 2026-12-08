@@ -893,6 +893,11 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
     [
         ("trend_up", "trend"),
         ("trend_down", "trend"),
+        ("opening_25", "trend"),
+        ("opening_24", "unknown"),
+        ("opening_25_live", "unknown"),
+        ("opening_25_disabled", "unknown"),
+        ("opening_25_missing_vwap", "unknown"),
         ("trend_pullback_crossings", "trend"),
         ("trend_down_pullback_crossings", "trend"),
         ("trend_shallow_positive_slope", "trend"),
@@ -933,7 +938,8 @@ async def test_futures_regime_live_and_replay_preserve_safety(
         "EXECUTION_MODE",
         (
             "LIVE"
-            if case in {"live", "live_rollback", "live_trend_low_volume"}
+            if case
+            in {"live", "live_rollback", "live_trend_low_volume", "opening_25_live"}
             else "LIVE_SIMULATION"
         ),
     )
@@ -944,6 +950,14 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     monkeypatch.setenv("BROKER_SIMULATION", "true")
     monkeypatch.setenv(
         "REGIME_FUTURES_LED_REPLAY", "false" if case == "disabled" else "true"
+    )
+    monkeypatch.setenv(
+        "REGIME_FUTURES_OPENING_25_REPLAY",
+        (
+            "true"
+            if case.startswith("opening_") and case != "opening_25_disabled"
+            else "false"
+        ),
     )
     for flag in (
         "ALLOW_REAL_BROKER",
@@ -980,6 +994,9 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                 "ema_fast": 25000.0,
                 "ema_slow": 25000.0,
             }
+            if case.startswith("opening_"):
+                result["verified_completed_bars"] = 24.0 if case == "opening_24" else 25.0
+                result.pop("adx")
             if symbol != future:
                 if case in {"spot_trend_future_range", "spot_trend_future_missing"}:
                     result["adx"] = 32.0
@@ -1011,6 +1028,16 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     regime_vwap=25000.0 + 10 * sign,
                     regime_vwap_slope_atr=0.4 * sign,
                 )
+                if case.startswith("opening_"):
+                    result.pop("adx")
+                    for feature in (
+                        "directional_efficiency",
+                        "displacement_atr",
+                        "center_crossings",
+                    ):
+                        result[f"local_25bar_{feature}"] = result.pop(
+                            f"local_30bar_{feature}"
+                        )
                 if case.endswith("pullback_crossings"):
                     result["local_30bar_center_crossings"] = 5.0
                 if case == "trend_shallow_positive_slope":
@@ -1029,7 +1056,7 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     )
                 if case in {"misaligned", "spot_trend_future_missing"}:
                     result["completed_bar_timestamp"] -= 60
-                if case == "missing_vwap":
+                if case in {"missing_vwap", "opening_25_missing_vwap"}:
                     result.pop("regime_vwap")
                 if case in {"opposing_vwap", "both_opposing_vwap"}:
                     result["regime_vwap_slope_atr"] = -0.4
@@ -1120,7 +1147,29 @@ def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
     monkeypatch.setattr(engine, "get_history", lambda *args, **kwargs: list(rows))
     now = start + timedelta(minutes=30, seconds=1)
     future = "NFO:NIFTY26DECFUT"
+    early = start + timedelta(minutes=25, seconds=1)
+    monkeypatch.setattr(
+        indicator_module, "futures_opening_25_replay_enabled", lambda: False
+    )
+    assert "regime_vwap" not in engine.get_completed_regime_inputs(future, now=early)
+    monkeypatch.setattr(
+        indicator_module, "futures_opening_25_replay_enabled", lambda: True
+    )
+    features = engine.get_completed_regime_inputs(future, now=early)
+    assert features["verified_completed_bars"] == 25
+    assert features["local_25bar_directional_efficiency"] == pytest.approx(1)
+    assert "local_30bar_directional_efficiency" not in features
+    assert "adx" not in features
+    assert features["regime_vwap"] == pytest.approx(25014.5)
+    assert "regime_vwap" not in engine.get_completed_regime_inputs(
+        future, now=early - timedelta(minutes=1)
+    )
+    assert "local_25bar_directional_efficiency" not in engine.get_completed_regime_inputs(
+        "NSE:NIFTY", now=early
+    )
     features = engine.get_completed_regime_inputs(future, now=now)
+    assert "local_25bar_directional_efficiency" not in features
+    assert "local_30bar_directional_efficiency" in features
     assert features["verified_completed_bars"] == 30
     assert features["regime_vwap"] == pytest.approx(25019.5)
     assert features["regime_vwap_slope_atr"] == pytest.approx(2.5)

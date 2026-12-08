@@ -5,6 +5,7 @@ calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
 contract is owned here rather than duplicated in strategy or regime callers.
 The completed-regime snapshot uses one contiguous, verified session history
 and publishes causal 30/60-bar structural features and rolling futures VWAP.
+An isolated opening trial uses a 25-bar futures structure before bar 30.
 Completed history ingestion rejects explicitly synthetic or unfinished rows.
 An isolated replay hypothesis can warm ADX with verified prior-session bars;
 current-session EMA, ATR, volume, structure and timestamps remain authoritative.
@@ -28,6 +29,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_opening_25_replay_enabled,
     futures_regime_enabled,
     opening_adx_warmup_replay_enabled,
 )
@@ -759,6 +761,8 @@ class IndicatorEngine:
         session_close = local_now.replace(hour=15, minute=30, second=0, microsecond=0)
         observed: dict[datetime, tuple[float, float, float, float, float]] = {}
         warmup = symbol.upper() == "NSE:NIFTY" and opening_adx_warmup_replay_enabled()
+        futures_policy = futures_regime_enabled() and symbol.upper().endswith("FUT")
+        opening_25 = futures_policy and futures_opening_25_replay_enabled()
         prior_open = session_open - timedelta(
             days=3 if session_open.weekday() == 0 else 1
         )
@@ -845,19 +849,20 @@ class IndicatorEngine:
             atr = self._calculate_atr(highs, lows, closes, 14)
             features["atr"] = atr
             features["atr_bps"] = atr / closes[-1] * 10000.0
-            if len(closes) >= 30 and atr > 0:
-                local = closes[-30:]
+            window = 25 if opening_25 and len(closes) < 30 else 30
+            if len(closes) >= window and atr > 0:
+                local = closes[-window:]
                 move, _, efficiency = price_path_metrics(local)
                 # The midpoint of the observed window is descriptive, not
                 # a historic entry level or a retrospectively executable signal.
                 center = sum(local) / len(local)
                 signs = [1 if x > center else -1 for x in local if x != center]
-                features["local_30bar_center_crossings"] = float(
+                features[f"local_{window}bar_center_crossings"] = float(
                     sum(a != b for a, b in zip(signs, signs[1:]))
                 )
-                features["local_30bar_displacement_atr"] = move / atr
+                features[f"local_{window}bar_displacement_atr"] = move / atr
                 if efficiency is not None:
-                    features["local_30bar_directional_efficiency"] = efficiency
+                    features[f"local_{window}bar_directional_efficiency"] = efficiency
         if len(closes) >= 21:
             ema_fast = self._calculate_ema(closes, 9)
             ema_slow = self._calculate_ema(closes, 21)
@@ -902,9 +907,8 @@ class IndicatorEngine:
             baseline = sum(volumes[-21:-1]) / 20
             features["volume_spike_ratio"] = volumes[-1] / baseline
         if (
-            futures_regime_enabled()
-            and symbol.upper().endswith("FUT")
-            and len(rows) >= 30
+            futures_policy
+            and len(rows) >= (25 if opening_25 else 30)
             and all(volume > 0 for volume in volumes[-25:])
             and atr > 0
         ):

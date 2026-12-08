@@ -396,3 +396,20 @@ Current-session EMA, ATR, futures volume, freshness, structural features and all
 risk/execution gates remain unchanged. A report lists distinct completed bar
 timestamps where the candidate actually supplied ADX. An empty list is not an
 effective comparison. No live activation is supported by this option.
+
+
+### Opening 25-bar futures trend ablation (isolated only)
+
+On one checksum-verified opening epoch, compare two single runs with
+`--regime-profile captured --preserve-captured-portfolio --futures-led-regime
+--slippage-bps 25`, using separate empty output directories and adding
+`--futures-opening-25` only to the candidate. The trial uses a genuine 25-bar
+window only while 25–29 contiguous futures bars are available, and permits only
+the existing structural TREND test. Two rolling traded-volume VWAP anchors
+already require 25 bars. Do not substitute shorter or missing bars; keep 2 ATR,
+0.35 efficiency, EMA direction, VWAP corroboration, spot/futures timestamp
+alignment, two completed confirmations and independent hazards unchanged.
+From 30 bars both runs use the identical 30-bar policy. No prior-day indicator
+seed or new live setting is introduced. Report distinct candidate structural
+trend bar timestamps, actual strategy evaluations, fills, fees and drawdown;
+no live activation or profitability claim follows from fixture tests.
