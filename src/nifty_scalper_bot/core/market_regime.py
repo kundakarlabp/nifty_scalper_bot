@@ -11,7 +11,8 @@ can select the canonical regime under the production v2 policy or an isolated
 replay comparison, preserving independent volatility protection; the isolated
 local-center comparison tests a wider displacement boundary. A separate shadow
 continuation diagnostic distinguishes incomplete evidence from structural ambiguity
-without selecting a regime or authorizing an entry. Live futures-led classification uses aligned rolling VWAP and structure;
+without selecting a regime or authorizing an entry. Live futures-led classification
+uses aligned rolling VWAP and structure;
 spot retains independent event, volatility and low-activity protection.
 Completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
@@ -683,13 +684,18 @@ class MarketRegimeDetector:
             if futures_policy:
                 adjustments["structural_selection_policy"] = "futures_led"
                 adjustments["spot_baseline_regime"] = regime
-                if regime not in {"event", "volatile", "low_activity"} and not (
-                    volatility_risk > 0
-                ):
+                if regime not in {"event", "volatile", "low_activity"}:
                     spot_size = cast(float, adjustments["sizing_multiplier"])
-                    regime, confidence, reason, future_risk, side = (
-                        self._classify_futures(indicators, params, evidence_at)
-                    )
+                    if price is None or effective_atr is None:
+                        regime, confidence, reason, future_risk, side = (
+                            "unknown", 0.0, "spot_safety_reference_unavailable", 0.0, None
+                        )
+                    else:
+                        regime, confidence, reason, future_risk, side = (
+                            self._classify_futures(indicators, params, evidence_at)
+                        )
+                    if regime == "volatile":
+                        confidence = max(confidence, volatility_risk)
                     selected = self._build_adjustments(regime)
                     selected["sizing_multiplier"] = min(
                         spot_size, cast(float, selected["sizing_multiplier"])
