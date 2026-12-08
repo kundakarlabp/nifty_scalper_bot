@@ -757,9 +757,7 @@ class IndicatorEngine:
         session_open = local_now.replace(hour=9, minute=15, second=0, microsecond=0)
         session_close = local_now.replace(hour=15, minute=30, second=0, microsecond=0)
         observed: dict[datetime, tuple[float, float, float, float, float]] = {}
-        warmup = (
-            symbol.upper() == "NSE:NIFTY" and opening_adx_warmup_replay_enabled()
-        )
+        warmup = symbol.upper() == "NSE:NIFTY" and opening_adx_warmup_replay_enabled()
         prior_open = session_open - timedelta(
             days=3 if session_open.weekday() == 0 else 1
         )
