@@ -536,9 +536,7 @@ def run_runtime_session(
             "true" if vwap_directional_volatile else "false"
         ),
         "ORDERFLOW_OFI_RECOVERY_REPLAY": "true" if ofi_recovery else "false",
-        "REGIME_OPENING_ADX_WARMUP_REPLAY": (
-            "true" if opening_adx_warmup else "false"
-        ),
+        "REGIME_OPENING_ADX_WARMUP_REPLAY": ("true" if opening_adx_warmup else "false"),
         "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
             "true" if vwap_adaptive_continuation_distance else "false"
         ),
