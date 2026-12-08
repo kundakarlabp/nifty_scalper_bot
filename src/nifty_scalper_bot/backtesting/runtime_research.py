@@ -889,7 +889,9 @@ def run_runtime_session(
                 if opening_adx_warmup and warmup_refresh_count != regime_refresh_count:
                     warmup_refresh_count = regime_refresh_count
                     raw = ctx.market_regime_manager.get_raw_snapshot()
-                    if raw is not None and raw.adjustments.get("opening_adx_warmup_bars"):
+                    if raw is not None and raw.adjustments.get(
+                        "opening_adx_warmup_bars"
+                    ):
                         stamp = raw.adjustments.get("completed_bar_timestamp")
                         if isinstance(stamp, (int, float)):
                             warmup_bar_timestamps.add(float(stamp))
