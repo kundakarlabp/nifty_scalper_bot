@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
-    futures_regime_replay_enabled,
+    futures_regime_enabled,
     opening_adx_warmup_replay_enabled,
 )
 from nifty_scalper_bot.data.normalizers import is_observed_completed_row
@@ -902,7 +902,7 @@ class IndicatorEngine:
             baseline = sum(volumes[-21:-1]) / 20
             features["volume_spike_ratio"] = volumes[-1] / baseline
         if (
-            futures_regime_replay_enabled()
+            futures_regime_enabled()
             and symbol.upper().endswith("FUT")
             and len(rows) >= 30
             and all(volume > 0 for volume in volumes[-25:])
@@ -914,12 +914,8 @@ class IndicatorEngine:
                 (high + low + close) / 3
                 for high, low, close in zip(highs[-25:], lows[-25:], closes[-25:])
             ]
-            current_value = sum(
-                p * v for p, v in zip(typical[-20:], volumes[-20:])
-            )
-            previous_value = sum(
-                p * v for p, v in zip(typical[:-5], volumes[-25:-5])
-            )
+            current_value = sum(p * v for p, v in zip(typical[-20:], volumes[-20:]))
+            previous_value = sum(p * v for p, v in zip(typical[:-5], volumes[-25:-5]))
             current = current_value / sum(volumes[-20:])
             previous = previous_value / sum(volumes[-25:-5])
             features["regime_vwap"] = current
