@@ -584,8 +584,14 @@ class VWAPProStrategy(EliteStrategy):
             # Keep quote-counter deltas for diagnostics, never silently treat
             # them as a verified completed-minute volume confirmation.
             quote_counter_volume_ratio = _optional_float(indicators.get("futures_volume_ratio"))
-            futures_volume_ratio = quote_counter_volume_ratio
-            futures_volume_source = "legacy_quote_counter" if futures_volume_ratio is not None else "unavailable"
+            # Quote-counter changes are diagnostic only: they are not traded
+            # one-minute volume and cannot authorize a futures volume vote.
+            futures_volume_ratio: float | None = None
+            futures_volume_source = (
+                "legacy_quote_counter_diagnostic_only"
+                if quote_counter_volume_ratio is not None
+                else "unavailable"
+            )
             futures_completed_bar_age_s: float | None = None
             vwap_stddev = _optional_float(indicators.get("vwap_stddev"))
             if vwap_stddev is None:
