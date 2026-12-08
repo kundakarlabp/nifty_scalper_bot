@@ -1486,14 +1486,18 @@ class MarketRegimeDetector:
         )
         if regime in {"event", "volatile", "low_activity"} or risk > 0:
             return regime, confidence, f"futures_{reason}", risk, None
-        if volume >= params.calm_volume_multiple:
-            candidate = self._futures_structure_candidate(
-                indicators, params, evidence_at
-            )
-            if candidate is not None:
-                regime, side = candidate
-                confidence = 0.72 if regime == "trend" else 0.63
-                return regime, confidence, "futures_vwap_structure", risk, side
+        # Low relative volume is not by itself evidence of a sideways tape:
+        # _classify already vetoes confirmed LOW_ACTIVITY. Requiring a second
+        # fixed participation threshold here suppresses directional structure
+        # even when completed futures VWAP, efficiency and trend align.
+        # Retain that participation threshold for RANGE admission.
+        candidate = self._futures_structure_candidate(indicators, params, evidence_at)
+        if candidate is not None and (
+            candidate[0] == "trend" or volume >= params.calm_volume_multiple
+        ):
+            regime, side = candidate
+            confidence = 0.72 if regime == "trend" else 0.63
+            return regime, confidence, "futures_vwap_structure", risk, side
         return regime, confidence, f"futures_{reason}", risk, None
 
     def _futures_structure_candidate(

@@ -896,6 +896,10 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
         ("trend_pullback_crossings", "trend"),
         ("trend_down_pullback_crossings", "trend"),
         ("trend_shallow_positive_slope", "trend"),
+        ("live_trend_low_volume", "trend"),
+        ("trend_down_low_volume", "trend"),
+        ("low_volume_unconfirmed_structure", "unknown"),
+        ("low_volume_range", "unknown"),
         ("range", "range"),
         ("live", "trend"),
         ("live_rollback", "unknown"),
@@ -924,7 +928,11 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     future = "NFO:NIFTY26DECFUT"
     monkeypatch.setenv(
         "EXECUTION_MODE",
-        "LIVE" if case in {"live", "live_rollback"} else "LIVE_SIMULATION",
+        (
+            "LIVE"
+            if case in {"live", "live_rollback", "live_trend_low_volume"}
+            else "LIVE_SIMULATION"
+        ),
     )
     monkeypatch.setenv(
         "REGIME_FUTURES_LED_ENABLED", "false" if case == "live_rollback" else "true"
@@ -982,7 +990,18 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     price_series=[25000.0, 25000.0 + 30 * sign],
                     ema_fast=25000.0 + 20 * sign,
                     ema_slow=25000.0 + 10 * sign,
-                    volume_spike_ratio=0.5 if case == "quiet_volume" else 1.0,
+                    volume_spike_ratio=(
+                        0.5
+                        if case
+                        in {
+                            "quiet_volume",
+                            "live_trend_low_volume",
+                            "trend_down_low_volume",
+                            "low_volume_unconfirmed_structure",
+                            "low_volume_range",
+                        }
+                        else 1.0
+                    ),
                     local_30bar_directional_efficiency=0.4,
                     local_30bar_displacement_atr=3.0 * sign,
                     local_30bar_center_crossings=1.0,
@@ -993,7 +1012,12 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     result["local_30bar_center_crossings"] = 5.0
                 if case == "trend_shallow_positive_slope":
                     result["regime_vwap_slope_atr"] = 0.01
-                if case in {"range", "spot_trend_future_range"}:
+                if case == "low_volume_unconfirmed_structure":
+                    result.update(
+                        local_30bar_directional_efficiency=0.15,
+                        local_30bar_displacement_atr=0.5,
+                    )
+                if case in {"range", "spot_trend_future_range", "low_volume_range"}:
                     result.update(
                         local_30bar_directional_efficiency=0.15,
                         local_30bar_displacement_atr=0.5,
