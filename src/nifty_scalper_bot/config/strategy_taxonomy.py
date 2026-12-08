@@ -150,9 +150,11 @@ def futures_regime_enabled() -> bool:
     """Select the live futures classifier or its explicitly isolated replay."""
     if _isolated_broker_replay():
         return os.getenv("REGIME_FUTURES_LED_REPLAY") == "true"
-    return os.getenv("EXECUTION_MODE", "").strip().upper() == "LIVE" and os.getenv(
-        "REGIME_FUTURES_LED_ENABLED", "true"
-    ).strip().lower() in {"1", "true", "yes", "on"}
+    return (
+        os.getenv("EXECUTION_MODE", "").strip().upper() == "LIVE"
+        and os.getenv("REGIME_FUTURES_LED_ENABLED", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
 
 
 def trend_compression_replay_enabled() -> bool:
