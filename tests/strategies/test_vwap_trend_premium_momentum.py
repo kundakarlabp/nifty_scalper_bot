@@ -154,6 +154,43 @@ def test_futures_volume_alone_cannot_confirm_option_premium(monkeypatch):
     assert strategy.last_no_vote_reason == "trend_momentum_option_volume_not_confirmed"
 
 
+def test_quote_counter_cannot_replace_completed_futures_volume(monkeypatch):
+    strategy, signal = _evaluate(
+        monkeypatch,
+        enabled=False,
+        volume=450.0,
+        avg_volume=900.0,
+        futures_volume_ratio=9.0,
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "volume_confirmation_missing"
+
+
+def test_verified_completed_futures_volume_can_confirm_weak_option_activity(monkeypatch):
+    future = "NFO:NIFTY26SEPFUT"
+    _, signal = _evaluate(
+        monkeypatch,
+        enabled=False,
+        volume=450.0,
+        avg_volume=900.0,
+        futures_volume_ratio=0.1,
+        active_futures_symbol=future,
+        futures_completed_bar_volume_symbol=future,
+        futures_completed_bar_volume_ready=True,
+        futures_completed_bar_volume_provenance={
+            "ready": True,
+            "reason": "verified",
+            "source": "completed_futures_1m_bars",
+            "baseline_count": 5,
+            "bar_timestamp": "2026-09-10T10:00:00+05:30",
+            "ratio": 2.0,
+        },
+    )
+    assert signal is not None
+    assert signal.metadata["volume_confirmation_source"] == "futures"
+    assert signal.metadata["futures_volume_source"] == "verified_completed_futures_1m"
+
+
 def test_weak_option_candle_does_not_confirm_momentum(monkeypatch):
     strategy, signal = _evaluate(monkeypatch, open=102.8, close=103.0)
 
