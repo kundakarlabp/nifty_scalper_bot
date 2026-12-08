@@ -101,6 +101,7 @@ def validate_request(
         "paired_directional_volatile",
         "paired_trend_compression",
         "paired_vwap_adaptive_distance",
+        "paired_ofi_recovery",
     }:
         raise ValueError("unsupported research replay profile")
     if profile != "paired_adaptive" and mode != "runtime":
@@ -162,6 +163,10 @@ def validate_request(
         pinned is None or mode != "runtime" or "epoch_indexes" not in payload
     ):
         raise ValueError("vwap_distance_requires_pinned_epoch_selection")
+    if profile == "paired_ofi_recovery" and (
+        pinned is None or mode != "runtime" or "epoch_indexes" not in payload
+    ):
+        raise ValueError("ofi_recovery_requires_pinned_epoch_selection")
     if "epoch_indexes" in payload:
         if (
             pinned is None
@@ -173,6 +178,7 @@ def validate_request(
                 "paired_directional_volatile",
                 "paired_trend_compression",
                 "paired_vwap_adaptive_distance",
+                "paired_ofi_recovery",
             }
         ):
             raise ValueError("epoch_selection_requires_pinned_captured_baseline")
@@ -1356,6 +1362,14 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                 if adaptive_continuation_distance:
                     comparison_args = [
                         "--compare-vwap-adaptive-distance",
+                        "--regime-profile",
+                        "captured",
+                        "--stress-bps",
+                        "25",
+                    ]
+                if request.get("profile") == "paired_ofi_recovery":
+                    comparison_args = [
+                        "--compare-ofi-recovery",
                         "--regime-profile",
                         "captured",
                         "--stress-bps",
