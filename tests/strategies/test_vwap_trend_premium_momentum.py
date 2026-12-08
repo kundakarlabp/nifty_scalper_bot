@@ -166,7 +166,9 @@ def test_quote_counter_cannot_replace_completed_futures_volume(monkeypatch):
     assert strategy.last_no_vote_reason == "volume_confirmation_missing"
 
 
-def test_verified_completed_futures_volume_can_confirm_weak_option_activity(monkeypatch):
+def test_verified_completed_futures_volume_can_confirm_weak_option_activity(
+    monkeypatch,
+):
     future = "NFO:NIFTY26SEPFUT"
     _, signal = _evaluate(
         monkeypatch,
@@ -188,7 +190,10 @@ def test_verified_completed_futures_volume_can_confirm_weak_option_activity(monk
     )
     assert signal is not None
     assert signal.metadata["volume_confirmation_source"] == "futures"
-    assert signal.metadata["futures_volume_ratio_source"] == "verified_completed_futures_1m"
+    assert (
+        signal.metadata["futures_volume_ratio_source"]
+        == "verified_completed_futures_1m"
+    )
 
 
 def test_weak_option_candle_does_not_confirm_momentum(monkeypatch):
