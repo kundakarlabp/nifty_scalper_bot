@@ -899,6 +899,7 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
         ("live_trend_low_volume", "trend"),
         ("trend_down_low_volume", "trend"),
         ("low_volume_unconfirmed_structure", "unknown"),
+        ("low_volume_range", "unknown"),
         ("range", "range"),
         ("live", "trend"),
         ("live_rollback", "unknown"),
@@ -997,6 +998,7 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                             "live_trend_low_volume",
                             "trend_down_low_volume",
                             "low_volume_unconfirmed_structure",
+                            "low_volume_range",
                         }
                         else 1.0
                     ),
@@ -1015,7 +1017,7 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                         local_30bar_directional_efficiency=0.15,
                         local_30bar_displacement_atr=0.5,
                     )
-                if case in {"range", "spot_trend_future_range"}:
+                if case in {"range", "spot_trend_future_range", "low_volume_range"}:
                     result.update(
                         local_30bar_directional_efficiency=0.15,
                         local_30bar_displacement_atr=0.5,
