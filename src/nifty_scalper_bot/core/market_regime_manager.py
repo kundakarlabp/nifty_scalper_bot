@@ -1070,7 +1070,8 @@ class MarketRegimeManager:
                     "broader_efficiency=%s broader_displacement_atr=%s "
                     "structural_selection_policy=%s volume_alignment=%s "
                     "shadow_continuation_status=%s shadow_continuation_side=%s "
-                    "shadow_continuation_confirmed=%s"
+                    "shadow_continuation_confirmed=%s futures_side=%s "
+                    "futures_vwap=%s futures_vwap_slope_atr=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -1103,6 +1104,9 @@ class MarketRegimeManager:
                 snapshot.adjustments.get("shadow_continuation_status"),
                 snapshot.adjustments.get("shadow_continuation_side"),
                 snapshot.adjustments.get("shadow_continuation_confirmed"),
+                snapshot.adjustments.get("futures_structure_side"),
+                snapshot.adjustments.get("future_regime_vwap"),
+                snapshot.adjustments.get("future_regime_vwap_slope_atr"),
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
