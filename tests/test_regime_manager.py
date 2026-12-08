@@ -909,7 +909,10 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
         ("spot_trend_future_missing", "unknown"),
         ("misaligned", "unknown"),
         ("missing_vwap", "unknown"),
-        ("opposing_vwap", "unknown"),
+        ("opposing_vwap", "trend"),
+        ("trend_price_below_vwap", "trend"),
+        ("trend_down_price_above_vwap", "trend"),
+        ("both_opposing_vwap", "unknown"),
         ("future_volatile", "volatile"),
         ("future_event", "event"),
         ("spot_event", "event"),
@@ -1028,8 +1031,14 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     result["completed_bar_timestamp"] -= 60
                 if case == "missing_vwap":
                     result.pop("regime_vwap")
-                if case == "opposing_vwap":
+                if case in {"opposing_vwap", "both_opposing_vwap"}:
                     result["regime_vwap_slope_atr"] = -0.4
+                if case == "both_opposing_vwap":
+                    result["regime_vwap"] = 25040.0
+                if case == "trend_price_below_vwap":
+                    result["regime_vwap"] = 25040.0
+                if case == "trend_down_price_above_vwap":
+                    result["regime_vwap"] = 24960.0
                 if case == "future_volatile":
                     result["atr"] = 30.0
                 if case == "future_event":

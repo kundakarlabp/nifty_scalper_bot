@@ -1552,11 +1552,13 @@ class MarketRegimeDetector:
         # Coherent directional structure is the admission evidence. Center
         # crossings and absolute slope size are descriptive: requiring both
         # adds arbitrary vetoes to an otherwise confirmed trend.
+        # VWAP direction and price location corroborate the same trend.
+        # A pullback can briefly reverse either observation; require one
+        # VWAP corroboration, not both, after structure and EMA agree.
         if (
             efficiency >= 0.35
             and abs(displacement) >= 2.0
-            and slope * displacement > 0
-            and (price - vwap) * displacement > 0
+            and (slope * displacement > 0 or (price - vwap) * displacement > 0)
             and (fast - slow) * displacement > 0
         ):
             return "trend", "CE" if displacement > 0 else "PE"
