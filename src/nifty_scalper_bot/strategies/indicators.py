@@ -4,8 +4,10 @@ Responsibility: store canonical symbol-scoped OHLCV history in PriceHistory and
 calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
 contract is owned here rather than duplicated in strategy or regime callers.
 The completed-regime snapshot uses one contiguous, verified session history
-and publishes causal 30/60-bar structural features for transition research.
+and publishes causal 30/60-bar structural features and rolling futures VWAP.
 Completed history ingestion rejects explicitly synthetic or unfinished rows.
+An isolated replay hypothesis can warm ADX with verified prior-session bars;
+current-session EMA, ATR, volume, structure and timestamps remain authoritative.
 Session VWAP slope uses the same validated as-of session anchors as VWAP.
 
 Safety: missing or insufficient underlying bar history must never be turned
@@ -25,6 +27,10 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_regime_enabled,
+    opening_adx_warmup_replay_enabled,
+)
 from nifty_scalper_bot.data.normalizers import is_observed_completed_row
 from nifty_scalper_bot.strategies.runtime_context_contract import (
     normalise_live_direction_context,
@@ -752,6 +758,14 @@ class IndicatorEngine:
         session_open = local_now.replace(hour=9, minute=15, second=0, microsecond=0)
         session_close = local_now.replace(hour=15, minute=30, second=0, microsecond=0)
         observed: dict[datetime, tuple[float, float, float, float, float]] = {}
+        warmup = symbol.upper() == "NSE:NIFTY" and opening_adx_warmup_replay_enabled()
+        prior_open = session_open - timedelta(
+            days=3 if session_open.weekday() == 0 else 1
+        )
+        prior_end = prior_open.replace(hour=15, minute=29)
+        prior_start = prior_end - timedelta(minutes=27)
+        prior: dict[datetime, tuple[float, float, float, float, float]] = {}
+        prior_invalid = False
         try:
             for row in self.get_history(symbol, count=400, field="bars"):
                 if row.get("is_complete") is not True or not is_observed_completed_row(
@@ -767,9 +781,13 @@ class IndicatorEngine:
                 if stamp.tzinfo is None:
                     return {}
                 stamp = stamp.astimezone(_INDIA_TZ)
-                if not session_open <= stamp < session_close:
+                prior_row = warmup and prior_start <= stamp <= prior_end
+                if not prior_row and not session_open <= stamp < session_close:
                     continue
                 if stamp.second or stamp.microsecond:
+                    if prior_row:
+                        prior_invalid = True
+                        continue
                     return {}
                 if (local_now - stamp).total_seconds() < 60:
                     continue
@@ -786,7 +804,15 @@ class IndicatorEngine:
                     or not 0 < low <= min(opening, close) <= max(opening, close) <= high
                     or volume < 0
                 ):
+                    if prior_row:
+                        prior_invalid = True
+                        continue
                     return {}
+                if prior_row:
+                    if stamp in prior and prior[stamp] != values:
+                        prior_invalid = True
+                    prior[stamp] = values
+                    continue
                 if stamp in observed and observed[stamp] != values:
                     return {}
                 observed[stamp] = values
@@ -833,8 +859,29 @@ class IndicatorEngine:
                 if efficiency is not None:
                     features["local_30bar_directional_efficiency"] = efficiency
         if len(closes) >= 21:
-            features["ema_fast"] = self._calculate_ema(closes, 9)
-            features["ema_slow"] = self._calculate_ema(closes, 21)
+            ema_fast = self._calculate_ema(closes, 9)
+            ema_slow = self._calculate_ema(closes, 21)
+            features["ema_fast"] = ema_fast
+            features["ema_slow"] = ema_slow
+            if (
+                warmup
+                and len(closes) < 28
+                and stamps[0] == session_open
+                and not prior_invalid
+                and len(prior) == 28
+                and (closes[-1] - closes[0]) * (ema_fast - ema_slow) > 0
+            ):
+                # Exact previous weekday close tail; no overnight synthetic
+                # bars, no prior volume or substitution for current structure.
+                # The real overnight gap remains in the experimental ADX.
+                seed = [prior[stamp] for stamp in sorted(prior)]
+                features["adx"] = self._calculate_adx(
+                    [row[1] for row in seed] + highs,
+                    [row[2] for row in seed] + lows,
+                    [row[3] for row in seed] + closes,
+                    14,
+                )
+                features["opening_adx_warmup_bars"] = float(len(seed))
         if len(closes) >= 28:
             features["adx"] = self._calculate_adx(highs, lows, closes, 14)
         if len(closes) >= 60:
@@ -854,6 +901,25 @@ class IndicatorEngine:
         ):
             baseline = sum(volumes[-21:-1]) / 20
             features["volume_spike_ratio"] = volumes[-1] / baseline
+        if (
+            futures_regime_enabled()
+            and symbol.upper().endswith("FUT")
+            and len(rows) >= 30
+            and all(volume > 0 for volume in volumes[-25:])
+            and atr > 0
+        ):
+            # Two causal, overlapping 20-minute traded-volume anchors, five
+            # completed minutes apart. No index volume or provisional bar.
+            typical = [
+                (high + low + close) / 3
+                for high, low, close in zip(highs[-25:], lows[-25:], closes[-25:])
+            ]
+            current_value = sum(p * v for p, v in zip(typical[-20:], volumes[-20:]))
+            previous_value = sum(p * v for p, v in zip(typical[:-5], volumes[-25:-5]))
+            current = current_value / sum(volumes[-20:])
+            previous = previous_value / sum(volumes[-25:-5])
+            features["regime_vwap"] = current
+            features["regime_vwap_slope_atr"] = (current - previous) / atr
         return features
 
     def get_indicators(

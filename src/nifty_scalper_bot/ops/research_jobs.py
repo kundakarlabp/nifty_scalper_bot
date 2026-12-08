@@ -5,7 +5,7 @@ replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
 run_recorded_replays supports captured-config, paired exits, local-range and
-directional VOLATILE VWAP, adaptive continuation distance and TCB research
+directional VOLATILE VWAP, adaptive continuation distance, TCB and OFI recovery research
 on the host's existing tape;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
@@ -101,6 +101,7 @@ def validate_request(
         "paired_directional_volatile",
         "paired_trend_compression",
         "paired_vwap_adaptive_distance",
+        "paired_ofi_recovery",
     }:
         raise ValueError("unsupported research replay profile")
     if profile != "paired_adaptive" and mode != "runtime":
@@ -162,6 +163,10 @@ def validate_request(
         pinned is None or mode != "runtime" or "epoch_indexes" not in payload
     ):
         raise ValueError("vwap_distance_requires_pinned_epoch_selection")
+    if profile == "paired_ofi_recovery" and (
+        pinned is None or mode != "runtime" or "epoch_indexes" not in payload
+    ):
+        raise ValueError("ofi_recovery_requires_pinned_epoch_selection")
     if "epoch_indexes" in payload:
         if (
             pinned is None
@@ -173,6 +178,7 @@ def validate_request(
                 "paired_directional_volatile",
                 "paired_trend_compression",
                 "paired_vwap_adaptive_distance",
+                "paired_ofi_recovery",
             }
         ):
             raise ValueError("epoch_selection_requires_pinned_captured_baseline")
@@ -1361,6 +1367,15 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         "--stress-bps",
                         "25",
                     ]
+                ofi_recovery = request.get("profile") == "paired_ofi_recovery"
+                if ofi_recovery:
+                    comparison_args = [
+                        "--compare-ofi-recovery",
+                        "--regime-profile",
+                        "captured",
+                        "--stress-bps",
+                        "25",
+                    ]
                 with (run_directory / "worker.log").open("w") as log:
                     try:
                         result = subprocess.run(
@@ -1423,6 +1438,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                             or directional_volatile
                                             or trend_compression
                                             or adaptive_continuation_distance
+                                            or ofi_recovery
                                         )
                                         else {}
                                     ),

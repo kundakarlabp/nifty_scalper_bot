@@ -45,6 +45,19 @@ ctx.market_regime_manager.ingest_snapshot(snap)
 7. If still blocked, adjust strategy thresholds before loosening regime guards.
 
 
+## Futures-led live policy
+
+The canonical LIVE classifier defaults to completed, same-minute active NIFTY
+futures price, volume, ATR, EMA and ADX, with causal rolling VWAP/structure
+preferred for sufficiently proven TREND/RANGE. No spot directional label can
+substitute for absent futures evidence. Spot remains the same-minute reference
+for independent price hazards and the intrabar shock latch. Missing required
+futures evidence stays UNKNOWN. The existing adjacent completed-bar confirmation,
+volatility/event/low-activity vetoes, sizing limits and entry gates remain binding.
+Set `REGIME_FUTURES_LED_ENABLED=false` for rollback to the prior spot-led policy
+at the next broker-safe release. This is an owner-authorized live policy change,
+not a claim of improved net expectancy.
+
 ## Stable regime state
 
 The detector publishes raw observations; `MarketRegimeManager` owns the accepted

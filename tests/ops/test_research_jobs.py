@@ -1051,6 +1051,11 @@ def test_runtime_mode_is_bounded_and_requires_no_operator_login(tmp_path, monkey
             "--compare-vwap-adaptive-distance",
             "vwap_distance_requires_pinned_epoch_selection",
         ),
+        (
+            "paired_ofi_recovery",
+            "--compare-ofi-recovery",
+            "ofi_recovery_requires_pinned_epoch_selection",
+        ),
     ],
 )
 def test_paired_entry_request_reuses_verified_epoch_worker(
