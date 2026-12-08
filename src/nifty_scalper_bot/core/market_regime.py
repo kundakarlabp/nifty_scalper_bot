@@ -11,7 +11,9 @@ can select the canonical regime under the production v2 policy or an isolated
 replay comparison, preserving independent volatility protection; the isolated
 local-center comparison tests a wider displacement boundary. A separate shadow
 continuation diagnostic distinguishes incomplete evidence from structural ambiguity
-without selecting a regime or authorizing an entry. Completed spot reference
+without selecting a regime or authorizing an entry. Isolated futures-led UNKNOWN
+recovery uses aligned rolling VWAP and structure without changing spot safety.
+Completed spot reference
 prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
@@ -33,7 +35,10 @@ from typing import Callable, Deque, Dict, Iterable, Mapping, Sequence, cast
 
 import nifty_scalper_bot.config.settings as app_settings
 from nifty_scalper_bot.config.regime_ontology import MarketRegime
-from nifty_scalper_bot.config.strategy_taxonomy import range_vwap_local_replay_enabled
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_regime_replay_enabled,
+    range_vwap_local_replay_enabled,
+)
 from nifty_scalper_bot.infra.metrics import METRICS
 from nifty_scalper_bot.risk.regime_sizing import RegimeSizer, RegimeType
 from nifty_scalper_bot.utils.logging import get_logger
@@ -671,6 +676,38 @@ class MarketRegimeDetector:
                 adjustments["volatility_risk_confidence"] = volatility_risk
                 adjustments["research_baseline_regime"] = baseline_regime
                 adjustments["research_baseline_confidence"] = baseline_confidence
+            if (
+                futures_regime_replay_enabled()
+                and regime == "unknown"
+                and reason == "range_evidence_unverified"
+                and snapshot is None
+                and volatility_risk == 0
+                and effective_atr is not None
+                and effective_atr < params.atr_volatile_threshold
+                and price is not None
+                and evidence_at is not None
+                and evidence_at % 60 == 0
+                and 60 <= time.time() - evidence_at <= 180
+                and verified_bars is not None
+                and verified_bars >= 15
+                and volume_ratio is not None
+                and volume_ratio >= params.calm_volume_multiple
+            ):
+                future = self._futures_structure_candidate(
+                    indicators, params, evidence_at
+                )
+                if future is not None:
+                    regime, side = future
+                    baseline_size = cast(float, adjustments["sizing_multiplier"])
+                    selected = self._build_adjustments(regime)
+                    selected["sizing_multiplier"] = min(
+                        baseline_size, cast(float, selected["sizing_multiplier"])
+                    )
+                    adjustments.update(selected)
+                    adjustments["research_baseline_regime"] = "unknown"
+                    adjustments["research_futures_structure_side"] = side
+                    confidence = 0.72 if regime == "trend" else 0.63
+                    reason = "futures_vwap_structure_replay"
             # Research-only: large displacement can compensate for moderate
             # efficiency, but cannot override direction or safety evidence.
             if regime == "unknown":
@@ -1390,6 +1427,75 @@ class MarketRegimeDetector:
             "range": range_reason,
         }
         return scores, reasons
+
+    def _futures_structure_candidate(
+        self,
+        indicators: Mapping[str, float | Sequence[float] | None],
+        params: RegimeParameters,
+        evidence_at: float,
+    ) -> tuple[str, str | None] | None:
+        """Test a causal futures VWAP/structure hypothesis, not an ADX cutoff."""
+        def feature(key: str) -> float | None:
+            return self._extract_float(indicators, (f"future_{key}",))
+
+        bars = feature("verified_completed_bars")
+        atr = feature("atr")
+        price = feature("price")
+        fast = feature("ema_fast")
+        slow = feature("ema_slow")
+        efficiency = feature("local_30bar_directional_efficiency")
+        displacement = feature("local_30bar_displacement_atr")
+        crossings = feature("local_30bar_center_crossings")
+        vwap = feature("regime_vwap")
+        slope = feature("regime_vwap_slope_atr")
+        momentum = self._price_momentum(
+            price, self._extract_series(indicators, ("future_price_series",))
+        )
+        if (
+            feature("completed_bar_timestamp") != evidence_at
+            or bars is None
+            or bars < 30
+            or price is None
+            or price <= 0
+            or atr is None
+            or not 0 < atr < params.atr_volatile_threshold
+            or atr * params.atr_reference_index_level / price
+            >= params.atr_volatile_threshold
+            or momentum is None
+            or abs(momentum) >= params.price_momentum_volatile
+            or fast is None
+            or slow is None
+            or min(fast, slow) <= 0
+            or efficiency is None
+            or not 0 <= efficiency <= 1
+            or displacement is None
+            or crossings is None
+            or crossings < 0
+            or vwap is None
+            or vwap <= 0
+            or slope is None
+        ):
+            return None
+        # Fixed exploratory boundaries, not calibrated probabilities. ADX
+        # remains part of the captured classifier, not a mandatory recovery gate.
+        if (
+            efficiency >= 0.35
+            and abs(displacement) >= 2.0
+            and crossings <= 2
+            and abs(slope) >= 0.2
+            and slope * displacement > 0
+            and (price - vwap) * displacement > 0
+            and (fast - slow) * displacement > 0
+        ):
+            return "trend", "CE" if displacement > 0 else "PE"
+        if (
+            efficiency <= 0.25
+            and abs(displacement) <= 3.0
+            and crossings >= 3
+            and abs(slope) < 0.2
+        ):
+            return "range", None
+        return None
 
     def _classify(
         self,
