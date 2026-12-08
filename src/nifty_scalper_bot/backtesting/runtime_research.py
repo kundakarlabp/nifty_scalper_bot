@@ -914,9 +914,8 @@ def run_runtime_session(
                     broker.publish_updates()
 
                 if (
-                    (opening_adx_warmup or futures_opening_25)
-                    and warmup_refresh_count != regime_refresh_count
-                ):
+                    opening_adx_warmup or futures_opening_25
+                ) and warmup_refresh_count != regime_refresh_count:
                     warmup_refresh_count = regime_refresh_count
                     raw = ctx.market_regime_manager.get_raw_snapshot()
                     if raw is not None:
