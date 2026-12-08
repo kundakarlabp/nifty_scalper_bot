@@ -623,3 +623,48 @@ def test_orderflow_material_context_change_logs_after_one_minute(
     clock[0] = 161.0
     assert strategy._evaluate_signal(SYMBOL, indicators, 100.25) is not None
     assert logger.info.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("mode", "isolated", "released"),
+    [
+        ("LIVE", True, False),
+        ("LIVE_SIMULATION", False, False),
+        ("LIVE_SIMULATION", True, True),
+    ],
+)
+def test_ofi_recovery_ablation_requires_isolation_and_clean_window(
+    monkeypatch, mode, isolated, released
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "true" if isolated else "false")
+    monkeypatch.setenv("BROKER_SIMULATION", "true")
+    monkeypatch.setenv("ORDERFLOW_OFI_RECOVERY_REPLAY", "true")
+    monkeypatch.setenv("ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED", "false")
+    monkeypatch.setenv("ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS", "15")
+    for key in (
+        "ALLOW_NETWORK",
+        "ALLOW_REAL_BROKER",
+        "ENABLE_LIVE",
+        "ENABLE_LIVE_TRADING",
+        "ORDERS__ENABLE_LIVE",
+    ):
+        monkeypatch.setenv(key, "false")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=-0.5, supports=False)
+    adverse = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert adverse is not None
+    assert adverse.metadata["effective_context_conflict"] is True
+    indicators.update(ofi_1s_normalized=0.5, ofi_3s_normalized=0.5)
+    indicators["quote_update_version"] = 4
+    clock[0] = 102.9
+    early = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert early is not None
+    assert early.metadata["range_research_holdoff_active"] is True
+    clock[0] = 103.1
+    indicators["quote_update_version"] = 5
+    recovered = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert recovered is not None
+    assert recovered.metadata["range_research_holdoff_active"] is (not released)
