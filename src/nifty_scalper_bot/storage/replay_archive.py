@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
+from nifty_scalper_bot.config.strategy_taxonomy import futures_regime_enabled
 from nifty_scalper_bot.utils.serialization import to_json_safe
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -61,7 +62,7 @@ _PREFIXES = (
 
 def capture_environment() -> dict[str, str]:
     """Capture decision settings only; never archive operator credentials."""
-    return {
+    captured = {
         key: value
         for key, value in sorted(os.environ.items())
         if key.startswith(_PREFIXES)
@@ -69,6 +70,11 @@ def capture_environment() -> dict[str, str]:
             word in key for word in ("SECRET", "PASSWORD", "API_KEY", "TOKEN", "URL")
         )
     }
+    if os.getenv("EXECUTION_MODE", "").strip().upper() == "LIVE":
+        captured["REGIME_FUTURES_LED_ENABLED"] = (
+            "true" if futures_regime_enabled() else "false"
+        )
+    return captured
 
 
 def capture_settings(settings: Any) -> dict[str, Any]:
