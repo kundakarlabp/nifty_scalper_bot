@@ -525,6 +525,16 @@ def run_runtime_session(
         or vwap_adaptive_continuation_distance
     ):
         raise ValueError("replay_futures_regime_requires_captured_portfolio")
+    captured_futures = (
+        regime_profile == "captured"
+        and str(configuration.get("REGIME_FUTURES_LED_ENABLED", "false"))
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"}
+    )
+    effective_futures = futures_led_regime or captured_futures
+    if effective_futures and range_vwap_local:
+        raise ValueError("replay_futures_regime_conflicts_with_local_range_ablation")
     adaptive_value, adaptive_source = _resolve_replay_adaptive_policy(configuration)
     overrides = {
         **configuration,
@@ -546,7 +556,7 @@ def run_runtime_session(
         ),
         "ORDERFLOW_OFI_RECOVERY_REPLAY": "true" if ofi_recovery else "false",
         "REGIME_OPENING_ADX_WARMUP_REPLAY": ("true" if opening_adx_warmup else "false"),
-        "REGIME_FUTURES_LED_REPLAY": "true" if futures_led_regime else "false",
+        "REGIME_FUTURES_LED_REPLAY": "true" if effective_futures else "false",
         "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
             "true" if vwap_adaptive_continuation_distance else "false"
         ),
@@ -1002,7 +1012,11 @@ def run_runtime_session(
                 "captured_portfolio_preserved": expected_roles is not None,
                 "ofi_recovery_replay": ofi_recovery,
                 "opening_adx_warmup_replay": opening_adx_warmup,
-                "futures_led_regime_replay": futures_led_regime,
+                "futures_led_regime_replay": effective_futures,
+                "futures_led_regime_source": (
+                    "research_override" if futures_led_regime else "captured_policy"
+                    if captured_futures else "baseline"
+                ),
                 "opening_adx_warmup_completed_bars": sorted(warmup_bar_timestamps),
                 "vwap_adaptive_continuation_distance_replay": (
                     vwap_adaptive_continuation_distance
