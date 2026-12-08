@@ -9,7 +9,8 @@ evaluation epochs, structural selection policy and multi-horizon evidence.
 Missing and recovered volume evidence have independent log throttles.
 Shadow continuation uses the existing bounded history to prove adjacent same-side
 candidates; this diagnostic never changes the raw or stable entry regime.
-An isolated futures-led experiment consumes only same-minute futures evidence.
+The live futures-led policy consumes same-minute futures price and volume;
+spot remains the independent safety reference.
 A bounded close-alignment window defers provisional classification and entry
 without consuming directional confirmation; missing volume beyond it remains optional.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
@@ -38,7 +39,7 @@ from typing import Any, Deque, Mapping, MutableMapping
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
-from nifty_scalper_bot.config.strategy_taxonomy import futures_regime_replay_enabled
+from nifty_scalper_bot.config.strategy_taxonomy import futures_regime_enabled
 from nifty_scalper_bot.core.market_regime import (
     MarketRegimeDetector,
     RegimeSnapshot,
@@ -839,6 +840,9 @@ class MarketRegimeManager:
                 # as of the spot bar close, even if the futures worker has
                 # already published a newer completed bar.
                 data.pop("volume_spike_ratio", None)
+                futures_policy = futures_regime_enabled()
+                if futures_policy:
+                    data["futures_regime_requested"] = 1.0
                 spot_bar = data.get("completed_bar_timestamp")
                 active_future = getattr(self.datahub, "get_active_futures_symbol", None)
                 volume_alignment = "spot_evidence_unavailable"
@@ -884,18 +888,21 @@ class MarketRegimeManager:
                         ):
                             data["volume_spike_ratio"] = ratio
                             volume_alignment = "aligned"
-                            if futures_regime_replay_enabled():
+                            if futures_policy:
                                 for key in (
                                     "completed_bar_timestamp",
                                     "verified_completed_bars",
                                     "price",
                                     "price_series",
                                     "atr",
+                                    "adx",
                                     "ema_fast",
                                     "ema_slow",
                                     "local_30bar_directional_efficiency",
                                     "local_30bar_displacement_atr",
                                     "local_30bar_center_crossings",
+                                    "broader_60bar_directional_efficiency",
+                                    "broader_60bar_displacement_atr",
                                     "regime_vwap",
                                     "regime_vwap_slope_atr",
                                 ):
