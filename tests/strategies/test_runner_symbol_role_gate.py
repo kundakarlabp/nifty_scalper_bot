@@ -865,6 +865,63 @@ def test_independent_cash_fallback_fails_closed(monkeypatch, change) -> None:
     )
 
 
+@pytest.mark.parametrize("nearer_invalid", ["stale_quote", "unaffordable_ask", "stale_bar"])
+def test_cash_fallback_ignores_nearer_contract_without_current_proof(
+    monkeypatch, nearer_invalid
+) -> None:
+    from datetime import timedelta
+
+    bot, _manager, _risk, orders, selected, nearer, quotes = (
+        _independent_fallback_runner(monkeypatch, cash_fallback=True)
+    )
+    farther = "NFO:NIFTY26JUN24100CE"
+    monkeypatch.setenv("MAX_REPLACEMENT_STRIKE_DISTANCE", "100")
+    monkeypatch.setenv("LIVE_ENTRY_MAX_NEAR_ATM_DISTANCE", "200")
+    bot._active_symbols.add(farther)
+    bot._tracked_symbols.add(farther)
+    bot._active_option_symbols.add(farther)
+    bot._active_basket_token_by_symbol[farther] = 3
+    bot._eval_option_whitelist.add(farther)
+    bot._last_bar_ts[farther] = datetime.now(timezone.utc)
+    bot._symbol_history[farther] = [{"timestamp": time.time()}] * 100
+    bot._history_ready_by_symbol[farther] = True
+    bot._data_phase[farther] = "LIVE"
+    bot._symbol_state[farther] = SymbolRuntimeState(farther, 55)
+    bot._symbol_state[farther].active = True
+    bot._symbol_states[farther] = SymbolState.READY
+    quotes[farther] = {"ltp": 90.0, "bid": 89.9, "ask": 90.1, "tick_age_ms": 100}
+    decisions = {
+        symbol: evaluate_minimum_lot_affordability(
+            symbol=symbol,
+            quote=quote,
+            order_manager=orders,
+            fallback_balance=8000.0,
+        ).to_dict()
+        for symbol, quote in quotes.items()
+    }
+    bot.set_runtime_readiness(
+        data_hard_ready=True,
+        evaluation_ready=True,
+        live_orders_armed=True,
+        minimum_lot_affordability_by_symbol=decisions,
+        capacity_observed_mono=time.monotonic(),
+    )
+    # With two qualified OTM legs, route only the nearer one.
+    assert bot._entry_evaluation_route(nearer) == EntryEvaluationRoute.OPTION_CANDIDATE
+    assert bot._entry_evaluation_route(farther) == EntryEvaluationRoute.CONTEXT_ONLY
+
+    if nearer_invalid == "stale_quote":
+        quotes[nearer]["tick_age_ms"] = 100_000
+    elif nearer_invalid == "unaffordable_ask":
+        quotes[nearer].update(ltp=140.0, bid=139.9, ask=140.1)
+    else:
+        bot._last_bar_ts[nearer] = datetime.now(timezone.utc) - timedelta(minutes=5)
+
+    assert bot._entry_evaluation_route(nearer) == EntryEvaluationRoute.CONTEXT_ONLY
+    assert bot._entry_evaluation_route(farther) == EntryEvaluationRoute.OPTION_CANDIDATE
+    assert bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
+
+
 def test_itm_fallback_accepts_full_depth_quote(monkeypatch) -> None:
     bot, _manager, _risk, _orders, _selected, candidate, quotes = (
         _independent_fallback_runner(monkeypatch)
