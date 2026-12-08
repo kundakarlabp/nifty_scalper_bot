@@ -31,9 +31,10 @@ Runtime role:
   second risk authority.
 - Checks independent original/replacement expiry, strike, side, premium,
   and basket eligibility before affordability and again before final order routing.
-- Evaluates one separately quoted, completed-bar ITM candidate when the selected
-  option is below the execution premium floor; the candidate's own strategy
-  vote remains pinned to that contract, without transplanting an ATM thesis.
+- Routes independently qualified nearby options when the selected premium is
+  too low or one lot is cash-unaffordable. Reuses the app's bounded capacity
+  evidence, canonical quotes and existing contract/strike guards; never
+  transplants a selected option's thesis or authorizes an order from readiness.
 - Rejects changed-contract premium plans whose materialized stop widens beyond
   the selected candidate or lacks finite, same-contract entry/exit geometry.
 - Pins each live candidate decision to one active basket generation and reports
@@ -160,6 +161,7 @@ from nifty_scalper_bot.execution.affordability import (
     evaluate_minimum_lot_affordability,
 )
 from nifty_scalper_bot.execution.bracket_manager import tick_exchange_epoch
+from nifty_scalper_bot.execution.margin_engine import estimate_fallback_cash_required
 from nifty_scalper_bot.execution.order_manager import OrderType, TradePlan
 from nifty_scalper_bot.execution.order_state_machine import (
     ExecutionState,
@@ -1028,6 +1030,9 @@ class StrategyRunner:
         self._runtime_evaluation_ready = False
         self._runtime_live_orders_armed = False
         self._runtime_execution_ready_by_symbol: dict[str, bool] = {}
+        self._runtime_capacity_snapshot: tuple[
+            float, tuple[str, str], dict[str, int], dict[str, dict[str, object]]
+        ] | None = None
         self._runtime_symbol_last_ready_at: dict[str, float] = {}
         self._runtime_readiness_reason: str | None = None
         self._runtime_readiness_recompute_callback: Callable[[str], Any] | None = None
@@ -4426,8 +4431,10 @@ class StrategyRunner:
         atm_strike: int | float | str | None = None,
         option_symbols: list[str] | tuple[str, ...] | set[str] | None = None,
         execution_ready_by_symbol: Mapping[str, bool] | None = None,
+        minimum_lot_affordability_by_symbol: Mapping[str, Mapping[str, object]] | None = None,
+        capacity_observed_mono: float | None = None,
     ) -> None:
-        """Set app-level runtime readiness flags. Args: flags/reason. Returns: none. Raises: none."""
+        """Publish app readiness and optional observed minimum-lot capacity evidence."""
         self._runtime_data_hard_ready = bool(data_hard_ready)
         self._runtime_evaluation_ready = bool(evaluation_ready)
         worker_stalled = bool(getattr(self, "_entry_eval_stall_disarmed", False))
@@ -4467,6 +4474,30 @@ class StrategyRunner:
                 selected_pe=selected_pe,
                 atm_strike=atm_strike,
                 option_symbols=option_symbols,
+            )
+        if minimum_lot_affordability_by_symbol is not None:
+            # Store one read-only routing snapshot, not a second affordability
+            # authority. Re-arming without a new observation must not renew it.
+            pair = (
+                normalize_symbol(str(getattr(self, "_active_selected_ce", "") or "")),
+                normalize_symbol(str(getattr(self, "_active_selected_pe", "") or "")),
+            )
+            requested_pair = (
+                normalize_symbol(str(selected_ce or pair[0])),
+                normalize_symbol(str(selected_pe or pair[1])),
+            )
+            self._runtime_capacity_snapshot = (
+                (
+                    capacity_observed_mono,
+                    pair,
+                    dict(getattr(self, "_active_basket_token_by_symbol", {}) or {}),
+                    {
+                        normalize_symbol(str(sym)): dict(decision)
+                        for sym, decision in minimum_lot_affordability_by_symbol.items()
+                    },
+                )
+                if capacity_observed_mono is not None and pair == requested_pair
+                else None
             )
         log_throttled(
             self._logger,
@@ -13910,7 +13941,7 @@ class StrategyRunner:
         return "unknown"
 
     def _independent_premium_fallback_eligible(self, symbol: str) -> bool:
-        """Allow own-contract evaluation only for a fresh nearest-ITM alternative."""
+        """Route a fresh independent ITM premium or cash-affordable OTM alternative."""
         policy = resolve_entry_policy()
         if (
             not policy.is_live
@@ -13946,7 +13977,9 @@ class StrategyRunner:
         candidate_strike = self._extract_strike_from_symbol(candidate)
         if original_strike is None or candidate_strike is None:
             return False
-        if candidate_strike != original_strike + (50 if side == "PE" else -50):
+        strike_offset = (candidate_strike - original_strike) * (1 if side == "CE" else -1)
+        cash_fallback = strike_offset > 0
+        if not cash_fallback and strike_offset != -50:
             return False
         # Reuse the existing same-side, expiry, strike and basket restrictions.
         # The premium-jump test is only for transplanting a different contract's
@@ -13959,6 +13992,58 @@ class StrategyRunner:
         )
         if blocker is not None:
             return False
+        capacity_decisions = {}
+        if cash_fallback:
+            # The app already checks near-ATM identity, delivery and cash
+            # capacity. Missing, expired, rotated or indeterminate proof must
+            # not expand the evaluation universe.
+            snapshot = getattr(self, "_runtime_capacity_snapshot", None)
+            if snapshot is None:
+                return False
+            observed_mono, pair, observed_tokens, capacity_decisions = snapshot
+            ttl = float(os.getenv("RUNNER_EXECUTION_READY_TTL_SECONDS", "60") or "60")
+            if not 0.0 <= time.monotonic() - observed_mono <= ttl:
+                return False
+            if pair[0 if side == "CE" else 1] != selected:
+                return False
+            if any(observed_tokens.get(sym) != tokens.get(sym) for sym in (selected, candidate)):
+                return False
+            selected_capacity = capacity_decisions.get(selected, {})
+            candidate_capacity = capacity_decisions.get(candidate, {})
+            if not (
+                selected_capacity.get("determinate") is True
+                and selected_capacity.get("cash_affordable") is False
+                and candidate_capacity.get("determinate") is True
+                and candidate_capacity.get("affordable") is True
+                and self._live_entry_candidate_eligibility(candidate)[0]
+            ):
+                return False
+            # Keep at most the nearest known ready OTM leg for each side,
+            # even when the configured strike window permits several strikes.
+            for other, decision in capacity_decisions.items():
+                if (
+                    other == candidate
+                    or other not in active
+                    or not tokens.get(other)
+                    or observed_tokens.get(other) != tokens.get(other)
+                    or (whitelist and other not in whitelist)
+                    or self._contract_side_from_symbol(other) != side
+                    or decision.get("determinate") is not True
+                    or decision.get("affordable") is not True
+                ):
+                    continue
+                other_strike = self._extract_strike_from_symbol(other)
+                if other_strike is None:
+                    continue
+                other_offset = (other_strike - original_strike) * (1 if side == "CE" else -1)
+                # A nearer leg can veto only when it passes every current
+                # quote, bar, cash, contract and readiness check itself.
+                # The strictly smaller offset bounds this recursive check.
+                if (
+                    0 < other_offset < strike_offset
+                    and self._independent_premium_fallback_eligible(other)
+                ):
+                    return False
         if self._history_count_for_symbol(candidate) < self._required_bars_for_symbol(
             candidate
         ):
@@ -13997,9 +14082,42 @@ class StrategyRunner:
                 return False
             if not math.isfinite(ltp) or ltp <= 0:
                 return False
-            if quote_symbol == selected and ltp >= floor:
-                return False
             if quote_symbol == candidate and not (floor <= ltp <= ceiling):
+                return False
+            if not cash_fallback:
+                if quote_symbol == selected and ltp >= floor:
+                    return False
+                continue
+            # Reprice the existing cash proof at the current executable ask
+            # using the same margin estimator, without polling the broker.
+            capacity = capacity_decisions.get(quote_symbol, {})
+            try:
+                lot_size = int(capacity["lot_size"])
+                cash_limit = float(capacity["executable_capacity"])
+                margin_factor = float(capacity["margin_factor"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return False
+            ask = quote_proof.ask
+            if (
+                ask is None
+                or lot_size <= 0
+                or not math.isfinite(cash_limit)
+                or cash_limit <= 0
+                or not math.isfinite(margin_factor)
+                or margin_factor <= 0
+            ):
+                return False
+            required = estimate_fallback_cash_required(
+                symbol=quote_symbol,
+                side="BUY",
+                price=ask,
+                quantity=lot_size,
+                margin_factor=margin_factor,
+            )
+            if quote_symbol == selected:
+                if ltp < floor or required <= cash_limit:
+                    return False
+            elif required > cash_limit:
                 return False
         return True
 
@@ -19734,7 +19852,7 @@ class StrategyRunner:
                             selected_symbol
                         )
                 elif metadata.get("_independent_premium_fallback") is True:
-                    # An independently qualified ITM signal is not a transfer
+                    # An independently qualified alternative is not a transfer
                     # of the selected ATM contract's thesis. OrderManager still
                     # needs the existing explicit basket-alternative permit to
                     # accept its token; grant it only after rechecking origin,
