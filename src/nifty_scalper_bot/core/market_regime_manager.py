@@ -9,6 +9,7 @@ evaluation epochs, structural selection policy and multi-horizon evidence.
 Missing and recovered volume evidence have independent log throttles.
 Shadow continuation uses the existing bounded history to prove adjacent same-side
 candidates; this diagnostic never changes the raw or stable entry regime.
+An isolated futures-led experiment consumes only same-minute futures evidence.
 A bounded close-alignment window defers provisional classification and entry
 without consuming directional confirmation; missing volume beyond it remains optional.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
@@ -37,6 +38,7 @@ from typing import Any, Deque, Mapping, MutableMapping
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
+from nifty_scalper_bot.config.strategy_taxonomy import futures_regime_replay_enabled
 from nifty_scalper_bot.core.market_regime import (
     MarketRegimeDetector,
     RegimeSnapshot,
@@ -882,6 +884,23 @@ class MarketRegimeManager:
                         ):
                             data["volume_spike_ratio"] = ratio
                             volume_alignment = "aligned"
+                            if futures_regime_replay_enabled():
+                                for key in (
+                                    "completed_bar_timestamp",
+                                    "verified_completed_bars",
+                                    "price",
+                                    "price_series",
+                                    "atr",
+                                    "ema_fast",
+                                    "ema_slow",
+                                    "local_30bar_directional_efficiency",
+                                    "local_30bar_displacement_atr",
+                                    "local_30bar_center_crossings",
+                                    "regime_vwap",
+                                    "regime_vwap_slope_atr",
+                                ):
+                                    if key in future_data:
+                                        data[f"future_{key}"] = future_data[key]
                         else:
                             volume_alignment = "future_volume_unavailable"
                 # Unavailable history is an explicit raw UNKNOWN, not a refresh
