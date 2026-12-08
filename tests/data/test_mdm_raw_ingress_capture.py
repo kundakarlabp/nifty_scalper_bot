@@ -29,6 +29,21 @@ def _capture_owner():
     return mdm
 
 
+def test_raw_capture_defaults_on_only_for_recorded_live(monkeypatch) -> None:
+    monkeypatch.delenv("REPLAY_RAW_INGRESS_ENABLED", raising=False)
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("REPLAY_CAPTURE_ENABLED", "true")
+    assert MarketDataManager(kite=None)._raw_ingress_enabled
+    monkeypatch.setenv("REPLAY_CAPTURE_ENABLED", "false")
+    assert not MarketDataManager(kite=None)._raw_ingress_enabled
+    monkeypatch.setenv("REPLAY_CAPTURE_ENABLED", "true")
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE_SIMULATION")
+    assert not MarketDataManager(kite=None)._raw_ingress_enabled
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("REPLAY_RAW_INGRESS_ENABLED", "false")
+    assert not MarketDataManager(kite=None)._raw_ingress_enabled
+
+
 def test_raw_capture_precedes_lossy_enqueue_callback(monkeypatch) -> None:
     mdm = _capture_owner()
     mdm._main_loop = SimpleNamespace(is_running=lambda: True)

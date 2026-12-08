@@ -1280,6 +1280,30 @@ def test_pending_counter_exact_across_enqueue_coalesce_pop_requeue_and_drop() ->
         loop.close()
 
 
+def test_far_requeue_preserves_newer_receipt_and_accounts_loss() -> None:
+    mdm = _make_mdm()
+    loop = asyncio.new_event_loop()
+    try:
+        far = "NFO:NIFTY26JUN26000CE"
+        mdm._symbol_by_token[2] = far
+        mdm._symbol_to_token[far] = 2
+        mdm._enqueue_latest_tick_for_drain(
+            {"instrument_token": 2, "last_price": 1, "timestamp": 1}, loop
+        )
+        popped = mdm._pop_pending_tick_batch()
+        mdm._enqueue_latest_tick_for_drain(
+            {"instrument_token": 2, "last_price": 2, "timestamp": 2}, loop
+        )
+        mdm._requeue_unprocessed_ticks(popped)
+        stats = mdm.get_tick_pressure_stats()
+        assert stats["pending_tick_count"] == 1
+        assert stats["coalesced_total"] == 1
+        assert stats["unexplained_loss"] == 0
+        assert mdm._pop_pending_tick_batch()[0]["last_price"] == 2
+    finally:
+        loop.close()
+
+
 def test_pending_heap_compacts_after_repeated_far_replacements(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
