@@ -223,6 +223,12 @@ async def test_affordable_active_otm_candidate_can_supply_capacity(
     assert ctx.execution_ready_by_symbol[PE] is False
     assert ctx.execution_ready_by_symbol.get(otm, False) is eligible
     assert calls[-1]["live_orders_armed"] is eligible
+    assert (
+        calls[-1]["minimum_lot_affordability_by_symbol"]
+        == ctx.minimum_lot_affordability_by_symbol
+    )
+    assert calls[-1]["capacity_observed_mono"] == ctx.runtime_readiness_recomputed_mono
+    assert (otm in calls[-1]["minimum_lot_affordability_by_symbol"]) is eligible
 
 
 @pytest.mark.asyncio
