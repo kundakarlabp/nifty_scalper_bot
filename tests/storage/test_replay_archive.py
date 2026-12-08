@@ -1,6 +1,8 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from nifty_scalper_bot.storage.replay_archive import (
     ReplayArchive,
     load_session,
