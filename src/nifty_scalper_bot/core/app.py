@@ -15,7 +15,8 @@ Runtime role:
   and pushes it to the runner, synchronizing DataHub and regime indicator
   readiness as genuine selected-option history becomes sufficient or regresses.
 - Requires both selected sides for evaluation, but recognizes independently
-  verified, affordable near-ATM basket candidates for execution readiness.
+  verified, affordable near-ATM basket candidates for execution readiness;
+  publishes observed one-lot capacity to the runner for independent routing.
 - Wires the canonical completed-spot structural v2 regime policy by default,
   with aligned futures volume and an explicit baseline rollback switch.
 - Commits broker-cache lot metadata with each current basket for research evidence.
@@ -10603,6 +10604,8 @@ async def _recompute_and_push_runtime_readiness(
             execution_ready_by_symbol=dict(
                 getattr(ctx, "execution_ready_by_symbol", {}) or {}
             ),
+            minimum_lot_affordability_by_symbol=affordability_by_symbol,
+            capacity_observed_mono=ctx.runtime_readiness_recomputed_mono,
         )
 
 
