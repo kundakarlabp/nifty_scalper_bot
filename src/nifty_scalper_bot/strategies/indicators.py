@@ -910,13 +910,18 @@ class IndicatorEngine:
         ):
             # Two causal, overlapping 20-minute traded-volume anchors, five
             # completed minutes apart. No index volume or provisional bar.
-            typical = [(h + l + c) / 3 for h, l, c in zip(highs, lows, closes)]
-            current = sum(
+            typical = [
+                (high + low + close) / 3
+                for high, low, close in zip(highs[-25:], lows[-25:], closes[-25:])
+            ]
+            current_value = sum(
                 p * v for p, v in zip(typical[-20:], volumes[-20:])
-            ) / sum(volumes[-20:])
-            previous = sum(
-                p * v for p, v in zip(typical[-25:-5], volumes[-25:-5])
-            ) / sum(volumes[-25:-5])
+            )
+            previous_value = sum(
+                p * v for p, v in zip(typical[:-5], volumes[-25:-5])
+            )
+            current = current_value / sum(volumes[-20:])
+            previous = previous_value / sum(volumes[-25:-5])
             features["regime_vwap"] = current
             features["regime_vwap_slope_atr"] = (current - previous) / atr
         return features
