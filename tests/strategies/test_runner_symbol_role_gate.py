@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from nifty_scalper_bot.core.message_bus import MessageBus
+from nifty_scalper_bot.execution.affordability import evaluate_minimum_lot_affordability
 from nifty_scalper_bot.strategies.runner import (
     EntryEvaluationRoute,
     MarketRegime,
@@ -651,12 +652,15 @@ def test_generated_candidate_and_terminal_result_share_one_trace(monkeypatch):
     order_manager.submit.assert_not_called()
 
 
-def _independent_fallback_runner(monkeypatch):
+def _independent_fallback_runner(monkeypatch, *, cash_fallback=False):
     bot, manager, risk, orders, selected = _build_phase9_runner(monkeypatch)
     monkeypatch.setenv("PAPER_MODE", "false")
     monkeypatch.setenv("PAPER__ENABLED", "false")
     monkeypatch.setenv("SHADOW_MODE", "false")
-    candidate = "NFO:NIFTY26JUN23950CE"
+    candidate = (
+        "NFO:NIFTY26JUN24050CE" if cash_fallback else "NFO:NIFTY26JUN23950CE"
+    )
+    bot._active_atm_strike = 24000
     bot._active_symbols.add(candidate)
     bot._tracked_symbols.add(candidate)
     bot._active_option_symbols = {selected, candidate}
@@ -674,24 +678,47 @@ def _independent_fallback_runner(monkeypatch):
         selected: {"ltp": 28.0, "bid": 27.85, "ask": 27.95, "tick_age_ms": 100},
         candidate: {"ltp": 55.0, "bid": 54.85, "ask": 55.05, "tick_age_ms": 100},
     }
+    if cash_fallback:
+        monkeypatch.setenv("MAX_REPLACEMENT_STRIKE_DISTANCE", "50")
+        monkeypatch.setenv("LIVE_ENTRY_MAX_NEAR_ATM_DISTANCE", "100")
+        quotes[selected].update(ltp=140.0, bid=139.9, ask=140.1)
+        quotes[candidate].update(ltp=95.0, bid=94.9, ask=95.1)
+        decisions = {
+            symbol: evaluate_minimum_lot_affordability(
+                symbol=symbol,
+                quote=quote,
+                order_manager=orders,
+                fallback_balance=8000.0,
+            ).to_dict()
+            for symbol, quote in quotes.items()
+        }
+        bot.set_runtime_readiness(
+            data_hard_ready=True,
+            evaluation_ready=True,
+            live_orders_armed=True,
+            minimum_lot_affordability_by_symbol=decisions,
+            capacity_observed_mono=time.monotonic(),
+        )
     bot._get_cached_quote_for_live_entry = lambda symbol: quotes.get(symbol, {})
     return bot, manager, risk, orders, selected, candidate, quotes
 
 
-def test_cheap_selected_option_evaluates_itm_contract_own_signal(monkeypatch) -> None:
-    bot, manager, _risk, orders, selected, candidate, _quotes = (
-        _independent_fallback_runner(monkeypatch)
+@pytest.mark.parametrize("cash_fallback", [False, True])
+def test_independent_fallback_evaluates_own_signal(monkeypatch, cash_fallback) -> None:
+    bot, manager, _risk, orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch, cash_fallback=cash_fallback)
     )
     # The adjacent contract is an independent strategy input, not a rewrite
-    # of a signal for the cheaper selected CE.
+    # of a signal for the selected CE.
+    price = quotes[candidate]["ltp"]
     manager.generate_signal.return_value = Signal(
         "BUY",
         candidate,
         75,
         0.9,
         "VWAPPro",
-        50.0,
-        65.0,
+        price - 5.0,
+        price + 10.0,
         metadata={"strategy": "VWAPPro", "setup_id": "own-candidate-closed-bar"},
     )
     captured = []
@@ -712,13 +739,13 @@ def test_cheap_selected_option_evaluates_itm_contract_own_signal(monkeypatch) ->
         candidate,
         {
             "symbol": candidate,
-            "ltp": 55.0,
-            "last_price": 55.0,
-            "bid": 54.85,
-            "ask": 55.05,
+            "ltp": price,
+            "last_price": price,
+            "bid": quotes[candidate]["bid"],
+            "ask": quotes[candidate]["ask"],
             "timestamp": time.time(),
             "source": "ws",
-            "trace_id": "independent-itm-setup",
+            "trace_id": "independent-own-setup",
         },
     )
 
@@ -785,6 +812,55 @@ def test_independent_itm_fallback_remains_fail_closed(monkeypatch, change) -> No
     assert (
         bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing_capacity",
+        "expired_capacity",
+        "selected_now_affordable",
+        "candidate_now_unaffordable",
+        "selected_cash_unknown",
+        "candidate_cash_unknown",
+        "candidate_token_changed",
+        "candidate_quote_stale",
+        "outside_strike_policy",
+        "selected_only",
+        "disabled",
+    ],
+)
+def test_independent_cash_fallback_fails_closed(monkeypatch, change) -> None:
+    bot, _manager, _risk, _orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch, cash_fallback=True)
+    )
+    assert bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.OPTION_CANDIDATE
+    if change == "missing_capacity":
+        bot._runtime_capacity_snapshot = None
+    elif change == "expired_capacity":
+        snapshot = bot._runtime_capacity_snapshot
+        bot._runtime_capacity_snapshot = (time.monotonic() - 600, *snapshot[1:])
+    elif change == "selected_now_affordable":
+        quotes[selected].update(ltp=100.0, bid=99.9, ask=100.1)
+    elif change == "candidate_now_unaffordable":
+        quotes[candidate].update(ltp=140.0, bid=139.9, ask=140.1)
+    elif change == "selected_cash_unknown":
+        bot._runtime_capacity_snapshot[3][selected]["determinate"] = False
+    elif change == "candidate_cash_unknown":
+        bot._runtime_capacity_snapshot[3][candidate]["determinate"] = False
+    elif change == "candidate_token_changed":
+        bot._active_basket_token_by_symbol[candidate] = 99
+    elif change == "candidate_quote_stale":
+        quotes[candidate]["tick_age_ms"] = 100_000
+    elif change == "outside_strike_policy":
+        monkeypatch.setenv("MAX_REPLACEMENT_STRIKE_DISTANCE", "25")
+    elif change == "selected_only":
+        monkeypatch.setenv("LIVE_ENTRY_SELECTED_ONLY", "true")
+    elif change == "disabled":
+        monkeypatch.setenv("INDEPENDENT_ITM_PREMIUM_FALLBACK_ENABLED", "false")
+
+    assert bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.CONTEXT_ONLY
+    assert bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
 
 
 def test_itm_fallback_accepts_full_depth_quote(monkeypatch) -> None:
