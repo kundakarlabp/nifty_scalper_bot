@@ -188,7 +188,7 @@ def test_verified_completed_futures_volume_can_confirm_weak_option_activity(monk
     )
     assert signal is not None
     assert signal.metadata["volume_confirmation_source"] == "futures"
-    assert signal.metadata["futures_volume_source"] == "verified_completed_futures_1m"
+    assert signal.metadata["futures_volume_ratio_source"] == "verified_completed_futures_1m"
 
 
 def test_weak_option_candle_does_not_confirm_momentum(monkeypatch):
