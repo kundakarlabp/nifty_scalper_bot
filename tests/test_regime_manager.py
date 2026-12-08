@@ -894,17 +894,22 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
         ("trend_up", "trend"),
         ("trend_down", "trend"),
         ("range", "range"),
-        ("live", "unknown"),
+        ("live", "trend"),
+        ("live_rollback", "unknown"),
         ("disabled", "unknown"),
+        ("spot_trend_future_range", "range"),
+        ("spot_range_future_trend", "trend"),
+        ("spot_trend_future_missing", "unknown"),
         ("misaligned", "unknown"),
         ("missing_vwap", "unknown"),
         ("opposing_vwap", "unknown"),
-        ("future_volatile", "unknown"),
+        ("future_volatile", "volatile"),
+        ("future_event", "event"),
         ("spot_event", "event"),
-        ("quiet_volume", "unknown"),
+        ("quiet_volume", "low_activity"),
     ],
 )
-async def test_futures_regime_recovery_is_isolated_and_preserves_safety(
+async def test_futures_regime_live_and_replay_preserve_safety(
     monkeypatch, case, expected
 ) -> None:
     from datetime import datetime, timedelta
@@ -915,7 +920,11 @@ async def test_futures_regime_recovery_is_isolated_and_preserves_safety(
     now = datetime(2026, 12, 8, 11, 0, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
     future = "NFO:NIFTY26DECFUT"
     monkeypatch.setenv(
-        "EXECUTION_MODE", "LIVE" if case == "live" else "LIVE_SIMULATION"
+        "EXECUTION_MODE",
+        "LIVE" if case in {"live", "live_rollback"} else "LIVE_SIMULATION",
+    )
+    monkeypatch.setenv(
+        "REGIME_FUTURES_LED_ENABLED", "false" if case == "live_rollback" else "true"
     )
     monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "true")
     monkeypatch.setenv("BROKER_SIMULATION", "true")
@@ -957,10 +966,16 @@ async def test_futures_regime_recovery_is_isolated_and_preserves_safety(
                 "ema_fast": 25000.0,
                 "ema_slow": 25000.0,
             }
+            if symbol != future:
+                if case in {"spot_trend_future_range", "spot_trend_future_missing"}:
+                    result["adx"] = 32.0
+                elif case == "spot_range_future_trend":
+                    result["adx"] = 10.0
             if symbol == future:
                 sign = -1 if case == "trend_down" else 1
                 result.update(
                     price=25000.0 + 30 * sign,
+                    adx=10.0 if case == "quiet_volume" else 20.0,
                     price_series=[25000.0, 25000.0 + 30 * sign],
                     ema_fast=25000.0 + 20 * sign,
                     ema_slow=25000.0 + 10 * sign,
@@ -971,14 +986,14 @@ async def test_futures_regime_recovery_is_isolated_and_preserves_safety(
                     regime_vwap=25000.0 + 10 * sign,
                     regime_vwap_slope_atr=0.4 * sign,
                 )
-                if case == "range":
+                if case in {"range", "spot_trend_future_range"}:
                     result.update(
                         local_30bar_directional_efficiency=0.15,
                         local_30bar_displacement_atr=0.5,
                         local_30bar_center_crossings=5.0,
                         regime_vwap_slope_atr=0.01,
                     )
-                if case == "misaligned":
+                if case in {"misaligned", "spot_trend_future_missing"}:
                     result["completed_bar_timestamp"] -= 60
                 if case == "missing_vwap":
                     result.pop("regime_vwap")
@@ -986,6 +1001,8 @@ async def test_futures_regime_recovery_is_isolated_and_preserves_safety(
                     result["regime_vwap_slope_atr"] = -0.4
                 if case == "future_volatile":
                     result["atr"] = 30.0
+                if case == "future_event":
+                    result["atr"] = 40.0
             return result
 
     monkeypatch.setattr(regime_module, "datetime", FixedDatetime)
@@ -1002,12 +1019,9 @@ async def test_futures_regime_recovery_is_isolated_and_preserves_safety(
     assert raw.regime == expected
     assert raw.adjustments["completed_reference_price"] == 25000.0
     if expected in {"trend", "range"}:
-        assert raw.reason == "futures_vwap_structure_replay"
-        assert raw.adjustments["research_futures_structure_side"] == {
-            "trend_up": "CE",
-            "trend_down": "PE",
-            "range": None,
-        }[case]
+        assert raw.reason == "futures_vwap_structure"
+        expected_side = {"trend_down": "PE"}.get(case, "CE") if expected == "trend" else None
+        assert raw.adjustments["futures_structure_side"] == expected_side
         assert not manager.can_trade()
         now += timedelta(seconds=1)
         await manager.refresh_from_indicators()
@@ -1016,8 +1030,9 @@ async def test_futures_regime_recovery_is_isolated_and_preserves_safety(
         await manager.refresh_from_indicators()
         assert manager.can_trade()
     else:
-        assert raw.reason != "futures_vwap_structure_replay"
-        assert not manager.can_trade()
+        assert raw.reason != "futures_vwap_structure"
+        if expected != "volatile":
+            assert not manager.can_trade()
 
 
 def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
@@ -1026,7 +1041,7 @@ def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
 
     from nifty_scalper_bot.strategies import indicators as indicator_module
 
-    monkeypatch.setattr(indicator_module, "futures_regime_replay_enabled", lambda: True)
+    monkeypatch.setattr(indicator_module, "futures_regime_enabled", lambda: True)
     start = datetime(2026, 12, 8, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
     rows = [
         {
@@ -1049,8 +1064,6 @@ def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
     assert features["verified_completed_bars"] == 30
     assert features["regime_vwap"] == pytest.approx(25019.5)
     assert features["regime_vwap_slope_atr"] == pytest.approx(2.5)
-    assert "regime_vwap" not in engine.get_completed_regime_inputs(
-        "NSE:NIFTY", now=now
-    )
+    assert "regime_vwap" not in engine.get_completed_regime_inputs("NSE:NIFTY", now=now)
     rows[15]["volume"] = 0.0
     assert "regime_vwap" not in engine.get_completed_regime_inputs(future, now=now)
