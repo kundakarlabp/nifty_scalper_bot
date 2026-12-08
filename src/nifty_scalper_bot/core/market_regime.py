@@ -718,6 +718,7 @@ class MarketRegimeDetector:
             for key in (
                 "completed_bar_timestamp",
                 "verified_completed_bars",
+                "opening_adx_warmup_bars",
                 "volume_ratio",
                 "atr_bps",
                 "broader_60bar_displacement_bps",

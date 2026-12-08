@@ -817,3 +817,71 @@ def test_fresh_intrabar_shock_latches_until_completed_observation(monkeypatch) -
     ingest(first + 120)
     quote["timestamp_ms"] = clock[0] * 1000
     assert manager.can_trade()
+
+
+@pytest.mark.parametrize(
+    "mode,complete_prior",
+    [
+        ("LIVE_SIMULATION", True),
+        ("LIVE_SIMULATION", False),
+        ("LIVE", True),
+    ],
+)
+def test_opening_adx_warmup_preserves_current_session_evidence(
+    monkeypatch, mode, complete_prior
+) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.strategies.indicators import IndicatorEngine
+
+    engine = IndicatorEngine()
+    start = datetime(2026, 11, 30, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+    prior_start = (start - timedelta(days=3)).replace(hour=15, minute=2)
+    rows = [
+        {
+            "timestamp": anchor + timedelta(minutes=i),
+            "open": price + i - 0.5,
+            "high": price + i + 1,
+            "low": price + i - 1,
+            "close": price + i,
+            "volume": 1000.0,
+            "is_complete": True,
+            "is_provisional": False,
+        }
+        for anchor, count, price in (
+            (prior_start, 28 if complete_prior else 27, 25000.0),
+            (start, 28, 25030.0),
+        )
+        for i in range(count)
+    ]
+    monkeypatch.setattr(engine, "get_history", lambda *args, **kwargs: list(rows))
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "true")
+    monkeypatch.setenv("BROKER_SIMULATION", "true")
+    for flag in (
+        "ALLOW_REAL_BROKER",
+        "ALLOW_NETWORK",
+        "ENABLE_LIVE",
+        "ENABLE_LIVE_TRADING",
+        "ORDERS__ENABLE_LIVE",
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+    ):
+        monkeypatch.setenv(flag, "false")
+    now = start + timedelta(minutes=21, seconds=1)
+    monkeypatch.setenv("REGIME_OPENING_ADX_WARMUP_REPLAY", "false")
+    baseline = engine.get_completed_regime_inputs("NSE:NIFTY", now=now)
+    assert "adx" not in baseline
+    assert baseline["verified_completed_bars"] == 21
+    monkeypatch.setenv("REGIME_OPENING_ADX_WARMUP_REPLAY", "true")
+    candidate = engine.get_completed_regime_inputs("NSE:NIFTY", now=now)
+    if mode == "LIVE_SIMULATION" and complete_prior:
+        assert candidate.pop("opening_adx_warmup_bars") == 28
+        assert candidate.pop("adx") == pytest.approx(100)
+    assert candidate == baseline
+    later = start + timedelta(minutes=28, seconds=1)
+    assert "opening_adx_warmup_bars" not in engine.get_completed_regime_inputs(
+        "NSE:NIFTY", now=later
+    )
