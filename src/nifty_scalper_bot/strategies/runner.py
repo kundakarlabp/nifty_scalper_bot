@@ -14036,15 +14036,14 @@ class StrategyRunner:
                 if other_strike is None:
                     continue
                 other_offset = (other_strike - original_strike) * (1 if side == "CE" else -1)
-                if 0 < other_offset < strike_offset and self._live_entry_candidate_eligibility(other)[0]:
-                    other_blocker, _ = self._candidate_replacement_contract_guard(
-                        original_symbol=selected,
-                        selected_symbol=other,
-                        original_trade_price=0.0,
-                        candidate_trade_price=0.0,
-                    )
-                    if other_blocker is None:
-                        return False
+                # A nearer leg can veto only when it passes every current
+                # quote, bar, cash, contract and readiness check itself.
+                # The strictly smaller offset bounds this recursive check.
+                if (
+                    0 < other_offset < strike_offset
+                    and self._independent_premium_fallback_eligible(other)
+                ):
+                    return False
         if self._history_count_for_symbol(candidate) < self._required_bars_for_symbol(
             candidate
         ):
