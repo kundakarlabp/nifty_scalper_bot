@@ -1226,3 +1226,15 @@ def test_ofi_recovery_pair_requires_explicit_captured_policy():
         ofi_recovery=True,
     )
     assert result["blocker"] == "paired_replay_ofi_policy_or_input_mismatch"
+    candidate["ofi_recovery_replay"] = True
+    result = worker.compare_paired_reports(
+        baseline,
+        candidate,
+        fidelity,
+        expected_sha="verified_sha",
+        slippage_bps=25,
+        ofi_recovery=True,
+    )
+    assert result["state"] == "MODELED_PAIRED_COMPARISON"
+    assert result["net_delta"] == 60
+    assert result["promotion_eligible"] is False
