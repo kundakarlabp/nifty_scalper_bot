@@ -374,3 +374,7 @@ The flag is ignored outside the isolated no-network/no-broker replay, and baseli
 runs explicitly disable inherited flags. The comparison requires completed VWAP
 evaluations in both arms, matching tape provenance, resolved orders and flat
 end positions. No automatic promotion or profitability claim is authorized.
+
+### OFI reversal recovery research
+
+Use `--compare-ofi-recovery --regime-profile captured --stress-bps 25` on a verified original epoch, or request `paired_ofi_recovery` with a pinned completed session date and one or two original epoch indexes. Both arms preserve the captured strategy portfolio and exits. Only the isolated candidate can release a recent adverse-flow holdoff after at least three seconds, completed sustained same-side OFI, strong same-side depth, and fresh eligible aligned context. SMC's existing second-observation proof is unchanged. This is a single-hypothesis ablation, not a live configuration change. Unavailable or incomplete recordings cannot establish net profitability.

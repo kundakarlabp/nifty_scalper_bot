@@ -1198,3 +1198,46 @@ def test_captured_tcb_portfolio_roles_reject_missing_or_invalid_catalog():
     profile["strategies"]["context_only"].append("VWAPPro")
     with pytest.raises(ValueError, match="replay_captured_strategy_roles_invalid"):
         _captured_strategy_roles(profile)
+
+
+def test_ofi_recovery_pair_requires_explicit_captured_policy():
+    baseline = _paired_report()
+    candidate = _paired_report(net=260)
+    for row, enabled in ((baseline, False), (candidate, True)):
+        row.update(
+            ofi_recovery_replay=enabled,
+            vwap_retest_rebreak_only=False,
+            adaptive_profit_lock_enabled=True,
+            adaptive_policy_source="captured_effective",
+            captured_portfolio_preserved=True,
+            trend_compression_replay=False,
+            vwap_directional_volatile_replay=False,
+            vwap_adaptive_continuation_distance_replay=False,
+            range_vwap_research_enabled=True,
+            range_vwap_local_replay=False,
+            regime_profile_source="captured_effective",
+            slippage_bps_per_side=25,
+        )
+    fidelity = {**_paired_fidelity(), "event_count": 12, "snapshot_count": 1}
+    candidate["ofi_recovery_replay"] = False
+    result = worker.compare_paired_reports(
+        baseline,
+        candidate,
+        fidelity,
+        expected_sha="verified_sha",
+        slippage_bps=25,
+        ofi_recovery=True,
+    )
+    assert result["blocker"] == "paired_replay_ofi_policy_or_input_mismatch"
+    candidate["ofi_recovery_replay"] = True
+    result = worker.compare_paired_reports(
+        baseline,
+        candidate,
+        fidelity,
+        expected_sha="verified_sha",
+        slippage_bps=25,
+        ofi_recovery=True,
+    )
+    assert result["state"] == "MODELED_PAIRED_COMPARISON"
+    assert result["net_delta"] == 60
+    assert result["promotion_eligible"] is False
