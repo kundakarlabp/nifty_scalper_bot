@@ -1491,9 +1491,7 @@ class MarketRegimeDetector:
         # fixed participation threshold here suppresses directional structure
         # even when completed futures VWAP, efficiency and trend align.
         # Retain that participation threshold for RANGE admission.
-        candidate = self._futures_structure_candidate(
-            indicators, params, evidence_at
-        )
+        candidate = self._futures_structure_candidate(indicators, params, evidence_at)
         if candidate is not None and (
             candidate[0] == "trend" or volume >= params.calm_volume_multiple
         ):
