@@ -525,13 +525,9 @@ def run_runtime_session(
         or vwap_adaptive_continuation_distance
     ):
         raise ValueError("replay_futures_regime_requires_captured_portfolio")
-    captured_futures = (
-        regime_profile == "captured"
-        and str(configuration.get("REGIME_FUTURES_LED_ENABLED", "false"))
-        .strip()
-        .lower()
-        in {"1", "true", "yes", "on"}
-    )
+    captured_futures = regime_profile == "captured" and str(
+        configuration.get("REGIME_FUTURES_LED_ENABLED", "false")
+    ).strip().lower() in {"1", "true", "yes", "on"}
     effective_futures = futures_led_regime or captured_futures
     if effective_futures and range_vwap_local:
         raise ValueError("replay_futures_regime_conflicts_with_local_range_ablation")
