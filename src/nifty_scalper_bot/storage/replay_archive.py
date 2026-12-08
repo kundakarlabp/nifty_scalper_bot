@@ -70,10 +70,10 @@ def capture_environment() -> dict[str, str]:
             word in key for word in ("SECRET", "PASSWORD", "API_KEY", "TOKEN", "URL")
         )
     }
-    if os.getenv("EXECUTION_MODE", "").strip().upper() == "LIVE":
-        captured["REGIME_FUTURES_LED_ENABLED"] = (
-            "true" if futures_regime_enabled() else "false"
-        )
+    # Archive the classifier actually used, not an inactive mode-specific flag.
+    captured["REGIME_FUTURES_LED_ENABLED"] = (
+        "true" if futures_regime_enabled() else "false"
+    )
     return captured
 
 
