@@ -20,6 +20,7 @@ run_runtime_session; label unrecorded policy provenance.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
+Supports an isolated, captured-portfolio OFI recovery ablation.
 """
 
 from __future__ import annotations
@@ -432,6 +433,7 @@ def run_runtime_session(
     vwap_adaptive_continuation_distance: bool = False,
     trend_compression: bool = False,
     preserve_captured_portfolio: bool = False,
+    ofi_recovery: bool = False,
 ) -> dict[str, Any]:
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
@@ -489,6 +491,12 @@ def run_runtime_session(
     )
     if range_vwap_local and (not range_vwap or effective_regime != "structural_v2"):
         raise ValueError("replay_local_range_requires_range_vwap_and_structural_v2")
+    if ofi_recovery and (
+        not preserve_captured_portfolio
+        or trend_compression
+        or vwap_adaptive_continuation_distance
+    ):
+        raise ValueError("replay_ofi_recovery_requires_captured_portfolio")
     if vwap_adaptive_continuation_distance and (
         not preserve_captured_portfolio or trend_compression
     ):
@@ -519,6 +527,7 @@ def run_runtime_session(
         "VWAP_DIRECTIONAL_VOLATILE_REPLAY": (
             "true" if vwap_directional_volatile else "false"
         ),
+        "ORDERFLOW_OFI_RECOVERY_REPLAY": "true" if ofi_recovery else "false",
         "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
             "true" if vwap_adaptive_continuation_distance else "false"
         ),
@@ -960,6 +969,7 @@ def run_runtime_session(
                 "range_vwap_research_enabled": range_vwap,
                 "trend_compression_replay": trend_compression,
                 "captured_portfolio_preserved": expected_roles is not None,
+                "ofi_recovery_replay": ofi_recovery,
                 "vwap_adaptive_continuation_distance_replay": (
                     vwap_adaptive_continuation_distance
                 ),
