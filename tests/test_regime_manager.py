@@ -934,14 +934,9 @@ async def test_futures_regime_live_and_replay_preserve_safety(
 
     now = datetime(2026, 12, 8, 11, 0, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
     future = "NFO:NIFTY26DECFUT"
+    live_cases = {"live", "live_rollback", "live_trend_low_volume", "opening_25_live"}
     monkeypatch.setenv(
-        "EXECUTION_MODE",
-        (
-            "LIVE"
-            if case
-            in {"live", "live_rollback", "live_trend_low_volume", "opening_25_live"}
-            else "LIVE_SIMULATION"
-        ),
+        "EXECUTION_MODE", "LIVE" if case in live_cases else "LIVE_SIMULATION"
     )
     monkeypatch.setenv(
         "REGIME_FUTURES_LED_ENABLED", "false" if case == "live_rollback" else "true"
@@ -995,7 +990,9 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                 "ema_slow": 25000.0,
             }
             if case.startswith("opening_"):
-                result["verified_completed_bars"] = 24.0 if case == "opening_24" else 25.0
+                result["verified_completed_bars"] = (
+                    24.0 if case == "opening_24" else 25.0
+                )
                 result.pop("adx")
             if symbol != future:
                 if case in {"spot_trend_future_range", "spot_trend_future_missing"}:
@@ -1164,9 +1161,8 @@ def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
     assert "regime_vwap" not in engine.get_completed_regime_inputs(
         future, now=early - timedelta(minutes=1)
     )
-    assert "local_25bar_directional_efficiency" not in engine.get_completed_regime_inputs(
-        "NSE:NIFTY", now=early
-    )
+    spot_features = engine.get_completed_regime_inputs("NSE:NIFTY", now=early)
+    assert "local_25bar_directional_efficiency" not in spot_features
     features = engine.get_completed_regime_inputs(future, now=now)
     assert "local_25bar_directional_efficiency" not in features
     assert "local_30bar_directional_efficiency" in features
