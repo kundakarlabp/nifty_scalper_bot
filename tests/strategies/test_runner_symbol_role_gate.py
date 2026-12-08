@@ -865,7 +865,9 @@ def test_independent_cash_fallback_fails_closed(monkeypatch, change) -> None:
     )
 
 
-@pytest.mark.parametrize("nearer_invalid", ["stale_quote", "unaffordable_ask", "stale_bar"])
+@pytest.mark.parametrize(
+    "nearer_invalid", ["stale_quote", "unaffordable_ask", "stale_bar"]
+)
 def test_cash_fallback_ignores_nearer_contract_without_current_proof(
     monkeypatch, nearer_invalid
 ) -> None:
@@ -919,7 +921,9 @@ def test_cash_fallback_ignores_nearer_contract_without_current_proof(
 
     assert bot._entry_evaluation_route(nearer) == EntryEvaluationRoute.CONTEXT_ONLY
     assert bot._entry_evaluation_route(farther) == EntryEvaluationRoute.OPTION_CANDIDATE
-    assert bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
+    assert (
+        bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
+    )
 
 
 def test_itm_fallback_accepts_full_depth_quote(monkeypatch) -> None:
