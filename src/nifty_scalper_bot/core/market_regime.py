@@ -13,8 +13,7 @@ local-center comparison tests a wider displacement boundary. A separate shadow
 continuation diagnostic distinguishes incomplete evidence from structural ambiguity
 without selecting a regime or authorizing an entry. Isolated futures-led UNKNOWN
 recovery uses aligned rolling VWAP and structure without changing spot safety.
-Completed spot reference
-prices carry the existing normalized event threshold.
+Completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
 Safety: missing evidence stays UNKNOWN, quiet volume alone never licenses
@@ -1435,6 +1434,7 @@ class MarketRegimeDetector:
         evidence_at: float,
     ) -> tuple[str, str | None] | None:
         """Test a causal futures VWAP/structure hypothesis, not an ADX cutoff."""
+
         def feature(key: str) -> float | None:
             return self._extract_float(indicators, (f"future_{key}",))
 
