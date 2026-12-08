@@ -1020,7 +1020,9 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     assert raw.adjustments["completed_reference_price"] == 25000.0
     if expected in {"trend", "range"}:
         assert raw.reason == "futures_vwap_structure"
-        expected_side = {"trend_down": "PE"}.get(case, "CE") if expected == "trend" else None
+        expected_side = (
+            {"trend_down": "PE"}.get(case, "CE") if expected == "trend" else None
+        )
         assert raw.adjustments["futures_structure_side"] == expected_side
         assert not manager.can_trade()
         now += timedelta(seconds=1)
