@@ -1014,8 +1014,9 @@ def run_runtime_session(
                 "opening_adx_warmup_replay": opening_adx_warmup,
                 "futures_led_regime_replay": effective_futures,
                 "futures_led_regime_source": (
-                    "research_override" if futures_led_regime else "captured_policy"
-                    if captured_futures else "baseline"
+                    "research_override"
+                    if futures_led_regime
+                    else "captured_policy" if captured_futures else "baseline"
                 ),
                 "opening_adx_warmup_completed_bars": sorted(warmup_bar_timestamps),
                 "vwap_adaptive_continuation_distance_replay": (
