@@ -25,8 +25,9 @@ Runtime role:
 - Owns native bounded ingress (including pre-loop buffering); legacy hardening
   must not replace it. Buffers before loop attachment without scheduling against
   a fictitious loop. REST fallback cannot count as WebSocket receipt proof.
-- Optional pre-queue raw receipt capture uses ReplayArchive; initialization is
-  before transport start, and capture failure invalidates research only.
+- Pre-queue raw receipt capture uses ReplayArchive; default on for recorded LIVE
+  sessions, with explicit opt-out and disk reserve. Capture failure invalidates
+  research only. Requeue must retain newer far ticks and account discarded work.
 
 Position in the pipeline:
     core/app.py → THIS FILE (market_data_manager.py)
@@ -450,8 +451,14 @@ class MarketDataManager:
         self._replay_capture_lock = threading.RLock()
         self._replay_archive: Any | None = None
         self._raw_ws_receipts_total = 0
+        raw_capture_default = (
+            "true"
+            if os.getenv("EXECUTION_MODE", "").upper() == "LIVE"
+            and os.getenv("REPLAY_CAPTURE_ENABLED", "true").lower() == "true"
+            else "false"
+        )
         self._raw_ingress_enabled = os.getenv(
-            "REPLAY_RAW_INGRESS_ENABLED", "false"
+            "REPLAY_RAW_INGRESS_ENABLED", raw_capture_default
         ).lower() in {"true", "1", "yes", "on"}
         self._raw_ingress_lock = threading.Lock()
         self._raw_ingress_archive: Any | None = None
@@ -7183,9 +7190,9 @@ class MarketDataManager:
 
             root = get_data_dir()
             try:
-                raw_mb = int(os.getenv("REPLAY_RAW_MAX_SESSION_MB", "512"))
+                raw_mb = int(os.getenv("REPLAY_RAW_MAX_SESSION_MB", "1024"))
             except (TypeError, ValueError):
-                raw_mb = 512
+                raw_mb = 1024
             try:
                 normalized_mb = int(os.getenv("REPLAY_CAPTURE_MAX_SESSION_MB", "1024"))
             except (TypeError, ValueError):
@@ -7946,7 +7953,15 @@ class MarketDataManager:
                     self._pending_increment_locked(raw, key)
                 else:
                     if key in self._pending_far_ticks:
-                        self._pending_decrement_locked(1)
+                        # A newer receipt arrived while this batch was in flight.
+                        # Preserve it; account for the older discarded observation.
+                        dropped_bucket = str(
+                            raw.get("_mdm_priority_bucket") or bucket
+                        )
+                        self._tick_coalesced_total += 1
+                        self._tick_coalesced_by_priority[dropped_bucket] += 1
+                        self._tick_queue_priority_coalesced[dropped_bucket] += 1
+                        continue
                     self._pending_far_ticks[key] = raw
                     self._pending_increment_locked(raw, key)
 
@@ -8003,6 +8018,18 @@ class MarketDataManager:
         # LOG_LEVEL_DATA defaults to WARNING; ordinary MDM INFO records are
         # suppressed. Archive only this bounded operational summary at INFO.
         telemetry_logger = get_logger("nifty_scalper_bot.operational.tick_latency")
+        raw_archive = getattr(self, "_raw_ingress_archive", None)
+        telemetry_logger.info(
+            "RAW_WS_CAPTURE_STATUS enabled=%s archive_ready=%s "
+            "received=%d capture_errors=%d written=%d dropped=%d failed=%d",
+            bool(getattr(self, "_raw_ingress_enabled", False)),
+            raw_archive is not None,
+            int(getattr(self, "_raw_ws_receipts_total", 0)),
+            int(getattr(self, "_raw_ingress_capture_errors", 0)),
+            int(getattr(raw_archive, "written", 0)),
+            int(getattr(raw_archive, "dropped", 0)),
+            int(getattr(raw_archive, "failed", 0)),
+        )
         stats = self._tick_latency_percentiles()
         worker = stats.get("worker_await", {})
         worker_samples = int(worker.get("samples", 0))
