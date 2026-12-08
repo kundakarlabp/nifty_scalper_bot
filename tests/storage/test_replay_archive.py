@@ -1,6 +1,8 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from nifty_scalper_bot.storage.replay_archive import (
     ReplayArchive,
     load_session,
@@ -58,6 +60,26 @@ def test_capture_environment_excludes_credentials(monkeypatch):
     assert capture_environment()["ADAPTIVE_PROFIT_MIN_POINTS"] == "3"
     assert capture_environment()["ORB_TARGET_RR"] == "1.8"
     assert "SECRET" not in json.dumps(capture_environment())
+
+
+@pytest.mark.parametrize(
+    "mode,configured,expected",
+    [
+        ("LIVE", "true", "true"),
+        ("LIVE", "false", "false"),
+        ("PAPER", "true", "false"),
+        ("LIVE_SIMULATION", "true", "false"),
+    ],
+)
+def test_capture_environment_records_effective_futures_policy(
+    monkeypatch, mode, configured, expected
+):
+    from nifty_scalper_bot.storage.replay_archive import capture_environment
+
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "false")
+    monkeypatch.setenv("REGIME_FUTURES_LED_ENABLED", configured)
+    assert capture_environment()["REGIME_FUTURES_LED_ENABLED"] == expected
 
 
 def test_archive_rejects_missing_tail_even_without_sequence_gap(tmp_path):

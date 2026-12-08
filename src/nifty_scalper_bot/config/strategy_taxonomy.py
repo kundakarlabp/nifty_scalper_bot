@@ -11,7 +11,7 @@ with explicit rollback switches and no change to strategy-owned proofs.
 Isolated broker-free replay follows the same ORB RANGE rollback policy and
 may explicitly trial VWAP in confirmed directional VOLATILE context.
 Trend compression is a TREND-only, isolated broker-free replay trigger.
-The opening ADX experiment uses the same broker-free replay isolation proof.
+The futures-led regime policy has a live rollback and isolated replay parity.
 Safety: Canonical role mapping is authoritative across builder and manager.
 """
 
@@ -144,6 +144,15 @@ def opening_adx_warmup_replay_enabled() -> bool:
         _isolated_broker_replay()
         and os.getenv("REGIME_OPENING_ADX_WARMUP_REPLAY") == "true"
     )
+
+
+def futures_regime_enabled() -> bool:
+    """Select the live futures classifier or its explicitly isolated replay."""
+    if _isolated_broker_replay():
+        return os.getenv("REGIME_FUTURES_LED_REPLAY") == "true"
+    return os.getenv("EXECUTION_MODE", "").strip().upper() == "LIVE" and os.getenv(
+        "REGIME_FUTURES_LED_ENABLED", "true"
+    ).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def trend_compression_replay_enabled() -> bool:

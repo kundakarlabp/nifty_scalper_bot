@@ -8,7 +8,7 @@ across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
 The VWAP adaptive-distance and OFI recovery pairs preserve the captured portfolio.
-Single-run opening ADX warm-up research also preserves the captured portfolio.
+Single-run opening ADX and futures-led regime trials preserve the captured portfolio.
 The coordinated local-center range ablation requires the V2 classifier and
 Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
@@ -719,6 +719,7 @@ def main() -> int:
     parser.add_argument("--vwap-adaptive-continuation-distance", action="store_true")
     parser.add_argument("--ofi-recovery", action="store_true")
     parser.add_argument("--opening-adx-warmup", action="store_true")
+    parser.add_argument("--futures-led-regime", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
         "--regime-profile",
@@ -739,6 +740,19 @@ def main() -> int:
         or args.compare_vwap_adaptive_distance
         or args.compare_ofi_recovery
     )
+    if args.futures_led_regime and (
+        paired
+        or not args.preserve_captured_portfolio
+        or args.opening_adx_warmup
+        or args.ofi_recovery
+        or args.trend_compression
+        or args.range_vwap
+        or args.range_vwap_local
+        or args.vwap_directional_volatile
+        or args.vwap_retest_rebreak_only
+        or args.vwap_adaptive_continuation_distance
+    ):
+        parser.error("Futures regime requires one captured-portfolio ablation")
     if args.opening_adx_warmup and (
         paired
         or not args.preserve_captured_portfolio
@@ -838,6 +852,7 @@ def main() -> int:
             preserve_captured_portfolio=args.preserve_captured_portfolio,
             ofi_recovery=args.ofi_recovery,
             opening_adx_warmup=args.opening_adx_warmup,
+            futures_led_regime=args.futures_led_regime,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

@@ -4,7 +4,7 @@ Responsibility: store canonical symbol-scoped OHLCV history in PriceHistory and
 calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
 contract is owned here rather than duplicated in strategy or regime callers.
 The completed-regime snapshot uses one contiguous, verified session history
-and publishes causal 30/60-bar structural features for transition research.
+and publishes causal 30/60-bar structural features and rolling futures VWAP.
 Completed history ingestion rejects explicitly synthetic or unfinished rows.
 An isolated replay hypothesis can warm ADX with verified prior-session bars;
 current-session EMA, ATR, volume, structure and timestamps remain authoritative.
@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_regime_enabled,
     opening_adx_warmup_replay_enabled,
 )
 from nifty_scalper_bot.data.normalizers import is_observed_completed_row
@@ -900,6 +901,25 @@ class IndicatorEngine:
         ):
             baseline = sum(volumes[-21:-1]) / 20
             features["volume_spike_ratio"] = volumes[-1] / baseline
+        if (
+            futures_regime_enabled()
+            and symbol.upper().endswith("FUT")
+            and len(rows) >= 30
+            and all(volume > 0 for volume in volumes[-25:])
+            and atr > 0
+        ):
+            # Two causal, overlapping 20-minute traded-volume anchors, five
+            # completed minutes apart. No index volume or provisional bar.
+            typical = [
+                (high + low + close) / 3
+                for high, low, close in zip(highs[-25:], lows[-25:], closes[-25:])
+            ]
+            current_value = sum(p * v for p, v in zip(typical[-20:], volumes[-20:]))
+            previous_value = sum(p * v for p, v in zip(typical[:-5], volumes[-25:-5]))
+            current = current_value / sum(volumes[-20:])
+            previous = previous_value / sum(volumes[-25:-5])
+            features["regime_vwap"] = current
+            features["regime_vwap_slope_atr"] = (current - previous) / atr
         return features
 
     def get_indicators(
