@@ -927,7 +927,11 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     future = "NFO:NIFTY26DECFUT"
     monkeypatch.setenv(
         "EXECUTION_MODE",
-        "LIVE" if case in {"live", "live_rollback", "live_trend_low_volume"} else "LIVE_SIMULATION",
+        (
+            "LIVE"
+            if case in {"live", "live_rollback", "live_trend_low_volume"}
+            else "LIVE_SIMULATION"
+        ),
     )
     monkeypatch.setenv(
         "REGIME_FUTURES_LED_ENABLED", "false" if case == "live_rollback" else "true"
