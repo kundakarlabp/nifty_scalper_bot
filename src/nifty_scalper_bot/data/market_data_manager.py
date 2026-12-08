@@ -7955,9 +7955,7 @@ class MarketDataManager:
                     if key in self._pending_far_ticks:
                         # A newer receipt arrived while this batch was in flight.
                         # Preserve it; account for the older discarded observation.
-                        dropped_bucket = str(
-                            raw.get("_mdm_priority_bucket") or bucket
-                        )
+                        dropped_bucket = str(raw.get("_mdm_priority_bucket") or bucket)
                         self._tick_coalesced_total += 1
                         self._tick_coalesced_by_priority[dropped_bucket] += 1
                         self._tick_queue_priority_coalesced[dropped_bucket] += 1
