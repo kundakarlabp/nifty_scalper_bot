@@ -8,6 +8,7 @@ across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
 The VWAP adaptive-distance and OFI recovery pairs preserve the captured portfolio.
+Single-run opening ADX warm-up research also preserves the captured portfolio.
 The coordinated local-center range ablation requires the V2 classifier and
 Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
@@ -717,6 +718,7 @@ def main() -> int:
     parser.add_argument("--vwap-directional-volatile", action="store_true")
     parser.add_argument("--vwap-adaptive-continuation-distance", action="store_true")
     parser.add_argument("--ofi-recovery", action="store_true")
+    parser.add_argument("--opening-adx-warmup", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
         "--regime-profile",
@@ -737,6 +739,18 @@ def main() -> int:
         or args.compare_vwap_adaptive_distance
         or args.compare_ofi_recovery
     )
+    if args.opening_adx_warmup and (
+        paired
+        or not args.preserve_captured_portfolio
+        or args.ofi_recovery
+        or args.trend_compression
+        or args.range_vwap
+        or args.range_vwap_local
+        or args.vwap_directional_volatile
+        or args.vwap_retest_rebreak_only
+        or args.vwap_adaptive_continuation_distance
+    ):
+        parser.error("Opening ADX warm-up requires one captured-portfolio ablation")
     if args.ofi_recovery and (
         paired
         or not args.preserve_captured_portfolio
@@ -823,6 +837,7 @@ def main() -> int:
             trend_compression=args.trend_compression,
             preserve_captured_portfolio=args.preserve_captured_portfolio,
             ofi_recovery=args.ofi_recovery,
+            opening_adx_warmup=args.opening_adx_warmup,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

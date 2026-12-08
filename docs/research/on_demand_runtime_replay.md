@@ -378,3 +378,21 @@ end positions. No automatic promotion or profitability claim is authorized.
 ### OFI reversal recovery research
 
 Use `--compare-ofi-recovery --regime-profile captured --stress-bps 25` on a verified original epoch, or request `paired_ofi_recovery` with a pinned completed session date and one or two original epoch indexes. Both arms preserve the captured strategy portfolio and exits. Only the isolated candidate can release a recent adverse-flow holdoff after at least three seconds, completed sustained same-side OFI, strong same-side depth, and fresh eligible aligned context. SMC's existing second-observation proof is unchanged. This is a single-hypothesis ablation, not a live configuration change. Unavailable or incomplete recordings cannot establish net profitability.
+
+
+### Opening ADX warm-up hypothesis (isolated only)
+
+The December 8 opening audit found 21 verified current-session bars at 09:36
+and 28 at 09:43. Do not weaken the completed-evidence gate or assume earlier
+classification improves profit. Compare two single runs of the **same verified
+original epoch**, using `--regime-profile captured --preserve-captured-portfolio
+--slippage-bps 25`, adding `--opening-adx-warmup` only to the candidate.
+Use separate empty output directories. The candidate can warm spot ADX only
+during current-session bars 21–27, with a complete contiguous 28-bar tail ending
+at the preceding weekday's 15:29 and aligned current-session displacement and
+EMA direction. Missing prior evidence falls back to the baseline; holidays are
+not inferred. The real overnight price gap remains in the experimental ADX.
+Current-session EMA, ATR, futures volume, freshness, structural features and all
+risk/execution gates remain unchanged. A report lists distinct completed bar
+timestamps where the candidate actually supplied ADX. An empty list is not an
+effective comparison. No live activation is supported by this option.
