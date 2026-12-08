@@ -688,7 +688,11 @@ class MarketRegimeDetector:
                     spot_size = cast(float, adjustments["sizing_multiplier"])
                     if price is None or effective_atr is None:
                         regime, confidence, reason, future_risk, side = (
-                            "unknown", 0.0, "spot_safety_reference_unavailable", 0.0, None
+                            "unknown",
+                            0.0,
+                            "spot_safety_reference_unavailable",
+                            0.0,
+                            None
                         )
                     else:
                         regime, confidence, reason, future_risk, side = (
