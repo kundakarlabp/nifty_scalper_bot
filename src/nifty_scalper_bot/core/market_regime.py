@@ -692,7 +692,7 @@ class MarketRegimeDetector:
                             0.0,
                             "spot_safety_reference_unavailable",
                             0.0,
-                            None
+                            None,
                         )
                     else:
                         regime, confidence, reason, future_risk, side = (
