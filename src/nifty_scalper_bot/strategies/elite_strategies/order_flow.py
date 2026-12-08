@@ -5,6 +5,7 @@ metadata from prepared quotes, while the canonical underlying direction and
 broker-safe entry/risk checks retain authority. Anchor reversal holdoff to
 distinct adverse book observations; retain SHADOW research evidence. Isolated
 no-broker/no-network replay uses the live context policy on its recorded clock.
+A replay-only ablation can release holdoff after a fresh post-adverse OFI window.
 Observability: _should_log_context_evidence emits one per-symbol evidence
 snapshot every five minutes, or a material state change at most once per
 minute. Numeric tick, OFI and depth churn do not cause additional INFO logs.
@@ -491,6 +492,22 @@ class OrderFlowStrategy(EliteStrategy):
                         last_adverse is not None
                         and 0.0 <= now - last_adverse[1] < ofi_reversal_holdoff_seconds
                     )
+                    # A completed clean window after the last adverse observation
+                    # is a research candidate, not authorization to change LIVE.
+                    if (
+                        research_holdoff_active
+                        and is_live
+                        and execution_mode == "LIVE_SIMULATION"
+                        and os.getenv("ORDERFLOW_OFI_RECOVERY_REPLAY") == "true"
+                        and last_adverse is not None
+                        and now - last_adverse[1] >= 3.0
+                        and ofi_sustained_confirmation
+                        and strong_depth_supports_side
+                        and not strong_depth_conflicts_side
+                        and context_quality_eligible
+                        and side_aligns
+                    ):
+                        research_holdoff_active = False
                     # Preserve published non-live OrderFlow alignment.
                     # Research independently observes recent opposing flow.
                     ofi_reversal_holdoff_active = bool(
