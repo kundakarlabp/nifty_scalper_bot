@@ -657,9 +657,7 @@ def _independent_fallback_runner(monkeypatch, *, cash_fallback=False):
     monkeypatch.setenv("PAPER_MODE", "false")
     monkeypatch.setenv("PAPER__ENABLED", "false")
     monkeypatch.setenv("SHADOW_MODE", "false")
-    candidate = (
-        "NFO:NIFTY26JUN24050CE" if cash_fallback else "NFO:NIFTY26JUN23950CE"
-    )
+    candidate = "NFO:NIFTY26JUN24050CE" if cash_fallback else "NFO:NIFTY26JUN23950CE"
     bot._active_atm_strike = 24000
     bot._active_symbols.add(candidate)
     bot._tracked_symbols.add(candidate)
@@ -834,7 +832,9 @@ def test_independent_cash_fallback_fails_closed(monkeypatch, change) -> None:
     bot, _manager, _risk, _orders, selected, candidate, quotes = (
         _independent_fallback_runner(monkeypatch, cash_fallback=True)
     )
-    assert bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.OPTION_CANDIDATE
+    assert (
+        bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.OPTION_CANDIDATE
+    )
     if change == "missing_capacity":
         bot._runtime_capacity_snapshot = None
     elif change == "expired_capacity":
@@ -860,7 +860,9 @@ def test_independent_cash_fallback_fails_closed(monkeypatch, change) -> None:
         monkeypatch.setenv("INDEPENDENT_ITM_PREMIUM_FALLBACK_ENABLED", "false")
 
     assert bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.CONTEXT_ONLY
-    assert bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
+    assert (
+        bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
+    )
 
 
 def test_itm_fallback_accepts_full_depth_quote(monkeypatch) -> None:
