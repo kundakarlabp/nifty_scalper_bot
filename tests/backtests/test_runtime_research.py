@@ -1206,6 +1206,9 @@ def test_ofi_recovery_pair_requires_explicit_captured_policy():
     for row, enabled in ((baseline, False), (candidate, True)):
         row.update(
             ofi_recovery_replay=enabled,
+            vwap_retest_rebreak_only=False,
+            adaptive_profit_lock_enabled=True,
+            adaptive_policy_source="captured_effective",
             captured_portfolio_preserved=True,
             trend_compression_replay=False,
             vwap_directional_volatile_replay=False,
