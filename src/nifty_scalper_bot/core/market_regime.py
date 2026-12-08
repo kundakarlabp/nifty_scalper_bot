@@ -1545,13 +1545,12 @@ class MarketRegimeDetector:
             or slope is None
         ):
             return None
-        # Fixed exploratory boundaries, not calibrated probabilities. ADX
-        # remains part of the captured classifier, not a mandatory recovery gate.
+        # Coherent directional structure is the admission evidence. Center
+        # crossings and absolute slope size are descriptive: requiring both
+        # adds arbitrary vetoes to an otherwise confirmed trend.
         if (
             efficiency >= 0.35
             and abs(displacement) >= 2.0
-            and crossings <= 2
-            and abs(slope) >= 0.2
             and slope * displacement > 0
             and (price - vwap) * displacement > 0
             and (fast - slow) * displacement > 0

@@ -893,6 +893,9 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
     [
         ("trend_up", "trend"),
         ("trend_down", "trend"),
+        ("trend_pullback_crossings", "trend"),
+        ("trend_down_pullback_crossings", "trend"),
+        ("trend_shallow_positive_slope", "trend"),
         ("range", "range"),
         ("live", "trend"),
         ("live_rollback", "unknown"),
@@ -972,7 +975,7 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                 elif case == "spot_range_future_trend":
                     result["adx"] = 10.0
             if symbol == future:
-                sign = -1 if case == "trend_down" else 1
+                sign = -1 if case.startswith("trend_down") else 1
                 result.update(
                     price=25000.0 + 30 * sign,
                     adx=10.0 if case == "quiet_volume" else 20.0,
@@ -986,6 +989,10 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     regime_vwap=25000.0 + 10 * sign,
                     regime_vwap_slope_atr=0.4 * sign,
                 )
+                if case.endswith("pullback_crossings"):
+                    result["local_30bar_center_crossings"] = 5.0
+                if case == "trend_shallow_positive_slope":
+                    result["regime_vwap_slope_atr"] = 0.01
                 if case in {"range", "spot_trend_future_range"}:
                     result.update(
                         local_30bar_directional_efficiency=0.15,
@@ -1020,9 +1027,9 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     assert raw.adjustments["completed_reference_price"] == 25000.0
     if expected in {"trend", "range"}:
         assert raw.reason == "futures_vwap_structure"
-        expected_side = (
-            {"trend_down": "PE"}.get(case, "CE") if expected == "trend" else None
-        )
+        expected_side = None
+        if expected == "trend":
+            expected_side = "PE" if case.startswith("trend_down") else "CE"
         assert raw.adjustments["futures_structure_side"] == expected_side
         assert not manager.can_trade()
         now += timedelta(seconds=1)
