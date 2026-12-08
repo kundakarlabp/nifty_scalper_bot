@@ -222,7 +222,7 @@ def test_research_mode_disabled_preserves_legacy_vwap_candidacy(monkeypatch):
         monkeypatch,
         enabled=False,
         regime="RANGE",
-        volume=450.0,
+        volume=1800.0,
         futures_volume_ratio=2.0,
         open=102.8,
         close=103.0,
