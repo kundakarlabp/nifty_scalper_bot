@@ -1053,10 +1053,28 @@ async def test_futures_regime_live_and_replay_preserve_safety(
         datahub=Hub(),
         regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
     )
+    diagnostics = []
+
+    def capture_diagnostic(_logger, _key, message, *args, **kwargs):
+        if kwargs["extra"]["event"] == "REGIME_INPUT_VERIFICATION":
+            diagnostics.append(message % args)
+
+    monkeypatch.setattr(regime_module, "log_throttled", capture_diagnostic)
     await manager.refresh_from_indicators()
     raw = manager.get_raw_snapshot()
     assert raw is not None
     assert raw.regime == expected
+    assert diagnostics
+    if case == "live":
+        assert "future_completed_bars=60.0" in diagnostics[-1]
+        assert "future_adx=20.0" in diagnostics[-1]
+        assert "future_atr=8.0" in diagnostics[-1]
+        assert "future_volume_ratio=1.0" in diagnostics[-1]
+        assert "future_local_efficiency=0.4" in diagnostics[-1]
+        assert "future_local_displacement_atr=3.0" in diagnostics[-1]
+    elif case == "misaligned":
+        assert "future_completed_bars=None" in diagnostics[-1]
+        assert "future_local_efficiency=None" in diagnostics[-1]
     assert raw.adjustments["completed_reference_price"] == 25000.0
     if expected in {"trend", "range"}:
         assert raw.reason == "futures_vwap_structure"

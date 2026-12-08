@@ -1071,7 +1071,12 @@ class MarketRegimeManager:
                     "structural_selection_policy=%s volume_alignment=%s "
                     "shadow_continuation_status=%s shadow_continuation_side=%s "
                     "shadow_continuation_confirmed=%s futures_side=%s "
-                    "futures_vwap=%s futures_vwap_slope_atr=%s"
+                    "futures_vwap=%s futures_vwap_slope_atr=%s "
+                    "future_completed_bar_timestamp=%s future_completed_bars=%s "
+                    "future_adx=%s future_atr=%s future_ema_fast=%s "
+                    "future_ema_slow=%s future_price=%s future_volume_ratio=%s "
+                    "future_local_efficiency=%s future_local_displacement_atr=%s "
+                    "future_local_center_crossings=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -1107,6 +1112,22 @@ class MarketRegimeManager:
                 snapshot.adjustments.get("futures_structure_side"),
                 snapshot.adjustments.get("future_regime_vwap"),
                 snapshot.adjustments.get("future_regime_vwap_slope_atr"),
+                data.get("future_completed_bar_timestamp"),
+                data.get("future_verified_completed_bars"),
+                data.get("future_adx"),
+                data.get("future_atr"),
+                data.get("future_ema_fast"),
+                data.get("future_ema_slow"),
+                data.get("future_price"),
+                (
+                    enrichment.get("volume_ratio")
+                    if snapshot.adjustments.get("structural_selection_policy")
+                    == "futures_led"
+                    else None
+                ),
+                data.get("future_local_30bar_directional_efficiency"),
+                data.get("future_local_30bar_displacement_atr"),
+                data.get("future_local_30bar_center_crossings"),
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
