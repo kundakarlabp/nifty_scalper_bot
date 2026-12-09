@@ -7748,6 +7748,21 @@ class MarketDataManager:
             self._tick_drain_start_pending = False
             self._logger.warning("MDM_TICK_DRAIN_SCHEDULE_FAILED error=%r", exc)
 
+    def _far_tick_has_headroom_locked(self, key: str) -> bool:
+        """Bound optional FIFO work without consuming the latest-only slot."""
+        return (
+            not self._pipeline_overloaded
+            and self._pending_count_locked()
+            < min(
+                self._tick_drain_batch_size,
+                self._overload_exit_pending,
+                self._tick_queue_maxsize - 1,
+            )
+            and len(self._pending_tick_queues.get(key, ()))
+            + int(key in self._pending_far_ticks)
+            < self._tick_drain_invocation_max_ticks
+        )
+
     def _enqueue_latest_tick_for_drain(self, tick: dict[str, Any], loop: Any) -> None:
         key, priority, bucket, reason = self._resolve_tick_key_and_priority(tick)
         with self._pending_tick_lock:
@@ -7765,15 +7780,7 @@ class MarketDataManager:
             tick.setdefault("_mdm_enqueued_mono", time.monotonic())
             # Preserve ordinary far-contract bursts while the existing drain has
             # headroom. Keep the latest-only slot for real backpressure.
-            if priority <= 2 or (
-                not self._pipeline_overloaded
-                and self._pending_count_locked()
-                < min(
-                    self._tick_drain_batch_size,
-                    self._overload_exit_pending,
-                    self._tick_queue_maxsize,
-                )
-            ):
+            if priority <= 2 or self._far_tick_has_headroom_locked(key):
                 # The overflow slot follows the older FIFO observations for
                 # this symbol. Move it before the new observation on recovery
                 # or promotion, never behind a newer protected quote.
@@ -7924,12 +7931,13 @@ class MarketDataManager:
                     head = queue[0]
                     # A far symbol promoted to a protected role must not
                     # wait behind unrelated far queues. Preserve its FIFO.
-                    priority_tick = min(
-                        (head, queue[-1]),
-                        key=lambda item: int(item.get("_mdm_priority", 99)),
-                    )
-                    priority = int(priority_tick.get("_mdm_priority", 99))
-                    bucket = str(priority_tick.get("_mdm_priority_bucket") or "")
+                    priority = int(head.get("_mdm_priority", 99))
+                    tail_priority = int(queue[-1].get("_mdm_priority", 99))
+                    if tail_priority < priority:
+                        priority = tail_priority
+                        bucket = str(queue[-1].get("_mdm_priority_bucket") or "")
+                    else:
+                        bucket = str(head.get("_mdm_priority_bucket") or "")
                     bucket_rank = 1 if bucket == "near_atm" else 0
                     enqueued = head.get("_mdm_enqueued_mono")
                     age_rank = (
@@ -7973,14 +7981,9 @@ class MarketDataManager:
                     self._record_tick_drop(bucket, reason)
                     self._release_popped_candle_tick_locked(raw)
                     continue
-                if min(int(raw.get("_mdm_priority", priority)), priority) <= 2 or (
-                    not self._pipeline_overloaded
-                    and self._pending_count_locked()
-                    < min(
-                        self._tick_drain_batch_size,
-                        self._overload_exit_pending,
-                        self._tick_queue_maxsize,
-                    )
+                if (
+                    min(int(raw.get("_mdm_priority", priority)), priority) <= 2
+                    or self._far_tick_has_headroom_locked(key)
                 ):
                     self._pending_tick_queues[key].appendleft(raw)
                     self._pending_increment_locked(raw, key)
