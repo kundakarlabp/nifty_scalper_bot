@@ -854,7 +854,9 @@ def run_runtime_session(
                     loop.run_until_complete(register_captured_symbols())
                     if "subscription_generations" in payload:
                         _restore_captured_generations(
-                            mdm, payload["subscription_generations"], captured_generations
+                            mdm,
+                            payload["subscription_generations"],
+                            captured_generations,
                         )
                     for symbol, bars in payload.get("history", {}).items():
                         completed = [
