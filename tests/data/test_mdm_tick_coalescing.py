@@ -1273,19 +1273,25 @@ def test_pending_counter_exact_across_healthy_fifo_pop_requeue_and_drop() -> Non
         mdm._requeue_unprocessed_ticks(popped)
         assert mdm._pending_count_locked() == 2
         assert mdm._tick_coalesced_total == 0
-        assert [
-            tick["last_price"] for tick in mdm._pop_pending_tick_batch()
-        ] == [1, 2]
-        mdm._requeue_unprocessed_ticks(popped)
+        assert [tick["last_price"] for tick in mdm._pending_tick_queues[far]] == [
+            1,
+            2,
+        ]
         mdm._pending_decrement_locked(99)
         assert mdm._pending_count_locked() == 0
     finally:
         loop.close()
 
 
-def test_far_requeue_preserves_newer_receipt_and_accounts_loss() -> None:
+@pytest.mark.parametrize(
+    ("queue_limit", "expected_prices", "coalesced"),
+    [(1_000, [1, 2], 0), (1, [2], 1)],
+)
+def test_far_requeue_preserves_receipts_with_headroom_and_accounts_pressure(
+    queue_limit: int, expected_prices: list[int], coalesced: int
+) -> None:
     mdm = _make_mdm()
-    mdm._tick_queue_maxsize = 1
+    mdm._tick_queue_maxsize = queue_limit
     loop = asyncio.new_event_loop()
     try:
         far = "NFO:NIFTY26JUN26000CE"
@@ -1300,11 +1306,14 @@ def test_far_requeue_preserves_newer_receipt_and_accounts_loss() -> None:
         )
         mdm._requeue_unprocessed_ticks(popped)
         stats = mdm.get_tick_pressure_stats()
-        assert stats["pending_tick_count"] == 1
-        assert stats["coalesced_total"] == 1
+        assert stats["pending_tick_count"] == len(expected_prices)
+        assert stats["coalesced_total"] == coalesced
         assert stats["unexplained_loss"] == 0
-        assert id(popped[0]) not in mdm._candle_tick_reserved_ids
-        assert mdm._pop_pending_tick_batch()[0]["last_price"] == 2
+        if coalesced:
+            assert id(popped[0]) not in mdm._candle_tick_reserved_ids
+        assert [
+            tick["last_price"] for tick in mdm._pop_pending_tick_batch()
+        ] == expected_prices
     finally:
         loop.close()
 
