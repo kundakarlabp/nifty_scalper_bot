@@ -1761,15 +1761,18 @@ def tighten_adaptive_profit_lock(manager: Any, bracket: Any, ltp: float) -> bool
             "premium_ema_weak",
         }
     )
+    # Match the continuation classifier's independent evidence families.
+    # Option-volume fade belongs to the premium family, not a second vote.
     other_reverse = bool(
         negatives
         & {
             "underlying_direction_conflict",
             "underlying_vwap_conflict",
             "underlying_ema_conflict",
-            "futures_volume_fade",
-            "premium_volume_fade",
         }
+    ) or (
+        decision.snapshot.get("futures_volume_verified") is True
+        and "futures_volume_fade" in negatives
     )
     stall_seconds = max(
         5.0,
