@@ -21,7 +21,8 @@ run_runtime_session; label unrecorded policy provenance.
 Boundaries: Substitute external broker/stream adapters, not trading owners.
 Safety: Require the simulation strategy profile and prohibit real network and
 broker access; modeled execution cannot establish exchange-fill profitability.
-Supports isolated captured-portfolio OFI, opening ADX and futures regime trials,
+Supports isolated fixed, adaptive and evidence-driven OFI holdoff trials,
+opening ADX and futures regime trials,
 including a single opening 25-bar futures trend ablation.
 """
 
@@ -481,6 +482,7 @@ def run_runtime_session(
     trend_compression: bool = False,
     preserve_captured_portfolio: bool = False,
     ofi_recovery: bool = False,
+    ofi_holdoff_policy: str | None = None,
     opening_adx_warmup: bool = False,
     futures_led_regime: bool = False,
     futures_opening_25: bool = False,
@@ -541,12 +543,21 @@ def run_runtime_session(
     )
     if range_vwap_local and (not range_vwap or effective_regime != "structural_v2"):
         raise ValueError("replay_local_range_requires_range_vwap_and_structural_v2")
-    if ofi_recovery and (
+    if ofi_holdoff_policy not in (None, "fixed", "adaptive", "evidence_driven"):
+        raise ValueError("replay_ofi_holdoff_policy_invalid")
+    if ofi_holdoff_policy is not None and ofi_recovery:
+        raise ValueError("replay_ofi_holdoff_policy_conflict")
+    if (ofi_recovery or ofi_holdoff_policy is not None) and (
         not preserve_captured_portfolio
         or trend_compression
         or vwap_adaptive_continuation_distance
+        or opening_adx_warmup
+        or futures_led_regime
+        or futures_opening_25
     ):
         raise ValueError("replay_ofi_recovery_requires_captured_portfolio")
+    if ofi_holdoff_policy is not None:
+        ofi_recovery = ofi_holdoff_policy == "evidence_driven"
     if vwap_adaptive_continuation_distance and (
         not preserve_captured_portfolio or trend_compression
     ):
@@ -636,6 +647,11 @@ def run_runtime_session(
         "BROKER_ACCESS_TOKEN": "offline_replay",
         "STREAM__MODE": "websocket",
     }
+    if ofi_holdoff_policy is not None:
+        overrides["ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS"] = "15"
+        overrides["ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED"] = (
+            "true" if ofi_holdoff_policy == "adaptive" else "false"
+        )
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     ctx = None
@@ -791,6 +807,15 @@ def run_runtime_session(
                 return app.initialize_components(settings)
 
             ctx = loop.run_until_complete(initialize())
+            if ofi_holdoff_policy is not None and any(
+                os.getenv(key) != overrides[key]
+                for key in (
+                    "ORDERFLOW_OFI_REVERSAL_HOLDOFF_SECONDS",
+                    "ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED",
+                    "ORDERFLOW_OFI_RECOVERY_REPLAY",
+                )
+            ):
+                raise RuntimeError("replay_ofi_holdoff_policy_not_applied")
             if expected_roles is not None:
                 effective_roles = _captured_strategy_roles(
                     getattr(ctx.strategy_runner, "_strategy_profile", None)
@@ -1086,6 +1111,7 @@ def run_runtime_session(
                 "trend_compression_replay": trend_compression,
                 "captured_portfolio_preserved": expected_roles is not None,
                 "ofi_recovery_replay": ofi_recovery,
+                "ofi_holdoff_policy": ofi_holdoff_policy,
                 "opening_adx_warmup_replay": opening_adx_warmup,
                 "futures_led_regime_replay": effective_futures,
                 "futures_led_regime_source": (

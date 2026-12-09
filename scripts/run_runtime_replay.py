@@ -7,7 +7,7 @@ run_paired_replays shares one captured or explicitly selected classifier policy
 across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
-The VWAP adaptive-distance and OFI recovery pairs preserve the captured portfolio.
+VWAP adaptive-distance and three-policy OFI comparisons preserve the captured portfolio.
 Single-run opening ADX and futures-led regime trials preserve the captured portfolio.
 An isolated 25-bar opening futures trend trial keeps all other rules fixed.
 The coordinated local-center range ablation requires the V2 classifier and
@@ -111,6 +111,7 @@ def compare_paired_reports(
     trend_compression: bool = False,
     adaptive_continuation_distance: bool = False,
     ofi_recovery: bool = False,
+    ofi_candidate_policy: str = "evidence_driven",
 ) -> dict[str, object]:
     """Compare matched tape/policy arms; never infer profitable live fills."""
     entry_policy = (
@@ -234,13 +235,17 @@ def compare_paired_reports(
             return result
     if ofi_recovery:
         result.update(
-            baseline_policy="captured_ofi_holdoff",
-            candidate_policy="post_adverse_ofi_recovery",
-            net_delta_semantics="ofi_recovery_minus_captured",
+            baseline_policy="fixed_15s",
+            candidate_policy=ofi_candidate_policy,
+            net_delta_semantics=f"{ofi_candidate_policy}_minus_fixed_15s",
         )
         if not (
-            baseline.get("ofi_recovery_replay") is False
-            and adaptive.get("ofi_recovery_replay") is True
+            ofi_candidate_policy in {"adaptive", "evidence_driven"}
+            and baseline.get("ofi_holdoff_policy") == "fixed"
+            and adaptive.get("ofi_holdoff_policy") == ofi_candidate_policy
+            and baseline.get("ofi_recovery_replay") is False
+            and adaptive.get("ofi_recovery_replay")
+            is (ofi_candidate_policy == "evidence_driven")
             and baseline.get("captured_portfolio_preserved") is True
             and adaptive.get("captured_portfolio_preserved") is True
             and baseline.get("regime_profile_source") == "captured_effective"
@@ -384,7 +389,7 @@ def compare_paired_reports(
     except (KeyError, TypeError, ValueError):
         result["blocker"] = "paired_replay_account_metrics_invalid"
         return result
-    if trend_compression:
+    if trend_compression or ofi_recovery:
         result["baseline_net_per_completed_entry"] = (
             round(bn / len(lhs), 2) if lhs else None
         )
@@ -395,7 +400,7 @@ def compare_paired_reports(
         if any(value != 0.0 for value in (bn, an, bf, af, bd, ad)):
             result["blocker"] = "paired_replay_no_entries_account_mismatch"
             return result
-        if trend_compression:
+        if trend_compression or ofi_recovery:
             result.update(
                 net_delta=0.0,
                 baseline_fees=0.0,
@@ -443,7 +448,7 @@ def run_paired_replays(
     adaptive_continuation_distance: bool = False,
     ofi_recovery: bool = False,
 ) -> dict[str, object]:
-    """Run two isolated production-composition workers per slippage scenario."""
+    """Run isolated production-composition arms per slippage scenario."""
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
 
     if (
@@ -521,7 +526,7 @@ def run_paired_replays(
         ],
     }
     if ofi_recovery:
-        result["scope"] = "offline_paired_runtime_ofi_recovery_comparison"
+        result["scope"] = "offline_three_policy_runtime_ofi_comparison"
     if adaptive_continuation_distance:
         result["scope"] = "offline_paired_runtime_vwap_distance_comparison"
     output_file = output / "paired-comparison.json"
@@ -551,7 +556,10 @@ def run_paired_replays(
         other = "adaptive-continuation-distance"
     for bps in stress_bps:
         reports: dict[str, dict[str, object]] = {}
-        for name, enabled in (("baseline", False), (other, True)):
+        arms = [("baseline", False), (other, True)]
+        if ofi_recovery:
+            arms.insert(1, ("ofi-adaptive", False))
+        for name, enabled in arms:
             remaining = deadline - time.monotonic()
             if remaining <= 1:
                 result["blocker"] = "paired_replay_budget_exhausted"
@@ -597,9 +605,14 @@ def run_paired_replays(
             if directional_volatile and enabled:
                 command.append("--vwap-directional-volatile")
             if ofi_recovery:
-                command.append("--preserve-captured-portfolio")
-                if enabled:
-                    command.append("--ofi-recovery")
+                policy = (
+                    "fixed"
+                    if name == "baseline"
+                    else "adaptive" if name == "ofi-adaptive" else "evidence_driven"
+                )
+                command.extend(
+                    ["--preserve-captured-portfolio", "--ofi-holdoff-policy", policy]
+                )
             if adaptive_continuation_distance:
                 command.append("--preserve-captured-portfolio")
                 if enabled:
@@ -659,7 +672,7 @@ def run_paired_replays(
                 result["blocker"] = "paired_replay_report_invalid"
                 break
             reports[name] = report
-        if len(reports) != 2:
+        if len(reports) != len(arms):
             break
         candidate = compare_paired_reports(
             reports["baseline"],
@@ -673,6 +686,44 @@ def run_paired_replays(
             adaptive_continuation_distance=adaptive_continuation_distance,
             ofi_recovery=ofi_recovery,
         )
+        if ofi_recovery:
+            adaptive_result = compare_paired_reports(
+                reports["baseline"],
+                reports["ofi-adaptive"],
+                fidelity,
+                expected_sha=fingerprint,
+                slippage_bps=bps,
+                ofi_recovery=True,
+                ofi_candidate_policy="adaptive",
+            )
+            candidate["comparison_scope"] = "full_engine_three_ofi_policies"
+            candidate["adaptive_policy"] = "adaptive"
+            for metric in (
+                "strategy_evaluations",
+                "entry_count",
+                "net",
+                "fees",
+                "drawdown",
+                "net_per_completed_entry",
+            ):
+                candidate[f"adaptive_{metric}"] = adaptive_result.get(
+                    f"candidate_{metric}"
+                )
+            candidate["adaptive_net_delta"] = adaptive_result.get("net_delta")
+            candidate["adaptive_entry_parity"] = adaptive_result.get("entry_parity")
+            if adaptive_result["state"] not in {
+                "MODELED_PAIRED_COMPARISON",
+                "MODELED_NO_ENTRIES",
+            }:
+                candidate["state"] = "UNRESOLVED"
+                candidate["blocker"] = adaptive_result.get("blocker")
+                candidate["failed_policy"] = "adaptive"
+            elif (
+                candidate["state"] == "MODELED_NO_ENTRIES"
+                and adaptive_result["state"] == "MODELED_PAIRED_COMPARISON"
+            ):
+                candidate["state"] = "MODELED_PAIRED_COMPARISON"
+                candidate["blocker"] = "broker_fills_and_holdout_unverified"
         statuses.append(candidate)
     result["stress"] = statuses
     result["state"] = (
@@ -719,6 +770,9 @@ def main() -> int:
     parser.add_argument("--vwap-directional-volatile", action="store_true")
     parser.add_argument("--vwap-adaptive-continuation-distance", action="store_true")
     parser.add_argument("--ofi-recovery", action="store_true")
+    parser.add_argument(
+        "--ofi-holdoff-policy", choices=("fixed", "adaptive", "evidence_driven")
+    )
     parser.add_argument("--opening-adx-warmup", action="store_true")
     parser.add_argument("--futures-led-regime", action="store_true")
     parser.add_argument("--futures-opening-25", action="store_true")
@@ -780,7 +834,7 @@ def main() -> int:
         or args.vwap_adaptive_continuation_distance
     ):
         parser.error("Opening ADX warm-up requires one captured-portfolio ablation")
-    if args.ofi_recovery and (
+    if (args.ofi_recovery or args.ofi_holdoff_policy is not None) and (
         paired
         or not args.preserve_captured_portfolio
         or args.trend_compression
@@ -789,6 +843,10 @@ def main() -> int:
         or args.vwap_directional_volatile
         or args.vwap_retest_rebreak_only
         or args.vwap_adaptive_continuation_distance
+        or args.opening_adx_warmup
+        or args.futures_led_regime
+        or args.futures_opening_25
+        or (args.ofi_recovery and args.ofi_holdoff_policy is not None)
     ):
         parser.error("OFI recovery requires one captured-portfolio ablation")
     if args.vwap_adaptive_continuation_distance and (
@@ -866,6 +924,7 @@ def main() -> int:
             trend_compression=args.trend_compression,
             preserve_captured_portfolio=args.preserve_captured_portfolio,
             ofi_recovery=args.ofi_recovery,
+            ofi_holdoff_policy=args.ofi_holdoff_policy,
             opening_adx_warmup=args.opening_adx_warmup,
             futures_led_regime=args.futures_led_regime,
             futures_opening_25=args.futures_opening_25,

@@ -287,9 +287,16 @@ def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> Non
                             "state": "MODELED_PAIRED_COMPARISON",
                             "slippage_bps_per_side": 25,
                             "entry_parity": True,
+                            "baseline_policy": "fixed_15s",
+                            "adaptive_policy": "adaptive",
+                            "candidate_policy": "evidence_driven",
                             "baseline_net": -100.0,
                             "adaptive_net": 50.0,
-                            "net_delta": 150.0,
+                            "candidate_net": 75.0,
+                            "adaptive_net_delta": 150.0,
+                            "net_delta": 175.0,
+                            "adaptive_net_per_completed_entry": 25.0,
+                            "adaptive_entry_parity": False,
                             "private_path": "/private/SECRET",
                         }
                     ],
@@ -315,8 +322,14 @@ def test_archive_exports_only_bounded_runtime_replay_metrics(monkeypatch) -> Non
     assert header["completed_sessions"] == 1
     assert header["promotion_eligible"] is False
     row = json.loads(text.split("RESEARCH_RUNTIME_SESSION ", 1)[1].splitlines()[0])
-    assert row["stress"][0]["net_delta"] == 150.0
+    assert row["stress"][0]["net_delta"] == 175.0
     assert row["stress"][0]["entry_parity"] is True
+    assert row["stress"][0]["baseline_policy"] == "fixed_15s"
+    assert row["stress"][0]["adaptive_policy"] == "adaptive"
+    assert row["stress"][0]["candidate_policy"] == "evidence_driven"
+    assert row["stress"][0]["adaptive_net_delta"] == 150.0
+    assert row["stress"][0]["adaptive_net_per_completed_entry"] == 25.0
+    assert row["stress"][0]["adaptive_entry_parity"] is False
     assert row["promotion_eligible"] is False
 
     # Captured baseline results use a different summary shape than paired runs.
