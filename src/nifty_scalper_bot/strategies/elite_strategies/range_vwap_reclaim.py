@@ -50,8 +50,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
-    range_vwap_entry_enabled,
     futures_structure_v3_enabled,
+    range_vwap_entry_enabled,
     range_vwap_local_replay_enabled,
     range_vwap_local_trend_enabled,
 )

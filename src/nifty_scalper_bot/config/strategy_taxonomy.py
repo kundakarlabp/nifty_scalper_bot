@@ -162,12 +162,8 @@ def futures_structure_v3_enabled() -> bool:
     if not futures_regime_enabled():
         return False
     default = "false" if _isolated_broker_replay() else "true"
-    return os.getenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", default).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    value = os.getenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", default)
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def futures_opening_25_replay_enabled() -> bool:
