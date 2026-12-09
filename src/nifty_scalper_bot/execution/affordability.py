@@ -1,7 +1,8 @@
 """Purpose: Evaluate whether one chosen NIFTY option lot is affordable.
 
 Responsibilities:
-- evaluate_minimum_lot_affordability combines cash, lot, margin and stop risk.
+- evaluate_minimum_lot_affordability combines cash, lot, margin and stop risk;
+  materialized plans reserve the protected BUY limit, not just the ask.
 - MinimumLotAffordability reports determinate/blocked state and reasons.
 - Reuse shared cost and margin estimators, not duplicate heuristics.
 
@@ -228,7 +229,8 @@ def evaluate_minimum_lot_affordability(
     """Evaluate whether one supplied BUY option lot is cash executable.
 
     Readiness mirrors the MarginEngine long-option cash-capacity path: the BUY
-    premium debit is ask × lot size, with the configured margin buffer retaining
+    premium debit is ask × lot size for readiness; materialized plans reserve
+    the protected BUY limit × lot size. The configured margin buffer retains
     one explicit cash reserve. The margin-factor setting remains observable for
     legacy non-option fallback paths but is not stacked onto a fully paid option
     BUY. Risk-budget fields remain diagnostic unless the caller supplies the
@@ -307,10 +309,14 @@ def evaluate_minimum_lot_affordability(
             balance_source,
         )
 
+    plan_requested = plan_entry_price is not None or plan_stop_loss is not None
+    # Match OrderManager._protected_limit_price for NIFTY option BUY orders.
+    # Readiness remains ask-based until a strategy plan exists.
+    protected_entry = round(round((ask + 0.05) / 0.05) * 0.05, 2)
     required = estimate_fallback_cash_required(
         symbol=normalized_symbol,
         side="BUY",
-        price=ask,
+        price=protected_entry if plan_requested else ask,
         quantity=lot_size,
         margin_factor=margin_factor,
     )
@@ -329,7 +335,7 @@ def evaluate_minimum_lot_affordability(
         order_manager,
         lot_size,
         available_balance=available,
-        refresh_risk=plan_entry_price is not None or plan_stop_loss is not None,
+        refresh_risk=plan_requested,
         risk_snapshot=risk_snapshot,
     )
 
@@ -367,7 +373,6 @@ def evaluate_minimum_lot_affordability(
 
     plan_entry = _finite_float(plan_entry_price, minimum=0.0)
     plan_stop = _finite_float(plan_stop_loss, minimum=0.0)
-    plan_requested = plan_entry_price is not None or plan_stop_loss is not None
     plan_stop_distance: float | None = None
     plan_cost_inclusive_risk: float | None = None
     plan_risk_affordable: bool | None = None
@@ -376,8 +381,6 @@ def evaluate_minimum_lot_affordability(
         plan_stop_distance = plan_entry - plan_stop
         # Mirror OrderManager's protected BUY price and distance reanchoring so
         # candidate selection cannot understate final one-lot loss exposure.
-        tick_size = _finite_float(_field(quote, "tick_size"), minimum=0.0) or 0.05
-        protected_entry = ask + tick_size
         protected_stop = max(0.0, protected_entry - plan_stop_distance)
         bid = _finite_float(_field(quote, "bid", "best_bid"), minimum=0.0)
         observed_half_spread = (
@@ -458,7 +461,7 @@ def evaluate_minimum_lot_affordability(
         available,
         required,
         executable_capacity,
-        ask,
+        protected_entry if plan_requested else ask,
         lot_size,
         margin_factor,
         margin_buffer,
