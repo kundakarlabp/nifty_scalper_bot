@@ -95,13 +95,14 @@ def test_reconciliation_stays_rapid_for_exposure_pending_orders_or_uncertainty()
     ],
 )
 def test_offmarket_reconcile_wakes_at_open(monkeypatch, moment, expected):
-    from freezegun import freeze_time
-
-    # Freeze the clock across both the app and canonical calendar owner.
+    # Import-safety tests deliberately replace core.app in sys.modules.
+    # Patch the clock of the function actually invoked, not a replacement module.
     # Keep this boundary test independent of inherited operator overrides.
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     monkeypatch.delenv("NSE_ADDITIONAL_HOLIDAYS", raising=False)
     monkeypatch.delenv("NSE_REMOVED_HOLIDAYS", raising=False)
     ist = ZoneInfo("Asia/Kolkata")
-    with freeze_time(datetime(*moment, tzinfo=ist)):
-        assert _reconciliation_sleep_seconds(_ctx([]), market_open=False) == expected
+    instant = datetime(*moment, tzinfo=ist)
+    clock = types.SimpleNamespace(now=lambda tz: instant.astimezone(tz))
+    monkeypatch.setitem(_reconciliation_sleep_seconds.__globals__, "datetime", clock)
+    assert _reconciliation_sleep_seconds(_ctx([]), market_open=False) == expected
