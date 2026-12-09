@@ -7981,25 +7981,20 @@ class MarketDataManager:
                     self._record_tick_drop(bucket, reason)
                     self._release_popped_candle_tick_locked(raw)
                     continue
-                if (
-                    min(int(raw.get("_mdm_priority", priority)), priority) <= 2
-                    or self._far_tick_has_headroom_locked(key)
-                ):
+                protected = min(int(raw.get("_mdm_priority", priority)), priority) <= 2
+                newer_far = key in self._pending_far_ticks
+                if protected or self._far_tick_has_headroom_locked(key):
                     self._pending_tick_queues[key].appendleft(raw)
                     self._pending_increment_locked(raw, key)
+                elif newer_far or self._pending_tick_queues.get(key):
+                    # A newer receipt arrived while this batch was in flight.
+                    # Preserve it; account for and release the discarded work.
+                    dropped_bucket = str(raw.get("_mdm_priority_bucket") or bucket)
+                    self._tick_coalesced_total += 1
+                    self._tick_coalesced_by_priority[dropped_bucket] += 1
+                    self._tick_queue_priority_coalesced[dropped_bucket] += 1
+                    self._release_popped_candle_tick_locked(raw)
                 else:
-                    if (
-                        key in self._pending_far_ticks
-                        or self._pending_tick_queues.get(key)
-                    ):
-                        # A newer receipt arrived while this batch was in flight.
-                        # Preserve it; account for and release the discarded work.
-                        dropped_bucket = str(raw.get("_mdm_priority_bucket") or bucket)
-                        self._tick_coalesced_total += 1
-                        self._tick_coalesced_by_priority[dropped_bucket] += 1
-                        self._tick_queue_priority_coalesced[dropped_bucket] += 1
-                        self._release_popped_candle_tick_locked(raw)
-                        continue
                     self._pending_far_ticks[key] = raw
                     self._pending_increment_locked(raw, key)
 
