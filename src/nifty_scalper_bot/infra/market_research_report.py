@@ -13,8 +13,8 @@ Independent rolling-VWAP reclaims are separate from session-VWAP excursions.
 Range markouts consume causal catalog lots scoped to the observed contract phase.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
-Runtime worker summaries expose allowlisted paired metrics, retained readiness
-and evaluation counters and tape digests, never raw tapes or fills.
+Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
+retained readiness and evaluation counters and tape digests, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1527,6 +1527,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                             "candidate_only_filled_entries",
                             "baseline_only_filled_entries",
                             "baseline_net_per_completed_entry",
+                            "adaptive_net_per_completed_entry",
                             "candidate_net_per_completed_entry",
                             "fill_overlap_definition",
                             "comparison_scope",
@@ -1541,6 +1542,12 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                             "candidate_net",
                             "net_delta",
                             "net_delta_semantics",
+                            "baseline_policy",
+                            "adaptive_policy",
+                            "candidate_policy",
+                            "adaptive_net_delta",
+                            "adaptive_entry_parity",
+                            "failed_policy",
                             "baseline_fees",
                             "adaptive_fees",
                             "candidate_fees",
