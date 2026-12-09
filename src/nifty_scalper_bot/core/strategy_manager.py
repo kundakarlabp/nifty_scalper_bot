@@ -5138,12 +5138,18 @@ class StrategyManager(_BaseStrategyManager):
                     reason=reason,
                 )
 
-        conflicting_context = [
+        # One freshness/quality decision for this synchronous arbitration.
+        # Conflict and alignment must consume the same eligible observations.
+        eligible_context = [
             evidence
             for _signal, evidence in context_votes
             if self._context_vote_is_timestamped(evidence)
             and bool((evidence.metadata or {}).get("context_quality_eligible"))
-            and bool((evidence.metadata or {}).get("effective_context_conflict"))
+        ]
+        conflicting_context = [
+            evidence
+            for evidence in eligible_context
+            if bool((evidence.metadata or {}).get("effective_context_conflict"))
             and not (
                 range_reversal_verified
                 and range_legacy_context_mismatch_only(
@@ -5179,10 +5185,8 @@ class StrategyManager(_BaseStrategyManager):
 
         same_side_context = [
             evidence
-            for _signal, evidence in context_votes
+            for evidence in eligible_context
             if str(evidence.side or "").upper() == side
-            and self._context_vote_is_timestamped(evidence)
-            and bool((evidence.metadata or {}).get("context_quality_eligible"))
             and bool((evidence.metadata or {}).get("effective_context_alignment"))
         ]
 
