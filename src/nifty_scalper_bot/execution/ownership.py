@@ -337,10 +337,9 @@ class BoundBracketManager(RuntimeBracketManager):
         local.batch = batch
         try:
             ltp = _profit_extension._positive(getattr(bracket, "last_ltp", None))
-            # Exactly one OPTIONAL candidate can win a tick. Adaptive is
-            # first; if it produces NO ratchet, a full-lot verified version
-            # of the historical tier schedule may take over. It cannot use
-            # LTP-only prices, bypass broker protection or run a second sync.
+            # Adaptive exclusively owns optional LIVE ratchets when enabled,
+            # including NOOPs. Verified tiers require explicit adaptive opt-out;
+            # neither policy may bypass protection or run a second sync.
             adaptive_selected = _profit_extension.adaptive_profit_lock_enabled(self)
             broker_live = bool(self._is_live_execution())
             policy_config = getattr(bracket, "trailing_config", None)

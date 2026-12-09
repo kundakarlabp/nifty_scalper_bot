@@ -902,7 +902,18 @@ def test_adaptive_does_not_confirm_state_from_cached_market_assessment(
     assert len(evaluations) == 2
 
 
-def test_adaptive_peak_age_requires_deterioration_before_tightening(monkeypatch):
+@pytest.mark.parametrize(
+    ("second_evidence", "futures_verified", "expected_stalled"),
+    [
+        ("premium_volume_fade", False, False),
+        ("futures_volume_fade", False, False),
+        ("futures_volume_fade", True, True),
+        ("underlying_direction_conflict", False, True),
+    ],
+)
+def test_adaptive_peak_age_requires_deterioration_before_tightening(
+    monkeypatch, second_evidence, futures_verified, expected_stalled
+):
     monkeypatch.setenv("ADAPTIVE_PROFIT_LOCK_ENABLED", "true")
     monkeypatch.setenv("ADAPTIVE_PROFIT_STALL_SECONDS", "8")
     manager = FakeManager(strong=False)
@@ -914,9 +925,12 @@ def test_adaptive_peak_age_requires_deterioration_before_tightening(monkeypatch)
         extend=False,
         evidence_count=5,
         positive=(),
-        negative=("premium_momentum_reversal", "futures_volume_fade"),
+        negative=("premium_momentum_reversal", second_evidence),
         critical_block=False,
-        snapshot={"regime": "RANGE"},
+        snapshot={
+            "regime": "RANGE",
+            "futures_volume_verified": futures_verified,
+        },
     )
     monkeypatch.setattr(profit_extension, "assess_continuation", lambda *_: weakening)
     profit_extension.tighten_adaptive_profit_lock(manager, bracket, 115)
@@ -931,6 +945,9 @@ def test_adaptive_peak_age_requires_deterioration_before_tightening(monkeypatch)
     assert bracket.trailing_config["_adaptive_profit_peak_age_seconds"] >= 8
     assert bracket.sl_trigger_price > initial
     assert bracket.sl_trigger_price < 113.5
+    trace = bracket.trade_provenance["adaptive_profit_lock"]
+    assert trace["stalled"] is expected_stalled
+    assert trace["retention"] == (0.75 if expected_stalled else 0.65)
 
 
 def test_legacy_fallback_coalesces_only_its_own_trailing_proposals(monkeypatch):
