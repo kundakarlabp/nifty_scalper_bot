@@ -895,7 +895,12 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
         ("trend_down", "trend"),
         ("opening_25", "trend"),
         ("opening_24", "unknown"),
-        ("opening_25_live", "unknown"),
+        ("opening_25_live", "trend"),
+        ("opening_25_live_rollback", "unknown"),
+        ("live_adaptive", "trend"),
+        ("live_adaptive_weak", "unknown"),
+        ("live_adaptive_short", "unknown"),
+        ("live_adaptive_rollback", "unknown"),
         ("opening_25_disabled", "unknown"),
         ("opening_25_missing_vwap", "unknown"),
         ("trend_pullback_crossings", "trend"),
@@ -934,7 +939,21 @@ async def test_futures_regime_live_and_replay_preserve_safety(
 
     now = datetime(2026, 12, 8, 11, 0, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
     future = "NFO:NIFTY26DECFUT"
-    live_cases = {"live", "live_rollback", "live_trend_low_volume", "opening_25_live"}
+    live_cases = {
+        "live",
+        "live_rollback",
+        "live_trend_low_volume",
+        "opening_25_live",
+        "opening_25_live_rollback",
+        "live_adaptive",
+        "live_adaptive_weak",
+        "live_adaptive_short",
+        "live_adaptive_rollback",
+    }
+    monkeypatch.setenv(
+        "REGIME_FUTURES_STRUCTURE_V3_ENABLED",
+        "true" if case in live_cases and not case.endswith("_rollback") else "false",
+    )
     monkeypatch.setenv(
         "EXECUTION_MODE", "LIVE" if case in live_cases else "LIVE_SIMULATION"
     )
@@ -1035,6 +1054,13 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                         result[f"local_25bar_{feature}"] = result.pop(
                             f"local_30bar_{feature}"
                         )
+                if case.startswith("live_adaptive"):
+                    result["local_30bar_directional_efficiency"] = (
+                        0.29 if case.endswith("_weak") else 0.32
+                    )
+                    result["local_30bar_displacement_atr"] = (
+                        2.9 if case.endswith("_short") else 3.0
+                    )
                 if case.endswith("pullback_crossings"):
                     result["local_30bar_center_crossings"] = 5.0
                 if case == "trend_shallow_positive_slope":
@@ -1126,6 +1152,9 @@ def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
     from nifty_scalper_bot.strategies import indicators as indicator_module
 
     monkeypatch.setattr(indicator_module, "futures_regime_enabled", lambda: True)
+    monkeypatch.setattr(
+        indicator_module, "futures_structure_v3_enabled", lambda: False
+    )
     start = datetime(2026, 12, 8, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
     rows = [
         {

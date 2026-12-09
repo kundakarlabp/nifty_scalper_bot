@@ -526,6 +526,28 @@ def test_nested_range_pilot_requires_arming_and_local_proof(monkeypatch) -> None
         strategy="RangeVWAPReclaim",
         side="CE",
     )
+    neutral = {
+        **metadata,
+        "range_spot_broad_trend_side": None,
+        "range_structure": {
+            **metadata["range_structure"],
+            "broader_60bar_trend_side": None,
+        },
+    }
+    monkeypatch.setenv("REGIME_FUTURES_LED_ENABLED", "true")
+    monkeypatch.setenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", "false")
+    assert not verified_range_vwap_reversal(
+        neutral, strategy="RangeVWAPReclaim", side="CE"
+    )
+    monkeypatch.delenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED")
+    assert verified_range_vwap_reversal(
+        neutral, strategy="RangeVWAPReclaim", side="CE"
+    )
+    assert not verified_range_vwap_reversal(
+        {**neutral, "range_spot_broad_trend_side": "PE"},
+        strategy="RangeVWAPReclaim",
+        side="CE",
+    )
     assert not verified_range_vwap_reversal(
         {
             **metadata,

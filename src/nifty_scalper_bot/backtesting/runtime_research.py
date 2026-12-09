@@ -531,10 +531,14 @@ def run_runtime_session(
         configuration.get("REGIME_FUTURES_LED_ENABLED", "false")
     ).strip().lower() in {"1", "true", "yes", "on"}
     effective_futures = futures_led_regime or captured_futures
+    captured_v3 = captured_futures and str(
+        configuration.get("REGIME_FUTURES_STRUCTURE_V3_ENABLED", "false")
+    ).strip().lower() in {"1", "true", "yes", "on"}
     if effective_futures and range_vwap_local:
         raise ValueError("replay_futures_regime_conflicts_with_local_range_ablation")
     if futures_opening_25 and (
-        not effective_futures
+        captured_v3
+        or not effective_futures
         or not preserve_captured_portfolio
         or opening_adx_warmup
         or ofi_recovery
@@ -564,6 +568,7 @@ def run_runtime_session(
         "ORDERFLOW_OFI_RECOVERY_REPLAY": "true" if ofi_recovery else "false",
         "REGIME_OPENING_ADX_WARMUP_REPLAY": ("true" if opening_adx_warmup else "false"),
         "REGIME_FUTURES_LED_REPLAY": "true" if effective_futures else "false",
+        "REGIME_FUTURES_STRUCTURE_V3_ENABLED": "true" if captured_v3 else "false",
         "REGIME_FUTURES_OPENING_25_REPLAY": "true" if futures_opening_25 else "false",
         "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
             "true" if vwap_adaptive_continuation_distance else "false"
@@ -1037,6 +1042,7 @@ def run_runtime_session(
                     else "captured_policy" if captured_futures else "baseline"
                 ),
                 "opening_adx_warmup_completed_bars": sorted(warmup_bar_timestamps),
+                "futures_structure_v3": captured_v3,
                 "futures_opening_25_replay": futures_opening_25,
                 "futures_opening_25_completed_bars": sorted(opening_25_bar_timestamps),
                 "vwap_adaptive_continuation_distance_replay": (

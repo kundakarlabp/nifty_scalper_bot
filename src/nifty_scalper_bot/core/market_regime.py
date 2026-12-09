@@ -12,8 +12,8 @@ replay comparison, preserving independent volatility protection; the isolated
 local-center comparison tests a wider displacement boundary. A separate shadow
 continuation diagnostic distinguishes incomplete evidence from structural ambiguity
 without selecting a regime or authorizing an entry. Live futures-led classification
-uses aligned rolling VWAP and structure; an isolated replay can test earlier
-25-bar trend recognition without changing the later session policy;
+uses aligned rolling VWAP and structure; structural V3 allows earlier
+25-bar trends and a bounded displacement/efficiency trade-off;
 spot retains independent event, volatility and low-activity protection.
 Completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
@@ -39,6 +39,7 @@ from nifty_scalper_bot.config.regime_ontology import MarketRegime
 from nifty_scalper_bot.config.strategy_taxonomy import (
     futures_opening_25_replay_enabled,
     futures_regime_enabled,
+    futures_structure_v3_enabled,
     range_vwap_local_replay_enabled,
 )
 from nifty_scalper_bot.infra.metrics import METRICS
@@ -1522,11 +1523,9 @@ class MarketRegimeDetector:
         price = feature("price")
         fast = feature("ema_fast")
         slow = feature("ema_slow")
-        window = (
-            25
-            if bars is not None and bars < 30 and futures_opening_25_replay_enabled()
-            else 30
-        )
+        structural_v3 = futures_structure_v3_enabled()
+        opening_25 = structural_v3 or futures_opening_25_replay_enabled()
+        window = 25 if bars is not None and bars < 30 and opening_25 else 30
         efficiency = feature(f"local_{window}bar_directional_efficiency")
         displacement = feature(f"local_{window}bar_displacement_atr")
         crossings = feature(f"local_{window}bar_center_crossings")
@@ -1566,8 +1565,11 @@ class MarketRegimeDetector:
         # VWAP direction and price location corroborate the same trend.
         # A pullback can briefly reverse either observation; require one
         # VWAP corroboration, not both, after structure and EMA agree.
+        # A larger normalized move can compensate for modest path noise,
+        # but not for weak displacement, opposing direction or missing evidence.
+        min_efficiency = 0.30 if structural_v3 and abs(displacement) >= 3.0 else 0.35
         if (
-            efficiency >= 0.35
+            efficiency >= min_efficiency
             and abs(displacement) >= 2.0
             and (slope * displacement > 0 or (price - vwap) * displacement > 0)
             and (fast - slow) * displacement > 0

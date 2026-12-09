@@ -5,7 +5,7 @@ calculate indicator snapshots through IndicatorEngine. The named EMA9/EMA21
 contract is owned here rather than duplicated in strategy or regime callers.
 The completed-regime snapshot uses one contiguous, verified session history
 and publishes causal 30/60-bar structural features and rolling futures VWAP.
-An isolated opening trial uses a 25-bar futures structure before bar 30.
+Structural V3 uses a 25-bar futures structure before bar 30.
 Completed history ingestion rejects explicitly synthetic or unfinished rows.
 An isolated replay hypothesis can warm ADX with verified prior-session bars;
 current-session EMA, ATR, volume, structure and timestamps remain authoritative.
@@ -31,6 +31,7 @@ import numpy as np
 from nifty_scalper_bot.config.strategy_taxonomy import (
     futures_opening_25_replay_enabled,
     futures_regime_enabled,
+    futures_structure_v3_enabled,
     opening_adx_warmup_replay_enabled,
 )
 from nifty_scalper_bot.data.normalizers import is_observed_completed_row
@@ -762,7 +763,9 @@ class IndicatorEngine:
         observed: dict[datetime, tuple[float, float, float, float, float]] = {}
         warmup = symbol.upper() == "NSE:NIFTY" and opening_adx_warmup_replay_enabled()
         futures_policy = futures_regime_enabled() and symbol.upper().endswith("FUT")
-        opening_25 = futures_policy and futures_opening_25_replay_enabled()
+        opening_25 = futures_policy and (
+            futures_structure_v3_enabled() or futures_opening_25_replay_enabled()
+        )
         prior_open = session_open - timedelta(
             days=3 if session_open.weekday() == 0 else 1
         )

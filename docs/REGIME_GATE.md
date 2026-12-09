@@ -52,7 +52,13 @@ futures price, volume, ATR, EMA and ADX, with causal rolling VWAP/structure
 preferred for sufficiently proven TREND/RANGE. No spot directional label can
 substitute for absent futures evidence. Spot remains the same-minute reference
 for independent price hazards and the intrabar shock latch. Missing required
-futures evidence stays UNKNOWN. The existing adjacent completed-bar confirmation,
+futures evidence stays UNKNOWN. Structural V3 is enabled by default for LIVE: 25–29 verified futures bars can
+establish TREND without waiting for ADX; from 30 bars use the full window.
+A move of at least 3 ATR can use 0.30 efficiency instead of 0.35; the 2 ATR
+minimum, EMA direction and VWAP corroboration remain. This is an explicit
+owner-authorized live pilot, not demonstrated alpha. Set
+`REGIME_FUTURES_STRUCTURE_V3_ENABLED=false` for the prior futures policy.
+The existing adjacent completed-bar confirmation,
 volatility/event/low-activity vetoes, sizing limits and entry gates remain binding.
 Set `REGIME_FUTURES_LED_ENABLED=false` for rollback to the prior spot-led policy
 at the next broker-safe release. This is an owner-authorized live policy change,
@@ -135,7 +141,8 @@ under the existing explicit RangeVWAP LIVE authorization. Set it to false
 for rollback. It
 also requires the existing live RangeVWAP opt-in, raw/stable TREND agreement,
 canonical gate permission, two confirmed local observations, aligned spot and
-futures broad context, same-side local reclaim and all existing session-VWAP,
+futures bars, matching broad sides (or both neutral under V3), same-side
+local reclaim and all existing session-VWAP,
 quote, flow, affordability and broker gates. The minimum 1.75 net R:R (or the
 existing stronger configured threshold) survives final order repricing; the
 773-rupee ceiling is unchanged. The owner-authorized live trial is not proof

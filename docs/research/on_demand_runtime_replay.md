@@ -398,7 +398,12 @@ timestamps where the candidate actually supplied ADX. An empty list is not an
 effective comparison. No live activation is supported by this option.
 
 
-### Opening 25-bar futures trend ablation (isolated only)
+### Opening 25-bar futures trend ablation (historical control)
+
+Structural V3 is now the owner-authorized LIVE default; captured V3 tapes
+restore that policy, and older tapes default to the prior futures policy.
+Use the opening-only ablation on a pre-V3 capture; it does not turn on the
+adaptive efficiency or neutral-broad nested-range routes.
 
 On one checksum-verified opening epoch, compare two single runs with
 `--regime-profile captured --preserve-captured-portfolio --futures-led-regime
@@ -412,4 +417,4 @@ alignment, two completed confirmations and independent hazards unchanged.
 From 30 bars both runs use the identical 30-bar policy. No prior-day indicator
 seed or new live setting is introduced. Report distinct candidate structural
 trend bar timestamps, actual strategy evaluations, fills, fees and drawdown;
-no live activation or profitability claim follows from fixture tests.
+fixture tests do not establish profitability.

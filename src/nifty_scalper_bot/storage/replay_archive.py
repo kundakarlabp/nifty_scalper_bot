@@ -33,7 +33,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
-from nifty_scalper_bot.config.strategy_taxonomy import futures_regime_enabled
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_regime_enabled,
+    futures_structure_v3_enabled,
+)
 from nifty_scalper_bot.utils.serialization import to_json_safe
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -73,6 +76,9 @@ def capture_environment() -> dict[str, str]:
     # Archive the classifier actually used, not an inactive mode-specific flag.
     captured["REGIME_FUTURES_LED_ENABLED"] = (
         "true" if futures_regime_enabled() else "false"
+    )
+    captured["REGIME_FUTURES_STRUCTURE_V3_ENABLED"] = (
+        "true" if futures_structure_v3_enabled() else "false"
     )
     return captured
 
