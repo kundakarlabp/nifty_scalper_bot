@@ -617,3 +617,43 @@ def test_execution_floor_and_replacement_premium_guard_have_a_dead_zone(
         candidate_trade_price=40.0,
     )
     assert allowed is None
+
+
+def test_materialized_cash_boundary_selects_affordable_protected_limit() -> None:
+    runner = object.__new__(StrategyRunner)
+    runner._logger = _Logger()
+    runner._order_manager = _order_manager(balance=7224.0)
+    risk = runner._order_manager._risk_manager
+    risk.settings.per_trade_risk_pct = 10.0
+    risk._switches.max_day_loss = 500.0
+    runner._data_hub = SimpleNamespace(
+        get_available_balance=lambda force=False: 7224.0
+    )
+    runner._risk_manager = SimpleNamespace(available_balance=7224.0)
+    runner._is_symbol_execution_ready = lambda _symbol: True
+    runner._ensure_symbol_execution_ready_for_order = lambda *_a, **_k: True
+
+    preferred = SimpleNamespace(
+        symbol="NFO:NIFTY2691523500PE", entry_price=100.0, stop_loss=99.0
+    )
+    fallback = SimpleNamespace(
+        symbol="NFO:NIFTY2691523450PE", entry_price=80.0, stop_loss=79.0
+    )
+    selected, decisions = runner._select_capital_eligible_candidate(
+        ranked_candidates=[preferred, fallback],
+        candidate_snapshots=[
+            {"symbol": preferred.symbol, "bid": 99.9, "ask": 100.0},
+            {"symbol": fallback.symbol, "bid": 79.9, "ask": 80.0},
+        ],
+        is_live_mode=True,
+        trace_id="protected-limit-cash",
+        preferred_symbol=preferred.symbol,
+        preferred_entry_price=preferred.entry_price,
+        preferred_stop_loss=preferred.stop_loss,
+    )
+
+    assert selected is fallback
+    assert decisions[preferred.symbol]["required"] == pytest.approx(6503.25)
+    assert decisions[preferred.symbol]["executable_capacity"] == pytest.approx(6501.6)
+    assert decisions[preferred.symbol]["capacity_blocker"] == "cash"
+    assert decisions[fallback.symbol]["affordable"] is True
