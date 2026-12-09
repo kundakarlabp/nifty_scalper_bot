@@ -12,7 +12,8 @@ replay comparison, preserving independent volatility protection; the isolated
 local-center comparison tests a wider displacement boundary. A separate shadow
 continuation diagnostic distinguishes incomplete evidence from structural ambiguity
 without selecting a regime or authorizing an entry. Live futures-led classification
-uses aligned rolling VWAP and structure;
+uses aligned rolling VWAP and structure; structural V3 allows earlier
+25-bar trends and a bounded displacement/efficiency trade-off;
 spot retains independent event, volatility and low-activity protection.
 Completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
@@ -36,7 +37,9 @@ from typing import Callable, Deque, Dict, Iterable, Mapping, Sequence, cast
 import nifty_scalper_bot.config.settings as app_settings
 from nifty_scalper_bot.config.regime_ontology import MarketRegime
 from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_opening_25_replay_enabled,
     futures_regime_enabled,
+    futures_structure_v3_enabled,
     range_vwap_local_replay_enabled,
 )
 from nifty_scalper_bot.infra.metrics import METRICS
@@ -712,6 +715,10 @@ class MarketRegimeDetector:
                 for key in (
                     "regime_vwap",
                     "regime_vwap_slope_atr",
+                    "verified_completed_bars",
+                    "local_25bar_directional_efficiency",
+                    "local_25bar_displacement_atr",
+                    "local_25bar_center_crossings",
                     "local_30bar_directional_efficiency",
                     "local_30bar_displacement_atr",
                     "local_30bar_center_crossings",
@@ -1516,9 +1523,12 @@ class MarketRegimeDetector:
         price = feature("price")
         fast = feature("ema_fast")
         slow = feature("ema_slow")
-        efficiency = feature("local_30bar_directional_efficiency")
-        displacement = feature("local_30bar_displacement_atr")
-        crossings = feature("local_30bar_center_crossings")
+        structural_v3 = futures_structure_v3_enabled()
+        opening_25 = structural_v3 or futures_opening_25_replay_enabled()
+        window = 25 if bars is not None and bars < 30 and opening_25 else 30
+        efficiency = feature(f"local_{window}bar_directional_efficiency")
+        displacement = feature(f"local_{window}bar_displacement_atr")
+        crossings = feature(f"local_{window}bar_center_crossings")
         vwap = feature("regime_vwap")
         slope = feature("regime_vwap_slope_atr")
         momentum = self._price_momentum(
@@ -1527,7 +1537,7 @@ class MarketRegimeDetector:
         if (
             feature("completed_bar_timestamp") != evidence_at
             or bars is None
-            or bars < 30
+            or bars < window
             or price is None
             or price <= 0
             or atr is None
@@ -1555,15 +1565,19 @@ class MarketRegimeDetector:
         # VWAP direction and price location corroborate the same trend.
         # A pullback can briefly reverse either observation; require one
         # VWAP corroboration, not both, after structure and EMA agree.
+        # A larger normalized move can compensate for modest path noise,
+        # but not for weak displacement, opposing direction or missing evidence.
+        min_efficiency = 0.30 if structural_v3 and abs(displacement) >= 3.0 else 0.35
         if (
-            efficiency >= 0.35
+            efficiency >= min_efficiency
             and abs(displacement) >= 2.0
             and (slope * displacement > 0 or (price - vwap) * displacement > 0)
             and (fast - slow) * displacement > 0
         ):
             return "trend", "CE" if displacement > 0 else "PE"
         if (
-            efficiency <= 0.25
+            window == 30
+            and efficiency <= 0.25
             and abs(displacement) <= 3.0
             and crossings >= 3
             and abs(slope) < 0.2

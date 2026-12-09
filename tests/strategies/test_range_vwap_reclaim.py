@@ -1538,6 +1538,8 @@ def test_range_guard_does_not_authorize_memory_only_write(
 
 def test_nested_range_requires_aligned_canonical_spot_and_futures(monkeypatch) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("REGIME_FUTURES_LED_ENABLED", "true")
+    monkeypatch.setenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", "false")
     monkeypatch.setenv("ENABLE_LIVE", "true")
     monkeypatch.setenv("ENABLE_RANGE_VWAP_LIVE", "true")
     monkeypatch.setenv("ENABLE_RANGE_VWAP_LOCAL_TREND_LIVE", "true")
@@ -1579,6 +1581,14 @@ def test_nested_range_requires_aligned_canonical_spot_and_futures(monkeypatch) -
     assert strategy._evaluate_signal(OPTION, context, 100.0) is None
     assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
     assert key not in strategy._regime_bars
+
+    # V3 removes the mandatory 60-bar trend, not the local two-bar proof.
+    monkeypatch.delenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED")
+    assert strategy._evaluate_signal(OPTION, context, 100.0) is None
+    assert strategy.last_no_vote_reason == "range_two_completed_regime_bars_required"
+    assert strategy._regime_bars[key] == (current, 1)
+    assert strategy._evaluate_signal(OPTION, context, 100.0) is None
+    assert strategy._regime_bars[key] == (current, 1)
 
     context["regime_raw"] = "RANGE"
     strategy._evaluate_signal(OPTION, context, 100.0)

@@ -9,6 +9,7 @@ with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
 The VWAP adaptive-distance and OFI recovery pairs preserve the captured portfolio.
 Single-run opening ADX and futures-led regime trials preserve the captured portfolio.
+An isolated 25-bar opening futures trend trial keeps all other rules fixed.
 The coordinated local-center range ablation requires the V2 classifier and
 Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
@@ -720,6 +721,7 @@ def main() -> int:
     parser.add_argument("--ofi-recovery", action="store_true")
     parser.add_argument("--opening-adx-warmup", action="store_true")
     parser.add_argument("--futures-led-regime", action="store_true")
+    parser.add_argument("--futures-opening-25", action="store_true")
     parser.add_argument("--budget-seconds", type=float, default=1500.0)
     parser.add_argument(
         "--regime-profile",
@@ -753,6 +755,19 @@ def main() -> int:
         or args.vwap_adaptive_continuation_distance
     ):
         parser.error("Futures regime requires one captured-portfolio ablation")
+    if args.futures_opening_25 and (
+        paired
+        or not args.preserve_captured_portfolio
+        or args.opening_adx_warmup
+        or args.ofi_recovery
+        or args.trend_compression
+        or args.range_vwap
+        or args.range_vwap_local
+        or args.vwap_directional_volatile
+        or args.vwap_retest_rebreak_only
+        or args.vwap_adaptive_continuation_distance
+    ):
+        parser.error("Opening 25-bar trial requires one captured-portfolio ablation")
     if args.opening_adx_warmup and (
         paired
         or not args.preserve_captured_portfolio
@@ -853,6 +868,7 @@ def main() -> int:
             ofi_recovery=args.ofi_recovery,
             opening_adx_warmup=args.opening_adx_warmup,
             futures_led_regime=args.futures_led_regime,
+            futures_opening_25=args.futures_opening_25,
         )
     except Exception as exc:
         # Only stable locally-owned codes are surfaced, never upstream payloads.

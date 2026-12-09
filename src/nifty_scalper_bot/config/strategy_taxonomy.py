@@ -12,6 +12,8 @@ Isolated broker-free replay follows the same ORB RANGE rollback policy and
 may explicitly trial VWAP in confirmed directional VOLATILE context.
 Trend compression is a TREND-only, isolated broker-free replay trigger.
 The futures-led regime policy has a live rollback and isolated replay parity.
+The live structural V3 policy supports one rollback and captured replay parity.
+The opening-only 25-bar ablation remains available in broker-free replay.
 Safety: Canonical role mapping is authoritative across builder and manager.
 """
 
@@ -153,6 +155,23 @@ def futures_regime_enabled() -> bool:
     return os.getenv("EXECUTION_MODE", "").strip().upper() == "LIVE" and os.getenv(
         "REGIME_FUTURES_LED_ENABLED", "true"
     ).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def futures_structure_v3_enabled() -> bool:
+    """Select the live structural simplification or its captured replay policy."""
+    if not futures_regime_enabled():
+        return False
+    default = "false" if _isolated_broker_replay() else "true"
+    value = os.getenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", default)
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def futures_opening_25_replay_enabled() -> bool:
+    """Allow the shorter opening structure window only in isolated replay."""
+    return (
+        _isolated_broker_replay()
+        and os.getenv("REGIME_FUTURES_OPENING_25_REPLAY") == "true"
+    )
 
 
 def trend_compression_replay_enabled() -> bool:

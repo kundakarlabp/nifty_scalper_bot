@@ -19,8 +19,9 @@ Unique research records use their own bounded dedup, not generic log sampling. I
 existing eligible RANGE route, verified local breakouts veto reversal entries;
 strong opposing 60-bar context requires local confirmation and the existing
 stronger same-quote option flow and first-barrier after-cost payoff requirements.
-An independently armed nested-range pilot requires matching spot/futures broad
-context, confirmed local RANGE and the same existing session-VWAP contract.
+An independently armed nested-range pilot requires aligned spot/futures bars,
+confirmed local RANGE and the same session-VWAP contract. Structural V3 also
+accepts two neutral broad contexts without treating them as directional proof.
 Aligned ordinary RANGE reuses the manager's completed-bar confirmation;
 nested ranges retain independent local confirmation. This strategy owns setup
 de-duplication; the manager, runner and broker own execution and protection.
@@ -49,6 +50,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_structure_v3_enabled,
     range_vwap_entry_enabled,
     range_vwap_local_replay_enabled,
     range_vwap_local_trend_enabled,
@@ -1638,8 +1640,8 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             spot_broad_side = "CE" if spot_move > 0 else "PE"
         if local_in_trend and not (
             aligned_spot
-            and spot_broad_side in {"CE", "PE"}
             and spot_broad_side == structural.get("broader_60bar_trend_side")
+            and (spot_broad_side in {"CE", "PE"} or futures_structure_v3_enabled())
             and structural.get("local_range_confirmed") is True
         ):
             # Adjacent spot/futures closes can arrive in either order. Do

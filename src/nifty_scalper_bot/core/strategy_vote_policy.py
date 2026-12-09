@@ -21,6 +21,7 @@ from typing import Any, Mapping, Sequence
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_signal_family,
+    futures_structure_v3_enabled,
     is_context_only_strategy,
     normalize_strategy_name,
     range_vwap_entry_enabled,
@@ -104,7 +105,15 @@ def verified_range_vwap_reversal(
         range_vwap_local_trend_enabled()
         and structure.get("local_range_confirmed") is True
         and structure.get("local_reclaim_side") == side
-        and structure.get("broader_60bar_trend_side") in {"CE", "PE"}
+        and "range_spot_broad_trend_side" in metadata
+        and "broader_60bar_trend_side" in structure
+        and (
+            structure.get("broader_60bar_trend_side") in {"CE", "PE"}
+            or (
+                futures_structure_v3_enabled()
+                and structure.get("broader_60bar_trend_side") is None
+            )
+        )
         and metadata.get("range_spot_broad_trend_side")
         == structure.get("broader_60bar_trend_side")
     ):
