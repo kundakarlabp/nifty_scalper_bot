@@ -54,15 +54,16 @@ def test_12_nov_cash_and_risk_shortfalls_are_quantified_not_waived() -> None:
         ask=220.45,
         stop=206.45,
     )
-    assert result.required == pytest.approx(14_329.25)
+    assert result.required == pytest.approx(14_332.50)
+    assert result.entry_price == pytest.approx(220.50)
     assert result.executable_capacity == pytest.approx(13_919.40)
-    assert result.cash_shortfall == pytest.approx(409.85)
+    assert result.cash_shortfall == pytest.approx(413.10)
     assert result.plan_risk_shortfall is not None
     assert result.plan_risk_shortfall > 0.0
     assert result.affordable is False
     assert result.reason == "minimum_lot_unaffordable"
     assert result.capacity_blocker == "cash"
-    assert result.to_dict()["cash_shortfall"] == pytest.approx(409.85)
+    assert result.to_dict()["cash_shortfall"] == pytest.approx(413.10)
 
 
 def test_cash_viable_option_can_still_fail_preserved_stop_risk() -> None:

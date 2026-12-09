@@ -292,13 +292,21 @@ def test_single_trigger_requires_fresh_independent_context(monkeypatch) -> None:
     manager = _manager()
     trigger = _signal_evidence("VWAPPro")
     context = _signal_evidence("OrderFlow", role="context")
+    checked = []
+    timestamped = manager._context_vote_is_timestamped
 
+    def check_once(evidence):
+        checked.append(evidence)
+        return timestamped(evidence)
+
+    monkeypatch.setattr(manager, "_context_vote_is_timestamped", check_once)
     result = manager._combine_strategy_votes(
         symbol=_CE,
         signals=[trigger, context],
         indicators=_live_indicators("CE"),
     )
 
+    assert checked == [context[1]]
     assert result is not None
     assert result.metadata["approval_path"] == "single_trigger_context_confirmed"
     assert result.metadata["direction_contract"]["passed"] is True
