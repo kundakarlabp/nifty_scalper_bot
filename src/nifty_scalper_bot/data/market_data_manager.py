@@ -27,7 +27,9 @@ Runtime role:
   a fictitious loop. REST fallback cannot count as WebSocket receipt proof.
 - Pre-queue raw receipt capture uses ReplayArchive; default on for recorded LIVE
   sessions, with explicit opt-out and disk reserve. Capture failure invalidates
-  research only. Requeue must retain newer far ticks and account discarded work.
+  research only. Preserve far-tick FIFO bursts within existing drain headroom;
+  overload still coalesces low-priority work. Replay snapshots include explicit
+  token-bound lifecycle generations; discarded requeues release reservations.
 
 Position in the pipeline:
     core/app.py → THIS FILE (market_data_manager.py)
@@ -465,7 +467,7 @@ class MarketDataManager:
         self._raw_ingress_count_by_day: dict[str, int] = {}
         self._raw_ingress_capture_errors = 0
         self._raw_ingress_day: str | None = None
-        self._replay_snapshot_key: tuple[str, str, int] | None = None
+        self._replay_snapshot_key: tuple[str, str, int, int] | None = None
         self._replay_history_revision = 0
         self.replay_metadata_provider: Callable[[], dict[str, Any]] | None = None
         self._broker = broker
@@ -7746,6 +7748,21 @@ class MarketDataManager:
             self._tick_drain_start_pending = False
             self._logger.warning("MDM_TICK_DRAIN_SCHEDULE_FAILED error=%r", exc)
 
+    def _far_tick_has_headroom_locked(self, key: str) -> bool:
+        """Bound optional FIFO work without consuming the latest-only slot."""
+        return (
+            not self._pipeline_overloaded
+            and self._pending_count_locked()
+            < min(
+                self._tick_drain_batch_size,
+                self._overload_exit_pending,
+                self._tick_queue_maxsize - 1,
+            )
+            and len(self._pending_tick_queues.get(key, ()))
+            + int(key in self._pending_far_ticks)
+            < self._tick_drain_invocation_max_ticks
+        )
+
     def _enqueue_latest_tick_for_drain(self, tick: dict[str, Any], loop: Any) -> None:
         key, priority, bucket, reason = self._resolve_tick_key_and_priority(tick)
         with self._pending_tick_lock:
@@ -7761,7 +7778,15 @@ class MarketDataManager:
                 )
             )
             tick.setdefault("_mdm_enqueued_mono", time.monotonic())
-            if priority <= 2:
+            # Preserve ordinary far-contract bursts while the existing drain has
+            # headroom. Keep the latest-only slot for real backpressure.
+            if priority <= 2 or self._far_tick_has_headroom_locked(key):
+                # The overflow slot follows the older FIFO observations for
+                # this symbol. Move it before the new observation on recovery
+                # or promotion, never behind a newer protected quote.
+                previous_far = self._pending_far_ticks.pop(key, None)
+                if previous_far is not None:
+                    self._pending_tick_queues[key].append(previous_far)
                 self._pending_tick_queues[key].append(tick)
                 self._pending_increment_locked(tick, key)
                 self._bus_priority_counts[bucket] += 1
@@ -7904,8 +7929,15 @@ class MarketDataManager:
                     if not queue:
                         continue
                     head = queue[0]
+                    # A far symbol promoted to a protected role must not
+                    # wait behind unrelated far queues. Preserve its FIFO.
                     priority = int(head.get("_mdm_priority", 99))
-                    bucket = str(head.get("_mdm_priority_bucket") or "")
+                    tail_priority = int(queue[-1].get("_mdm_priority", 99))
+                    if tail_priority < priority:
+                        priority = tail_priority
+                        bucket = str(queue[-1].get("_mdm_priority_bucket") or "")
+                    else:
+                        bucket = str(head.get("_mdm_priority_bucket") or "")
                     bucket_rank = 1 if bucket == "near_atm" else 0
                     enqueued = head.get("_mdm_enqueued_mono")
                     age_rank = (
@@ -7947,19 +7979,22 @@ class MarketDataManager:
             for raw, key, priority, bucket, reason in resolved:
                 if key is None:
                     self._record_tick_drop(bucket, reason)
+                    self._release_popped_candle_tick_locked(raw)
                     continue
-                if int(raw.get("_mdm_priority", priority)) <= 2:
+                protected = min(int(raw.get("_mdm_priority", priority)), priority) <= 2
+                newer_far = key in self._pending_far_ticks
+                if protected or self._far_tick_has_headroom_locked(key):
                     self._pending_tick_queues[key].appendleft(raw)
                     self._pending_increment_locked(raw, key)
+                elif newer_far or self._pending_tick_queues.get(key):
+                    # A newer receipt arrived while this batch was in flight.
+                    # Preserve it; account for and release the discarded work.
+                    dropped_bucket = str(raw.get("_mdm_priority_bucket") or bucket)
+                    self._tick_coalesced_total += 1
+                    self._tick_coalesced_by_priority[dropped_bucket] += 1
+                    self._tick_queue_priority_coalesced[dropped_bucket] += 1
+                    self._release_popped_candle_tick_locked(raw)
                 else:
-                    if key in self._pending_far_ticks:
-                        # A newer receipt arrived while this batch was in flight.
-                        # Preserve it; account for the older discarded observation.
-                        dropped_bucket = str(raw.get("_mdm_priority_bucket") or bucket)
-                        self._tick_coalesced_total += 1
-                        self._tick_coalesced_by_priority[dropped_bucket] += 1
-                        self._tick_queue_priority_coalesced[dropped_bucket] += 1
-                        continue
                     self._pending_far_ticks[key] = raw
                     self._pending_increment_locked(raw, key)
 
@@ -10534,6 +10569,7 @@ class MarketDataManager:
                 # Read the revision before copying so a concurrent import
                 # causes a refresh on the next tick, not a lost invalidation.
                 history_revision = getattr(self, "_replay_history_revision", 0)
+                generation_revision = self._subscription_generation
                 raw_version = (
                     basket.get("basket_version") or basket.get("version")
                     if isinstance(basket, Mapping)
@@ -10545,6 +10581,7 @@ class MarketDataManager:
                         now.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat(),
                         str(raw_version),
                         history_revision,
+                        generation_revision,
                     )
                     if fast_key == self._replay_snapshot_key:
                         self._replay_archive.record("tick", tick, now)
@@ -10560,9 +10597,21 @@ class MarketDataManager:
                         or basket_payload
                     ),
                     history_revision,
+                    generation_revision,
                 )
                 if key != self._replay_snapshot_key:
                     metadata = provider()
+                    # Record the authoritative token-bound generation, not
+                    # an inference from a quote or the global counter alone.
+                    with self._lock:
+                        subscription_generations = {
+                            sym: [token, generation]
+                            for sym, (token, generation) in (
+                                self._symbol_token_generation.items()
+                            )
+                            if token in self._desired_tokens
+                            and self._current_symbol_token_locked(sym) == token
+                        }
                     symbols = list((basket_payload.get("token_by_symbol") or {}).keys())
                     symbols += list(basket_payload.get("option_symbols") or [])
                     symbols += list(basket_payload.get("all_symbols") or [])
@@ -10585,6 +10634,7 @@ class MarketDataManager:
                             **metadata,
                             "basket": basket_payload,
                             "history": history,
+                            "subscription_generations": subscription_generations,
                         },
                         now,
                     )
