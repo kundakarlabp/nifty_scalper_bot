@@ -1258,6 +1258,7 @@ def test_ofi_recovery_pair_requires_explicit_captured_policy():
     for row, enabled in ((baseline, False), (candidate, True)):
         row.update(
             ofi_recovery_replay=enabled,
+            ofi_holdoff_policy="evidence_driven" if enabled else "fixed",
             vwap_retest_rebreak_only=False,
             adaptive_profit_lock_enabled=True,
             adaptive_policy_source="captured_effective",
@@ -1293,3 +1294,77 @@ def test_ofi_recovery_pair_requires_explicit_captured_policy():
     assert result["state"] == "MODELED_PAIRED_COMPARISON"
     assert result["net_delta"] == 60
     assert result["promotion_eligible"] is False
+
+
+@pytest.mark.parametrize("invalid_adaptive", [False, True])
+def test_three_policy_ofi_reuses_one_fixed_baseline(
+    monkeypatch, tmp_path, invalid_adaptive
+):
+    session = tmp_path / "2026-10-21.jsonl"
+    session.write_text("immutable archive")
+    monkeypatch.setattr(archive, "archive_fingerprint", lambda _path: "verified_sha")
+    monkeypatch.setattr(
+        worker,
+        "write_capture_preflight",
+        lambda *_: {**_paired_fidelity(), "event_count": 12, "snapshot_count": 1},
+    )
+    calls = []
+
+    def fake_run(command, *, env, **_kwargs):
+        policy = command[command.index("--ofi-holdoff-policy") + 1]
+        calls.append(policy)
+        assert "--preserve-captured-portfolio" in command
+        assert command[command.index("--slippage-bps") + 1] == "25"
+        assert env["ALLOW_NETWORK"] == "false"
+        assert env["ALLOW_REAL_BROKER"] == "false"
+        row = _paired_report(
+            net={"fixed": 200, "adaptive": 240, "evidence_driven": 260}[policy]
+        )
+        row.update(
+            ofi_holdoff_policy=policy,
+            ofi_recovery_replay=policy == "evidence_driven",
+            vwap_retest_rebreak_only=False,
+            adaptive_profit_lock_enabled=True,
+            adaptive_policy_source="captured_effective",
+            captured_portfolio_preserved=True,
+            trend_compression_replay=False,
+            vwap_directional_volatile_replay=False,
+            vwap_adaptive_continuation_distance_replay=False,
+            range_vwap_research_enabled=True,
+            range_vwap_local_replay=False,
+            slippage_bps_per_side=25,
+        )
+        if invalid_adaptive and policy == "adaptive":
+            row["runner_status"] = {"completed_strategy_evaluations_total": {}}
+        output = Path(command[command.index("--output") + 1])
+        (output / "report.json").write_text(json.dumps(row))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    report = worker.run_paired_replays(
+        session,
+        tmp_path / "out",
+        stress_bps=(25,),
+        regime_profile="captured",
+        ofi_recovery=True,
+    )
+    assert calls == ["fixed", "adaptive", "evidence_driven"]
+    row = report["stress"][0]
+    assert row["comparison_scope"] == "full_engine_three_ofi_policies"
+    assert row["promotion_eligible"] is False
+    if invalid_adaptive:
+        assert report["state"] == "BLOCKED"
+        assert row["failed_policy"] == "adaptive"
+        assert row["blocker"] == "paired_replay_strategy_evaluation_unproven"
+    else:
+        assert report["state"] == "MODELED_COMPARISON_ONLY"
+        assert (row["baseline_net"], row["adaptive_net"], row["candidate_net"]) == (
+            200,
+            240,
+            260,
+        )
+        assert row["adaptive_net_delta"] == 40
+        assert row["net_delta"] == 60
+        assert row["adaptive_fees"] == 74
+        assert row["adaptive_drawdown"] == 45
+        assert row["adaptive_strategy_evaluations"] == 4
