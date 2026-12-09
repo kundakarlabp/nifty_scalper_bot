@@ -12,7 +12,8 @@ refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path, reconcile the
 simulated broker and finalize due candles on recorded time before readiness.
 Translate delivered generation metadata only for verified subscription
-identities and matching lifecycle transitions.
+identities and matching lifecycle transitions; restore explicit captured
+token-bound generation changes through the MDM lifecycle owner.
 Read cumulative completed strategy invocations for economic evidence checks;
 retain final readiness and lifetime delivery/dispatch counters for diagnosis.
 Resolve captured regime selection or explicit baseline/V2 ablations in
@@ -395,6 +396,51 @@ def _rebind_delivered_generation(
             return False
         tick["_mdm_subscription_generation"] = local
         return True
+
+
+def _restore_captured_generations(
+    mdm: Any,
+    records: Any,
+    seen: dict[tuple[str, int], tuple[int, int]],
+) -> None:
+    """Restore explicitly observed lifecycle state at the snapshot boundary."""
+    if not isinstance(records, dict):
+        raise ValueError("replay_subscription_generation_invalid")
+    with mdm._lock:
+        for symbol, pair in records.items():
+            if (
+                not isinstance(symbol, str)
+                or not isinstance(pair, list)
+                or len(pair) != 2
+                or type(pair[0]) is not int
+                or type(pair[1]) is not int
+                or pair[0] <= 0
+                or pair[1] < 0
+            ):
+                raise ValueError("replay_subscription_generation_invalid")
+            token, recorded = pair
+            canonical = mdm._canonical_symbol(symbol)
+            if (
+                token != mdm._current_symbol_token_locked(canonical)
+                or token not in mdm._desired_tokens
+            ):
+                raise ValueError("replay_subscription_lifecycle_unrestored")
+            local = mdm._generation_for_raw_ingress(canonical, token)
+            identity = (canonical, token)
+            previous = seen.get(identity)
+            if previous is not None:
+                old_recorded, old_local = previous
+                if recorded < old_recorded:
+                    raise ValueError("replay_subscription_generation_regressed")
+                if recorded != old_recorded and local == old_local:
+                    # The archived owner observed a transition even though
+                    # the basket and local subscription did not change.
+                    local = mdm._begin_subscription_generation_locked(
+                        canonical, token, reason="recorded_subscription_generation"
+                    )
+                elif recorded == old_recorded and local != old_local:
+                    raise ValueError("replay_subscription_lifecycle_unrestored")
+            seen[identity] = (recorded, local)
 
 
 def _captured_strategy_roles(profile: Any) -> dict[str, list[str]]:
@@ -806,6 +852,10 @@ def run_runtime_session(
                                 )
 
                     loop.run_until_complete(register_captured_symbols())
+                    if "subscription_generations" in payload:
+                        _restore_captured_generations(
+                            mdm, payload["subscription_generations"], captured_generations
+                        )
                     for symbol, bars in payload.get("history", {}).items():
                         completed = [
                             bar
