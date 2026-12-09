@@ -393,6 +393,58 @@ def test_delivered_generation_translation_preserves_identity_and_lifecycle():
         _rebind_delivered_generation(mdm, dict(recorded), seen)
 
 
+def test_explicit_snapshot_restores_generation_without_basket_change():
+    from threading import RLock
+
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        _rebind_delivered_generation,
+        _restore_captured_generations,
+    )
+
+    symbol = "NFO:NIFTY26O0125000CE"
+    generation = [7]
+    transitions = []
+
+    def advance(canonical, token, *, reason):
+        transitions.append((canonical, token, reason))
+        generation[0] += 1
+        return generation[0]
+
+    mdm = SimpleNamespace(
+        _canonical_symbol=lambda value: value,
+        _current_symbol_token_locked=lambda value: 102 if value == symbol else None,
+        _desired_tokens={102},
+        _generation_for_raw_ingress=lambda *_: generation[0],
+        _begin_subscription_generation_locked=advance,
+        _lock=RLock(),
+    )
+    seen = {}
+    _restore_captured_generations(mdm, {symbol: [102, 10000]}, seen)
+    assert not transitions
+    recorded = {
+        "symbol": symbol,
+        "instrument_token": 102,
+        "source": "ws",
+        "_mdm_subscription_generation": 10001,
+    }
+    # A quote alone cannot authorize a missing lifecycle transition.
+    with pytest.raises(ValueError, match="replay_subscription_lifecycle_unrestored"):
+        _rebind_delivered_generation(mdm, dict(recorded), seen)
+    _restore_captured_generations(mdm, {symbol: [102, 10001]}, seen)
+    assert transitions == [(symbol, 102, "recorded_subscription_generation")]
+    assert _rebind_delivered_generation(mdm, recorded, seen)
+    assert recorded["_mdm_subscription_generation"] == 8
+    _restore_captured_generations(mdm, {symbol: [102, 10001]}, seen)
+    assert len(transitions) == 1
+    with pytest.raises(ValueError, match="replay_subscription_generation_regressed"):
+        _restore_captured_generations(mdm, {symbol: [102, 10000]}, seen)
+    with pytest.raises(ValueError, match="replay_subscription_lifecycle_unrestored"):
+        _restore_captured_generations(mdm, {symbol: [103, 10002]}, seen)
+    generation[0] = 9
+    with pytest.raises(ValueError, match="replay_subscription_lifecycle_unrestored"):
+        _restore_captured_generations(mdm, {symbol: [102, 10001]}, seen)
+
+
 # Quote-level exit research regressions reuse this canonical replay test module.
 
 
