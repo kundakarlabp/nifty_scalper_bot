@@ -1152,9 +1152,7 @@ def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
     from nifty_scalper_bot.strategies import indicators as indicator_module
 
     monkeypatch.setattr(indicator_module, "futures_regime_enabled", lambda: True)
-    monkeypatch.setattr(
-        indicator_module, "futures_structure_v3_enabled", lambda: False
-    )
+    monkeypatch.setattr(indicator_module, "futures_structure_v3_enabled", lambda: False)
     start = datetime(2026, 12, 8, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
     rows = [
         {
