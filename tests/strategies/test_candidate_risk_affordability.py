@@ -626,9 +626,7 @@ def test_materialized_cash_boundary_selects_affordable_protected_limit() -> None
     risk = runner._order_manager._risk_manager
     risk.settings.per_trade_risk_pct = 10.0
     risk._switches.max_day_loss = 500.0
-    runner._data_hub = SimpleNamespace(
-        get_available_balance=lambda force=False: 7224.0
-    )
+    runner._data_hub = SimpleNamespace(get_available_balance=lambda force=False: 7224.0)
     runner._risk_manager = SimpleNamespace(available_balance=7224.0)
     runner._is_symbol_execution_ready = lambda _symbol: True
     runner._ensure_symbol_execution_ready_for_order = lambda *_a, **_k: True
