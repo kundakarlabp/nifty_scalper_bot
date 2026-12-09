@@ -7988,8 +7988,9 @@ class MarketDataManager:
                     self._pending_tick_queues[key].appendleft(raw)
                     self._pending_increment_locked(raw, key)
                 else:
-                    if key in self._pending_far_ticks or self._pending_tick_queues.get(
-                        key
+                    if (
+                        key in self._pending_far_ticks
+                        or self._pending_tick_queues.get(key)
                     ):
                         # A newer receipt arrived while this batch was in flight.
                         # Preserve it; account for and release the discarded work.

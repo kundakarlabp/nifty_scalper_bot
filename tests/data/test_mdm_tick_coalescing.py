@@ -1340,9 +1340,13 @@ def test_far_overflow_preserves_order_and_promoted_symbol_priority() -> None:
         mdm._enqueue_latest_tick_for_drain(
             {"instrument_token": 2, "last_price": 5, "timestamp": 5}, loop
         )
-        assert [
-            tick["last_price"] for tick in mdm._pop_pending_tick_batch()
-        ] == [1, 2, 4, 5, 99]
+        assert [tick["last_price"] for tick in mdm._pop_pending_tick_batch()] == [
+            1,
+            2,
+            4,
+            5,
+            99,
+        ]
     finally:
         loop.close()
 
@@ -2314,14 +2318,26 @@ def test_replay_capture_skips_repeated_basket_serialization(monkeypatch) -> None
     monkeypatch.setattr(mdm_module, "to_json_safe", _unexpected_serialize)
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
     assert events == [
-        "snapshot", "tick", "snapshot", "tick", "snapshot", "tick", "tick"
+        "snapshot",
+        "tick",
+        "snapshot",
+        "tick",
+        "snapshot",
+        "tick",
+        "tick",
     ]
 
     # Off-session observations must not append to the just-closed tape.
     monkeypatch.setattr(mdm_module, "get_market_session_state", lambda _now: "closed")
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
     assert events == [
-        "snapshot", "tick", "snapshot", "tick", "snapshot", "tick", "tick"
+        "snapshot",
+        "tick",
+        "snapshot",
+        "tick",
+        "snapshot",
+        "tick",
+        "tick",
     ]
 
 
