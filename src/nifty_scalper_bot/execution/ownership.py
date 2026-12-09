@@ -11,7 +11,7 @@ Key responsibilities:
       without introducing another quote cache or stop authority.
     - Discard prior-tick exit quotes when a new tick has no matching BBO.
     - Preserve the prior valid quote when core rejects pre-fill or older
-      exchange-time events; clear BBO for an explicit new quote-less tick.
+      exchange-time events; clear BBO for unmatched valid live price updates.
     - Count optional trail assessments in existing per-bracket state to
       distinguish missed dispatch from a legitimate no-ratchet decision.
     - Select adaptive exclusively in LIVE when enabled; use verified tiers
@@ -253,10 +253,17 @@ class BoundBracketManager(RuntimeBracketManager):
             captured = self._capture_same_tick_cached_quote(
                 normalized, ltp, exchange_ts
             )
-        if isinstance(tick, Mapping) and not captured:
-            # A depth-less/invalid explicit new tick must not reuse an older BBO.
-            # Canonical hard SL/TP still evaluates the current LTP; the
-            # broker-resident protective stop is never cancelled here.
+        if not captured and (
+            isinstance(tick, Mapping)
+            or (
+                self._is_live_execution()
+                and _profit_extension._positive(ltp) is not None
+            )
+        ):
+            # A new live price without an attested matching book must not
+            # reuse the previous tick's BBO, even through the legacy adapter.
+            # Canonical hard SL/TP retains its LTP fallback; the resting
+            # broker stop is never cancelled here.
             with self._lock:
                 self._exit_quotes.pop(normalized, None)
         super().on_tick(
