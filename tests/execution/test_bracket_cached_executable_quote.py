@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from time import time
 from unittest.mock import Mock
 
+import pytest
+
 from nifty_scalper_bot.execution.bracket_core import BracketState
 from nifty_scalper_bot.execution.bracket_manager import BracketManager
 
@@ -209,6 +211,36 @@ def test_new_depthless_tick_cannot_reuse_old_bid_to_fake_take_profit() -> None:
 
     assert symbol not in manager._exit_quotes
     manager._fire_exits_batch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("ltp", "old_bid", "stop_breached"),
+    [(99.0, 108.0, True), (110.0, 141.0, False)],
+)
+def test_live_price_only_tick_cannot_reuse_unmatched_cached_bid(
+    monkeypatch, ltp, old_bid, stop_breached
+) -> None:
+    manager, symbol = _active_manager_for_quote_identity()
+    manager._running = False
+    manager._watchdog_thread.join(timeout=1.0)
+    monkeypatch.setattr(manager, "_is_live_execution", lambda: True)
+    bracket = manager.get_bracket("quote-identity")
+    assert bracket is not None
+    now = time()
+    bracket.entry_fill_ts = now - 20.0
+    manager._exit_quotes[symbol] = (old_bid, old_bid + 0.2, now - 0.1)
+
+    manager.on_tick(symbol, ltp, exchange_ts=now, defer_submission=True)
+
+    assert symbol not in manager._exit_quotes
+    assert manager._executable_exit_price(bracket, ltp) == (ltp, "ltp")
+    if stop_breached:
+        manager._fire_exits_batch.assert_called_once()
+        action = manager._fire_exits_batch.call_args.args[0][0][1]
+        assert action["type"] == "SL"
+        assert action["trigger_price_source"] == "ltp"
+    else:
+        manager._fire_exits_batch.assert_not_called()
 
 
 def test_tick_from_different_option_cannot_contaminate_protective_quote() -> None:
