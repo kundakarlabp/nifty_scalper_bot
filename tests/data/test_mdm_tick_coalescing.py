@@ -1252,7 +1252,7 @@ def test_pending_count_zero_one_and_many_keys_do_not_scan_values() -> None:
     assert mdm._pending_count_locked() == 1
 
 
-def test_pending_counter_exact_across_enqueue_coalesce_pop_requeue_and_drop() -> None:
+def test_pending_counter_exact_across_healthy_fifo_pop_requeue_and_drop() -> None:
     mdm = _make_mdm()
     loop = asyncio.new_event_loop()
     try:
@@ -1266,14 +1266,17 @@ def test_pending_counter_exact_across_enqueue_coalesce_pop_requeue_and_drop() ->
         mdm._enqueue_latest_tick_for_drain(
             {"instrument_token": 2, "last_price": 2, "timestamp": 2}, loop
         )
-        assert (
-            mdm._pending_count_locked() == 1
-        ), "far coalesce replaces without count growth"
+        assert mdm._pending_count_locked() == 2
         popped = mdm._pop_pending_tick_batch()
-        assert len(popped) == 1
+        assert [tick["last_price"] for tick in popped] == [1, 2]
         assert mdm._pending_count_locked() == 0
         mdm._requeue_unprocessed_ticks(popped)
-        assert mdm._pending_count_locked() == 1
+        assert mdm._pending_count_locked() == 2
+        assert mdm._tick_coalesced_total == 0
+        assert [
+            tick["last_price"] for tick in mdm._pop_pending_tick_batch()
+        ] == [1, 2]
+        mdm._requeue_unprocessed_ticks(popped)
         mdm._pending_decrement_locked(99)
         assert mdm._pending_count_locked() == 0
     finally:
@@ -1282,6 +1285,7 @@ def test_pending_counter_exact_across_enqueue_coalesce_pop_requeue_and_drop() ->
 
 def test_far_requeue_preserves_newer_receipt_and_accounts_loss() -> None:
     mdm = _make_mdm()
+    mdm._tick_queue_maxsize = 1
     loop = asyncio.new_event_loop()
     try:
         far = "NFO:NIFTY26JUN26000CE"
@@ -1299,7 +1303,37 @@ def test_far_requeue_preserves_newer_receipt_and_accounts_loss() -> None:
         assert stats["pending_tick_count"] == 1
         assert stats["coalesced_total"] == 1
         assert stats["unexplained_loss"] == 0
+        assert id(popped[0]) not in mdm._candle_tick_reserved_ids
         assert mdm._pop_pending_tick_batch()[0]["last_price"] == 2
+    finally:
+        loop.close()
+
+
+def test_far_overflow_preserves_order_and_promoted_symbol_priority() -> None:
+    mdm = _make_mdm()
+    mdm._tick_drain_invocation_max_ticks = 2
+    far = "NFO:NIFTY26JUN26000CE"
+    unrelated = "NFO:NIFTY26JUN26100CE"
+    mdm._symbol_by_token.update({2: far, 3: unrelated})
+    mdm._symbol_to_token.update({far: 2, unrelated: 3})
+    loop = asyncio.new_event_loop()
+    try:
+        mdm._enqueue_latest_tick_for_drain(
+            {"instrument_token": 3, "last_price": 99, "timestamp": 1}, loop
+        )
+        for price in (1, 2, 3, 4):
+            mdm._enqueue_latest_tick_for_drain(
+                {"instrument_token": 2, "last_price": price, "timestamp": price},
+                loop,
+            )
+        assert mdm._tick_coalesced_total == 1
+        mdm.set_open_position_symbols([far])
+        mdm._enqueue_latest_tick_for_drain(
+            {"instrument_token": 2, "last_price": 5, "timestamp": 5}, loop
+        )
+        assert [
+            tick["last_price"] for tick in mdm._pop_pending_tick_batch()
+        ] == [1, 2, 4, 5, 99]
     finally:
         loop.close()
 
@@ -2216,6 +2250,12 @@ def test_replay_capture_skips_repeated_basket_serialization(monkeypatch) -> None
     mdm = MarketDataManager.__new__(MarketDataManager)
     mdm._replay_capture_lock = threading.Lock()
     mdm._replay_snapshot_key = None
+    mdm._lock = threading.RLock()
+    mdm._subscription_generation = 7
+    mdm._symbol_token_generation = {"NFO:NIFTY26O1322500CE": (42, 7)}
+    mdm._desired_tokens = {42}
+    mdm._symbol_to_token = {"NFO:NIFTY26O1322500CE": 42}
+    mdm._token_by_symbol = {}
     mdm._active_contract_basket = {
         "basket_version": "v1",
         "option_symbols": ["NFO:NIFTY26O1322500CE"],
@@ -2239,6 +2279,9 @@ def test_replay_capture_skips_repeated_basket_serialization(monkeypatch) -> None
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
     assert events == ["snapshot", "tick"]
     assert snapshots[0]["history"]["NSE:NIFTY"] == []
+    assert snapshots[0]["subscription_generations"] == {
+        "NFO:NIFTY26O1322500CE": [42, 7]
+    }
 
     # A successful history import changes the revision, not the basket.
     histories["NSE:NIFTY"] = [{"close": 25000.0}]
@@ -2247,17 +2290,30 @@ def test_replay_capture_skips_repeated_basket_serialization(monkeypatch) -> None
     assert events == ["snapshot", "tick", "snapshot", "tick"]
     assert snapshots[1]["history"]["NSE:NIFTY"] == [{"close": 25000.0}]
 
+    # Reconnect evidence must be captured even when the basket is unchanged.
+    mdm._subscription_generation = 8
+    mdm._symbol_token_generation["NFO:NIFTY26O1322500CE"] = (42, 8)
+    mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
+    assert events == ["snapshot", "tick", "snapshot", "tick", "snapshot", "tick"]
+    assert snapshots[2]["subscription_generations"] == {
+        "NFO:NIFTY26O1322500CE": [42, 8]
+    }
+
     def _unexpected_serialize(_value):
         raise AssertionError("identical basket must not be reserialized")
 
     monkeypatch.setattr(mdm_module, "to_json_safe", _unexpected_serialize)
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
-    assert events == ["snapshot", "tick", "snapshot", "tick", "tick"]
+    assert events == [
+        "snapshot", "tick", "snapshot", "tick", "snapshot", "tick", "tick"
+    ]
 
     # Off-session observations must not append to the just-closed tape.
     monkeypatch.setattr(mdm_module, "get_market_session_state", lambda _now: "closed")
     mdm._capture_replay_tick({"symbol": "NFO:NIFTY26O1322500CE"})
-    assert events == ["snapshot", "tick", "snapshot", "tick", "tick"]
+    assert events == [
+        "snapshot", "tick", "snapshot", "tick", "snapshot", "tick", "tick"
+    ]
 
 
 @pytest.mark.asyncio
