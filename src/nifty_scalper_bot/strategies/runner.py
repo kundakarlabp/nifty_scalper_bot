@@ -11898,7 +11898,7 @@ class StrategyRunner:
                     }
                 else:
                     issue = None
-                    for field, canonical_value, observed_value in zip(
+                    for field_name, canonical_value, observed_value in zip(
                         ("open", "high", "low", "close", "volume"), expected, actual
                     ):
                         if not math.isclose(
@@ -11908,7 +11908,7 @@ class StrategyRunner:
                             issue = {
                                 "projection": projection_name,
                                 "minute": minute.isoformat(),
-                                "field": field,
+                                "field": field_name,
                                 "canonical": canonical_value,
                                 "observed": observed_value,
                             }
