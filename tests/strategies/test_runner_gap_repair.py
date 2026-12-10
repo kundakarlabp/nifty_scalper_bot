@@ -365,9 +365,7 @@ def test_nonselected_basket_gap_uses_bounded_readiness_repair_when_flat() -> Non
         runner._required_bars_for_symbol = lambda _s: 5
         runner._history_role_for_symbol = lambda _s: role
         calls = []
-        runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append(
-            (a, k)
-        )
+        runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append((a, k))
 
         assert runner._repair_candle_gap(symbol, previous, incoming) == []
         assert bool(calls) is expected
