@@ -291,6 +291,18 @@ def test_spread_not_double_charged_for_ask_to_bid_quote_profit() -> None:
     assert modeled["actual_stop_executed"] is None
 
 
+def test_session_storage_default_budget_and_override(tmp_path, monkeypatch):
+    from nifty_scalper_bot.infra.market_research_report import capture_storage_status
+
+    for setting, expected in ((None, 1536), ("invalid", 1536), ("1024", 1024)):
+        if setting is None:
+            monkeypatch.delenv("REPLAY_CAPTURE_MAX_SESSION_MB", raising=False)
+        else:
+            monkeypatch.setenv("REPLAY_CAPTURE_MAX_SESSION_MB", setting)
+        quality = capture_storage_status(DECISION.date(), directory=tmp_path)
+        assert quality["requested_capacity_bytes"] == expected * 1024**2
+
+
 def test_session_storage_flags_upstream_loss_and_reports_queue_lag(tmp_path):
     from nifty_scalper_bot.infra.market_research_report import capture_storage_status
 
