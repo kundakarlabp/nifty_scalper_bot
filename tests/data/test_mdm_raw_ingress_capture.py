@@ -127,6 +127,27 @@ def test_raw_wire_capture_preserves_original_nested_depth_and_epoch(
     assert captured[2]["payload"]["wire"]["depth"]["buy"][0]["price"] == 9999
 
 
+def test_raw_capture_reserves_normalized_default_budget(monkeypatch, tmp_path):
+    import shutil
+
+    mdm = _capture_owner()
+    monkeypatch.setattr(config_paths, "get_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("REPLAY_RAW_MAX_SESSION_MB", "1024")
+    monkeypatch.delenv("REPLAY_CAPTURE_MAX_SESSION_MB", raising=False)
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _path: SimpleNamespace(free=4352 * 1024**2)
+    )
+
+    mdm._start_raw_ingress_capture()
+    assert mdm._raw_ingress_archive is None
+    assert mdm._raw_ingress_capture_errors == 1
+
+    monkeypatch.setenv("REPLAY_CAPTURE_MAX_SESSION_MB", "1024")
+    mdm._start_raw_ingress_capture()
+    assert mdm._raw_ingress_archive is not None
+    mdm._stop_raw_ingress_capture()
+
+
 def test_raw_capture_uninitialized_or_contended_never_opens_storage(monkeypatch):
     mdm = _capture_owner()
     monkeypatch.setitem(
