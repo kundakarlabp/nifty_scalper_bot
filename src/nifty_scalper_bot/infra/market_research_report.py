@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from nifty_scalper_bot.config.defaults import DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB
 from nifty_scalper_bot.config.regime_ontology import regime_label
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
 from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
@@ -67,9 +68,14 @@ def capture_storage_status(
     tape = plain if plain.is_file() else compressed
     is_compressed = tape == compressed
     try:
-        configured = int(os.getenv("REPLAY_CAPTURE_MAX_SESSION_MB", "1024"))
+        configured = int(
+            os.getenv(
+                "REPLAY_CAPTURE_MAX_SESSION_MB",
+                str(DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB),
+            )
+        )
     except (ValueError, TypeError):
-        configured = 1024
+        configured = DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB
     ceiling = max(128, min(2048, configured)) * 1024 * 1024
     try:
         size = tape.stat().st_size
