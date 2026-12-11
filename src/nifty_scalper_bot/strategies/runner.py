@@ -21,7 +21,8 @@ Runtime role:
   untrusted cumulative observations remain excluded; intrabar triggers reuse
   the already-resolved interval volume rather than subtracting a second delta.
 - Missing in-session completed minutes request canonical recovery, never a
-  competing disk-cache history owner.
+  competing disk-cache history owner; flat non-selected basket context uses
+  the existing bounded readiness repair pass.
 - Binds worker-liveness and stall-disarming methods from runner_liveness.
 - Delegates position sizing and ATR-based trailing to execution owners.
 - ENGINE_SUMMARY reports actual interval option-evaluation regime vetoes
@@ -6927,12 +6928,33 @@ class StrategyRunner:
             and getattr(self, "_main_loop", None) is not None
             and self._main_loop.is_running()
         ):
+            role = self._history_role_for_symbol(symbol)
+            # The active-basket readiness pass already owns bounded quality
+            # repair for non-gating option context. Do not bypass its quote
+            # eligibility, cooldown and per-pass budget on every missing bar.
+            # Keep immediate recovery for required, exposed, or unknown-state
+            # symbols and for standalone runners without the canonical callback.
+            if (
+                role == "option_context"
+                and symbol in getattr(self, "_active_basket_all_symbols", ())
+                and callable(getattr(self, "_runtime_history_ensurer", None))
+            ):
+                pm = getattr(self, "_position_manager", None)
+                try:
+                    if (
+                        pm is not None
+                        and not pm.has_position(symbol)
+                        and not pm.get_pending_orders(symbol)
+                    ):
+                        return repaired
+                except Exception:  # noqa: BLE001 - unknown exposure retains immediate repair
+                    pass
             required = self._required_bars_for_symbol(symbol)
             # The canonical ensurer deduplicates and clears its own inflight
             # state. Recovery forces gap repair even when counts look warm.
             self._schedule_runtime_history_ensure(
                 symbol,
-                role=self._history_role_for_symbol(symbol),
+                role=role,
                 phase="recovery",
                 reason="recovery_gap_fill",
                 required_bars=required,
@@ -11876,7 +11898,7 @@ class StrategyRunner:
                     }
                 else:
                     issue = None
-                    for field, canonical_value, observed_value in zip(
+                    for field_name, canonical_value, observed_value in zip(
                         ("open", "high", "low", "close", "volume"), expected, actual
                     ):
                         if not math.isclose(
@@ -11886,7 +11908,7 @@ class StrategyRunner:
                             issue = {
                                 "projection": projection_name,
                                 "minute": minute.isoformat(),
-                                "field": field,
+                                "field": field_name,
                                 "canonical": canonical_value,
                                 "observed": observed_value,
                             }

@@ -338,6 +338,39 @@ def test_missing_single_minute_requests_canonical_recovery_without_disk_cache() 
     assert calls[0][1]["required_bars"] == 40
 
 
+def test_nonselected_basket_gap_uses_bounded_readiness_repair_when_flat() -> None:
+    from types import SimpleNamespace
+
+    symbol = "NFO:NIFTY26DEC26000CE"
+    previous = _bar(datetime(2026, 12, 10, 4, 0, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(previous.timestamp + timedelta(minutes=2), 102.0)
+    for role, in_basket, position, pending, expected in (
+        ("option_context", True, False, False, False),
+        ("option_context", True, True, False, True),
+        ("option_context", True, False, True, True),
+        ("option_context", False, False, False, True),
+        ("selected_option", True, False, False, True),
+    ):
+        runner = StrategyRunner.__new__(StrategyRunner)
+        runner._main_loop = SimpleNamespace(is_running=lambda: True)
+        runner._candle_engines = {
+            symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+        }
+        runner._active_basket_all_symbols = {symbol} if in_basket else set()
+        runner._runtime_history_ensurer = lambda *a, **k: None
+        runner._position_manager = SimpleNamespace(
+            has_position=lambda _s: position,
+            get_pending_orders=lambda _s: [object()] if pending else [],
+        )
+        runner._required_bars_for_symbol = lambda _s: 5
+        runner._history_role_for_symbol = lambda _s: role
+        calls = []
+        runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append((a, k))
+
+        assert runner._repair_candle_gap(symbol, previous, incoming) == []
+        assert bool(calls) is expected
+
+
 def test_overnight_gap_does_not_request_intraday_recovery() -> None:
     from types import SimpleNamespace
 
