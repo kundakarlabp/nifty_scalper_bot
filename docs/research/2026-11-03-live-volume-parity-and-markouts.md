@@ -12,7 +12,7 @@ WebSocket, database schema, public endpoint, automation service or broker call.
 - `REPLAY_CAPTURE_QUEUE_CAPACITY` defaults to 16,384 and is clamped to
   1,024–65,536. Queue drops invalidate integrity. Never block trading to
   preserve research.
-- `REPLAY_CAPTURE_MAX_SESSION_MB` requests 1,024 MiB by default and
+- `REPLAY_CAPTURE_MAX_SESSION_MB` requests 1,536 MiB by default and
   is clamped to 128–2,048 MiB. A one-time recorder startup disk check retains
   a 2 GiB free-space reserve; otherwise the recorder fails back to the
   original 512 MiB ceiling and publishes `capacity_guard` plus a warning.
