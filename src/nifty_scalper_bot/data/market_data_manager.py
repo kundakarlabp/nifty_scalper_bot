@@ -84,6 +84,7 @@ from typing import (
 
 import pandas as pd
 
+from nifty_scalper_bot.config.defaults import DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB
 from nifty_scalper_bot.config.env_utils import parse_int_env
 from nifty_scalper_bot.core.message_bus import Message, MessageType
 from nifty_scalper_bot.data.candle_engine import (
@@ -7196,9 +7197,14 @@ class MarketDataManager:
             except (TypeError, ValueError):
                 raw_mb = 1024
             try:
-                normalized_mb = int(os.getenv("REPLAY_CAPTURE_MAX_SESSION_MB", "1024"))
+                normalized_mb = int(
+                    os.getenv(
+                        "REPLAY_CAPTURE_MAX_SESSION_MB",
+                        str(DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB),
+                    )
+                )
             except (TypeError, ValueError):
-                normalized_mb = 1024
+                normalized_mb = DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB
             raw_mb = max(128, min(1024, raw_mb))
             normalized_mb = max(512, min(2048, normalized_mb))
             if disk_usage(root).free < (raw_mb + normalized_mb + 2048) * 1024**2:
@@ -10535,7 +10541,10 @@ class MarketDataManager:
                         "REPLAY_CAPTURE_QUEUE_CAPACITY", 16384, 1024, 65536
                     )
                     max_mb = _bounded_int(
-                        "REPLAY_CAPTURE_MAX_SESSION_MB", 1024, 128, 2048
+                        "REPLAY_CAPTURE_MAX_SESSION_MB",
+                        DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB,
+                        128,
+                        2048,
                     )
                     self._replay_archive = ReplayArchive(
                         get_data_dir() / "replay_archive",
