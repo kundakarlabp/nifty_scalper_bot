@@ -9,6 +9,8 @@ Safety: Reject invalid explicit quote ages and non-observed history before
 arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
+The live retest extension requires a held breakout bid and an ask within the
+existing extension and rebreak distance limits.
 Isolated no-network/no-broker replay uses the same LIVE entry policy and may
 opt into research-only continuation or directional VOLATILE eligibility.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
@@ -1188,6 +1190,24 @@ class VWAPProStrategy(EliteStrategy):
                     if not trend_retest_extension_confirmed:
                         self._no_vote("trend_retest_structure_unconfirmed")
                         return None
+                    if is_live:
+                        # Apply the same rebreak and VWAP bands to the executable
+                        # quote, not only to the completed close or last price.
+                        bid = _optional_float(indicators.get("bid"))
+                        ask = _optional_float(indicators.get("ask"))
+                        if (
+                            bid is None or ask is None
+                            or not previous_high <= bid < ask
+                        ):
+                            self._no_vote("trend_retest_breakout_bid_unconfirmed")
+                            return None
+                        if (
+                            (ask - vwap) / atr_safe > self._trend_retest_extension_max_atr
+                            or (ask - vwap) / vwap > allowed_distance * 1.25
+                            or ask > previous_high + 1.25 * atr_safe
+                        ):
+                            self._no_vote("trend_retest_ask_outside_band")
+                            return None
                 if self._trend_require_retest:
                     trend_momentum_retest_confirmed = False
                     if len(last_bars) >= 2:
