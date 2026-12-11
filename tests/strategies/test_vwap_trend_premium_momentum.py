@@ -740,6 +740,8 @@ def test_opt_in_trend_retest_extension_requires_completed_pullback_rebreak(
         low=101.0,
         close=104.0,
         current_price=104.0,
+        bid=104.0,
+        ask=104.1,
         prior_open=102.0,
         prior_close=101.0,
     )
@@ -768,6 +770,14 @@ def test_opt_in_trend_retest_extension_requires_completed_pullback_rebreak(
         ({"prior_gap_minutes": 2}, "trend_retest_structure_unconfirmed"),
         ({"prior_volumes": [900.0] * 9 + [0.0]}, "trend_retest_structure_unconfirmed"),
         ({"low": 102.0}, "trend_momentum_weak_close"),
+        ({"bid": None}, "trend_retest_breakout_bid_unconfirmed"),
+        ({"bid": 102.9}, "trend_retest_breakout_bid_unconfirmed"),
+        ({"ask": 104.0}, "trend_retest_breakout_bid_unconfirmed"),
+        ({"ask": 104.3}, "trend_retest_ask_outside_band"),
+        (
+            {"prior_high": 102.6, "ask": 104.15},
+            "trend_retest_ask_outside_band",
+        ),
         ({"history_high": 101.0}, "trend_momentum_bar_unconfirmed"),
         ({"underlying_direction_bias": "PE"}, "distance_outside_band"),
         ({"context_age_seconds": 10.0}, "distance_outside_band"),
@@ -787,6 +797,8 @@ def test_trend_retest_extension_fails_closed_on_missing_structural_quality(
         low=101.0,
         close=104.0,
         current_price=104.0,
+        bid=104.0,
+        ask=104.1,
         prior_open=102.0,
         prior_close=101.0,
     )
