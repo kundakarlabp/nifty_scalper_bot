@@ -1,11 +1,11 @@
 {
-  "id": "research-20261207-epoch45-readiness-01",
+  "id": "research-20261203-local-anchor-0708-20261214",
   "days": 1,
   "mode": "runtime",
-  "session_date": "2026-12-07",
-  "profile": "captured_baseline",
+  "session_date": "2026-12-03",
+  "profile": "paired_vwap_local_anchor",
   "epoch_indexes": [
-    4,
-    5
+    7,
+    8
   ]
 }
