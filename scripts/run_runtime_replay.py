@@ -356,7 +356,9 @@ def compare_paired_reports(
                 )
             )
         ):
-            result["blocker"] = "paired_replay_vwap_local_anchor_policy_or_input_mismatch"
+            result["blocker"] = (
+                "paired_replay_vwap_local_anchor_policy_or_input_mismatch"
+            )
             return result
     if adaptive_continuation_distance or directional_volatile or local_anchor:
         result["captured_portfolio_preserved"] = True
