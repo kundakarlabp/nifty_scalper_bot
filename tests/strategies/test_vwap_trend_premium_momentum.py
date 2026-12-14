@@ -1043,7 +1043,9 @@ def test_strict_continuation_requires_finalized_candle(monkeypatch):
         ("2026-09-10T10:01:00+05:30", 102.0, "vwap_continuation_quality_unconfirmed"),
     ],
 )
-def test_strict_continuation_isolates_expired_thesis(monkeypatch, anchor, prior_high, expected):
+def test_strict_continuation_isolates_expired_thesis(
+    monkeypatch, anchor, prior_high, expected
+):
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     monkeypatch.setattr(
         VWAPProStrategy,
