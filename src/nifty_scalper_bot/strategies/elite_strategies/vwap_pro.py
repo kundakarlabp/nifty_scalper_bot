@@ -17,6 +17,9 @@ Isolated no-network/no-broker replay uses the same LIVE entry policy and may
 opt into research-only continuation or directional VOLATILE eligibility.
 Directional VOLATILE admission in LIVE and replay requires a completed VWAP retest and rebreak,
 causal option volume and an executable quote within the continuation band.
+Momentum checks use the same observed completed-bar relative volume for
+breakout proof and final confirmation. Eligible VOLATILE setups report
+insufficient futures slope separately from regime rejection.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ceiling and requires an executable breakout.
 An isolated local-anchor trial can replace only an expired TREND thesis after
@@ -927,7 +930,7 @@ class VWAPProStrategy(EliteStrategy):
             log_throttled(
                 LOGGER,
                 f"vwap_futures_volume_evidence:{symbol_scope}",
-                "VWAP_FUTURES_VOLUME_EVIDENCE symbol=%s source=%s completed_ratio=%s quote_counter_ratio=%s completed_bar_age_s=%s option_volume_support=%s futures_volume_support=%s",
+                "VWAP_FUTURES_VOLUME_EVIDENCE symbol=%s source=%s completed_ratio=%s quote_counter_ratio=%s completed_bar_age_s=%s snapshot_option_volume_support=%s futures_volume_support=%s",
                 symbol_scope,
                 futures_volume_source,
                 _fmt_optional(futures_volume_ratio, 4),
@@ -944,15 +947,6 @@ class VWAPProStrategy(EliteStrategy):
                     "volume_confirmation_eligible": fut_vol_support,
                 },
             )
-            if vol_support and fut_vol_support:
-                volume_confirmation_source = "option_and_futures"
-            elif vol_support:
-                volume_confirmation_source = "option"
-            elif fut_vol_support:
-                volume_confirmation_source = "futures"
-            else:
-                volume_confirmation_source = None
-
             # Explicit underlying direction owns alignment; generic bias is a
             # fallback only when no usable underlying direction is available.
             bias = (
@@ -1057,10 +1051,11 @@ class VWAPProStrategy(EliteStrategy):
             trend_momentum_retest_confirmed: bool | None = None
             trend_momentum_prior_session_vwap: float | None = None
             if premium_momentum_required:
-                if not trend_regime_eligible or (
-                    trend_momentum_regime != MarketRegime.TREND and not slope_support
-                ):
+                if not trend_regime_eligible:
                     self._no_vote("trend_momentum_regime_not_trend")
+                    return None
+                if trend_momentum_regime != MarketRegime.TREND and not slope_support:
+                    self._no_vote("futures_slope_not_aligned")
                     return None
                 if explicit_underlying_direction != contract_side:
                     self._no_vote("trend_momentum_underlying_not_confirmed")
@@ -1089,7 +1084,7 @@ class VWAPProStrategy(EliteStrategy):
                     confirmed_bar = last_bars[-1] if last_bars else None
                     bar_confirmed = bool(
                         isinstance(confirmed_bar, Mapping)
-                        and (not directional_volatile or is_observed_completed_row(confirmed_bar))
+                        and is_observed_completed_row(confirmed_bar)
                         and confirmed_bar.get("is_complete") is True
                         and confirmed_bar.get("is_provisional") is not True
                         and bar_anchor is not None
@@ -1172,13 +1167,16 @@ class VWAPProStrategy(EliteStrategy):
                             and math.isfinite(volume)
                             and volume > 0
                         ):
-                            if directional_volatile:
-                                if not is_observed_completed_row(prior) or (
-                                    previous_volume_ts is not None and ts <= previous_volume_ts
-                                ):
-                                    self._no_vote("vwap_volatile_volume_history_invalid")
-                                    return None
-                                previous_volume_ts = ts
+                            if not is_observed_completed_row(prior) or (
+                                previous_volume_ts is not None and ts <= previous_volume_ts
+                            ):
+                                self._no_vote(
+                                    "vwap_volatile_volume_history_invalid"
+                                    if directional_volatile
+                                    else "trend_momentum_volume_history_invalid"
+                                )
+                                return None
+                            previous_volume_ts = ts
                             prior_bars.append(volume)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     prior_bars = []
@@ -1316,6 +1314,20 @@ class VWAPProStrategy(EliteStrategy):
                         self._no_vote("trend_momentum_retest_unconfirmed")
                         return None
 
+            # Once mandatory momentum proof has a completed-bar baseline, a
+            # rolling average that includes the signal must not decide again.
+            if completed_option_rvol is not None:
+                option_volume_ratio = completed_option_rvol
+                vol_support = option_volume_ratio >= self._option_volume_min_ratio
+            if vol_support and fut_vol_support:
+                volume_confirmation_source = "option_and_futures"
+            elif vol_support:
+                volume_confirmation_source = "option"
+            elif fut_vol_support:
+                volume_confirmation_source = "futures"
+            else:
+                volume_confirmation_source = None
+
             setup_type: str | None = None
             if trend_retest_extension_confirmed:
                 setup_type = "vwap_trend_pullback_retest"
@@ -1393,7 +1405,7 @@ class VWAPProStrategy(EliteStrategy):
                     contiguous = current_ts - prior_ts == timedelta(minutes=1)
                     valid_prior = (
                         prior.get("is_complete") is True
-                        and prior.get("is_provisional") is not True
+                        and is_observed_completed_row(prior)
                         and all(math.isfinite(v) for v in (
                             prior_high, prior_low, prior_close, prior_volume
                         ))
@@ -1527,7 +1539,7 @@ class VWAPProStrategy(EliteStrategy):
                                 reason="vwap_local_anchor_replay",
                             )
                     if directional_volatile and fresh_breakout:
-                        if not retest or not is_observed_completed_row(prior):
+                        if not retest:
                             self._no_vote("vwap_volatile_retest_required")
                             return None
                         bid = _optional_float(indicators.get("bid"))
