@@ -550,9 +550,8 @@ def run_runtime_session(
             raise ValueError("replay_captured_strategy_profile_missing")
         expected_roles = _captured_strategy_roles(captured_profile)
         if (
-            (vwap_directional_volatile or vwap_local_anchor)
-            and "VWAPPro" not in expected_roles["trigger_capable"]
-        ):
+            vwap_directional_volatile or vwap_local_anchor
+        ) and "VWAPPro" not in expected_roles["trigger_capable"]:
             raise ValueError("replay_captured_vwap_trigger_missing")
         policy_env = captured_profile.get("decision_environment")
         if not isinstance(policy_env, dict) or any(
@@ -606,7 +605,12 @@ def run_runtime_session(
             "VWAP_STRICT_CONTINUATION_ENABLED",
             os.getenv("VWAP_STRICT_CONTINUATION_ENABLED", "true"),
         )
-    ).strip().lower() not in {"1", "true", "yes", "on"}:
+    ).strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
         raise ValueError("replay_vwap_retest_requires_strict_continuation")
     if opening_adx_warmup and (
         not preserve_captured_portfolio
