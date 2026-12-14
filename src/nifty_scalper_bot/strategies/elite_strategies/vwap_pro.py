@@ -11,6 +11,8 @@ live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
 Isolated no-network/no-broker replay uses the same LIVE entry policy and may
 opt into research-only continuation or directional VOLATILE eligibility.
+The isolated VOLATILE trial requires a completed VWAP retest and rebreak,
+causal option volume and an executable quote within the continuation band.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ceiling and requires an executable breakout.
 """
@@ -995,6 +997,18 @@ class VWAPProStrategy(EliteStrategy):
             trend_regime_eligible = strategy_regime_eligible(
                 "VWAPPro", trend_momentum_regime, symbol=symbol, context=indicators
             )
+            # Only the isolated directional trial can pass this taxonomy gate.
+            volatile_trial = (
+                trend_momentum_regime == MarketRegime.VOLATILE and trend_regime_eligible
+            )
+            if volatile_trial and (
+                not self._strict_continuation_enabled
+                or retest_extension_candidate
+                or pullback_flag
+                or not continuation_confirmed
+            ):
+                self._no_vote("vwap_volatile_retest_required")
+                return None
             live_neutral_slope_candidate = bool(
                 is_live
                 and self._live_neutral_slope_enabled
@@ -1008,11 +1022,14 @@ class VWAPProStrategy(EliteStrategy):
             )
             premium_momentum_required = bool(
                 self._trend_momentum_enabled
+                or volatile_trial
                 or live_neutral_slope_candidate
                 or retest_extension_candidate
             )
             if (
-                live_neutral_slope_candidate or retest_extension_candidate
+                live_neutral_slope_candidate
+                or retest_extension_candidate
+                or volatile_trial
             ) and vwap_source not in {
                 "exchange_vwap",
                 "session_vwap",
@@ -1371,6 +1388,26 @@ class VWAPProStrategy(EliteStrategy):
                     strong_momentum = bool(
                         momentum_continuation_confirmed and close > prior_close
                     )
+                    if volatile_trial and fresh_breakout:
+                        if not retest:
+                            self._no_vote("vwap_volatile_retest_required")
+                            return None
+                        bid = _optional_float(indicators.get("bid"))
+                        ask = _optional_float(indicators.get("ask"))
+                        if (
+                            bid is None or ask is None
+                            or not max(prior_high, vwap) < bid < ask
+                            or indicators.get("data_age_seconds") is None
+                            or data_age is None
+                            or not 0 <= data_age <= self._early_trend_max_context_age
+                            or indicators.get("tradable_quote") is False
+                            or indicators.get("quote_depth_valid") is False
+                            or (ask - bid) / bid * 100.0 > max_spread_pct
+                            or (ask - vwap) / atr_safe > continuation_distance_limit
+                            or (ask - vwap) / vwap > allowed_distance
+                        ):
+                            self._no_vote("vwap_volatile_executable_rebreak_unconfirmed")
+                            return None
                     if fresh_breakout and (retest or strong_momentum):
                         continuation_proof = "retest_rebreak" if retest else "momentum_breakout"
                 except (KeyError, TypeError, ValueError, OverflowError, IndexError, ZeroDivisionError):
