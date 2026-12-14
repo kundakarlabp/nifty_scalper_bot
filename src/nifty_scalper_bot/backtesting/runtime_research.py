@@ -6,7 +6,8 @@ and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
 or directional VOLATILE arms reuse the simulated strategy and broker path.
 run_runtime_session also admits an isolated trend-compression arm and checks
-captured portfolio preservation for paired TCB and VWAP distance research.
+captured portfolio preservation for paired TCB, directional VOLATILE and
+VWAP distance research.
 Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path, reconcile the
@@ -510,7 +511,19 @@ def run_runtime_session(
     if preserve_captured_portfolio:
         if (
             regime_profile != "captured"
-            or vwap_directional_volatile
+            or (
+                vwap_directional_volatile
+                and (
+                    range_vwap
+                    or trend_compression
+                    or vwap_adaptive_continuation_distance
+                    or ofi_recovery
+                    or ofi_holdoff_policy is not None
+                    or opening_adx_warmup
+                    or futures_led_regime
+                    or futures_opening_25
+                )
+            )
             or vwap_retest_rebreak_only
             or range_vwap_local
         ):
@@ -519,6 +532,11 @@ def run_runtime_session(
         if not isinstance(captured_profile, dict):
             raise ValueError("replay_captured_strategy_profile_missing")
         expected_roles = _captured_strategy_roles(captured_profile)
+        if (
+            vwap_directional_volatile
+            and "VWAPPro" not in expected_roles["trigger_capable"]
+        ):
+            raise ValueError("replay_captured_vwap_trigger_missing")
         policy_env = captured_profile.get("decision_environment")
         if not isinstance(policy_env, dict) or any(
             not isinstance(key, str) or not isinstance(value, str)

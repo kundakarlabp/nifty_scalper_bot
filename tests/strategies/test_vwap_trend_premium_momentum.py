@@ -230,10 +230,28 @@ def test_upper_wick_reversal_not_mistaken_for_confirmed_entry(monkeypatch):
 
 
 def test_completed_premium_volume_overrules_mismatched_snapshot(monkeypatch):
-    strategy, signal = _evaluate(monkeypatch, history_volume=400.0)
+    from nifty_scalper_bot.strategies.elite_strategies import vwap_pro
+
+    samples = []
+
+    def capture(_logger, key, message, *args, **kwargs):
+        if message.startswith("VWAP_OPTION_RVOL_REJECTED "):
+            samples.append((key, message % args, kwargs["interval_sec"]))
+
+    monkeypatch.setattr(vwap_pro, "log_throttled", capture)
+    strategy, signal = _evaluate(
+        monkeypatch, history_volume=400.0, avg_volume=200.0, prior_volumes=[800.0] * 10
+    )
 
     assert signal is None
     assert strategy.last_no_vote_reason == "trend_momentum_option_volume_not_confirmed"
+    assert len(samples) == 1
+    key, message, interval = samples[0]
+    assert key == "vwap_option_rvol_rejected:NFO:NIFTY2691523400CE"
+    assert interval == 60.0
+    assert "bar_ts=" in message
+    assert "completed_volume=400.0 prior_mean=800.0 prior_bars=10" in message
+    assert "completed_rvol=0.5 required_rvol=1.5" in message
 
 
 def test_invalid_completed_bar_geometry_never_authorizes_entry(monkeypatch):
@@ -747,6 +765,8 @@ def test_opt_in_trend_retest_extension_requires_completed_pullback_rebreak(
         low=101.0,
         close=104.0,
         current_price=104.0,
+        bid=104.0,
+        ask=104.1,
         prior_open=102.0,
         prior_close=101.0,
     )
@@ -775,6 +795,14 @@ def test_opt_in_trend_retest_extension_requires_completed_pullback_rebreak(
         ({"prior_gap_minutes": 2}, "trend_retest_structure_unconfirmed"),
         ({"prior_volumes": [900.0] * 9 + [0.0]}, "trend_retest_structure_unconfirmed"),
         ({"low": 102.0}, "trend_momentum_weak_close"),
+        ({"bid": None}, "trend_retest_breakout_bid_unconfirmed"),
+        ({"bid": 102.9}, "trend_retest_breakout_bid_unconfirmed"),
+        ({"ask": 104.0}, "trend_retest_breakout_bid_unconfirmed"),
+        ({"ask": 104.3}, "trend_retest_ask_outside_band"),
+        (
+            {"prior_high": 102.6, "ask": 104.15},
+            "trend_retest_ask_outside_band",
+        ),
         ({"history_high": 101.0}, "trend_momentum_bar_unconfirmed"),
         ({"underlying_direction_bias": "PE"}, "distance_outside_band"),
         ({"context_age_seconds": 10.0}, "distance_outside_band"),
@@ -794,6 +822,8 @@ def test_trend_retest_extension_fails_closed_on_missing_structural_quality(
         low=101.0,
         close=104.0,
         current_price=104.0,
+        bid=104.0,
+        ask=104.1,
         prior_open=102.0,
         prior_close=101.0,
     )
@@ -881,7 +911,8 @@ def test_strict_continuation_retest_rebreak_is_eligible(monkeypatch):
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
-def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
+@pytest.mark.parametrize("mode", ["LIVE_SIMULATION", "LIVE"])
+def test_directional_volatile_requires_executable_retest(monkeypatch, side, mode):
     for name, value in _ISOLATED_REPLAY_FLAGS.items():
         monkeypatch.setenv(name, value)
     for name in ("PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE"):
@@ -914,11 +945,18 @@ def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
     assert baseline is None
     assert strategy.last_no_vote_reason == "vwap_quality_regime_not_trend"
 
-    monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "true")
+    if mode == "LIVE":
+        monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "false")
+        monkeypatch.setenv("BROKER_SIMULATION", "false")
+        monkeypatch.setenv("ENABLE_LIVE", "true")
+        kwargs["execution_mode"] = mode
+    else:
+        monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "true")
     _, candidate = _evaluate(monkeypatch, **kwargs)
     assert candidate is not None
     assert candidate.metadata["vwap_continuation_proof"] == "retest_rebreak"
     assert candidate.metadata["trend_momentum_regime"] == "VOLATILE"
+    assert candidate.metadata["vwap_directional_volatile"] is True
 
     for changes in (
         {"bid": None},
@@ -943,7 +981,10 @@ def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
         {"underlying_direction_confidence": 0.79},
         {"direction_resolution_reason": "single_fresh_underlying_source"},
         {"futures_vwap_slope": 0.0},
-        {"execution_mode": "LIVE"},
+        {"direction_transition": True},
+        {"regime_gate_allowed": False},
+        {"regime_raw": "UNKNOWN"},
+        {"direction_resolution_reason": "fresh_spot_futures_disagreement"},
     ):
         _, rejected = _evaluate(monkeypatch, **{**kwargs, **changes})
         assert rejected is None

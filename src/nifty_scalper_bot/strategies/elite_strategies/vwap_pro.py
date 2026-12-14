@@ -9,9 +9,11 @@ Safety: Reject invalid explicit quote ages and non-observed history before
 arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance.
+The live retest extension requires a held breakout bid and an ask within the
+existing extension and rebreak distance limits.
 Isolated no-network/no-broker replay uses the same LIVE entry policy and may
 opt into research-only continuation or directional VOLATILE eligibility.
-The isolated VOLATILE trial requires a completed VWAP retest and rebreak,
+Directional VOLATILE admission in LIVE and replay requires a completed VWAP retest and rebreak,
 causal option volume and an executable quote within the continuation band.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ceiling and requires an executable breakout.
@@ -997,11 +999,14 @@ class VWAPProStrategy(EliteStrategy):
             trend_regime_eligible = strategy_regime_eligible(
                 "VWAPPro", trend_momentum_regime, symbol=symbol, context=indicators
             )
-            # Only the isolated directional trial can pass this taxonomy gate.
-            volatile_trial = (
-                trend_momentum_regime == MarketRegime.VOLATILE and trend_regime_eligible
-            )
-            if volatile_trial and (
+            directional_volatile = trend_momentum_regime == MarketRegime.VOLATILE
+            if directional_volatile and not trend_regime_eligible:
+                self._no_vote(
+                    "trend_momentum_regime_not_trend"
+                    if self._trend_momentum_enabled else "vwap_quality_regime_not_trend"
+                )
+                return None
+            if directional_volatile and (
                 not self._strict_continuation_enabled
                 or retest_extension_candidate
                 or pullback_flag
@@ -1022,14 +1027,14 @@ class VWAPProStrategy(EliteStrategy):
             )
             premium_momentum_required = bool(
                 self._trend_momentum_enabled
-                or volatile_trial
+                or directional_volatile
                 or live_neutral_slope_candidate
                 or retest_extension_candidate
             )
             if (
                 live_neutral_slope_candidate
                 or retest_extension_candidate
-                or volatile_trial
+                or directional_volatile
             ) and vwap_source not in {
                 "exchange_vwap",
                 "session_vwap",
@@ -1074,7 +1079,7 @@ class VWAPProStrategy(EliteStrategy):
                     confirmed_bar = last_bars[-1] if last_bars else None
                     bar_confirmed = bool(
                         isinstance(confirmed_bar, Mapping)
-                        and (not volatile_trial or is_observed_completed_row(confirmed_bar))
+                        and (not directional_volatile or is_observed_completed_row(confirmed_bar))
                         and confirmed_bar.get("is_complete") is True
                         and confirmed_bar.get("is_provisional") is not True
                         and bar_anchor is not None
@@ -1157,7 +1162,7 @@ class VWAPProStrategy(EliteStrategy):
                             and math.isfinite(volume)
                             and volume > 0
                         ):
-                            if volatile_trial:
+                            if directional_volatile:
                                 if not is_observed_completed_row(prior) or (
                                     previous_volume_ts is not None and ts <= previous_volume_ts
                                 ):
@@ -1174,6 +1179,22 @@ class VWAPProStrategy(EliteStrategy):
                 prior_avg_volume = sum(prior_bars) / len(prior_bars)
                 completed_option_rvol = confirmed_volume / prior_avg_volume
                 if completed_option_rvol < self._trend_momentum_option_rvol_min:
+                    log_throttled(
+                        LOGGER,
+                        f"vwap_option_rvol_rejected:{symbol_scope}",
+                        "VWAP_OPTION_RVOL_REJECTED symbol=%s bar_ts=%s "
+                        "completed_volume=%s prior_mean=%s prior_bars=%d "
+                        "completed_rvol=%s required_rvol=%s",
+                        symbol_scope,
+                        current_ts.isoformat(),
+                        confirmed_volume,
+                        prior_avg_volume,
+                        trend_momentum_volume_baseline_bars,
+                        completed_option_rvol,
+                        self._trend_momentum_option_rvol_min,
+                        interval_sec=60.0,
+                        extra={"event": "VWAP_OPTION_RVOL_REJECTED", "symbol": symbol_scope},
+                    )
                     self._no_vote("trend_momentum_option_volume_not_confirmed")
                     return None
                 if retest_extension_candidate:
@@ -1214,6 +1235,24 @@ class VWAPProStrategy(EliteStrategy):
                     if not trend_retest_extension_confirmed:
                         self._no_vote("trend_retest_structure_unconfirmed")
                         return None
+                    if is_live:
+                        # Apply the same rebreak and VWAP bands to the executable
+                        # quote, not only to the completed close or last price.
+                        bid = _optional_float(indicators.get("bid"))
+                        ask = _optional_float(indicators.get("ask"))
+                        if (
+                            bid is None or ask is None
+                            or not previous_high <= bid < ask
+                        ):
+                            self._no_vote("trend_retest_breakout_bid_unconfirmed")
+                            return None
+                        if (
+                            (ask - vwap) / atr_safe > self._trend_retest_extension_max_atr
+                            or (ask - vwap) / vwap > allowed_distance * 1.25
+                            or ask > previous_high + 1.25 * atr_safe
+                        ):
+                            self._no_vote("trend_retest_ask_outside_band")
+                            return None
                 if self._trend_require_retest:
                     trend_momentum_retest_confirmed = False
                     if len(last_bars) >= 2:
@@ -1397,7 +1436,7 @@ class VWAPProStrategy(EliteStrategy):
                     strong_momentum = bool(
                         momentum_continuation_confirmed and close > prior_close
                     )
-                    if volatile_trial and fresh_breakout:
+                    if directional_volatile and fresh_breakout:
                         if not retest or not is_observed_completed_row(prior):
                             self._no_vote("vwap_volatile_retest_required")
                             return None
@@ -1616,6 +1655,7 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_research_retest_rebreak_only": self._research_retest_rebreak_only,
                 "vwap_adaptive_continuation_distance_replay": self._research_adaptive_continuation_distance,
                 "vwap_continuation_proof": continuation_proof,
+                "vwap_directional_volatile": directional_volatile,
                 "setup_name": setup_type,
                 "vwap_event_subtype": setup_type,
                 "required_data_present": required_data_present,

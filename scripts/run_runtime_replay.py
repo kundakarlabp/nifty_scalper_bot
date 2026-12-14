@@ -7,7 +7,8 @@ run_paired_replays shares one captured or explicitly selected classifier policy
 across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
-VWAP adaptive-distance and three-policy OFI comparisons preserve the captured portfolio.
+Directional VOLATILE, VWAP adaptive-distance and OFI comparisons preserve
+the captured portfolio. Both VWAP arms must actually evaluate VWAPPro.
 Single-run opening ADX and futures-led regime trials preserve the captured portfolio.
 An isolated 25-bar opening futures trend trial keeps all other rules fixed.
 The coordinated local-center range ablation requires the V2 classifier and
@@ -226,9 +227,34 @@ def compare_paired_reports(
             and adaptive.get("vwap_directional_volatile_replay") is True
             and baseline.get("regime_profile_source") == "captured_effective"
             and all(
+                row.get("captured_portfolio_preserved") is True
+                and row.get("ofi_holdoff_policy") is None
+                and row.get("futures_led_regime_source")
+                in ("baseline", "captured_policy")
+                for row in (baseline, adaptive)
+            )
+            and baseline.get("futures_led_regime_source")
+            == adaptive.get("futures_led_regime_source")
+            and all(
+                isinstance(baseline.get(key), bool)
+                and baseline.get(key) is adaptive.get(key)
+                for key in (
+                    "range_vwap_research_enabled",
+                    "futures_led_regime_replay",
+                    "futures_structure_v3",
+                )
+            )
+            and all(
                 row.get(key) is False
                 for row in (baseline, adaptive)
-                for key in ("range_vwap_local_replay", "range_vwap_research_enabled")
+                for key in (
+                    "range_vwap_local_replay",
+                    "trend_compression_replay",
+                    "ofi_recovery_replay",
+                    "opening_adx_warmup_replay",
+                    "futures_opening_25_replay",
+                    "vwap_adaptive_continuation_distance_replay",
+                )
             )
         ):
             result["blocker"] = "paired_replay_vwap_policy_or_input_mismatch"
@@ -290,6 +316,8 @@ def compare_paired_reports(
         ):
             result["blocker"] = "paired_replay_vwap_distance_policy_or_input_mismatch"
             return result
+    if adaptive_continuation_distance or directional_volatile:
+        result["captured_portfolio_preserved"] = True
         for row in (baseline, adaptive):
             runner = row.get("runner_status")
             counts = (
@@ -389,7 +417,7 @@ def compare_paired_reports(
     except (KeyError, TypeError, ValueError):
         result["blocker"] = "paired_replay_account_metrics_invalid"
         return result
-    if trend_compression or ofi_recovery:
+    if trend_compression or ofi_recovery or directional_volatile:
         result["baseline_net_per_completed_entry"] = (
             round(bn / len(lhs), 2) if lhs else None
         )
@@ -400,7 +428,7 @@ def compare_paired_reports(
         if any(value != 0.0 for value in (bn, an, bf, af, bd, ad)):
             result["blocker"] = "paired_replay_no_entries_account_mismatch"
             return result
-        if trend_compression or ofi_recovery:
+        if trend_compression or ofi_recovery or directional_volatile:
             result.update(
                 net_delta=0.0,
                 baseline_fees=0.0,
@@ -602,8 +630,10 @@ def run_paired_replays(
                 command.append("--range-vwap")
                 if enabled:
                     command.append("--range-vwap-local")
-            if directional_volatile and enabled:
-                command.append("--vwap-directional-volatile")
+            if directional_volatile:
+                command.append("--preserve-captured-portfolio")
+                if enabled:
+                    command.append("--vwap-directional-volatile")
             if ofi_recovery:
                 policy = (
                     "fixed"

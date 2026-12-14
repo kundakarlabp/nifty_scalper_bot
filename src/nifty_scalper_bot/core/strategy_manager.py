@@ -10,7 +10,7 @@ Runtime role:
 - Raw regime safety denials block option signals even in adaptive mode;
   adaptive weighting is applied only after the canonical regime gate passes.
   Preserve one gate decision's raw/stable evidence through final admission.
-  Pass that context to the isolated directional VOLATILE VWAP trial only.
+  Pass that context to the guarded directional VOLATILE VWAP route.
   Share shadow metadata extraction across allowed and denied contexts.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto

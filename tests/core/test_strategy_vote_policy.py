@@ -401,7 +401,7 @@ def test_orb_range_replay_matches_live_without_broker_authority(monkeypatch) -> 
     assert not strategy_regime_eligible("ORBPro", "RANGE")
 
 
-def test_vwap_volatile_trial_requires_isolation_and_confirmed_context(monkeypatch):
+def test_vwap_volatile_requires_live_or_isolated_replay_and_fresh_context(monkeypatch):
     from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
 
     flags = {
@@ -449,6 +449,25 @@ def test_vwap_volatile_trial_requires_isolation_and_confirmed_context(monkeypatc
     for key, value in flags.items():
         with monkeypatch.context() as scoped:
             scoped.setenv(key, "false" if value == "true" else "LIVE")
+            assert not eligible(context)
+    # The replay switch cannot authorize live mode or cross-contaminate it.
+    monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "false")
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("REPLAY_ISOLATED_PROCESS", "false")
+    monkeypatch.setenv("BROKER_SIMULATION", "false")
+    assert not eligible(context)
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    assert eligible(context)
+    assert not strategy_regime_eligible("VWAPPro", "VOLATILE")
+    for key in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        with monkeypatch.context() as scoped:
+            scoped.setenv(key, "true")
             assert not eligible(context)
     for key, value in {
         "regime": "TREND",
