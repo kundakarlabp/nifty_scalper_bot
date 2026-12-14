@@ -9,7 +9,8 @@ regime without replacing strategy-owned setup checks or OrderFlow context.
 Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
 with explicit rollback switches and no change to strategy-owned proofs.
 Isolated broker-free replay follows the same ORB RANGE rollback policy and
-may explicitly trial VWAP in confirmed directional VOLATILE context.
+may explicitly replay the guarded LIVE directional VOLATILE VWAP route.
+Both routes require manager approval, stable regime and fresh spot/futures agreement.
 Trend compression is a TREND-only, isolated broker-free replay trigger.
 The futures-led regime policy has a live rollback and isolated replay parity.
 The live structural V3 policy supports one rollback and captured replay parity.
@@ -97,25 +98,24 @@ def strategy_taxon(name: str | None) -> StrategyTaxon | None:
     return _TAXONOMY.get(normalize_strategy_name(name))
 
 
-def range_vwap_live_enabled() -> bool:
-    """Explicit real-broker pilot; paper, shadow and ambiguous modes fail closed."""
+def _enabled(key: str) -> bool:
+    return str(os.getenv(key, "false")).strip().lower() in {"1", "true", "yes", "on"}
 
-    def enabled(key: str) -> bool:
-        return str(os.getenv(key, "false")).strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
 
+def _live_strategy_mode() -> bool:
+    """Require the existing live enablement and exclude paper and shadow."""
     return (
         str(os.getenv("EXECUTION_MODE", "SHADOW")).strip().upper() == "LIVE"
-        and (enabled("ENABLE_LIVE") or enabled("ENABLE_LIVE_TRADING"))
-        and enabled("ENABLE_RANGE_VWAP_LIVE")
-        and not enabled("PAPER__ENABLED")
-        and not enabled("PAPER_MODE")
-        and not enabled("SHADOW_MODE")
+        and (_enabled("ENABLE_LIVE") or _enabled("ENABLE_LIVE_TRADING"))
+        and not _enabled("PAPER__ENABLED")
+        and not _enabled("PAPER_MODE")
+        and not _enabled("SHADOW_MODE")
     )
+
+
+def range_vwap_live_enabled() -> bool:
+    """Explicit real-broker pilot; paper, shadow and ambiguous modes fail closed."""
+    return _live_strategy_mode() and _enabled("ENABLE_RANGE_VWAP_LIVE")
 
 
 def _isolated_broker_replay() -> bool:
@@ -248,13 +248,17 @@ def strategy_regime_eligible(
         },
     }
     if key == "vwap_pro" and state is MarketRegime.VOLATILE:
-        # One evidence-bound trial shared by manager and native continuation.
-        # Context-free callers and all live modes retain the TREND-only rule.
-        if (
-            not _isolated_broker_replay()
-            or os.getenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY") != "true"
-            or context is None
-        ):
+        # Use the same evidence in both callers. Replay cannot enable LIVE.
+        live = (
+            _live_strategy_mode()
+            and not _enabled("REPLAY_ISOLATED_PROCESS")
+            and not _enabled("BROKER_SIMULATION")
+        )
+        replay = (
+            _isolated_broker_replay()
+            and os.getenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY") == "true"
+        )
+        if context is None or not (live or replay):
             return False
         side = symbol.upper()[-2:]
         confidence = context.get("underlying_direction_confidence")
