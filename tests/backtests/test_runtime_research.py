@@ -278,6 +278,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
     env.update(
         REPLAY_ISOLATED_PROCESS="true",
         VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY="true",
+        VWAP_LOCAL_ANCHOR_REPLAY="true",
         VWAP_RESEARCH_RETEST_REBREAK_ONLY="true",  # baseline must ignore inheritance
         RANGE_VWAP_LOCAL_REPLAY="true",
         VWAP_DIRECTIONAL_VOLATILE_REPLAY="true",
@@ -320,6 +321,7 @@ def test_recorded_feed_bootstraps_real_production_owners(
     report = json.loads((tmp_path / "run/report.json").read_text())
     assert report["range_vwap_research_enabled"] is range_vwap
     assert report["vwap_adaptive_continuation_distance_replay"] is False
+    assert report["vwap_local_anchor_replay"] is False
     assert report["vwap_retest_rebreak_only"] is retest_only
     assert report["vwap_directional_volatile_replay"] is directional_volatile
     assert report["strategy_mode_profile"]["raw_mode"] == "LIVE_SIMULATION"
@@ -1384,3 +1386,48 @@ def test_three_policy_ofi_reuses_one_fixed_baseline(
         assert row["adaptive_fees"] == 74
         assert row["adaptive_drawdown"] == 45
         assert row["adaptive_strategy_evaluations"] == 4
+
+
+def test_local_anchor_comparison_requires_isolation_and_vwap_evaluations():
+    baseline, candidate = _paired_report(), _paired_report(net=260)
+    for row, enabled in ((baseline, False), (candidate, True)):
+        row.update(
+            vwap_local_anchor_replay=enabled,
+            vwap_adaptive_continuation_distance_replay=False,
+            captured_portfolio_preserved=True,
+            trend_compression_replay=False,
+            vwap_directional_volatile_replay=False,
+            range_vwap_research_enabled=False,
+            range_vwap_local_replay=False,
+            vwap_retest_rebreak_only=False,
+            ofi_recovery_replay=False,
+            opening_adx_warmup_replay=False,
+            futures_opening_25_replay=False,
+            adaptive_profit_lock_enabled=True,
+            adaptive_policy_source="captured_effective",
+            slippage_bps_per_side=25,
+        )
+    fidelity = {**_paired_fidelity(), "event_count": 12, "snapshot_count": 1}
+
+    def compare():
+        return worker.compare_paired_reports(
+            baseline,
+            candidate,
+            fidelity,
+            expected_sha="verified_sha",
+            slippage_bps=25,
+            local_anchor=True,
+        )
+
+    candidate["vwap_adaptive_continuation_distance_replay"] = True
+    assert compare()["blocker"] == (
+        "paired_replay_vwap_local_anchor_policy_or_input_mismatch"
+    )
+    candidate["vwap_adaptive_continuation_distance_replay"] = False
+    candidate["runner_status"]["completed_strategy_evaluations_total"] = {"SMC": 5}
+    assert compare()["blocker"] == "paired_replay_vwap_evaluation_unproven"
+    candidate["runner_status"]["completed_strategy_evaluations_total"]["VWAPPro"] = 4
+    result = compare()
+    assert result["state"] == "MODELED_PAIRED_COMPARISON"
+    assert result["net_delta"] == 60
+    assert result["promotion_eligible"] is False
