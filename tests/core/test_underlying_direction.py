@@ -23,6 +23,56 @@ def test_agreement_uses_futures_as_price_discovery_authority() -> None:
     assert resolved.observation is futures
     assert resolved.state is UnderlyingDirectionState.CONFIRMED_BEAR
     assert resolved.confirming_source == "spot_context"
+    assert resolved.context_age_seconds == 2.4
+    assert resolved.observation.age_seconds == 0.2
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    ("spot_age", "futures_age", "eligible"),
+    [(2.4, 0.2, False), (0.2, 2.4, False), (2.0, 0.2, True), (0.2, 2.0, True)],
+)
+def test_directional_vwap_ages_both_quotes(
+    monkeypatch, side, spot_age, futures_age, eligible
+):
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    for key in (
+        "PAPER_MODE",
+        "PAPER__ENABLED",
+        "SHADOW_MODE",
+        "REPLAY_ISOLATED_PROCESS",
+        "BROKER_SIMULATION",
+    ):
+        monkeypatch.setenv(key, "false")
+    spot = _obs(side, source="spot_context", age=spot_age)
+    futures = _obs(side, source="futures_context", age=futures_age, confidence=0.91)
+    resolved = arbitrate_underlying_direction(spot, futures)
+    assert resolved.observation is futures
+    assert resolved.context_age_seconds == max(spot_age, futures_age)
+    context = {
+        "regime": "VOLATILE",
+        "regime_stable": "VOLATILE",
+        "regime_raw": "VOLATILE",
+        "regime_gate_allowed": True,
+        "regime_transition_pending": False,
+        "regime_evidence_status": "manager_allowed",
+        "context_fresh": True,
+        "direction_transition": False,
+        "direction_resolution_reason": resolved.reason,
+        "underlying_direction_bias": resolved.executable_bias,
+        "underlying_direction_state": resolved.state.value,
+        "underlying_direction_confidence": resolved.observation.confidence,
+        "context_age_seconds": resolved.context_age_seconds,
+    }
+    assert (
+        strategy_regime_eligible(
+            "VWAPPro", "VOLATILE", symbol=f"NFO:NIFTY26D1525850{side}", context=context
+        )
+        is eligible
+    )
 
 
 def test_any_fresh_spot_futures_disagreement_is_non_executable_transition() -> None:
@@ -59,6 +109,7 @@ def test_single_resolved_source_is_accepted_without_cross_source_age() -> None:
     assert resolved.conflict is False
     assert resolved.observation is futures
     assert resolved.observation.age_seconds == 1.7
+    assert resolved.context_age_seconds == 1.7
 
 
 def test_direction_observation_rejects_non_directional_values() -> None:
