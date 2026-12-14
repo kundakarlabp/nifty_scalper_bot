@@ -1148,6 +1148,22 @@ class VWAPProStrategy(EliteStrategy):
                 prior_avg_volume = sum(prior_bars) / len(prior_bars)
                 completed_option_rvol = confirmed_volume / prior_avg_volume
                 if completed_option_rvol < self._trend_momentum_option_rvol_min:
+                    log_throttled(
+                        LOGGER,
+                        f"vwap_option_rvol_rejected:{symbol_scope}",
+                        "VWAP_OPTION_RVOL_REJECTED symbol=%s bar_ts=%s "
+                        "completed_volume=%s prior_mean=%s prior_bars=%d "
+                        "completed_rvol=%s required_rvol=%s",
+                        symbol_scope,
+                        current_ts.isoformat(),
+                        confirmed_volume,
+                        prior_avg_volume,
+                        trend_momentum_volume_baseline_bars,
+                        completed_option_rvol,
+                        self._trend_momentum_option_rvol_min,
+                        interval_sec=60.0,
+                        extra={"event": "VWAP_OPTION_RVOL_REJECTED", "symbol": symbol_scope},
+                    )
                     self._no_vote("trend_momentum_option_volume_not_confirmed")
                     return None
                 if retest_extension_candidate:
