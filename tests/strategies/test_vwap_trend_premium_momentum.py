@@ -1033,22 +1033,38 @@ def test_strict_continuation_requires_finalized_candle(monkeypatch):
     assert strategy.last_no_vote_reason == "vwap_signal_bar_unconfirmed"
 
 
-def test_strict_continuation_rejects_stale_thesis(monkeypatch):
+@pytest.mark.parametrize(
+    ("anchor", "prior_high", "expected"),
+    [
+        ("2026-09-10T09:57:00+05:30", 102.0, None),
+        ("2026-09-10T09:56:00+05:30", 102.0, "vwap_continuation_thesis_expired"),
+        ("2026-09-10T09:55:00+05:30", 102.0, "vwap_continuation_thesis_expired"),
+        ("2026-09-10T09:55:00+05:30", 105.0, "vwap_continuation_quality_unconfirmed"),
+        ("2026-09-10T10:01:00+05:30", 102.0, "vwap_continuation_quality_unconfirmed"),
+    ],
+)
+def test_strict_continuation_isolates_expired_thesis(
+    monkeypatch, anchor, prior_high, expected
+):
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     monkeypatch.setattr(
         VWAPProStrategy,
         "_recover_thesis_anchor_from_history",
-        lambda self, *args, **kwargs: "2026-09-10T09:55:00+05:30",
+        lambda self, *args, **kwargs: anchor,
     )
     strategy, signal = _evaluate(
         monkeypatch,
         enabled=False,
         execution_mode="SHADOW",
         low=100.0,
-        prior_high=102.0,
+        prior_high=prior_high,
     )
-    assert signal is None
-    assert strategy.last_no_vote_reason == "vwap_continuation_quality_unconfirmed"
+    if expected is None:
+        assert signal is not None
+        assert signal.metadata["vwap_continuation_proof"] == "retest_rebreak"
+    else:
+        assert signal is None
+        assert strategy.last_no_vote_reason == expected
 
 
 def test_strict_continuation_rejects_untraded_prior_retest(monkeypatch):

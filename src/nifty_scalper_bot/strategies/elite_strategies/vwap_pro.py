@@ -8,7 +8,9 @@ to the originating option contract, and report effective context gate settings.
 Safety: Reject invalid explicit quote ages and non-observed history before
 arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
-continuation-quality profile checks completed-bar breakout/retest provenance.
+continuation-quality profile checks completed-bar breakout/retest provenance
+and distinguishes expired otherwise-qualified TREND structure from generic
+quality failure without admitting the expired thesis.
 The live retest extension requires a held breakout bid and an ask within the
 existing extension and rebreak distance limits.
 Isolated no-network/no-broker replay uses the same LIVE entry policy and may
@@ -1406,9 +1408,8 @@ class VWAPProStrategy(EliteStrategy):
                             and (ask - vwap) / vwap <= allowed_distance
                         ):
                             continuation_distance_limit = effective_quality_max_distance_atr
-                    fresh_breakout = (
+                    breakout_structure = (
                         current_ts.date() == anchor_ts.date()
-                        and 0.0 <= thesis_age <= 180.0
                         and contiguous and valid_prior
                         and current_vol > 0
                         and close > prior_high
@@ -1417,12 +1418,23 @@ class VWAPProStrategy(EliteStrategy):
                         and option_volume_ratio >= 1.0
                         and distance_atr <= continuation_distance_limit
                     )
+                    fresh_breakout = breakout_structure and 0.0 <= thesis_age <= 180.0
+                    # Diagnose only an otherwise structurally qualified TREND
+                    # breakout. Expiry remains a hard veto; VOLATILE keeps its
+                    # original proof and rejection ordering.
+                    expired_trend_breakout = (
+                        breakout_structure
+                        and thesis_age > 180.0
+                        and trend_momentum_regime == MarketRegime.TREND
+                        and not directional_volatile
+                    )
                     prior_vwap_getter = getattr(
                         self._indicator_engine, "get_session_vwap_at", None
                     )
                     prior_vwap = (
                         prior_vwap_getter(symbol, prior_ts)
-                        if fresh_breakout and callable(prior_vwap_getter)
+                        if (fresh_breakout or expired_trend_breakout)
+                        and callable(prior_vwap_getter)
                         else None
                     )
                     retest = bool(
@@ -1436,6 +1448,9 @@ class VWAPProStrategy(EliteStrategy):
                     strong_momentum = bool(
                         momentum_continuation_confirmed and close > prior_close
                     )
+                    if expired_trend_breakout and (retest or strong_momentum):
+                        self._no_vote("vwap_continuation_thesis_expired")
+                        return None
                     if directional_volatile and fresh_breakout:
                         if not retest or not is_observed_completed_row(prior):
                             self._no_vote("vwap_volatile_retest_required")
