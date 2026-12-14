@@ -3,7 +3,8 @@
 Responsibilities:
 - UnderlyingDirectionObservation binds source, age, confidence and direction.
 - arbitrate_underlying_direction resolves spot/futures and pending reversals.
-- UnderlyingDirectionResolution identifies confirmation or transition.
+- UnderlyingDirectionResolution reports the oldest participating observation
+  age separately from the selected direction source.
 
 Boundaries: Option price momentum is setup evidence, never direction authority.
 Safety: Missing, stale or conflicting fresh underlying views fail closed.
@@ -73,6 +74,7 @@ class UnderlyingDirectionResolution:
     confirming_source: str | None = None
     state: UnderlyingDirectionState = UnderlyingDirectionState.UNAVAILABLE
     reason: str = "unavailable"
+    context_age_seconds: float | None = None
 
     @property
     def executable_bias(self) -> str | None:
@@ -108,6 +110,7 @@ def arbitrate_underlying_direction(
                 confirming_source=spot.source,
                 state=_state_for_bias(futures.bias),
                 reason="spot_futures_agree",
+                context_age_seconds=max(spot.age_seconds, futures.age_seconds),
             )
 
         # Canonical execution invariant: two fresh underlying authorities that
@@ -123,6 +126,7 @@ def arbitrate_underlying_direction(
     observation = futures if futures is not None else spot
     return UnderlyingDirectionResolution(
         observation=observation,
+        context_age_seconds=observation.age_seconds if observation else None,
         state=_state_for_bias(observation.bias if observation else None),
         reason=(
             "single_fresh_underlying_source"

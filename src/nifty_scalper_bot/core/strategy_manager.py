@@ -11,6 +11,7 @@ Runtime role:
   adaptive weighting is applied only after the canonical regime gate passes.
   Preserve one gate decision's raw/stable evidence through final admission.
   Pass that context to the guarded directional VOLATILE VWAP route.
+  Age joint direction evidence by the older participating quote.
   Share shadow metadata extraction across allowed and denied contexts.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
@@ -3834,7 +3835,7 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["underlying_direction_confidence"] = observation.confidence
                 indicators["direction_confidence"] = observation.confidence
                 indicators["direction_score_kind"] = "evidence_corroboration_not_probability"
-                indicators["context_age_seconds"] = observation.age_seconds
+                indicators["context_age_seconds"] = resolution.context_age_seconds
                 indicators["context_fresh"] = True
                 indicators["direction_context_source"] = observation.source
                 indicators["underlying_direction_state"] = resolution.state.value
@@ -3852,7 +3853,7 @@ class StrategyManager(_BaseStrategyManager):
                     observation.source,
                     observation.bias,
                     observation.confidence,
-                    observation.age_seconds,
+                    resolution.context_age_seconds,
                     symbol,
                     resolution.confirming_source,
                     spot_snapshot_version,
