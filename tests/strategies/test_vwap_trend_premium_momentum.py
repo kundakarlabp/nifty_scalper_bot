@@ -17,6 +17,7 @@ def _baseline_vwap_research_profile(monkeypatch):
     """Older momentum/retest fixtures stay isolated from the default-on gate."""
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "false")
     monkeypatch.setenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "false")
+    monkeypatch.setenv("VWAP_LOCAL_ANCHOR_REPLAY", "false")
 
 
 def _evaluate(
@@ -1362,3 +1363,59 @@ def test_vwap_distance_rejection_reports_causal_futures_volume(
         and "completed_ratio=1.8000" in event
         for event in observed
     )
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_local_anchor_isolated_trial(monkeypatch, side):
+    for name, value in _ISOLATED_REPLAY_FLAGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setattr(
+        VWAPProStrategy,
+        "_recover_thesis_anchor_from_history",
+        lambda self, *args, **kwargs: "2026-09-10T09:40:00+05:30",
+    )
+    inputs = dict(
+        side=side,
+        enabled=False,
+        execution_mode="LIVE_SIMULATION",
+        open=101.0,
+        low=100.5,
+        prior_open=102.0,
+        prior_high=102.0,
+        prior_low=100.2,
+        prior_close=101.0,
+        bid=103.0,
+        ask=103.1,
+        data_age_seconds=0.1,
+    )
+    strategy, baseline = _evaluate(monkeypatch, **inputs)
+    assert baseline is None
+    assert strategy.last_no_vote_reason == "vwap_continuation_thesis_expired"
+    monkeypatch.setenv("VWAP_LOCAL_ANCHOR_REPLAY", "true")
+    _, candidate = _evaluate(monkeypatch, **inputs)
+    assert candidate is not None
+    assert candidate.metadata["vwap_local_anchor_admitted"] is True
+    assert candidate.metadata["setup_candle_timestamp"] == "2026-09-10 04:29:00+00:00"
+    assert candidate.metadata["vwap_original_thesis_anchor"] != (
+        candidate.metadata["setup_candle_timestamp"]
+    )
+    for changes in (
+        {"bid": 102.0},
+        {"ask": 112.0},
+        {"data_age_seconds": 3.0},
+        {"quote_depth_valid": False},
+        {"tradable_quote": False},
+        {"prior_synthetic": True},
+        {"history_synthetic": True},
+        {"history_volume": 400.0},
+        {"prior_gap_minutes": 2},
+        {"prior_low": 99.0},
+        {"prior_open": 100.5},
+        {"context_age_seconds": 3.0},
+        {"execution_mode": "LIVE"},
+        {"execution_mode": "PAPER"},
+        {"execution_mode": "SHADOW"},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
+        assert rejected is None
