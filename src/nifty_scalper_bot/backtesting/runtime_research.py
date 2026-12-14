@@ -7,7 +7,7 @@ Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
 or directional VOLATILE arms reuse the simulated strategy and broker path.
 run_runtime_session also admits an isolated trend-compression arm and checks
 captured portfolio preservation for paired TCB, directional VOLATILE and
-VWAP distance research.
+VWAP distance and local structural anchor research.
 Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path, reconcile the
@@ -480,6 +480,7 @@ def run_runtime_session(
     range_vwap_local: bool = False,
     vwap_directional_volatile: bool = False,
     vwap_adaptive_continuation_distance: bool = False,
+    vwap_local_anchor: bool = False,
     trend_compression: bool = False,
     preserve_captured_portfolio: bool = False,
     ofi_recovery: bool = False,
@@ -508,6 +509,22 @@ def run_runtime_session(
     broker = ArchivedBroker(snapshot)
     configuration = snapshot.get("configuration", {})
     expected_roles: dict[str, list[str]] | None = None
+    if vwap_local_anchor and (
+        not preserve_captured_portfolio
+        or regime_profile != "captured"
+        or range_vwap
+        or range_vwap_local
+        or vwap_directional_volatile
+        or vwap_retest_rebreak_only
+        or vwap_adaptive_continuation_distance
+        or trend_compression
+        or ofi_recovery
+        or ofi_holdoff_policy is not None
+        or opening_adx_warmup
+        or futures_led_regime
+        or futures_opening_25
+    ):
+        raise ValueError("replay_vwap_local_anchor_requires_captured_portfolio")
     if preserve_captured_portfolio:
         if (
             regime_profile != "captured"
@@ -533,7 +550,7 @@ def run_runtime_session(
             raise ValueError("replay_captured_strategy_profile_missing")
         expected_roles = _captured_strategy_roles(captured_profile)
         if (
-            vwap_directional_volatile
+            (vwap_directional_volatile or vwap_local_anchor)
             and "VWAPPro" not in expected_roles["trigger_capable"]
         ):
             raise ValueError("replay_captured_vwap_trigger_missing")
@@ -580,7 +597,11 @@ def run_runtime_session(
         not preserve_captured_portfolio or trend_compression
     ):
         raise ValueError("replay_vwap_distance_requires_captured_portfolio")
-    if (vwap_retest_rebreak_only or vwap_adaptive_continuation_distance) and str(
+    if (
+        vwap_retest_rebreak_only
+        or vwap_adaptive_continuation_distance
+        or vwap_local_anchor
+    ) and str(
         configuration.get(
             "VWAP_STRICT_CONTINUATION_ENABLED",
             os.getenv("VWAP_STRICT_CONTINUATION_ENABLED", "true"),
@@ -648,6 +669,7 @@ def run_runtime_session(
         "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
             "true" if vwap_adaptive_continuation_distance else "false"
         ),
+        "VWAP_LOCAL_ANCHOR_REPLAY": "true" if vwap_local_anchor else "false",
         "VWAP_RESEARCH_RETEST_REBREAK_ONLY": (
             "true" if vwap_retest_rebreak_only else "false"
         ),
@@ -1145,6 +1167,7 @@ def run_runtime_session(
                     vwap_adaptive_continuation_distance
                 ),
                 "vwap_retest_rebreak_only": vwap_retest_rebreak_only,
+                "vwap_local_anchor_replay": vwap_local_anchor,
                 "vwap_directional_volatile_replay": vwap_directional_volatile,
                 "range_vwap_local_replay": range_vwap_local,
                 "positions": to_json_safe(broker.get_positions()),
