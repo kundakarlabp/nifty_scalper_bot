@@ -898,6 +898,9 @@ def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
         ),
         "low": 100.0,
         "prior_high": 102.0,
+        "bid": 102.9,
+        "ask": 103.1,
+        "data_age_seconds": 0.1,
     }
     monkeypatch.setenv("VWAP_DIRECTIONAL_VOLATILE_REPLAY", "false")
     strategy, baseline = _evaluate(monkeypatch, **kwargs)
@@ -911,6 +914,18 @@ def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
     assert candidate.metadata["trend_momentum_regime"] == "VOLATILE"
 
     for changes in (
+        {"bid": None},
+        {"bid": 102.0, "ask": 102.1},
+        {"bid": 103.1},
+        {"bid": 110.0, "ask": 110.1},
+        {"ask": float("nan")},
+        {"data_age_seconds": None},
+        {"data_age_seconds": 30.0},
+        {"tradable_quote": False},
+        {"quote_depth_valid": False},
+        {"history_volume": 400.0},
+        {"prior_low": 100.5, "prior_open": 101.0},
+        {"prior_gap_minutes": 2},
         {"prior_high": 105.0},
         {"is_complete": False},
         {"regime_stable": "UNKNOWN"},
@@ -922,6 +937,10 @@ def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
     ):
         _, rejected = _evaluate(monkeypatch, **{**kwargs, **changes})
         assert rejected is None
+
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "false")
+    _, rejected = _evaluate(monkeypatch, **kwargs)
+    assert rejected is None
 
 
 def test_strict_continuation_rejects_no_breakout(monkeypatch):
