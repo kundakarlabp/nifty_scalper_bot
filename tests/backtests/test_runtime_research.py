@@ -935,8 +935,9 @@ def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
     assert empty["net_delta"] is None
 
 
+@pytest.mark.parametrize("with_range", [False, True])
 def test_directional_volatile_pair_preserves_tape_and_exit_policy(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, with_range
 ):
     session = tmp_path / "2026-10-21.jsonl"
     session.write_text("immutable archive")
@@ -950,11 +951,21 @@ def test_directional_volatile_pair_preserves_tape_and_exit_policy(
         assert "ADAPTIVE_PROFIT_LOCK_ENABLED" not in env
         assert "--range-vwap" not in command
         assert command[command.index("--regime-profile") + 1] == "captured"
+        assert "--preserve-captured-portfolio" in command
         enabled = "--vwap-directional-volatile" in command
         row = _paired_report(net=260 if enabled else 200, price=103 if enabled else 102)
         row.update(
             vwap_directional_volatile_replay=enabled,
-            range_vwap_research_enabled=False,
+            captured_portfolio_preserved=True,
+            range_vwap_research_enabled=with_range,
+            futures_led_regime_source="captured_policy",
+            futures_led_regime_replay=True,
+            futures_structure_v3=True,
+            trend_compression_replay=False,
+            ofi_recovery_replay=False,
+            opening_adx_warmup_replay=False,
+            futures_opening_25_replay=False,
+            vwap_adaptive_continuation_distance_replay=False,
             range_vwap_local_replay=False,
             vwap_retest_rebreak_only=False,
             adaptive_profit_lock_enabled=True,
@@ -996,7 +1007,12 @@ def test_directional_volatile_pair_preserves_tape_and_exit_policy(
         {"adaptive_profit_lock_enabled": False},
         {"events_processed": 13},
         {"archive_sha256": "different"},
-        {"range_vwap_research_enabled": True},
+        {"range_vwap_research_enabled": not with_range},
+        {"captured_portfolio_preserved": False},
+        {"futures_structure_v3": False},
+        {"ofi_holdoff_policy": "adaptive"},
+        {"trend_compression_replay": True},
+        {"runner_status": {"completed_strategy_evaluations_total": {"SMC": 3}}},
     ):
         assert compare(dict(reports[1], **changes))["state"] == "UNRESOLVED"
 
