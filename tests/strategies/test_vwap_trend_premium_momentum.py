@@ -64,12 +64,18 @@ def _evaluate(
             prior = [
                 {
                     "timestamp": current_ts
-                    - timedelta(minutes=max(i, indicators.get("prior_gap_minutes", 1))),
+                    - timedelta(
+                        minutes=max(
+                            2 if i == 3 and indicators.get("duplicate_minute") else i,
+                            indicators.get("prior_gap_minutes", 1),
+                        )
+                    ),
                     "open": indicators.get("prior_open", 100.0),
                     "high": indicators.get("prior_high", 103.0),
                     "low": indicators.get("prior_low", 98.0),
                     "close": indicators.get("prior_close", 101.0),
                     "volume": v,
+                    "synthetic": indicators.get("prior_synthetic", False),
                     "is_complete": True,
                     "is_provisional": False,
                 }
@@ -88,6 +94,7 @@ def _evaluate(
                     "low": indicators.get("history_low", indicators["low"]),
                     "close": indicators["close"],
                     "volume": indicators.get("history_volume", indicators["volume"]),
+                    "synthetic": indicators.get("history_synthetic", False),
                     "is_complete": indicators.get("is_complete", True),
                     "is_provisional": indicators.get("is_provisional", False),
                 }
@@ -921,6 +928,9 @@ def test_volatile_trial_retains_native_continuation_proof(monkeypatch, side):
         {"ask": float("nan")},
         {"data_age_seconds": None},
         {"data_age_seconds": 30.0},
+        {"prior_synthetic": True},
+        {"history_synthetic": True},
+        {"duplicate_minute": True},
         {"tradable_quote": False},
         {"quote_depth_valid": False},
         {"history_volume": 400.0},
