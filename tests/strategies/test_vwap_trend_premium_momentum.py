@@ -223,10 +223,28 @@ def test_upper_wick_reversal_not_mistaken_for_confirmed_entry(monkeypatch):
 
 
 def test_completed_premium_volume_overrules_mismatched_snapshot(monkeypatch):
-    strategy, signal = _evaluate(monkeypatch, history_volume=400.0)
+    from nifty_scalper_bot.strategies.elite_strategies import vwap_pro
+
+    samples = []
+
+    def capture(_logger, key, message, *args, **kwargs):
+        if message.startswith("VWAP_OPTION_RVOL_REJECTED "):
+            samples.append((key, message % args, kwargs["interval_sec"]))
+
+    monkeypatch.setattr(vwap_pro, "log_throttled", capture)
+    strategy, signal = _evaluate(
+        monkeypatch, history_volume=400.0, avg_volume=200.0, prior_volumes=[800.0] * 10
+    )
 
     assert signal is None
     assert strategy.last_no_vote_reason == "trend_momentum_option_volume_not_confirmed"
+    assert len(samples) == 1
+    key, message, interval = samples[0]
+    assert key == "vwap_option_rvol_rejected:NFO:NIFTY2691523400CE"
+    assert interval == 60.0
+    assert "bar_ts=" in message
+    assert "completed_volume=400.0 prior_mean=800.0 prior_bars=10" in message
+    assert "completed_rvol=0.5 required_rvol=1.5" in message
 
 
 def test_invalid_completed_bar_geometry_never_authorizes_entry(monkeypatch):
