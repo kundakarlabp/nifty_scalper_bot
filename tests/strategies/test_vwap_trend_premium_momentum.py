@@ -66,9 +66,10 @@ def _evaluate(
                 {
                     "timestamp": current_ts
                     - timedelta(
-                        minutes=max(
-                            2 if i == 3 and indicators.get("duplicate_minute") else i,
-                            indicators.get("prior_gap_minutes", 1),
+                        minutes=(
+                            (2 if i == 3 and indicators.get("duplicate_minute") else i)
+                            + indicators.get("prior_gap_minutes", 1)
+                            - 1
                         )
                     ),
                     "open": indicators.get("prior_open", 100.0),
@@ -959,6 +960,13 @@ def test_directional_volatile_requires_executable_retest(monkeypatch, side, mode
     assert candidate.metadata["trend_momentum_regime"] == "VOLATILE"
     assert candidate.metadata["vwap_directional_volatile"] is True
 
+    # 14 Dec 2026 13:01 IST. The regime was eligible but the futures
+    # slope was only 0.0997 bps in the direction of the trade.
+    weak = 0.0009967617235040471 * (1 if side == "CE" else -1)
+    strategy, rejected = _evaluate(monkeypatch, **kwargs, futures_vwap_slope=weak)
+    assert rejected is None
+    assert strategy.last_no_vote_reason == "futures_slope_not_aligned"
+
     for changes in (
         {"bid": None},
         {"bid": 102.0, "ask": 102.1},
@@ -1418,4 +1426,51 @@ def test_local_anchor_isolated_trial(monkeypatch, side):
         {"execution_mode": "SHADOW"},
     ):
         _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
+        assert rejected is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_confirmed_volume_is_consistent_through_breakout(
+    monkeypatch, side, live_entry_policy_mode
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    inputs = dict(
+        side=side,
+        enabled=False,
+        execution_mode=live_entry_policy_mode,
+        futures_vwap_slope=0.0001 if side == "CE" else -0.0001,
+        prior_high=102.0,
+        low=100.0,
+        current_price=104.1,
+        bid=104.0,
+        ask=104.2,
+        data_age_seconds=0.1,
+    )
+    for average in (900.0, 3500.0):
+        _, signal = _evaluate(monkeypatch, **inputs, avg_volume=average)
+        assert signal is not None
+        assert signal.metadata["option_volume_ratio"] == 2.0
+        assert signal.metadata["trend_momentum_completed_option_rvol"] == 2.0
+        assert signal.metadata["volume_confirmation_source"] == "option_and_futures"
+
+    for changes in (
+        {"history_synthetic": True},
+        {"prior_synthetic": True},
+        {"duplicate_minute": True},
+        {"history_volume": 400.0, "avg_volume": 100.0},
+        {"futures_volume_ratio": 0.2},
+        {"bid": 103.5},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
+        assert rejected is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_strong_slope_breakout_requires_observed_retest(monkeypatch, side):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    inputs = dict(side=side, enabled=False, prior_high=102.0, low=100.0)
+    _, valid = _evaluate(monkeypatch, **inputs)
+    assert valid is not None
+    for flag in ("prior_synthetic", "history_synthetic"):
+        _, rejected = _evaluate(monkeypatch, **inputs, **{flag: True})
         assert rejected is None
