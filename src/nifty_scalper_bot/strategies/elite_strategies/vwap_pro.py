@@ -1074,6 +1074,7 @@ class VWAPProStrategy(EliteStrategy):
                     confirmed_bar = last_bars[-1] if last_bars else None
                     bar_confirmed = bool(
                         isinstance(confirmed_bar, Mapping)
+                        and (not volatile_trial or is_observed_completed_row(confirmed_bar))
                         and confirmed_bar.get("is_complete") is True
                         and confirmed_bar.get("is_provisional") is not True
                         and bar_anchor is not None
@@ -1137,6 +1138,7 @@ class VWAPProStrategy(EliteStrategy):
                         _normalize_thesis_anchor(confirmed_bar["timestamp"])
                     )
                     prior_bars = []
+                    previous_volume_ts = None
                     for prior in last_bars[:-1]:
                         if (
                             not isinstance(prior, Mapping)
@@ -1155,6 +1157,13 @@ class VWAPProStrategy(EliteStrategy):
                             and math.isfinite(volume)
                             and volume > 0
                         ):
+                            if volatile_trial:
+                                if not is_observed_completed_row(prior) or (
+                                    previous_volume_ts is not None and ts <= previous_volume_ts
+                                ):
+                                    self._no_vote("vwap_volatile_volume_history_invalid")
+                                    return None
+                                previous_volume_ts = ts
                             prior_bars.append(volume)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     prior_bars = []
@@ -1389,7 +1398,7 @@ class VWAPProStrategy(EliteStrategy):
                         momentum_continuation_confirmed and close > prior_close
                     )
                     if volatile_trial and fresh_breakout:
-                        if not retest:
+                        if not retest or not is_observed_completed_row(prior):
                             self._no_vote("vwap_volatile_retest_required")
                             return None
                         bid = _optional_float(indicators.get("bid"))
