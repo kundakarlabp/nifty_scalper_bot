@@ -19,6 +19,8 @@ Directional VOLATILE admission in LIVE and replay requires a completed VWAP rete
 causal option volume and an executable quote within the continuation band.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ceiling and requires an executable breakout.
+An isolated local-anchor trial can replace only an expired TREND thesis after
+independent completed pullback, causal volume and executable rebreak proof.
 """
 from __future__ import annotations
 
@@ -244,6 +246,12 @@ class VWAPProStrategy(EliteStrategy):
         self._research_adaptive_continuation_distance = bool(
             isolated_replay
             and str(os.getenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "false"))
+            .strip().lower() in {"1", "true", "yes", "on"}
+        )
+
+        self._research_local_anchor = bool(
+            isolated_replay
+            and str(os.getenv("VWAP_LOCAL_ANCHOR_REPLAY", "false"))
             .strip().lower() in {"1", "true", "yes", "on"}
         )
 
@@ -1354,6 +1362,8 @@ class VWAPProStrategy(EliteStrategy):
             # bar and either a genuine as-of-VWAP retest or strong momentum.
             # OFI remains a separate context vote and cannot waive this proof.
             continuation_proof = None
+            original_thesis_anchor = thesis_anchor
+            local_anchor_admitted = False
             if self._strict_continuation_enabled and setup_type == "vwap_continuation":
                 if not trend_regime_eligible:
                     self._no_vote("vwap_quality_regime_not_trend")
@@ -1449,8 +1459,73 @@ class VWAPProStrategy(EliteStrategy):
                         momentum_continuation_confirmed and close > prior_close
                     )
                     if expired_trend_breakout and (retest or strong_momentum):
-                        self._no_vote("vwap_continuation_thesis_expired")
-                        return None
+                        # Replay-only: retain the original proof and every subsequent
+                        # gate. A distinct observed pullback entirely above its as-of
+                        # session VWAP may anchor this exact local rebreak, never a
+                        # rolling timestamp or a mutation of the original thesis.
+                        if self._research_local_anchor:
+                            prior_open = float(prior["open"])
+                            bid = _optional_float(indicators.get("bid"))
+                            ask = _optional_float(indicators.get("ask"))
+                            volume_samples = []
+                            last_volume_ts = None
+                            for row in last_bars[:-1]:
+                                row_ts = datetime.fromisoformat(
+                                    _normalize_thesis_anchor(row["timestamp"])
+                                )
+                                row_vol = float(row["volume"])
+                                if (
+                                    row.get("is_complete") is True
+                                    and is_observed_completed_row(row)
+                                    and row_ts.date() == current_ts.date()
+                                    and 0 < (current_ts - row_ts).total_seconds() <= 1800
+                                    and math.isfinite(row_vol) and row_vol > 0
+                                    and (last_volume_ts is None or row_ts > last_volume_ts)
+                                ):
+                                    volume_samples.append(row_vol)
+                                    last_volume_ts = row_ts
+                            local_anchor_admitted = bool(
+                                vwap_source in {"exchange_vwap", "session_vwap"}
+                                and is_observed_completed_row(prior)
+                                and is_observed_completed_row(confirmed_bar)
+                                and prior_vwap is not None
+                                and math.isfinite(float(prior_vwap))
+                                and 0 < float(prior_vwap) < prior_low
+                                and math.isfinite(prior_open)
+                                and prior_low <= prior_close < prior_open <= prior_high
+                                and vwap <= current_low <= prior_close
+                                and close > open_price
+                                and len(volume_samples) >= 5
+                                and current_vol >= sum(volume_samples) / len(volume_samples)
+                                and bid is not None and ask is not None
+                                and max(prior_high, vwap) < bid < ask
+                                and indicators.get("data_age_seconds") is not None
+                                and data_age is not None
+                                and 0 <= data_age <= self._early_trend_max_context_age
+                                and indicators.get("tradable_quote") is not False
+                                and indicators.get("quote_depth_valid") is not False
+                                and (ask - bid) / bid * 100.0 <= max_spread_pct
+                                and (ask - vwap) / atr_safe <= continuation_distance_limit
+                                and (ask - vwap) / vwap <= allowed_distance
+                                and ask <= prior_high + 1.25 * atr_safe
+                            )
+                        if not local_anchor_admitted:
+                            self._no_vote("vwap_continuation_thesis_expired")
+                            return None
+                        thesis_anchor = _normalize_thesis_anchor(prior_ts)
+                        setup_lifecycle_id = (
+                            f"vwap:{contract_side}:{thesis_anchor}:{session_scope}:{symbol_scope}"
+                        )
+                        fresh_breakout = True
+                        if is_live:
+                            transition_setup(
+                                SetupStage.ARMED,
+                                strategy="VWAPPro",
+                                setup_id=setup_lifecycle_id,
+                                symbol=symbol,
+                                side=contract_side,
+                                reason="vwap_local_anchor_replay",
+                            )
                     if directional_volatile and fresh_breakout:
                         if not retest or not is_observed_completed_row(prior):
                             self._no_vote("vwap_volatile_retest_required")
@@ -1670,6 +1745,9 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_research_retest_rebreak_only": self._research_retest_rebreak_only,
                 "vwap_adaptive_continuation_distance_replay": self._research_adaptive_continuation_distance,
                 "vwap_continuation_proof": continuation_proof,
+                "vwap_local_anchor_replay": self._research_local_anchor,
+                "vwap_local_anchor_admitted": local_anchor_admitted,
+                "vwap_original_thesis_anchor": original_thesis_anchor,
                 "vwap_directional_volatile": directional_volatile,
                 "setup_name": setup_type,
                 "vwap_event_subtype": setup_type,
