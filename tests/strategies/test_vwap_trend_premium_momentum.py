@@ -1597,9 +1597,7 @@ def test_live_strict_trend_rejects_invalid_evidence(monkeypatch, side, changes, 
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
-def test_live_strict_trend_recovers_only_false_ltp_distance_veto(
-    monkeypatch, side
-):
+def test_live_strict_trend_recovers_only_false_ltp_distance_veto(monkeypatch, side):
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     monkeypatch.setenv("VWAP_MAX_OPTION_DISTANCE_FRACTION", "0.02")
     monkeypatch.setenv("VWAP_MAX_ATR_DISTANCE_MULT", "1.5")
