@@ -122,14 +122,14 @@ The public façade delegates to the risk-aware focused ring: it runs delta-aware
 
 `python scripts/agent_task.py check --files ...` is the single fast pre-push command for hosts with a working tree. It performs safe style fixing plus the risk-aware focused validation ring.
 
-For GitHub-connector-only work, complete and review the patch before the first commit. Draft CI is read-only (`--no-style-fix`); it cannot repair formatting. When a working tree is available, `agent_task.py check` formats and checks modified lines before publication, including safe limited changes in legacy files.
+When a repository worktree and development tools are available, run `agent_task.py check` on the exact changed files **before the first commit**. For GitHub-connector-only work, complete and review the patch before committing, and explicitly distinguish remote from local validation. Draft CI runs the same debt-safe style preflight and focused checks inside its disposable checkout. If any tracked file changes, the draft gate fails even when all subsequent checks pass, and prints the Python correction diff. Apply the reviewed diff and any independently reported type/test fixes together on the same branch, then validate the exact committed head. CI never pushes automatic edits; the full final gate remains read-only and unchanged.
 
 For GitHub-connector-only work, use the staged remote equivalent:
 
 1. finish the coherent branch patch before opening the PR when practical;
 2. open the PR as **draft**;
 3. let draft CI run the focused gate only;
-4. fix failures while the PR remains draft;
+4. apply the generated style diff and other reported defects in one coherent correction while the PR remains draft; do not hand-reformat or open another PR;
 5. mark it ready for review only when the draft gate and final diff are clean;
 6. ready-for-review triggers the full quality + four normal-test shards + deterministic E2E suite;
 7. if another commit becomes necessary, convert the PR back to draft first and repeat the focused cycle.

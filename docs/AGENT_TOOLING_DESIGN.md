@@ -100,6 +100,7 @@ These tools turn recurring reasoning into deterministic repository feedback.
 
 ## CI execution model
 
+- The existing draft job runs the canonical debt-safe style preflight, then focused checks. A tracked working-tree change always fails the draft with an exact Python correction diff, even if the normalized checkout passed tests. No automatic commit/push, additional workflow, or change to final validation is permitted.
 - Changed-code quality and deterministic broker-free E2E remain independent jobs.
 - The normal non-slow pytest surface is partitioned by `scripts/ci_test_shard.py` into deterministic file-level shards.
 - Every discovered pytest-style file belongs to exactly one normal shard.
