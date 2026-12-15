@@ -17,9 +17,9 @@ Isolated no-network/no-broker replay uses the same LIVE entry policy and may
 opt into research-only continuation or directional VOLATILE eligibility.
 Directional VOLATILE admission in LIVE and replay requires a completed VWAP retest and rebreak,
 causal option volume and an executable quote within the continuation band.
-Momentum checks use the same observed completed-bar relative volume for
-breakout proof and final confirmation. Eligible VOLATILE setups report
-insufficient futures slope separately from regime rejection.
+Strict TREND and momentum use the same completed-bar volume baseline.
+LIVE continuations require a fresh bid above the rebreak and an in-band ask.
+Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ceiling and requires an executable breakout.
 An isolated local-anchor trial can replace only an expired TREND thesis after
@@ -286,11 +286,13 @@ class VWAPProStrategy(EliteStrategy):
         # Read-only operating evidence: report effective settings, including
         # deployment-local overrides, without changing candidate admission.
         LOGGER.info(
-            "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG min_conf=%.2f max_age_s=%.2f trend_momentum_enabled=%s live_neutral_slope_enabled=%s",
+            "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG min_conf=%.2f max_age_s=%.2f trend_momentum_enabled=%s live_neutral_slope_enabled=%s strict_continuation=%s live_rebreak_quote_required=%s",
             self._early_trend_min_context_conf,
             self._early_trend_max_context_age,
             self._trend_momentum_enabled,
             self._live_neutral_slope_enabled,
+            self._strict_continuation_enabled,
+            self._strict_continuation_enabled and self._uses_live_entry_policy,
             extra={"event": "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG"},
         )
 
@@ -1141,6 +1143,12 @@ class VWAPProStrategy(EliteStrategy):
                 if trend_momentum_close_location < 0.70:
                     self._no_vote("trend_momentum_weak_close")
                     return None
+
+            # A strong slope can skip the optional momentum profile, but a
+            # strict breakout still needs the same causal volume observations.
+            if premium_momentum_required or (
+                strict_continuation_bar_required and trend_momentum_regime == MarketRegime.TREND
+            ):
                 # Current signal volume must never inflate its own reference mean.
                 # Only completed option bars from the same recent session qualify.
                 try:
@@ -1186,6 +1194,8 @@ class VWAPProStrategy(EliteStrategy):
                     return None
                 prior_avg_volume = sum(prior_bars) / len(prior_bars)
                 completed_option_rvol = confirmed_volume / prior_avg_volume
+
+            if premium_momentum_required:
                 if completed_option_rvol < self._trend_momentum_option_rvol_min:
                     log_throttled(
                         LOGGER,
@@ -1314,7 +1324,7 @@ class VWAPProStrategy(EliteStrategy):
                         self._no_vote("trend_momentum_retest_unconfirmed")
                         return None
 
-            # Once mandatory momentum proof has a completed-bar baseline, a
+            # Once the strategy has a completed-bar baseline, a
             # rolling average that includes the signal must not decide again.
             if completed_option_rvol is not None:
                 option_volume_ratio = completed_option_rvol
@@ -1430,16 +1440,21 @@ class VWAPProStrategy(EliteStrategy):
                             and (ask - vwap) / vwap <= allowed_distance
                         ):
                             continuation_distance_limit = effective_quality_max_distance_atr
-                    breakout_structure = (
+                    price_structure = (
                         current_ts.date() == anchor_ts.date()
                         and contiguous and valid_prior
                         and current_vol > 0
                         and close > prior_high
                         and close_location >= 0.70
-                        and option_volume_ratio is not None
-                        and option_volume_ratio >= 1.0
                         and distance_atr <= continuation_distance_limit
                     )
+                    breakout_structure = (
+                        price_structure and option_volume_ratio is not None
+                        and option_volume_ratio >= 1.0
+                    )
+                    if price_structure and not breakout_structure and not directional_volatile:
+                        self._no_vote("vwap_trend_rebreak_volume_below_mean")
+                        return None
                     fresh_breakout = breakout_structure and 0.0 <= thesis_age <= 180.0
                     # Diagnose only an otherwise structurally qualified TREND
                     # breakout. Expiry remains a hard veto; VOLATILE keeps its
@@ -1538,27 +1553,41 @@ class VWAPProStrategy(EliteStrategy):
                                 side=contract_side,
                                 reason="vwap_local_anchor_replay",
                             )
-                    if directional_volatile and fresh_breakout:
-                        if not retest:
-                            self._no_vote("vwap_volatile_retest_required")
-                            return None
+                    if directional_volatile and fresh_breakout and not retest:
+                        self._no_vote("vwap_volatile_retest_required")
+                        return None
+                    qualified_breakout = fresh_breakout and (retest or strong_momentum)
+                    if qualified_breakout and (directional_volatile or is_live):
+                        # A completed breakout and LTP cannot establish that the
+                        # current book still holds the level at an eligible price.
                         bid = _optional_float(indicators.get("bid"))
                         ask = _optional_float(indicators.get("ask"))
+                        quote_failure = None
                         if (
                             bid is None or ask is None
-                            or not max(prior_high, vwap) < bid < ask
+                            or not 0 < bid < ask
                             or indicators.get("data_age_seconds") is None
                             or data_age is None
                             or not 0 <= data_age <= self._early_trend_max_context_age
                             or indicators.get("tradable_quote") is False
                             or indicators.get("quote_depth_valid") is False
                             or (ask - bid) / bid * 100.0 > max_spread_pct
-                            or (ask - vwap) / atr_safe > continuation_distance_limit
+                        ):
+                            quote_failure = "vwap_trend_rebreak_quote_invalid"
+                        elif bid <= max(prior_high, vwap):
+                            quote_failure = "vwap_trend_rebreak_bid_lost"
+                        elif (
+                            (ask - vwap) / atr_safe > continuation_distance_limit
                             or (ask - vwap) / vwap > allowed_distance
                         ):
-                            self._no_vote("vwap_volatile_executable_rebreak_unconfirmed")
+                            quote_failure = "vwap_trend_rebreak_ask_outside_band"
+                        if quote_failure:
+                            self._no_vote(
+                                "vwap_volatile_executable_rebreak_unconfirmed"
+                                if directional_volatile else quote_failure
+                            )
                             return None
-                    if fresh_breakout and (retest or strong_momentum):
+                    if qualified_breakout:
                         continuation_proof = "retest_rebreak" if retest else "momentum_breakout"
                 except (KeyError, TypeError, ValueError, OverflowError, IndexError, ZeroDivisionError):
                     continuation_proof = None

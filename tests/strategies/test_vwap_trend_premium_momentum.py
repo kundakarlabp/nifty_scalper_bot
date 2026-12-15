@@ -1,4 +1,4 @@
-"""Opt-in VWAP research mode must confirm trend and option premium independently."""
+"""Check LIVE and isolated VWAP trend, completed volume and executable quote proof."""
 
 from __future__ import annotations
 
@@ -44,6 +44,9 @@ def _evaluate(
         "volume": 1800.0,
         "avg_volume": 900.0,
         "spread_pct": 0.3,
+        "bid": 102.95,
+        "ask": 103.05,
+        "data_age_seconds": 0.1,
         "direction_bias": side,
         "underlying_direction_bias": side,
         "underlying_direction_confidence": 0.95,
@@ -1474,3 +1477,93 @@ def test_strong_slope_breakout_requires_observed_retest(monkeypatch, side):
     for flag in ("prior_synthetic", "history_synthetic"):
         _, rejected = _evaluate(monkeypatch, **inputs, **{flag: True})
         assert rejected is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    ("snapshot", "completed", "eligible"),
+    [(450.0, 900.0, True), (1800.0, 899.0, False), (1800.0, 900.0, True)],
+)
+def test_live_strict_trend_uses_completed_rvol(
+    monkeypatch, side, snapshot, completed, eligible
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    strategy, signal = _evaluate(
+        monkeypatch,
+        side=side,
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        bid=102.95,
+        ask=103.05,
+        data_age_seconds=0.1,
+        volume=snapshot,
+        history_volume=completed,
+    )
+    if eligible:
+        assert signal is not None
+        assert signal.metadata["option_volume_ratio"] == 1.0
+        assert signal.metadata["trend_momentum_volume_baseline_bars"] == 10
+    else:
+        assert signal is None
+        assert strategy.last_no_vote_reason == "vwap_trend_rebreak_volume_below_mean"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"bid": 102.0, "ask": 102.1}, "vwap_trend_rebreak_bid_lost"),
+        ({"ask": 103.05, "atr": 1.5}, "vwap_trend_rebreak_ask_outside_band"),
+        ({"bid": None}, "vwap_trend_rebreak_quote_invalid"),
+        ({"ask": float("nan")}, "vwap_trend_rebreak_quote_invalid"),
+        ({"ask": 102.95}, "vwap_trend_rebreak_quote_invalid"),
+        ({"bid": 102.1, "ask": 107.0}, "vwap_trend_rebreak_quote_invalid"),
+        ({"data_age_seconds": 2.1}, "vwap_trend_rebreak_quote_invalid"),
+        ({"tradable_quote": False}, "vwap_trend_rebreak_quote_invalid"),
+        ({"quote_depth_valid": False}, "vwap_trend_rebreak_quote_invalid"),
+        ({"duplicate_minute": True}, "trend_momentum_volume_history_invalid"),
+        ({"prior_volumes": [900.0] * 4}, "trend_momentum_volume_history_insufficient"),
+    ],
+)
+def test_live_strict_trend_rejects_invalid_evidence(monkeypatch, side, changes, reason):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setenv("VWAP_QUALITY_MAX_DISTANCE_ATR", "2.0")
+    monkeypatch.setenv("VWAP_EARLY_TREND_MAX_CONTEXT_AGE", "2.0")
+    book = dict(bid=102.95, ask=103.05, data_age_seconds=0.1)
+    book.update(changes)
+    strategy, signal = _evaluate(
+        monkeypatch, side=side, enabled=False, low=100.0, prior_high=102.0, **book
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == reason
+
+
+@pytest.mark.parametrize(
+    ("oldest", "completed", "eligible"), [(100, 880, True), (1900, 920, False)]
+)
+def test_strict_trend_excludes_signal_from_twenty_bar_reference(
+    monkeypatch, live_entry_policy_mode, oldest, completed, eligible
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    prior = [oldest] + [900] * 19
+    # The indicator's trailing 20 include the signal and exclude the oldest bar.
+    rolling_mean = (19 * 900 + completed) / 20
+    strategy, signal = _evaluate(
+        monkeypatch,
+        execution_mode=live_entry_policy_mode,
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        prior_volumes=prior,
+        volume=completed,
+        avg_volume=rolling_mean,
+    )
+    if eligible:
+        assert signal is not None
+        assert signal.metadata["option_volume_ratio"] == pytest.approx(
+            completed / (sum(prior) / 20)
+        )
+    else:
+        assert signal is None
+        assert strategy.last_no_vote_reason == "vwap_trend_rebreak_volume_below_mean"
