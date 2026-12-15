@@ -295,8 +295,8 @@ def compare_paired_reports(
     if adaptive_continuation_distance:
         result.update(
             baseline_policy="base_continuation_distance",
-            candidate_policy="context_adaptive_continuation_distance",
-            net_delta_semantics="adaptive_continuation_distance_minus_base",
+            candidate_policy="context_adaptive_continuation_distance_v2",
+            net_delta_semantics="adaptive_continuation_distance_v2_minus_base",
         )
         if not (
             baseline.get("vwap_adaptive_continuation_distance_replay") is False

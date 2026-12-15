@@ -1274,6 +1274,63 @@ def test_adaptive_continuation_distance_isolated_trial(monkeypatch, side):
         assert rejected is None
 
 
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_adaptive_distance_v2_challenges_fraction_only_after_pullback(
+    monkeypatch, side
+):
+    for name, value in _ISOLATED_REPLAY_FLAGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setenv("VWAP_MAX_OPTION_DISTANCE_FRACTION", "0.02")
+    monkeypatch.setenv("VWAP_MAX_ATR_DISTANCE_MULT", "1.5")
+    monkeypatch.setenv("VWAP_QUALITY_MAX_DISTANCE_ATR", "2.0")
+    monkeypatch.setenv("VWAP_TREND_QUALITY_MAX_DISTANCE_ATR", "3.0")
+    monkeypatch.setattr(
+        VWAPProStrategy,
+        "_recover_thesis_anchor_from_history",
+        lambda self, *args, **kwargs: "2026-09-10T09:59:00+05:30",
+    )
+    inputs = dict(
+        side=side,
+        enabled=False,
+        execution_mode="LIVE_SIMULATION",
+        atr=1.2,
+        open=101.0,
+        high=103.2,
+        low=100.5,
+        prior_open=102.0,
+        prior_high=102.0,
+        bid=103.2,
+        ask=103.3,
+    )
+    strategy, baseline = _evaluate(monkeypatch, **inputs)
+    assert baseline is None
+    assert strategy.last_no_vote_reason == "distance_outside_band"
+    monkeypatch.setenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "true")
+    _, candidate = _evaluate(monkeypatch, **inputs)
+    assert candidate is not None
+    assert candidate.metadata["vwap_fraction_extension_admitted"] is True
+    assert candidate.metadata["allowed_distance_fraction"] == 0.02
+    assert candidate.metadata["vwap_continuation_allowed_distance_fraction"] == (
+        pytest.approx(0.036)
+    )
+    for changes in (
+        {"prior_open": 100.0},
+        {"prior_synthetic": True},
+        {"prior_volumes": [2000.0] * 10},
+        {"bid": 103.1},
+        {"ask": 103.7},
+        {"quote_depth_valid": False},
+        {"context_age_seconds": 3.0},
+        {"is_complete": False},
+        {"execution_mode": "LIVE"},
+        {"execution_mode": "PAPER"},
+        {"execution_mode": "SHADOW"},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
+        assert rejected is None
+
+
 def test_verified_completed_future_volume_replaces_zero_tick_counter(monkeypatch):
     future = "NFO:NIFTY26SEPFUT"
     provenance = {
