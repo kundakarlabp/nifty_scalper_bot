@@ -625,3 +625,36 @@ def test_recovery_ignores_provisional_version_of_valid_completed_bar():
         observation_anchor="2026-09-08T10:02:00+05:30",
     )
     assert anchor == "2026-09-08 04:31:00+00:00"
+
+
+def test_delayed_reset_cannot_rewind_same_session_thesis(monkeypatch):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    symbol = "NFO:NIFTY2690823650CE"
+    scope = (symbol, "2026-09-08")
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine([]))
+    reset = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:04:00+05:30"
+    )
+    reset.update(open=101.0, high=102.0, low=99.0, close=99.5)
+    assert strategy._evaluate_signal(symbol, reset, 99.5) is None
+    newer_anchor = "2026-09-08 04:34:00+00:00"
+    assert strategy._thesis_anchor_by_scope[scope] == newer_anchor
+
+    delayed = dict(reset, latest_bar_ts="2026-09-08T04:30:00+00:00")
+    assert strategy._evaluate_signal(symbol, delayed, 99.5) is None
+    assert strategy.last_no_vote_reason == "vwap_thesis_observation_out_of_order"
+    assert strategy._thesis_anchor_by_scope[scope] == newer_anchor
+
+    current = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:05:00+05:30"
+    )
+    signal = strategy._evaluate_signal(symbol, current, 103.0)
+    assert signal is not None
+    assert signal.metadata["setup_candle_timestamp"] == newer_anchor
+
+    # Equal and later observations retain normal reset behavior.
+    assert strategy._evaluate_signal(symbol, reset, 99.5) is None
+    assert strategy._thesis_anchor_by_scope[scope] == newer_anchor
+    later = dict(reset, latest_bar_ts="2026-09-08T10:06:00+05:30")
+    assert strategy._evaluate_signal(symbol, later, 99.5) is None
+    assert strategy._thesis_anchor_by_scope[scope] == "2026-09-08 04:36:00+00:00"

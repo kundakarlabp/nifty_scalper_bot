@@ -5,6 +5,7 @@
 
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
+Chronological thesis resets cannot rewind a newer same-session anchor.
 Safety: Reject invalid explicit quote ages and non-observed history before
 arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
@@ -827,17 +828,27 @@ class VWAPProStrategy(EliteStrategy):
                             "source": "own_completed_history",
                         },
                     )
-            if close < vwap:
-                if bar_anchor is not None:
-                    self._thesis_anchor_by_scope[thesis_scope] = (
-                        _normalize_thesis_anchor(bar_anchor)
-                    )
-                    thesis_anchor = self._thesis_anchor_by_scope[thesis_scope]
-            elif (open_price < vwap or low < vwap) and bar_anchor is not None:
-                self._thesis_anchor_by_scope[thesis_scope] = (
-                    _normalize_thesis_anchor(bar_anchor)
-                )
-                thesis_anchor = self._thesis_anchor_by_scope[thesis_scope]
+            if bar_anchor is not None and (
+                close < vwap or open_price < vwap or low < vwap
+            ):
+                reset_anchor = _normalize_thesis_anchor(bar_anchor)
+                # A delayed observation must not rewind a newer structural
+                # thesis, change its setup identity, or expire it prematurely.
+                if thesis_anchor:
+                    try:
+                        reset_ts = datetime.fromisoformat(reset_anchor)
+                        armed_ts = datetime.fromisoformat(
+                            _normalize_thesis_anchor(thesis_anchor)
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        # Legacy non-temporal anchors retain their old behavior.
+                        pass
+                    else:
+                        if reset_ts < armed_ts:
+                            self._no_vote("vwap_thesis_observation_out_of_order")
+                            return None
+                self._thesis_anchor_by_scope[thesis_scope] = reset_anchor
+                thesis_anchor = reset_anchor
 
             overextended = bool(
                 distance_pct > allowed_distance
