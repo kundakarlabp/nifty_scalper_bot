@@ -13,7 +13,8 @@ Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
 Original epoch identities survive gap exclusions in reports and deferred work.
 read_status recovers bounded readiness and evaluation evidence from terminal
-paired VWAP and TCB reports. Baseline metrics require completed votes.
+paired directional-volatility, local-anchor, adaptive-distance and TCB reports,
+including failed comparisons. Baseline metrics require completed votes.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -547,6 +548,10 @@ def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, A
         "vwap_directional_volatile_replay": report.get(
             "vwap_directional_volatile_replay"
         ),
+        "vwap_local_anchor_replay": report.get("vwap_local_anchor_replay"),
+        "vwap_adaptive_continuation_distance_replay": report.get(
+            "vwap_adaptive_continuation_distance_replay"
+        ),
         "regime_profile": report.get("regime_profile"),
         "regime_profile_source": report.get("regime_profile_source"),
         "diagnostics": summary,
@@ -561,22 +566,40 @@ def read_status(root: Path) -> dict[str, Any]:
     if not isinstance(status, dict):
         return {"state": "not_requested", "backtest_completed": False}
     # Recover existing evidence without touching the tape or starting a worker.
-    tcb = status.get("profile") == "paired_trend_compression"
+    profiles = {
+        "paired_trend_compression": (
+            "trend-compression",
+            "trend_compression_replay",
+        ),
+        "paired_directional_volatile": (
+            "directional-volatile",
+            "vwap_directional_volatile_replay",
+        ),
+        "paired_vwap_local_anchor": ("local-anchor", "vwap_local_anchor_replay"),
+        "paired_vwap_adaptive_distance": (
+            "adaptive-continuation-distance",
+            "vwap_adaptive_continuation_distance_replay",
+        ),
+    }
+    profile = status.get("profile")
     if (
-        status.get("state") not in ({"completed", "blocked"} if tcb else {"completed"})
-        or (not tcb and status.get("profile") != "paired_directional_volatile")
+        not isinstance(profile, str)
+        or profile not in profiles
+        or status.get("state") not in {"completed", "blocked"}
         or not isinstance(status.get("id"), str)
         or re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", status["id"]) is None
     ):
         return status
+    candidate, policy_key = profiles[profile]
     replay = status.get("runtime_replay")
     sessions = replay.get("sessions") if isinstance(replay, dict) else None
     if not isinstance(sessions, list):
         return status
     for session in sessions[:2]:
-        if not isinstance(session, dict) or session.get("state") not in (
-            {"completed", "failed"} if tcb else {"completed"}
-        ):
+        if not isinstance(session, dict) or session.get("state") not in {
+            "completed",
+            "failed",
+        }:
             continue
         day, index = session.get("date"), session.get("epoch_index")
         if (
@@ -602,7 +625,6 @@ def read_status(root: Path) -> dict[str, Any]:
                 / day
                 / f"result-epoch-{index:02d}"
             )
-            candidate = "trend-compression" if tcb else "directional-volatile"
             for arm, enabled in (("baseline", False), (candidate, True)):
                 key = "candidate" if enabled else "baseline"
                 path = directory / f"{arm}-25bps" / "report.json"
@@ -621,11 +643,10 @@ def read_status(root: Path) -> dict[str, Any]:
                     and summary.get("events_processed")
                     == scenario.get("events_processed")
                     and summary.get("slippage_bps_per_side") == 25
+                    and summary.get(policy_key) is enabled
                     and (
-                        summary.get("trend_compression_replay") is enabled
-                        and summary.get("captured_portfolio_preserved") is True
-                        if tcb
-                        else summary.get("vwap_directional_volatile_replay") is enabled
+                        profile == "paired_directional_volatile"
+                        or summary.get("captured_portfolio_preserved") is True
                     )
                     and summary.get("regime_profile_source") == "captured_effective"
                 ):
