@@ -8,8 +8,38 @@ import pytest
 from nifty_scalper_bot.ops.research_jobs import validate_request
 
 
-@pytest.mark.parametrize("tcb", [False, True])
-def test_retained_paired_reports_recover_bounded_gate_counts(tmp_path, tcb):
+@pytest.mark.parametrize(
+    ("profile", "candidate_arm", "policy_key", "blocked"),
+    [
+        (
+            "paired_trend_compression",
+            "trend-compression",
+            "trend_compression_replay",
+            True,
+        ),
+        (
+            "paired_directional_volatile",
+            "directional-volatile",
+            "vwap_directional_volatile_replay",
+            False,
+        ),
+        (
+            "paired_vwap_local_anchor",
+            "local-anchor",
+            "vwap_local_anchor_replay",
+            True,
+        ),
+        (
+            "paired_vwap_adaptive_distance",
+            "adaptive-continuation-distance",
+            "vwap_adaptive_continuation_distance_replay",
+            True,
+        ),
+    ],
+)
+def test_retained_paired_reports_recover_bounded_gate_counts(
+    tmp_path, profile, candidate_arm, policy_key, blocked
+):
     from nifty_scalper_bot.infra.market_research_report import (
         runtime_research_log_lines,
     )
@@ -19,14 +49,14 @@ def test_retained_paired_reports_recover_bounded_gate_counts(tmp_path, tcb):
     request = {
         "id": "paired-vwap-test",
         "mode": "runtime",
-        "state": "blocked" if tcb else "completed",
-        "profile": "paired_trend_compression" if tcb else "paired_directional_volatile",
+        "state": "blocked" if blocked else "completed",
+        "profile": profile,
         "runtime_replay": {
             "sessions": [
                 {
                     "date": "2026-12-03",
                     "epoch_index": 7,
-                    "state": "failed" if tcb else "completed",
+                    "state": "failed" if blocked else "completed",
                     "stress": [
                         {
                             "state": "MODELED_NO_ENTRIES",
@@ -43,7 +73,6 @@ def test_retained_paired_reports_recover_bounded_gate_counts(tmp_path, tcb):
     write_json(root / "latest.json", request)
     directory = root / request["id"] / "runtime/2026-12-03/result-epoch-07"
 
-    candidate_arm = "trend-compression" if tcb else "directional-volatile"
     for arm, enabled in (("baseline", False), (candidate_arm, True)):
         write_json(
             directory / f"{arm}-25bps/report.json",
@@ -51,9 +80,10 @@ def test_retained_paired_reports_recover_bounded_gate_counts(tmp_path, tcb):
                 "archive_sha256": sha,
                 "events_processed": 100,
                 "slippage_bps_per_side": 25,
-                "vwap_directional_volatile_replay": enabled and not tcb,
-                "trend_compression_replay": enabled and tcb,
-                "captured_portfolio_preserved": tcb,
+                policy_key: enabled,
+                "captured_portfolio_preserved": (
+                    profile != "paired_directional_volatile"
+                ),
                 "regime_profile_source": "captured_effective",
                 "runner_status": {
                     "completed_strategy_evaluations_total": {"VWAPPro": 4},
@@ -115,6 +145,14 @@ def test_retained_paired_reports_recover_bounded_gate_counts(tmp_path, tcb):
     assert json.loads((root / "latest.json").read_text()) == request
 
     candidate = directory / f"{candidate_arm}-25bps/report.json"
+    wrong = json.loads(candidate.read_text())
+    wrong[policy_key] = False
+    write_json(candidate, wrong)
+    _, row = runtime_research_log_lines(read_status(tmp_path))
+    result = json.loads(row.split(" ", 1)[1])["stress"][0]
+    assert result["candidate_gate_diagnostics_state"] == "unavailable"
+    assert "candidate_gate_diagnostics" not in result
+
     candidate.unlink()
     _, row = runtime_research_log_lines(read_status(tmp_path))
     result = json.loads(row.split(" ", 1)[1])["stress"][0]
