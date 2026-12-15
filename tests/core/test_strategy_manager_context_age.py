@@ -487,3 +487,26 @@ def test_verified_reversal_probe_requires_explicit_live_pilot(monkeypatch) -> No
     manager._disabled_strategies.clear()
     monkeypatch.setenv("PAPER_MODE", "true")
     assert not manager.can_evaluate_verified_reversal()
+
+
+def test_unresolved_future_explains_direction_without_manufacturing_bias(
+    monkeypatch,
+) -> None:
+    events = []
+    monkeypatch.setattr(
+        STRATEGY_MANAGER_MODULE,
+        "log_state_change",
+        lambda *args, **kwargs: events.append(kwargs["msg"]),
+    )
+    manager = _direction_manager()
+    manager._update_context_snapshot(
+        symbol="NFO:NIFTY26DECFUT",
+        indicators=dict(_direction_inputs("CE"), vwap=102.0),
+        role="futures_context",
+    )
+    context = manager._latest_context_snapshots["futures_context"]
+    assert context["direction_bias"] is None
+    assert any(
+        "CONTEXT_DIRECTION_STATE" in event and "price_location_conflict" in event
+        for event in events
+    )

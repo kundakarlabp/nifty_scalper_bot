@@ -28,6 +28,7 @@ Runtime role:
 - _derive_context_direction applies an ATR-scaled floor to EMA spreads and
   percentage-normalized VWAP slopes; material conflicts still fail closed.
 - Context snapshots retain actual same-contract market time and quote VWAP.
+  Log the source evidence and unresolved reasons on direction state changes.
 
 Direction-authority invariant:
 - OPTION PREMIUM DATA MUST NEVER AUTHORIZE UNDERLYING DIRECTION.
@@ -2486,7 +2487,10 @@ class StrategyManager(_BaseStrategyManager):
             (direction_available, derived_direction if direction_available else None),
             msg=(
                 f"CONTEXT_DIRECTION_STATE role={role} symbol={symbol} "
-                f"available={direction_available} direction={derived_direction}"
+                f"available={direction_available} direction={derived_direction} "
+                f"reasons={','.join(derived_reasons)} close={snapshot['close']} "
+                f"vwap={snapshot['vwap']} ema_fast={ema_fast} ema_slow={ema_slow} "
+                f"ema_50={ema_50} vwap_slope={vwap_slope} atr={snapshot['atr']}"
             ),
             extra={
                 "event": "CONTEXT_DIRECTION_STATE",

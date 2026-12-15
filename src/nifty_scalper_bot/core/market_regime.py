@@ -15,6 +15,9 @@ without selecting a regime or authorizing an entry. Live futures-led classificat
 uses aligned rolling VWAP and structure; structural V3 allows earlier
 25-bar trends and a bounded displacement/efficiency trade-off;
 spot retains independent event, volatility and low-activity protection.
+In futures-led mode a below-threshold volatility score cannot preempt
+aligned structure. Preserve its sizing ceiling and independent veto, and
+require positive structural evidence before directional or range admission.
 Completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
 
@@ -687,7 +690,19 @@ class MarketRegimeDetector:
             if futures_policy:
                 adjustments["structural_selection_policy"] = "futures_led"
                 adjustments["spot_baseline_regime"] = regime
-                if regime not in {"event", "volatile", "low_activity"}:
+                # A relative score can win against weak alternatives without
+                # any price hazard reaching its threshold. Keep the original
+                # sizing ceiling and configured volatility veto in that case.
+                spot_below_threshold = self._below_volatility_threshold(
+                    regime, volatility_risk, price_momentum, params
+                )
+                if spot_below_threshold:
+                    volatility_risk = confidence
+                if spot_below_threshold or regime not in {
+                    "event",
+                    "volatile",
+                    "low_activity",
+                }:
                     spot_size = cast(float, adjustments["sizing_multiplier"])
                     if price is None or effective_atr is None:
                         regime, confidence, reason, future_risk, side = (
@@ -699,11 +714,21 @@ class MarketRegimeDetector:
                         )
                     else:
                         regime, confidence, reason, future_risk, side = (
-                            self._classify_futures(indicators, params, evidence_at)
+                            self._classify_futures(
+                                indicators,
+                                params,
+                                evidence_at,
+                                require_structure=spot_below_threshold,
+                            )
                         )
                     if regime == "volatile":
                         confidence = max(confidence, volatility_risk)
                     selected = self._build_adjustments(regime)
+                    if future_risk > 0 and reason == "futures_vwap_structure":
+                        cap = self._build_adjustments("volatile")
+                        spot_size = min(
+                            spot_size, cast(float, cap["sizing_multiplier"])
+                        )
                     selected["sizing_multiplier"] = min(
                         spot_size, cast(float, selected["sizing_multiplier"])
                     )
@@ -1446,11 +1471,31 @@ class MarketRegimeDetector:
         }
         return scores, reasons
 
+    @staticmethod
+    def _below_volatility_threshold(
+        regime: str,
+        risk: float,
+        momentum: float | None,
+        params: RegimeParameters,
+    ) -> bool:
+        """Distinguish a relative winner from a verified price hazard."""
+        # ATR and realized volatility independently set risk when breached.
+        # Check momentum directly too, since a quiet realized-volatility
+        # component can dilute its score in the feature average.
+        return (
+            regime == "volatile"
+            and risk == 0.0
+            and momentum is not None
+            and abs(momentum) < params.price_momentum_volatile
+        )
+
     def _classify_futures(
         self,
         indicators: Mapping[str, float | Sequence[float] | None],
         params: RegimeParameters,
         evidence_at: float | None,
+        *,
+        require_structure: bool = False,
     ) -> tuple[str, float, str, float, str | None]:
         """Classify aligned futures, keeping its own independent hazard veto."""
         price = self._extract_float(indicators, ("future_price",))
@@ -1491,7 +1536,14 @@ class MarketRegimeDetector:
             price_momentum=momentum,
             realized_vol=None,
         )
-        if regime in {"event", "volatile", "low_activity"} or risk > 0:
+        if self._below_volatility_threshold(regime, risk, momentum, params):
+            require_structure = True
+            risk = confidence
+        elif regime in {"event", "volatile", "low_activity"} or risk > 0:
+            if require_structure and risk > 0 and regime in {"trend", "range"}:
+                # A stronger directional score must not mask a real futures
+                # hazard while resolving an inconclusive spot observation.
+                return "volatile", risk, "futures_price_hazard", risk, None
             return regime, confidence, f"futures_{reason}", risk, None
         # Low relative volume is not by itself evidence of a sideways tape:
         # _classify already vetoes confirmed LOW_ACTIVITY. Requiring a second
@@ -1505,6 +1557,8 @@ class MarketRegimeDetector:
             regime, side = candidate
             confidence = 0.72 if regime == "trend" else 0.63
             return regime, confidence, "futures_vwap_structure", risk, side
+        if require_structure:
+            return "unknown", 0.0, "futures_structure_unconfirmed", risk, None
         return regime, confidence, f"futures_{reason}", risk, None
 
     def _futures_structure_candidate(
