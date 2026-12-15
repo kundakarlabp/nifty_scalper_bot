@@ -131,7 +131,9 @@ def test_draft_preflight_never_passes_uncommitted_style_fix(tmp_path) -> None:
     config = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
     steps = config["jobs"]["draft-fast-check"]["steps"]
     command = next(
-        step["run"] for step in steps if step.get("name") == "Run focused draft validation"
+        step["run"]
+        for step in steps
+        if step.get("name") == "Run focused draft validation"
     )
     repo = tmp_path / "repo"
     repo.mkdir()
