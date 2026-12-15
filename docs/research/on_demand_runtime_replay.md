@@ -356,13 +356,16 @@ strategy threshold, live execution or readiness rule is changed.
 
 ### Adaptive VWAP continuation-distance trial (isolated only)
 
-The strict continuation proof independently caps extension at the base ATR limit,
-even when the existing outer context-adaptive limit admits the premium. Test only
-this mismatch using the original completed-bar, thesis-age, direction, volume,
-and risk requirements. Above the base limit, require a two-sided executable quote
-with bid at or above the completed candle high, and ask within both the existing
-adaptive ATR ceiling and percentage band. The trial does not change the general
-distance limit or relax the prior-candle structural requirements.
+The v2 isolated adaptive-distance trial tests a coherent continuation distance
+policy. The original v1 candidate extended the inner ATR limit while retaining
+the outer percentage band. V2 also challenges that earlier percentage veto for
+strict TREND continuation only, bounded by the existing context-adaptive ATR
+ceiling. When the percentage veto is challenged, require a completed adjacent
+pullback and rebreak, fresh original thesis, causal option volume, bid at or above
+the completed candle high, and ask within both the adaptive ATR ceiling and
+1.25 ATR of the prior candle high. Baseline, live settings, direction, regime,
+OFI, risk and all other strategy subtypes remain unchanged. V2 is a different
+candidate policy; do not pool its results with v1.
 
 Use the existing paired worker with `--compare-vwap-adaptive-distance
 --regime-profile captured --stress-bps 25` on a verified original epoch. Both
