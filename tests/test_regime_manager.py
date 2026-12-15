@@ -915,6 +915,20 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
         ("live_rollback", "unknown"),
         ("disabled", "unknown"),
         ("spot_trend_future_range", "range"),
+        ("spot_soft_live", "trend"),
+        ("spot_soft_replay", "trend"),
+        ("spot_soft_range", "range"),
+        ("spot_soft_misaligned", "unknown"),
+        ("spot_soft_future_hazard", "volatile"),
+        ("spot_soft_down", "trend"),
+        ("spot_soft_no_structure", "unknown"),
+        ("spot_soft_missing", "unknown"),
+        ("spot_soft_future_event", "event"),
+        ("spot_soft_future_quiet", "low_activity"),
+        ("future_soft", "trend"),
+        ("future_soft_no_structure", "unknown"),
+        ("spot_real_spike", "volatile"),
+        ("future_real_spike", "volatile"),
         ("spot_range_future_trend", "trend"),
         ("spot_trend_future_missing", "unknown"),
         ("misaligned", "unknown"),
@@ -940,6 +954,7 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     now = datetime(2026, 12, 8, 11, 0, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
     future = "NFO:NIFTY26DECFUT"
     live_cases = {
+        "spot_soft_live",
         "live",
         "live_rollback",
         "live_trend_low_volume",
@@ -1016,10 +1031,20 @@ async def test_futures_regime_live_and_replay_preserve_safety(
             if symbol != future:
                 if case in {"spot_trend_future_range", "spot_trend_future_missing"}:
                     result["adx"] = 32.0
+                elif case.startswith("spot_soft"):
+                    # 15 Dec 11:29 IST spot move. Below the volatility threshold.
+                    result["adx"] = 22.49946
+                    result["price_series"] = [25000.0 / 1.001665, 25000.0]
+                elif case == "spot_real_spike":
+                    result["price_series"] = [24880.0, 25000.0]
                 elif case == "spot_range_future_trend":
                     result["adx"] = 10.0
             if symbol == future:
-                sign = -1 if case.startswith("trend_down") else 1
+                sign = (
+                    -1
+                    if case.startswith("trend_down") or case == "spot_soft_down"
+                    else 1
+                )
                 result.update(
                     price=25000.0 + 30 * sign,
                     adx=10.0 if case == "quiet_volume" else 20.0,
@@ -1044,6 +1069,23 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     regime_vwap=25000.0 + 10 * sign,
                     regime_vwap_slope_atr=0.4 * sign,
                 )
+                if case.startswith("future_soft"):
+                    result["price_series"] = [24980.0, 25030.0]
+                if case == "future_real_spike":
+                    result["price_series"] = [24910.0, 25030.0]
+                if case == "spot_soft_future_hazard":
+                    result.update(atr=24.0, adx=48.0)
+                if case == "spot_soft_misaligned":
+                    result["completed_bar_timestamp"] -= 60
+                if case == "spot_soft_missing":
+                    result.pop("atr")
+                if case == "spot_soft_future_event":
+                    result["atr"] = 40.0
+                if case == "spot_soft_future_quiet":
+                    result.update(adx=10.0, volume_spike_ratio=0.5)
+                if case.endswith("soft_no_structure"):
+                    result["local_30bar_directional_efficiency"] = 0.235
+                    result["local_30bar_displacement_atr"] = 3.782
                 if case.startswith("opening_"):
                     result.pop("adx")
                     for feature in (
@@ -1070,7 +1112,12 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                         local_30bar_directional_efficiency=0.15,
                         local_30bar_displacement_atr=0.5,
                     )
-                if case in {"range", "spot_trend_future_range", "low_volume_range"}:
+                if case in {
+                    "range",
+                    "spot_trend_future_range",
+                    "low_volume_range",
+                    "spot_soft_range",
+                }:
                     result.update(
                         local_30bar_directional_efficiency=0.15,
                         local_30bar_displacement_atr=0.5,
@@ -1128,9 +1175,17 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     assert raw.adjustments["completed_reference_price"] == 25000.0
     if expected in {"trend", "range"}:
         assert raw.reason == "futures_vwap_structure"
+        if "soft" in case:
+            cap = MarketRegimeDetector()._build_adjustments("volatile")
+            assert raw.adjustments["sizing_multiplier"] <= cap["sizing_multiplier"]
+            assert raw.adjustments["volatility_risk_confidence"] >= 0.65
         expected_side = None
         if expected == "trend":
-            expected_side = "PE" if case.startswith("trend_down") else "CE"
+            expected_side = (
+                "PE"
+                if case.startswith("trend_down") or case == "spot_soft_down"
+                else "CE"
+            )
         assert raw.adjustments["futures_structure_side"] == expected_side
         assert not manager.can_trade()
         now += timedelta(seconds=1)
