@@ -1,6 +1,6 @@
 # File purpose: Canonical staged validation for the NIFTY scalper.
 # Key responsibilities: Run a focused draft-PR gate during iteration, then the complete normal and deterministic E2E suites on the final reviewable head and on main.
-# Operational constraints: Read-only CI; no broker/network access; draft iteration must not weaken the final merge validation bar.
+# Operational constraints: Repository-read-only CI; draft style fixes stay in the disposable checkout and must be committed and revalidated; no broker/network access; final merge validation is unchanged.
 
 name: CI
 
@@ -44,10 +44,21 @@ jobs:
       - name: Fetch pull-request base
         run: git fetch --no-tags origin "${{ github.base_ref }}" --depth=50
       - name: Run focused draft validation
-        run: >-
-          python scripts/agent_task.py check
-          --base-ref "origin/${{ github.base_ref }}"
-          --no-style-fix
+        shell: bash
+        env:
+          VALIDATION_BASE: origin/${{ github.base_ref }}
+        run: |
+          # Run the canonical debt-safe formatter and focused checks together.
+          # Never accept a tested working tree that differs from the PR head.
+          status=0
+          python scripts/agent_task.py check --base-ref "$VALIDATION_BASE" || status=$?
+          if ! git diff --quiet HEAD --; then
+            echo "::error::Draft validation changed tracked files; apply the correction diff and revalidate the committed revision."
+            git diff --name-only HEAD --
+            git --no-pager diff --no-ext-diff HEAD -- '*.py'
+            exit 1
+          fi
+          exit "$status"
 
   changed-code-quality:
     if: ${{ github.event_name == 'push' || github.event.pull_request.draft == false }}

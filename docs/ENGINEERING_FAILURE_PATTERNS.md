@@ -39,7 +39,7 @@ Agents often hand-format long expressions to look visually compact. Black owns l
 
 **Earliest detector**
 
-Use the repository delta-aware checker through `scripts/agent_check.py --run focused`. When diagnosing directly, use `scripts/check_changed_black.py` against the branch base.
+Use the canonical `scripts/agent_task.py check --files ...` before committing whenever a working tree is available. In connector-only sessions, the draft gate runs debt-safe style repair in a disposable checkout, continues focused validation where possible, and fails with a correction diff if any tracked file changed. Apply that exact reviewed diff, not another guessed wrapping. The corrected commit must independently pass. This addresses the repeated style-only corrective commits in PRs #2287 and #2291; it does not eliminate the need for a second run if the submitted head is dirty.
 
 ### LINT-001 — Ruff import, unused-name, and style regressions
 
@@ -275,7 +275,7 @@ GitHub final-head CI remains authoritative before merge.
 
 On recurring CI failures, classify downloaded failed-job logs with the existing `scripts/agent_failure_learn.py`. Do not run a separate workflow after every successful CI run. The classifier reports candidates but never edits this document automatically.
 
-Use repeated candidates as evidence to add or strengthen an executable guard first. Promote a new prose pattern only after root-cause review.
+Use repeated candidates as evidence to add or strengthen an executable guard first. Promote a new prose pattern only after root-cause review. Evaluate prevention by comparing first-pass focused CI success, avoidable corrective commits, and number of CI runs per task before and after a workflow change; count base drift and unrelated infrastructure separately. Do not infer improvement from green CI alone.
 
 ## Maintaining this memory
 

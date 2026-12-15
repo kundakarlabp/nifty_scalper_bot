@@ -1,6 +1,8 @@
 import ast
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -116,10 +118,80 @@ def test_ci_uses_draft_fast_gate_before_final_full_validation() -> None:
     assert "draft-fast-check:" in text
     assert "github.event.pull_request.draft == true" in text
     assert "python scripts/agent_task.py check" in text
-    assert "--no-style-fix" in text
+    assert "--no-style-fix" not in text
+    assert "git diff --quiet HEAD --" in text
+    assert "git --no-pager diff --no-ext-diff HEAD" in text
     assert "github.event.pull_request.draft == false" in text
     assert "final-validation:" in text
     assert "needs: [changed-code-quality, normal-test-shard, e2e-simulation]" in text
+
+
+def test_draft_preflight_never_passes_uncommitted_style_fix(tmp_path) -> None:
+    """Exercise the real workflow shell with deterministic formatter outcomes."""
+    config = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    steps = config["jobs"]["draft-fast-check"]["steps"]
+    command = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Run focused draft validation"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    sample = repo / "sample.py"
+    sample.write_text("VALUE=1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "sample.py"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=CI Test",
+            "-c",
+            "user.email=ci@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "baseline",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_python = bin_dir / "python"
+    fake_python.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$STYLE_DIRTY" == "yes" ]]; then\n'
+        "  printf 'VALUE = 1\\n' > sample.py\n"
+        "fi\n"
+        'exit "$VALIDATION_EXIT"\n',
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ, VALIDATION_BASE="origin/main")
+    env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    for dirty, validation_exit, expected in (
+        ("no", "0", 0),
+        ("no", "7", 7),
+        ("yes", "0", 1),
+        ("yes", "7", 1),
+    ):
+        result = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", command],
+            cwd=repo,
+            env=dict(env, STYLE_DIRTY=dirty, VALIDATION_EXIT=validation_exit),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+        if dirty == "yes":
+            assert "+VALUE = 1" in result.stdout
+            assert "apply the correction diff" in result.stdout
+        else:
+            assert "apply the correction diff" not in result.stdout
+        subprocess.run(["git", "restore", "--", "sample.py"], cwd=repo, check=True)
 
 
 def test_no_one_off_patch_or_branch_specific_ci_remains() -> None:
