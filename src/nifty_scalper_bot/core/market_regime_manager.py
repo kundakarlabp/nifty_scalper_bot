@@ -1045,6 +1045,10 @@ class MarketRegimeManager:
                 )
                 return
 
+            snapshot_is_unknown = (
+                normalize_regime(snapshot.regime) is MarketRegime.UNKNOWN
+            )
+            snapshot_updated_at = snapshot.updated_at
             with self._lock:
                 pending_bar = self._pending_volume_bar
                 if (
@@ -1053,8 +1057,8 @@ class MarketRegimeManager:
                     and (
                         completed_bar_timestamp >= pending_bar
                         or (
-                            normalize_regime(snapshot.regime) is MarketRegime.UNKNOWN
-                            and snapshot.updated_at
+                            snapshot_is_unknown
+                            and snapshot_updated_at
                             >= pending_bar + 60 + _VOLUME_ALIGNMENT_GRACE_SECONDS
                         )
                     )
