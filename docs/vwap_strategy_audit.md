@@ -568,3 +568,15 @@ own admission rules. This protects setup classification but does
 not prove better profitability until multi-session after-cost
 comparisons on real options data are available. Production was not
 redeployed as part of this change.
+
+### Executable entry distance consistency
+
+Strict LIVE TREND continuation may replace an out-of-band last trade with a
+fresh two-sided executable ask only when the ask satisfies the unchanged base
+ATR and percentage limits using its own ATR floor. The replacement price owns
+entry and stop-distance geometry. The completed breakout, original thesis age,
+causal volume, regime, direction, quote quality and downstream execution/risk
+checks remain mandatory. Other setup types and modes are unchanged (isolated
+LIVE-policy simulation uses the same correction). This repairs a reproducible
+price-reference inconsistency; it does not establish profitability or admit the
+13:13 December 15 candidate, whose ask itself exceeded the existing band.

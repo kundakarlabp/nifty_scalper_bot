@@ -19,6 +19,8 @@ Directional VOLATILE admission in LIVE and replay requires a completed VWAP rete
 causal option volume and an executable quote within the continuation band.
 Strict TREND and momentum use the same completed-bar volume baseline.
 LIVE continuations require a fresh bid above the rebreak and an in-band ask.
+A strict TREND continuation can correct an outlying LTP distance veto using
+an in-band executable ask, without widening either distance limit.
 Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ATR ceiling and requires an executable breakout.
@@ -654,22 +656,6 @@ class VWAPProStrategy(EliteStrategy):
                     else "underlying_context_stale"
                 )
                 return None
-            atr_safe = max(atr, current_price * 0.01, 1.0)
-            distance_points = abs(current_price - vwap)
-            distance_pct = distance_points / max(vwap, 1e-9)
-            distance_atr = distance_points / atr_safe
-            configured_proximity_pct = max(0.0, float(self._cfg.proximity_pct))
-            configured_proximity_fraction = configured_proximity_pct / 100.0
-            near_configured_vwap = distance_pct <= configured_proximity_fraction
-            allowed_distance = max(
-                self._max_distance_fraction,
-                self._max_atr_distance_mult * atr_safe / max(vwap, 1e-9),
-            )
-            vwap_distance_sigma = (
-                distance_points / vwap_stddev
-                if vwap_stddev is not None and vwap_stddev > 0
-                else None
-            )
             symbol_upper = str(symbol or "").upper()
             preliminary_side = (
                 "CE"
@@ -689,6 +675,70 @@ class VWAPProStrategy(EliteStrategy):
                 self._trend_quality_max_distance_atr
                 if strong_fresh_trend_context
                 else self._quality_max_distance_atr
+            )
+            # The buy-side book, not an earlier last trade, owns an executable
+            # continuation price. Recover only an otherwise false LTP veto:
+            # the ask must satisfy the original (stricter) continuation limits
+            # with its own ATR floor, and every subsequent proof still applies.
+            observed_ltp = current_price
+            entry_bid = _optional_float(indicators.get("bid"))
+            entry_ask = _optional_float(indicators.get("ask"))
+            executable_distance_recovered = False
+            if (
+                self._uses_live_entry_policy
+                and self._strict_continuation_enabled
+                and normalize_regime(indicators.get("regime") or indicators.get("market_regime"))
+                == MarketRegime.TREND
+                and vwap_source in {"exchange_vwap", "session_vwap"}
+                and strong_fresh_trend_context
+                and explicit_underlying_direction == preliminary_side
+                and close > open_price >= vwap
+                and low >= vwap
+                and entry_bid is not None and entry_ask is not None
+                and vwap < entry_bid < entry_ask < observed_ltp
+                and indicators.get("data_age_seconds") is not None
+                and data_age is not None
+                and 0 <= data_age <= self._early_trend_max_context_age
+                and indicators.get("tradable_quote") is not False
+                and indicators.get("quote_depth_valid") is not False
+                and (entry_ask - entry_bid) / entry_bid * 100.0 <= canonical_max_spread_pct()
+            ):
+                ltp_atr = max(atr, observed_ltp * 0.01, 1.0)
+                ask_atr = max(atr, entry_ask * 0.01, 1.0)
+                ltp_band = max(
+                    self._max_distance_fraction,
+                    self._max_atr_distance_mult * ltp_atr / vwap,
+                )
+                ask_band = max(
+                    self._max_distance_fraction,
+                    self._max_atr_distance_mult * ask_atr / vwap,
+                )
+                executable_distance_recovered = bool(
+                    (
+                        (observed_ltp - vwap) / vwap > ltp_band
+                        or (observed_ltp - vwap) / ltp_atr > self._quality_max_distance_atr
+                    )
+                    and (entry_ask - vwap) / vwap <= ask_band
+                    and (entry_ask - vwap) / ask_atr <= self._quality_max_distance_atr
+                )
+                if executable_distance_recovered:
+                    current_price = entry_ask
+
+            atr_safe = max(atr, current_price * 0.01, 1.0)
+            distance_points = abs(current_price - vwap)
+            distance_pct = distance_points / max(vwap, 1e-9)
+            distance_atr = distance_points / atr_safe
+            configured_proximity_pct = max(0.0, float(self._cfg.proximity_pct))
+            configured_proximity_fraction = configured_proximity_pct / 100.0
+            near_configured_vwap = distance_pct <= configured_proximity_fraction
+            allowed_distance = max(
+                self._max_distance_fraction,
+                self._max_atr_distance_mult * atr_safe / max(vwap, 1e-9),
+            )
+            vwap_distance_sigma = (
+                distance_points / vwap_stddev
+                if vwap_stddev is not None and vwap_stddev > 0
+                else None
             )
             bar_anchor = next(
                 (
@@ -1377,6 +1427,9 @@ class VWAPProStrategy(EliteStrategy):
                     return None
                 setup_type = "vwap_penetration"
 
+            if executable_distance_recovered and setup_type != "vwap_continuation":
+                self._no_vote("vwap_executable_distance_not_continuation")
+                return None
             if fraction_extension_candidate and setup_type != "vwap_continuation":
                 self._no_vote("vwap_fraction_extension_not_continuation")
                 return None
@@ -1871,6 +1924,9 @@ class VWAPProStrategy(EliteStrategy):
                     if confirmed_bar is not None
                     else None
                 ),
+                "vwap_executable_distance_recovered": executable_distance_recovered,
+                "vwap_observed_ltp": observed_ltp,
+                "vwap_distance_price": current_price,
                 "distance_pct": round(distance_pct, 4),
                 "vwap_distance_atr": round(distance_atr, 4),
                 "vwap_stddev": vwap_stddev,

@@ -1596,6 +1596,51 @@ def test_live_strict_trend_rejects_invalid_evidence(monkeypatch, side, changes, 
     assert strategy.last_no_vote_reason == reason
 
 
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_live_strict_trend_recovers_only_false_ltp_distance_veto(monkeypatch, side):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setenv("VWAP_MAX_OPTION_DISTANCE_FRACTION", "0.02")
+    monkeypatch.setenv("VWAP_MAX_ATR_DISTANCE_MULT", "1.5")
+    monkeypatch.setenv("VWAP_QUALITY_MAX_DISTANCE_ATR", "2.0")
+    monkeypatch.setenv("VWAP_TREND_QUALITY_MAX_DISTANCE_ATR", "3.0")
+    inputs = dict(
+        side=side,
+        enabled=False,
+        execution_mode="LIVE",
+        current_price=110.0,
+        atr=2.2,
+        open=101.0,
+        high=103.2,
+        low=100.5,
+        prior_high=102.0,
+        bid=103.0,
+        ask=103.1,
+        data_age_seconds=0.1,
+    )
+    _, signal = _evaluate(monkeypatch, **inputs)
+    assert signal is not None
+    assert signal.entry_price == 103.1
+    assert signal.metadata["vwap_executable_distance_recovered"] is True
+    assert signal.metadata["vwap_observed_ltp"] == 110.0
+    assert signal.metadata["allowed_distance_fraction"] == pytest.approx(0.033)
+    for changes in (
+        {"ask": 103.4},
+        {"bid": 101.9},
+        {"bid": None},
+        {"quote_depth_valid": False},
+        {"tradable_quote": False},
+        {"data_age_seconds": 2.1},
+        {"context_age_seconds": 3.0},
+        {"prior_high": 103.5},
+        {"history_synthetic": True},
+        {"prior_volumes": [2000.0] * 10},
+        {"execution_mode": "PAPER"},
+        {"execution_mode": "SHADOW"},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
+        assert rejected is None
+
+
 @pytest.mark.parametrize(
     ("oldest", "completed", "eligible"), [(100, 880, True), (1900, 920, False)]
 )
