@@ -626,6 +626,7 @@ def test_recovery_ignores_provisional_version_of_valid_completed_bar():
     )
     assert anchor == "2026-09-08 04:31:00+00:00"
 
+
 def test_delayed_reset_cannot_rewind_same_session_thesis(monkeypatch):
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     symbol = "NFO:NIFTY2690823650CE"
