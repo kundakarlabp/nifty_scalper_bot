@@ -618,6 +618,7 @@ async def test_paired_close_wait_preserves_confirmed_range(monkeypatch) -> None:
     now = datetime(2026, 12, 4, 10, 0, 0, 200000, tzinfo=ZoneInfo("Asia/Kolkata"))
     future = "NFO:NIFTY26DECFUT"
     future_ready = True
+    spot_ready = True
 
     class FixedDatetime(datetime):
         @classmethod
@@ -638,6 +639,8 @@ async def test_paired_close_wait_preserves_confirmed_range(monkeypatch) -> None:
                     "completed_bar_timestamp": bar.timestamp(),
                     "volume_spike_ratio": 1.0,
                 }
+            if not spot_ready:
+                return {}
             return {
                 "completed_bar_timestamp": bar.timestamp(),
                 "verified_completed_bars": 40.0,
@@ -684,6 +687,28 @@ async def test_paired_close_wait_preserves_confirmed_range(monkeypatch) -> None:
     await manager.refresh_from_indicators()
     assert manager.can_trade()
     assert manager.get_raw_snapshot() is not previous
+
+    # A subsequent missing pair must not remain labelled a normal two-second
+    # wait after the refresh deadline. It must also never reuse the old RANGE.
+    now += timedelta(minutes=1)
+    future_ready = False
+    await manager.refresh_from_indicators()
+    assert "regime_volume_alignment_pending" in manager.evaluate_trade().reasons
+    now += timedelta(seconds=3)
+    overdue = manager.evaluate_trade()
+    assert not overdue.allowed
+    assert "regime_volume_alignment_refresh_overdue" in overdue.reasons
+    assert "regime_volume_alignment_pending" not in overdue.reasons
+
+    # Publication of missing spot evidence ends the obsolete wait, but UNKNOWN
+    # still blocks entry and must be the primary diagnostic.
+    spot_ready = False
+    await manager.refresh_from_indicators()
+    unavailable = manager.evaluate_trade()
+    assert not unavailable.allowed
+    assert unavailable.reasons[0] == "regime_unknown"
+    assert "regime_volume_alignment_refresh_overdue" not in unavailable.reasons
+    assert manager._pending_volume_bar is None
 
 
 def test_shared_price_path_keeps_flat_and_directional_evidence_distinct():
