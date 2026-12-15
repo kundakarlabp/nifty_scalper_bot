@@ -81,7 +81,9 @@ def test_retained_paired_reports_recover_bounded_gate_counts(
                 "events_processed": 100,
                 "slippage_bps_per_side": 25,
                 policy_key: enabled,
-                "captured_portfolio_preserved": profile != "paired_directional_volatile",
+                "captured_portfolio_preserved": (
+                    profile != "paired_directional_volatile"
+                ),
                 "regime_profile_source": "captured_effective",
                 "runner_status": {
                     "completed_strategy_evaluations_total": {"VWAPPro": 4},
