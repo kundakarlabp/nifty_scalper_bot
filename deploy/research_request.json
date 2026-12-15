@@ -1,11 +1,10 @@
 {
-  "id": "research-20261203-local-anchor-0708-20261214",
+  "id": "research-20261215-adaptive-distance-v2-epoch03",
   "days": 1,
   "mode": "runtime",
-  "session_date": "2026-12-03",
-  "profile": "paired_vwap_local_anchor",
+  "session_date": "2026-12-15",
+  "profile": "paired_vwap_adaptive_distance",
   "epoch_indexes": [
-    7,
-    8
+    3
   ]
 }
