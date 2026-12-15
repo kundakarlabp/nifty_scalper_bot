@@ -13,6 +13,8 @@ The live futures-led policy consumes same-minute futures price and volume;
 spot remains the independent safety reference.
 A bounded close-alignment window defers provisional classification and entry
 without consuming directional confirmation; missing volume beyond it remains optional.
+An overdue alignment refresh stays fail-closed; a newly published UNKNOWN
+snapshot supersedes the expired wait without concealing missing evidence.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 
@@ -1048,8 +1050,18 @@ class MarketRegimeManager:
                 if (
                     pending_bar is not None
                     and self._raw_current is snapshot
-                    and completed_bar_timestamp >= pending_bar
+                    and (
+                        completed_bar_timestamp >= pending_bar
+                        or (
+                            normalize_regime(snapshot.regime) is MarketRegime.UNKNOWN
+                            and snapshot.updated_at
+                            >= pending_bar + 60 + _VOLUME_ALIGNMENT_GRACE_SECONDS
+                        )
+                    )
                 ):
+                    # An accepted UNKNOWN with missing spot evidence has no
+                    # usable bar timestamp. Retire the expired pairing wait,
+                    # but let the raw UNKNOWN gate keep execution fail-closed.
                     self._pending_volume_bar = None
 
             stable_snapshot = self.get_latest_snapshot()
@@ -1279,7 +1291,7 @@ class MarketRegimeManager:
                     self._indicator_settings.get("require_completed_evidence") is True
                 )
                 bypass = self._bypass and not strict
-                volume_alignment_pending = self._pending_volume_bar is not None
+                pending_volume_bar = self._pending_volume_bar
             if bypass:
                 bypass_reasons = ("bypass_enabled",)
                 decision = RegimeDecision(
@@ -1304,9 +1316,12 @@ class MarketRegimeManager:
             reasons: list[str] = []
             allowed = True
             now = time.time()
-            if strict and volume_alignment_pending:
+            if strict and pending_volume_bar is not None:
                 allowed = False
-                reasons.append("regime_volume_alignment_pending")
+                if now >= pending_volume_bar + 60 + _VOLUME_ALIGNMENT_GRACE_SECONDS:
+                    reasons.append("regime_volume_alignment_refresh_overdue")
+                else:
+                    reasons.append("regime_volume_alignment_pending")
             if raw_snapshot is None:
                 # Check for auto-bypass when regime data is unavailable
                 # This provides graceful degradation during API outages
