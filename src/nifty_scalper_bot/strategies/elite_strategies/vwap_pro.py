@@ -29,6 +29,8 @@ Its v2 fraction extension challenges only the outer percentage veto for a
 completed pullback/rebreak within that ceiling; live and other setups are unchanged.
 An isolated local-anchor trial can replace only an expired TREND thesis after
 independent completed pullback, causal volume and executable rebreak proof.
+A separate isolated local-distance trial replaces only the session-distance veto
+with the existing 1.25 ATR local rebreak cap; original thesis age is unchanged.
 """
 from __future__ import annotations
 
@@ -260,6 +262,15 @@ class VWAPProStrategy(EliteStrategy):
         self._research_local_anchor = bool(
             isolated_replay
             and str(os.getenv("VWAP_LOCAL_ANCHOR_REPLAY", "false"))
+            .strip().lower() in {"1", "true", "yes", "on"}
+        )
+
+        self._research_local_distance = bool(
+            isolated_replay
+            and not self._research_local_anchor
+            and not self._research_adaptive_continuation_distance
+            and not self._research_retest_rebreak_only
+            and str(os.getenv("VWAP_LOCAL_DISTANCE_REPLAY", "false"))
             .strip().lower() in {"1", "true", "yes", "on"}
         )
 
@@ -884,7 +895,28 @@ class VWAPProStrategy(EliteStrategy):
                 max(allowed_distance, effective_quality_max_distance_atr * atr_safe / vwap)
                 if fraction_extension_candidate else allowed_distance
             )
-            if overextended and not (retest_extension_candidate or fraction_extension_candidate):
+            # Challenge only distance, in the existing isolated replay evaluator.
+            # The completed pullback and all ordinary continuation gates are
+            # still required below; this provisional flag cannot create a vote.
+            local_distance_candidate = bool(
+                self._research_local_distance
+                and self._strict_continuation_enabled
+                and not retest_extension_candidate
+                and not fraction_extension_candidate
+                and (overextended or distance_atr > self._quality_max_distance_atr)
+                and normalize_regime(indicators.get("regime") or indicators.get("market_regime"))
+                == MarketRegime.TREND
+                and vwap_source in {"exchange_vwap", "session_vwap"}
+                and strong_fresh_trend_context
+                and explicit_underlying_direction == preliminary_side
+                and indicators.get("context_fresh") is True
+                and indicators.get("regime_gate_allowed") is True
+                and close > open_price >= vwap
+                and low >= vwap
+                and entry_bid is not None and entry_ask is not None
+                and vwap < entry_bid < entry_ask
+            )
+            if overextended and not (retest_extension_candidate or fraction_extension_candidate or local_distance_candidate):
                 # Preserve the strict entry veto, but make repeated live
                 # rejections quantitatively auditable without logging every
                 # quote update. A 60-second per-contract sample distinguishes
@@ -1445,6 +1477,10 @@ class VWAPProStrategy(EliteStrategy):
                 self._no_vote("vwap_fraction_extension_not_continuation")
                 return None
 
+            if local_distance_candidate and setup_type != "vwap_continuation":
+                self._no_vote("vwap_local_distance_not_continuation")
+                return None
+
             event_confirmed = setup_type is not None
             setup_lifecycle_id = (
                 f"vwap:{contract_side}:{thesis_anchor}:{session_scope}:{symbol_scope}"
@@ -1478,6 +1514,7 @@ class VWAPProStrategy(EliteStrategy):
             continuation_proof = None
             original_thesis_anchor = thesis_anchor
             local_anchor_admitted = False
+            local_distance_admitted = False
             if self._strict_continuation_enabled and setup_type == "vwap_continuation":
                 if not trend_regime_eligible:
                     self._no_vote("vwap_quality_regime_not_trend")
@@ -1541,7 +1578,7 @@ class VWAPProStrategy(EliteStrategy):
                         and current_vol > 0
                         and close > prior_high
                         and close_location >= 0.70
-                        and distance_atr <= continuation_distance_limit
+                        and (distance_atr <= continuation_distance_limit or local_distance_candidate)
                     )
                     breakout_structure = (
                         price_structure and option_volume_ratio is not None
@@ -1667,6 +1704,33 @@ class VWAPProStrategy(EliteStrategy):
                         ):
                             self._no_vote("vwap_fraction_extension_pullback_unconfirmed")
                             return None
+                    if local_distance_candidate:
+                        prior_open = float(prior["open"])
+                        bid = _optional_float(indicators.get("bid"))
+                        ask = _optional_float(indicators.get("ask"))
+                        # The only alternative price reference is the observed
+                        # pullback high, never a rolling or future reference.
+                        local_distance_admitted = bool(
+                            fresh_breakout
+                            and prior_vwap is not None
+                            and math.isfinite(float(prior_vwap))
+                            and 0 < float(prior_vwap) < prior_low
+                            and math.isfinite(prior_open)
+                            and prior_low <= prior_close < prior_open <= prior_high
+                            and vwap <= current_low <= prior_close
+                            and bid is not None and ask is not None
+                            and max(prior_high, vwap) < bid < ask
+                            and indicators.get("tradable_quote") is True
+                            and indicators.get("quote_depth_valid") is True
+                            and indicators.get("data_age_seconds") is not None
+                            and data_age is not None
+                            and 0 <= data_age <= self._early_trend_max_context_age
+                            and (ask - bid) / bid * 100.0 <= max_spread_pct
+                            and ask <= prior_high + 1.25 * max(atr, ask * 0.01, 1.0)
+                        )
+                        if not local_distance_admitted:
+                            self._no_vote("vwap_local_distance_rebreak_unconfirmed")
+                            return None
                     if directional_volatile and fresh_breakout and not retest:
                         self._no_vote("vwap_volatile_retest_required")
                         return None
@@ -1690,7 +1754,7 @@ class VWAPProStrategy(EliteStrategy):
                             quote_failure = "vwap_trend_rebreak_quote_invalid"
                         elif bid <= max(prior_high, vwap):
                             quote_failure = "vwap_trend_rebreak_bid_lost"
-                        elif (
+                        elif not local_distance_admitted and (
                             (ask - vwap) / atr_safe > continuation_distance_limit
                             or (ask - vwap) / vwap > continuation_allowed_distance
                         ):
@@ -1708,6 +1772,19 @@ class VWAPProStrategy(EliteStrategy):
                 if continuation_proof is None:
                     self._no_vote("vwap_continuation_quality_unconfirmed")
                     return None
+
+            if local_distance_admitted:
+                # Keep risk geometry referenced to the executable ask; do not
+                # change the original thesis or the causal volume/slope proofs.
+                current_price = float(entry_ask)
+                atr_safe = max(atr, current_price * 0.01, 1.0)
+                distance_points = abs(current_price - vwap)
+                distance_pct = distance_points / vwap
+                distance_atr = distance_points / atr_safe
+                vwap_distance_sigma = (
+                    distance_points / vwap_stddev
+                    if vwap_stddev is not None and vwap_stddev > 0 else None
+                )
 
             # Compare the existing retest/rebreak proof with the unchanged
             # either-proof baseline. Never relabel momentum as a retest; absent
@@ -1904,6 +1981,8 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_continuation_proof": continuation_proof,
                 "vwap_local_anchor_replay": self._research_local_anchor,
                 "vwap_local_anchor_admitted": local_anchor_admitted,
+                "vwap_local_distance_replay": self._research_local_distance,
+                "vwap_local_distance_admitted": local_distance_admitted,
                 "vwap_original_thesis_anchor": original_thesis_anchor,
                 "vwap_directional_volatile": directional_volatile,
                 "setup_name": setup_type,
