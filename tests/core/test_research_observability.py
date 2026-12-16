@@ -298,3 +298,108 @@ def test_rejection_retains_independent_futures_bar_volume() -> None:
         )
         is None
     )
+
+
+def test_vwap_rebreak_evidence_uses_only_causal_completed_history() -> None:
+    anchor = STAMP + timedelta(minutes=6)
+    rows = [_bar(100, STAMP + timedelta(minutes=i)) for i in range(6)]
+    rows.append(_bar(200, anchor))
+    owner = _owner({PE: rows}, {})
+    owner._indicator_engine.get_session_vwap_at = lambda symbol, ts: (
+        9.5 if (symbol, ts) == (PE, anchor - timedelta(minutes=1)) else None
+    )
+    context = {
+        "latest_bar_ts": anchor,
+        "regime": "trend",
+        "regime_gate_allowed": True,
+        "context_fresh": True,
+        "underlying_direction_bias": "PE",
+        "tradable_quote": True,
+        "quote_depth_valid": True,
+    }
+    at = anchor + timedelta(minutes=1)
+    sample = record_strategy_rejection_sample(
+        owner,
+        strategy="VWAPPro",
+        symbol=PE,
+        reason="distance_outside_band",
+        indicators=context,
+        at=at,
+    )
+    assert sample is not None
+    assert sample["reason"] == "distance_outside_band"
+    assert sample["context"]["tradable_quote"] is True
+    assert sample["vwap_rebreak_evidence"] == {
+        "status": "observed",
+        "prior_ts": (anchor - timedelta(minutes=1)).isoformat(),
+        "prior_ohlcv": [10.0, 11.0, 9.0, 10.5, 100.0],
+        "signal_ohlcv": [10.0, 11.0, 9.0, 10.5, 200.0],
+        "baseline_count": 6,
+        "completed_rvol": 2.0,
+        "prior_session_vwap": 9.5,
+    }
+    assert (
+        record_strategy_rejection_sample(
+            owner,
+            strategy="VWAPPro",
+            symbol=PE,
+            reason="distance_outside_band",
+            indicators=context,
+            at=at,
+        )
+        is None
+    )
+
+
+def test_vwap_rebreak_evidence_never_uses_future_or_synthetic_rows() -> None:
+    anchor = STAMP + timedelta(minutes=6)
+    context = {
+        "latest_bar_ts": anchor,
+        "regime": "trend",
+        "regime_gate_allowed": True,
+        "context_fresh": True,
+        "underlying_direction_bias": "PE",
+    }
+    at = anchor + timedelta(minutes=2)
+    for extra, status in (
+        (_bar(100, anchor + timedelta(minutes=1)), "history_timestamp_invalid"),
+        (dict(_bar(100, anchor), synthetic=True), "history_unconfirmed"),
+        (_bar(100, anchor), "history_timestamp_invalid"),
+    ):
+        owner = _owner(
+            {PE: [_bar(100, anchor - timedelta(minutes=1)), _bar(100, anchor), extra]},
+            {},
+        )
+        sample = record_strategy_rejection_sample(
+            owner,
+            strategy="VWAPPro",
+            symbol=PE,
+            reason="distance_outside_band",
+            indicators=context,
+            at=at,
+        )
+        assert sample is not None
+        assert sample["vwap_rebreak_evidence"] == {"status": status}
+
+
+def test_vwap_rebreak_evidence_omits_rvol_when_baseline_is_short() -> None:
+    anchor = STAMP + timedelta(minutes=1)
+    owner = _owner({PE: [_bar(100, STAMP), _bar(200, anchor)]}, {})
+    sample = record_strategy_rejection_sample(
+        owner,
+        strategy="VWAPPro",
+        symbol=PE,
+        reason="distance_outside_band",
+        indicators={
+            "latest_bar_ts": anchor,
+            "regime": "trend",
+            "regime_gate_allowed": True,
+            "context_fresh": True,
+            "underlying_direction_bias": "PE",
+        },
+        at=anchor + timedelta(minutes=1),
+    )
+    assert sample is not None
+    evidence = sample["vwap_rebreak_evidence"]
+    assert evidence["baseline_count"] == 1
+    assert "completed_rvol" not in evidence
