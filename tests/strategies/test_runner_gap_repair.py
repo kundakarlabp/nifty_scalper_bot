@@ -389,6 +389,7 @@ def test_overnight_gap_does_not_request_intraday_recovery() -> None:
     incoming = _bar(datetime(2026, 12, 4, 3, 45, tzinfo=timezone.utc), 102.0)
     assert runner._repair_candle_gap(symbol, previous, incoming) == []
 
+
 def test_retired_option_gap_does_not_rehydrate_after_committed_rotation() -> None:
     from types import SimpleNamespace
 
