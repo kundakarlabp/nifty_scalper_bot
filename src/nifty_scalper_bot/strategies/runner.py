@@ -22,7 +22,8 @@ Runtime role:
   the already-resolved interval volume rather than subtracting a second delta.
 - Missing in-session completed minutes request canonical recovery, never a
   competing disk-cache history owner; flat non-selected basket context uses
-  the existing bounded readiness repair pass.
+  the existing bounded readiness repair pass; confirmed retired, flat options
+  do not trigger immediate recovery outside the committed basket.
 - Binds worker-liveness and stall-disarming methods from runner_liveness.
 - Delegates position sizing and ATR-based trailing to execution owners.
 - ENGINE_SUMMARY reports actual interval option-evaluation regime vetoes
@@ -6930,23 +6931,35 @@ class StrategyRunner:
         ):
             role = self._history_role_for_symbol(symbol)
             # The active-basket readiness pass already owns bounded quality
-            # repair for non-gating option context. Do not bypass its quote
-            # eligibility, cooldown and per-pass budget on every missing bar.
-            # Keep immediate recovery for required, exposed, or unknown-state
-            # symbols and for standalone runners without the canonical callback.
+            # repair for non-gating option context. A retired contract is not
+            # eligible for entry and does not need immediate REST recovery.
+            # Require positive evidence of a committed selected pair before
+            # deferring out-of-basket work; retain recovery during transitions,
+            # for exposure, and when basket or position state is unknown.
+            basket_symbols = getattr(self, "_active_basket_all_symbols", ())
+            retired_context = (
+                bool(basket_symbols)
+                and getattr(self, "_active_selected_ce", None) in basket_symbols
+                and getattr(self, "_active_selected_pe", None) in basket_symbols
+                and symbol not in basket_symbols
+                and symbol not in getattr(self, "_active_option_symbols", ())
+                and symbol not in getattr(self, "_active_basket_token_by_symbol", {})
+                and symbol not in (
+                    getattr(self, "_pending_selected_ce", None),
+                    getattr(self, "_pending_selected_pe", None),
+                )
+            )
             if (
                 role == "option_context"
-                and symbol in getattr(self, "_active_basket_all_symbols", ())
+                and (symbol in basket_symbols or retired_context)
                 and callable(getattr(self, "_runtime_history_ensurer", None))
             ):
                 pm = getattr(self, "_position_manager", None)
                 try:
-                    if (
-                        pm is not None
-                        and not pm.has_position(symbol)
-                        and not pm.get_pending_orders(symbol)
-                    ):
-                        return repaired
+                    if pm is not None and pm.has_position(symbol) is False:
+                        pending_orders = pm.get_pending_orders(symbol)
+                        if pending_orders is not None and not pending_orders:
+                            return repaired
                 except Exception:  # noqa: BLE001 - unknown exposure retains immediate repair
                     pass
             required = self._required_bars_for_symbol(symbol)
