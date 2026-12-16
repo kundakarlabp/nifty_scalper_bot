@@ -2,6 +2,8 @@
 
 Responsibilities: Preserve once-per-minute rejected SMC, VWAP and ORB
 decision-time scalar evidence and selected-option volume parity in journald.
+For aligned TREND VWAP distance rejections, retain a bounded completed-candle
+pair and causal volume baseline, without generating or changing a strategy vote.
 Canonical bar callback: observe_completed_selected_pair checks paired selected
 closed minutes before calling sample_selected_option_parity; no strategy vote.
 Boundaries: ReplayArchive remains the only high-frequency full-depth quote tape;
@@ -15,7 +17,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from nifty_scalper_bot.core.option_volume_diagnostics import (
@@ -84,6 +86,8 @@ _REJECTION_CONTEXT_KEYS = (
     "lot_size",
     "stale_data_used",
     "data_age_seconds",
+    "tradable_quote",
+    "quote_depth_valid",
 )
 
 
@@ -309,6 +313,100 @@ def sample_selected_option_parity(
     return results
 
 
+def _vwap_rebreak_evidence(
+    owner: Any, symbol: str, bar_time: Any, now: datetime
+) -> dict[str, Any]:
+    """Sample the same bounded completed-history window used by VWAPPro."""
+    from nifty_scalper_bot.data.normalizers import is_observed_completed_row
+
+    def exact_minute(value: Any) -> datetime | None:
+        try:
+            stamp = (
+                value
+                if isinstance(value, datetime)
+                else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            )
+            if (
+                stamp.tzinfo is None
+                or stamp.utcoffset() is None
+                or stamp.second
+                or stamp.microsecond
+            ):
+                return None
+            return stamp.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    anchor = exact_minute(bar_time)
+    if anchor is None or now - anchor < timedelta(minutes=1):
+        return {"status": "signal_bar_unavailable"}
+    engine = getattr(owner, "_indicator_engine", None)
+    history = getattr(engine, "get_history", None)
+    if not callable(history):
+        return {"status": "history_unavailable"}
+    try:
+        rows = history(symbol, count=21, field="bars")
+        if not isinstance(rows, (list, tuple)) or len(rows) < 2:
+            return {"status": "history_short"}
+        observed = []
+        last_ts = None
+        for row in rows[-21:]:
+            if (
+                not isinstance(row, Mapping)
+                or row.get("is_complete") is not True
+                or not is_observed_completed_row(row)
+            ):
+                return {"status": "history_unconfirmed"}
+            ts = exact_minute(row.get("timestamp"))
+            if ts is None or ts > anchor or (last_ts is not None and ts <= last_ts):
+                return {"status": "history_timestamp_invalid"}
+            last_ts = ts
+            values = [
+                float(row[key]) for key in ("open", "high", "low", "close", "volume")
+            ]
+            opening, high, low, close, volume = values
+            if (
+                not all(math.isfinite(value) for value in values)
+                or not 0 < low <= min(opening, close) <= max(opening, close) <= high
+                or volume < 0
+            ):
+                return {"status": "history_values_invalid"}
+            if ts.date() == anchor.date() and anchor - ts <= timedelta(minutes=30):
+                observed.append((ts, values))
+        if len(observed) < 2 or observed[-1][0] != anchor:
+            return {"status": "signal_bar_unavailable"}
+        prior_ts, prior = observed[-2]
+        _, current = observed[-1]
+        if anchor - prior_ts != timedelta(minutes=1):
+            return {"status": "prior_bar_not_adjacent"}
+        volumes = [values[4] for _, values in observed[:-1] if values[4] > 0]
+        evidence: dict[str, Any] = {
+            "status": "observed",
+            "prior_ts": prior_ts.isoformat(),
+            "prior_ohlcv": prior,
+            "signal_ohlcv": current,
+            "baseline_count": len(volumes),
+        }
+        if len(volumes) >= 5:
+            mean = sum(volumes) / len(volumes)
+            if math.isfinite(mean) and mean > 0:
+                ratio = current[4] / mean
+                if math.isfinite(ratio):
+                    evidence["completed_rvol"] = ratio
+        at_vwap = getattr(engine, "get_session_vwap_at", None)
+        if callable(at_vwap):
+            prior_vwap = _research_scalar(at_vwap(symbol, prior_ts))
+            if (
+                isinstance(prior_vwap, (int, float))
+                and not isinstance(prior_vwap, bool)
+                and prior_vwap > 0
+            ):
+                evidence["prior_session_vwap"] = prior_vwap
+        return evidence
+    except Exception:  # noqa: BLE001 - passive diagnostic must not interrupt a vote
+        return {"status": "history_unavailable"}
+
+
 def record_strategy_rejection_sample(
     owner: Any,
     *,
@@ -367,6 +465,17 @@ def record_strategy_rejection_sample(
             else str(bar_time)[:45] if bar_time else None
         ),
     }
+    if (
+        strategy == "VWAPPro"
+        and reason == "distance_outside_band"
+        and indicators.get("regime") == "trend"
+        and indicators.get("regime_gate_allowed") is True
+        and indicators.get("context_fresh") is True
+        and indicators.get("underlying_direction_bias") == contract[-2:]
+    ):
+        record["vwap_rebreak_evidence"] = _vwap_rebreak_evidence(
+            owner, contract, bar_time, now
+        )
     LOGGER.info(
         "RESEARCH_STRATEGY_REJECTION %s",
         json.dumps(record, separators=(",", ":"), allow_nan=False),
