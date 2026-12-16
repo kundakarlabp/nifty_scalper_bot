@@ -210,3 +210,51 @@ def test_ready_after_opening_window_does_not_imply_morning_coverage() -> None:
     assert summary["first_live_ready_at_ist"] == "14:16:29"
     assert summary["opening_window_ready_event_observed"] is False
     assert summary["max_startup_to_ready_seconds"] == 33
+
+
+def test_runtime_arming_is_distinct_from_startup_transition() -> None:
+    checklist = (
+        "LIVE_VALIDATION_CHECKLIST live_mode=True market_open=True "
+        "evaluation_ready=True execution_ready=True broker_auth_ok=True "
+        "broker_balance_ok=True emergency_clear=True risk_green=True "
+        "live_orders_armed=True"
+    )
+    summary = audit_session_startups(
+        "\n".join(
+            (
+                line("08:56:12", "STARTUP_PHASE phase=create_context"),
+                line("08:56:42", "STARTUP_MODE_TRANSITION to=EVALUATION_READY"),
+                line(
+                    "09:14:59",
+                    checklist.replace("market_open=True", "market_open=False"),
+                ),
+                line(
+                    "09:15:00",
+                    checklist.replace("execution_ready=True", "execution_ready=False"),
+                ),
+                line("09:15:00", checklist),
+                line("09:16:00", checklist + " live_orders_armed=False"),
+                line("09:17:00", checklist.replace("broker_auth_ok=True ", "")),
+                line("10:03:00", checklist),
+                line("15:18:55", "STARTUP_MODE_TRANSITION to=LIVE_READY"),
+            )
+        )
+    )
+    assert summary["live_ready_count"] == 1
+    assert summary["first_live_ready_at_ist"] == "15:18:55"
+    assert summary["opening_window_ready_event_observed"] is False
+    assert summary["runtime_armed_checklist_count"] == 2
+    assert summary["first_runtime_armed_at_ist"] == "09:15:00"
+    assert summary["last_runtime_armed_at_ist"] == "10:03:00"
+    assert summary["opening_window_runtime_armed_observed"] is True
+
+
+def test_missing_armed_checklists_remain_unobserved() -> None:
+    summary = audit_session_startups(
+        line("09:16:00", "STARTUP_MODE_TRANSITION to=LIVE_READY")
+    )
+    assert summary["opening_window_ready_event_observed"] is True
+    assert summary["runtime_armed_checklist_count"] == 0
+    assert summary["first_runtime_armed_at_ist"] is None
+    assert summary["last_runtime_armed_at_ist"] is None
+    assert summary["opening_window_runtime_armed_observed"] is False
