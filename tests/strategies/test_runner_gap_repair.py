@@ -388,3 +388,41 @@ def test_overnight_gap_does_not_request_intraday_recovery() -> None:
     previous = _bar(datetime(2026, 12, 3, 9, 59, tzinfo=timezone.utc), 100.0)
     incoming = _bar(datetime(2026, 12, 4, 3, 45, tzinfo=timezone.utc), 102.0)
     assert runner._repair_candle_gap(symbol, previous, incoming) == []
+
+def test_retired_option_gap_does_not_rehydrate_after_committed_rotation() -> None:
+    from types import SimpleNamespace
+
+    symbol = "NFO:NIFTY26DEC26000CE"
+    ce = "NFO:NIFTY26DEC25650CE"
+    pe = "NFO:NIFTY26DEC25650PE"
+    previous = _bar(datetime(2026, 12, 16, 8, 50, tzinfo=timezone.utc), 100.0)
+    incoming = _bar(previous.timestamp + timedelta(minutes=2), 102.0)
+    for committed, pending_selection, position, pending_order, expected in (
+        (True, False, False, False, False),
+        (False, False, False, False, True),
+        (True, True, False, False, True),
+        (True, False, True, False, True),
+        (True, False, False, True, True),
+    ):
+        runner = StrategyRunner.__new__(StrategyRunner)
+        runner._main_loop = SimpleNamespace(is_running=lambda: True)
+        runner._candle_engines = {
+            symbol: SimpleNamespace(get_completed_tail=lambda _limit: [])
+        }
+        runner._active_basket_all_symbols = {ce, pe} if committed else set()
+        runner._active_selected_ce = ce
+        runner._active_selected_pe = pe
+        runner._active_option_symbols = {ce, pe}
+        runner._pending_selected_ce = symbol if pending_selection else None
+        runner._runtime_history_ensurer = lambda *a, **k: None
+        runner._position_manager = SimpleNamespace(
+            has_position=lambda _s: position,
+            get_pending_orders=lambda _s: [object()] if pending_order else [],
+        )
+        runner._required_bars_for_symbol = lambda _s: 5
+        runner._history_role_for_symbol = lambda _s: "option_context"
+        calls = []
+        runner._schedule_runtime_history_ensure = lambda *a, **k: calls.append((a, k))
+
+        assert runner._repair_candle_gap(symbol, previous, incoming) == []
+        assert bool(calls) is expected
