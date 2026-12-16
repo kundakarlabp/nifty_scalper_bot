@@ -3,7 +3,7 @@
 Responsibilities:
 - audit_session_startups counts canonical WebSocket, reconciliation and ready events.
 - Extract clock times, first-ready/opening-window observations and bounded counts.
-- Report armed live checklists separately from startup transitions; neither is uptime proof.
+- Report armed checklists separately from startup transitions; neither proves uptime.
 - Mark missing readiness markers explicitly; do not infer continuous availability.
 - Correlate stop-unverified warnings to later broker-proof reconciliation logs
   by exact order ID, without mistaking resolved warnings for continuous safety.
