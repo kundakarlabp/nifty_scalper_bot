@@ -3,7 +3,7 @@
 Responsibilities: Reuse canonical quote/spread and entry-policy decisions,
 enforce premium/freshness limits, and rank by executable net economics using
 only the remaining spread crossing when entry is already the executable ask.
-Evaluate supplied verified absolute levels on their own contract, never on a replacement.
+Evaluate verified absolute levels only on their own contract.
 Boundaries: Quote parsing and LIVE policy belong to execution.readiness
 and config.entry_policy; risk approval and broker orders remain external.
 Safety: Invalid quote proof or non-finite premium cannot authorize an entry.
