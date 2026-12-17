@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from nifty_scalper_bot.risk import net_rr_gate, risk_manager
-
 from nifty_scalper_bot.config.settings import RiskSettings
+from nifty_scalper_bot.risk import net_rr_gate, risk_manager
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
 from nifty_scalper_bot.risk.net_rr_gate import evaluate_final_net_rr
 from nifty_scalper_bot.risk.risk_manager import OrderSignal, RiskManager
@@ -246,7 +245,10 @@ def test_failed_force_refresh_does_not_expand_frozen_risk_cap() -> None:
     assert risk._switches.max_day_loss == pytest.approx(2.96)
 
 
-@pytest.mark.parametrize("failure", ["missing_target", "nan_stop", "infinite_target", "cost_exception", "nonfinite_cost"])
+@pytest.mark.parametrize(
+    "failure",
+    ["missing_target", "nan_stop", "infinite_target", "cost_exception", "nonfinite_cost"],
+)
 def test_real_option_entry_fails_closed_on_unavailable_net_rr(monkeypatch, failure) -> None:
     for name in ("BROKER_SIMULATION", "PAPER_MODE", "PAPER__ENABLED", "SHADOW_MODE"):
         monkeypatch.delenv(name, raising=False)
@@ -270,13 +272,16 @@ def test_real_option_entry_fails_closed_on_unavailable_net_rr(monkeypatch, failu
     elif failure == "infinite_target":
         signal.take_profit = float("inf")
     elif failure == "cost_exception":
+
         def broken_cost(**_kwargs):
             raise ValueError("cost failure")
 
         monkeypatch.setattr(net_rr_gate, "evaluate_net_reward_risk", broken_cost)
     else:
         monkeypatch.setattr(
-            net_rr_gate, "estimate_protective_stop_limit_loss", lambda **_kwargs: float("nan")
+            net_rr_gate,
+            "estimate_protective_stop_limit_loss",
+            lambda **_kwargs: float("nan"),
         )
     allowed, reason = risk.check_order(signal, live_enabled=True)
     assert not allowed
@@ -294,8 +299,12 @@ def test_live_admission_reuses_one_economic_result(monkeypatch) -> None:
         account_balance=100_000.0,
     )
     signal = OrderSignal(
-        symbol="NFO:NIFTY2690124150PE", side="BUY", quantity=65,
-        price=100.0, stop_loss=92.0, take_profit=120.0,
+        symbol="NFO:NIFTY2690124150PE",
+        side="BUY",
+        quantity=65,
+        price=100.0,
+        stop_loss=92.0,
+        take_profit=120.0,
     )
     calls = []
 
