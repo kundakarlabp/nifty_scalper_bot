@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from nifty_scalper_bot.risk.cost_model import (
+    cost_half_spread_for_buy_entry,
     estimate_order_cost,
     estimate_protective_stop_limit_loss,
     estimate_round_trip_cost,
@@ -133,3 +134,20 @@ def test_cost_adjusted_rr_and_threshold_share_one_owner(monkeypatch) -> None:
     assert minimum_net_reward_risk() == 1.25
     assert result.minimum == 1.25
     assert result.allowed is (result.net_rr >= 1.25)
+
+
+@pytest.mark.parametrize(
+    ("entry", "ask", "expected"),
+    [
+        (100.0, 100.0, 0.10),
+        (100.05, 100.0, 0.10),
+        (99.95, 100.0, 0.20),
+        (100.0, None, 0.20),
+        (100.0, 0.0, 0.20),
+        (100.0, float("nan"), 0.20),
+    ],
+)
+def test_cost_spread_reserves_only_unpaid_crossings(entry, ask, expected):
+    assert cost_half_spread_for_buy_entry(
+        entry_price=entry, ask_price=ask, observed_half_spread=0.20
+    ) == pytest.approx(expected)
