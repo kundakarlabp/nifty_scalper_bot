@@ -15,6 +15,7 @@ Runtime role:
   path (OrderManager) for placement; there is no separate runner executor.
   Preserves original target-cost geometry for the final cumulative uplift cap;
   a hypothetical economic floor cannot veto verified viable bracket economics.
+  Pass verified VWAP absolute levels to the selector for their own contract only.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
@@ -19716,6 +19717,12 @@ class StrategyRunner:
                             atm_strike=atm_strike,
                             snapshots=valid_snapshots,
                             gross_rr=float(metadata.get("premium_target_rr") or 2.0),
+                            absolute_bracket=(
+                                (signal.symbol, signal.stop_loss, signal.take_profit)
+                                if metadata.get("vwap_structural_invalidation") is True
+                                and metadata.get("bracket_anchor_mode") == "absolute_level"
+                                else None
+                            ),
                         )
                     )
                     if candidate_contract_generation is not None:
