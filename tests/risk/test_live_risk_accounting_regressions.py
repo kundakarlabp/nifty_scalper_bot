@@ -247,9 +247,17 @@ def test_failed_force_refresh_does_not_expand_frozen_risk_cap() -> None:
 
 @pytest.mark.parametrize(
     "failure",
-    ["missing_target", "nan_stop", "infinite_target", "cost_exception", "nonfinite_cost"],
+    [
+        "missing_target",
+        "nan_stop",
+        "infinite_target",
+        "cost_exception",
+        "nonfinite_cost",
+    ],
 )
-def test_real_option_entry_fails_closed_on_unavailable_net_rr(monkeypatch, failure) -> None:
+def test_real_option_entry_fails_closed_on_unavailable_net_rr(
+    monkeypatch, failure
+) -> None:
     for name in ("BROKER_SIMULATION", "PAPER_MODE", "PAPER__ENABLED", "SHADOW_MODE"):
         monkeypatch.delenv(name, raising=False)
     risk = RiskManager(
