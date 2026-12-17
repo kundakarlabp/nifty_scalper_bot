@@ -6,6 +6,9 @@
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
 Chronological thesis resets cannot rewind a newer same-session anchor.
+An expired cached LIVE TREND thesis can recover a missed adjacent completed
+session-VWAP crossing using its verified as-of reference, not an above-VWAP
+local pullback or an approximation of historical exchange VWAP.
 Safety: Reject invalid explicit quote ages and non-observed history before
 arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
@@ -1496,6 +1499,7 @@ class VWAPProStrategy(EliteStrategy):
             verified_continuation_ask = None
             verified_continuation_atr = None
             original_thesis_anchor = thesis_anchor
+            missed_touch_recovered = False
             local_anchor_admitted = False
             if self._strict_continuation_enabled and setup_type == "vwap_continuation":
                 if not trend_regime_eligible:
@@ -1570,8 +1574,9 @@ class VWAPProStrategy(EliteStrategy):
                         return None
                     fresh_breakout = breakout_structure and 0.0 <= thesis_age <= 180.0
                     # Diagnose only an otherwise structurally qualified TREND
-                    # breakout. Expiry remains a hard veto; VOLATILE keeps its
-                    # original proof and rejection ordering.
+                    # breakout. Expiry remains a hard veto unless the existing
+                    # session-VWAP reset was genuinely missed; VOLATILE keeps
+                    # its original proof and rejection ordering.
                     expired_trend_breakout = (
                         breakout_structure
                         and thesis_age > 180.0
@@ -1597,6 +1602,48 @@ class VWAPProStrategy(EliteStrategy):
                     strong_momentum = bool(
                         momentum_continuation_confirmed and close > prior_close
                     )
+                    # An uninterrupted evaluator would already have reset on
+                    # this completed below-VWAP wick. Recover only that missed
+                    # observation, using the same session VWAP domain and the
+                    # actual preceding minute, not the current bar's timestamp.
+                    # Exchange VWAP has no equivalent historical proof here.
+                    if (
+                        expired_trend_breakout
+                        and is_live
+                        and vwap_source == "session_vwap"
+                        and not thesis_recovered_from_history
+                        and not thesis_touch
+                        and retest
+                        and prior_vwap is not None
+                        and prior_low < prior_vwap
+                        and _resolve_session_token({}, prior_ts) == session_scope
+                        and anchor_ts < prior_ts < current_ts
+                        and self._thesis_anchor_by_scope.get(thesis_scope) == thesis_anchor
+                    ):
+                        thesis_anchor = _normalize_thesis_anchor(prior_ts)
+                        self._thesis_anchor_by_scope[thesis_scope] = thesis_anchor
+                        thesis_recovered_from_history = True
+                        missed_touch_recovered = True
+                        setup_lifecycle_id = (
+                            f"vwap:{contract_side}:{thesis_anchor}:{session_scope}:{symbol_scope}"
+                        )
+                        fresh_breakout = True
+                        expired_trend_breakout = False
+                        transition_setup(
+                            SetupStage.ARMED,
+                            strategy="VWAPPro",
+                            setup_id=setup_lifecycle_id,
+                            symbol=symbol,
+                            side=contract_side,
+                            reason="vwap_missed_session_touch_recovered",
+                        )
+                        LOGGER.info(
+                            "VWAP_THESIS_MISSED_TOUCH_RECOVERED symbol=%s session=%s "
+                            "previous_anchor=%s recovered_anchor=%s prior_low=%s prior_vwap=%s",
+                            symbol_scope, session_scope, original_thesis_anchor,
+                            thesis_anchor, prior_low, prior_vwap,
+                            extra={"event": "VWAP_THESIS_MISSED_TOUCH_RECOVERED", "symbol": symbol_scope},
+                        )
                     if expired_trend_breakout and (retest or strong_momentum):
                         # Replay-only: retain the original proof and every subsequent
                         # gate. A distinct observed pullback entirely above its as-of
@@ -1957,6 +2004,7 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_local_anchor_replay": self._research_local_anchor,
                 "vwap_local_anchor_admitted": local_anchor_admitted,
                 "vwap_original_thesis_anchor": original_thesis_anchor,
+                "vwap_missed_touch_recovered": missed_touch_recovered,
                 "vwap_directional_volatile": directional_volatile,
                 "setup_name": setup_type,
                 "vwap_event_subtype": setup_type,
