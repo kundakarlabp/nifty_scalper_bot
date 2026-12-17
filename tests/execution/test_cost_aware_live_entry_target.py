@@ -9,8 +9,9 @@ from nifty_scalper_bot.risk.net_rr_gate import (
     evaluate_final_net_rr,
     minimum_target_for_net_rr,
 )
-
-from nifty_scalper_bot.strategies.premium_risk_geometry import apply_cost_aware_risk_floor
+from nifty_scalper_bot.strategies.premium_risk_geometry import (
+    apply_cost_aware_risk_floor,
+)
 from nifty_scalper_bot.strategies.signal_generator import Signal
 
 
@@ -243,9 +244,12 @@ def test_runtime_uses_only_remaining_original_target_allowance(
     assert repaired.metadata["premium_cost_target_adjusted"] is True
     assert repaired.take_profit > initial.take_profit
     # A repeated runner invocation cannot consume another repair allowance.
-    assert apply_cost_aware_risk_floor(
-        repaired, entry_price=80.10, quantity=65, half_spread=0.30
-    ) is repaired
+    assert (
+        apply_cost_aware_risk_floor(
+            repaired, entry_price=80.10, quantity=65, half_spread=0.30
+        )
+        is repaired
+    )
 
     # Match the order manager's protected price and translated distance bracket.
     entry = 80.35
@@ -301,7 +305,9 @@ def test_runtime_uses_only_remaining_original_target_allowance(
             original_at_entry
         )
         assert adjusted["trade_provenance"]["net_rr_target_adjustment_r"] == (
-            pytest.approx((adjusted["take_profit"] - original_at_entry) / (entry - stop))
+            pytest.approx(
+                (adjusted["take_profit"] - original_at_entry) / (entry - stop)
+            )
         )
         final = SimpleNamespace(
             **{**fresh_signal.__dict__, "take_profit": adjusted["take_profit"]}
