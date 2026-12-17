@@ -266,7 +266,6 @@ def test_invalid_completed_bar_geometry_never_authorizes_entry(monkeypatch):
     assert strategy.last_no_vote_reason == "trend_momentum_bar_unconfirmed"
 
 
-
 @pytest.mark.parametrize("side", ["CE", "PE"])
 @pytest.mark.parametrize(
     "changes",
