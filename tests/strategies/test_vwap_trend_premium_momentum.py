@@ -1669,3 +1669,45 @@ def test_strict_trend_excludes_signal_from_twenty_bar_reference(
     else:
         assert signal is None
         assert strategy.last_no_vote_reason == "vwap_trend_rebreak_volume_below_mean"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("ask, eligible", [(153.05, True), (153.10, False)])
+def test_live_trend_rebreak_distance_uses_executable_atr_floor(
+    monkeypatch, side, ask, eligible
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setenv("VWAP_MAX_OPTION_DISTANCE_FRACTION", "0.001")
+    monkeypatch.setenv("VWAP_MAX_ATR_DISTANCE_MULT", "2.0")
+    monkeypatch.setenv("VWAP_QUALITY_MAX_DISTANCE_ATR", "2.0")
+    monkeypatch.setenv("VWAP_TREND_QUALITY_MAX_DISTANCE_ATR", "3.0")
+    strategy, signal = _evaluate(
+        monkeypatch,
+        side=side,
+        enabled=False,
+        execution_mode="LIVE",
+        vwap=150.0,
+        session_vwap=150.0,
+        prior_session_vwap=150.0,
+        atr=1.0,
+        open=150.5,
+        high=152.7,
+        low=150.0,
+        close=152.5,
+        prior_open=150.0,
+        prior_low=149.0,
+        prior_high=152.0,
+        prior_close=151.0,
+        current_price=151.5,
+        bid=153.0,
+        ask=ask,
+        data_age_seconds=0.1,
+    )
+    # The 2 ATR cap is unchanged. 153.05 is within 2 * 1.5305
+    # but outside 2 * 1.515 (the earlier last-traded-price floor).
+    assert (signal is not None) is eligible
+    if not eligible:
+        assert strategy.last_no_vote_reason == "vwap_trend_rebreak_ask_outside_band"
+    else:
+        assert signal.metadata["vwap_executable_distance_recovered"] is False
+        assert signal.metadata["vwap_continuation_proof"] == "retest_rebreak"
