@@ -1,7 +1,8 @@
 """Purpose: Rank NIFTY option candidates after execution and economic gates.
 
 Responsibilities: Reuse canonical quote/spread and entry-policy decisions,
-enforce premium/freshness limits, and rank by executable net economics.
+enforce premium/freshness limits, and rank by executable net economics using
+only the remaining spread crossing when entry is already the executable ask.
 Boundaries: Quote parsing and LIVE policy belong to execution.readiness
 and config.entry_policy; risk approval and broker orders remain external.
 Safety: Invalid quote proof or non-finite premium cannot authorize an entry.
@@ -22,7 +23,10 @@ from nifty_scalper_bot.execution.quote_readiness import (
     resolve_tick_age_ms,
 )
 from nifty_scalper_bot.execution.readiness import resolve_quote_bid_ask_spread
-from nifty_scalper_bot.risk.cost_model import evaluate_net_reward_risk
+from nifty_scalper_bot.risk.cost_model import (
+    cost_half_spread_for_buy_entry,
+    evaluate_net_reward_risk,
+)
 from nifty_scalper_bot.risk.expiry_gate import expiry_theta_block, midday_pause_block
 from nifty_scalper_bot.risk.net_rr_gate import minimum_risk_distance_for_net_rr
 from nifty_scalper_bot.utils.logging import get_logger, log_once_or_throttled
@@ -437,12 +441,17 @@ class TradeCandidateSelector:
             half_spread = (
                 (((ask or 0.0) - (bid or 0.0)) / 2.0) if has_bid_ask else entry * 0.003
             )
+            cost_half_spread = cost_half_spread_for_buy_entry(
+                entry_price=entry,
+                ask_price=ask if has_bid_ask else None,
+                observed_half_spread=half_spread,
+            )
             strategy_rr = rr_value
             economic_floor = minimum_risk_distance_for_net_rr(
                 entry_price=entry,
                 gross_rr=strategy_rr,
                 quantity=parse_int_env(os.getenv("NIFTY_LOT_SIZE"), 65),
-                half_spread=max(0.0, half_spread),
+                half_spread=cost_half_spread,
                 maximum_distance=entry * 0.60,
             )
             if economic_floor is None:
@@ -484,7 +493,7 @@ class TradeCandidateSelector:
                 stop_price=sl,
                 target_price=target,
                 quantity=lot_size,
-                half_spread=max(0.0, half_spread),
+                half_spread=cost_half_spread,
             )
             if not economics.allowed:
                 rejects["net_rr_insufficient"] += 1
