@@ -617,12 +617,19 @@ class VWAPProStrategy(EliteStrategy):
                 # The same completed candle geometry is required by the strict
                 # breakout, optional VWAP retest and pullback extension paths.
                 try:
-                    o, h, l, c = (float(row[key]) for key in ("open", "high", "low", "close"))
+                    row_open, row_high, row_low, row_close = (
+                        float(row[key]) for key in ("open", "high", "low", "close")
+                    )
                 except (KeyError, TypeError, ValueError, OverflowError):
                     return None
-                if not all(math.isfinite(value) and value > 0 for value in (o, h, l, c)):
+                if not all(
+                    math.isfinite(value) and value > 0
+                    for value in (row_open, row_high, row_low, row_close)
+                ):
                     return None
-                return (o, h, l, c) if l <= o <= h and l <= c <= h else None
+                if not (row_low <= row_open <= row_high and row_low <= row_close <= row_high):
+                    return None
+                return row_open, row_high, row_low, row_close
 
             futures_vwap_slope = _optional_float(indicators.get("futures_vwap_slope"))
             # Keep quote-counter deltas for diagnostics, never silently treat
