@@ -19,6 +19,8 @@ opt into research-only continuation or directional VOLATILE eligibility.
 Directional VOLATILE admission in LIVE and replay requires a completed VWAP retest and rebreak,
 causal option volume and an executable quote within the continuation band.
 Strict TREND and momentum use the same completed-bar volume baseline.
+Preceding-candle retests require finite, positive and coherent OHLC geometry;
+an unavailable as-of VWAP cannot prove a retest or invalidate independent momentum.
 Finalized-bar proof requires matching OHLC and positive observed volume;
 structural decisions cannot combine different candle snapshots. Strict LIVE
 thesis touches require the same observed completed bar before mutating state.
@@ -608,8 +610,19 @@ class VWAPProStrategy(EliteStrategy):
                         return None
                     number = float(value)
                     return number if math.isfinite(number) else None
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return None
+
+            def prior_premium_geometry(row: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
+                # The same completed candle geometry is required by the strict
+                # breakout, optional VWAP retest and pullback extension paths.
+                try:
+                    o, h, l, c = (float(row[key]) for key in ("open", "high", "low", "close"))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    return None
+                if not all(math.isfinite(value) and value > 0 for value in (o, h, l, c)):
+                    return None
+                return (o, h, l, c) if l <= o <= h and l <= c <= h else None
 
             futures_vwap_slope = _optional_float(indicators.get("futures_vwap_slope"))
             # Keep quote-counter deltas for diagnostics, never silently treat
@@ -1309,25 +1322,20 @@ class VWAPProStrategy(EliteStrategy):
                         previous_ts = datetime.fromisoformat(
                             _normalize_thesis_anchor(previous["timestamp"])
                         )
-                        previous_open = float(previous["open"])
-                        previous_high = float(previous["high"])
-                        previous_low = float(previous["low"])
-                        previous_close = float(previous["close"])
+                        previous_geometry = prior_premium_geometry(previous)
+                        if previous_geometry is None:
+                            self._no_vote("trend_retest_structure_unconfirmed")
+                            return None
+                        previous_open, previous_high, previous_low, previous_close = previous_geometry
                         previous_volume = float(previous["volume"])
                         trend_retest_extension_confirmed = bool(
                             previous.get("is_complete") is True
-                            and previous.get("is_provisional") is not True
+                            and is_observed_completed_row(previous)
                             and current_ts - previous_ts == timedelta(minutes=1)
                             and previous_ts.date() == current_ts.date()
-                            and all(
-                                math.isfinite(value)
-                                for value in (
-                                    previous_open, previous_high, previous_low,
-                                    previous_close, previous_volume,
-                                )
-                            )
+                            and math.isfinite(previous_volume)
                             and previous_volume > 0
-                            and previous_low <= previous_close < previous_open <= previous_high
+                            and previous_close < previous_open
                             and confirmed_low >= vwap
                             and confirmed_low <= previous_close
                             and close > previous_high
@@ -1376,28 +1384,30 @@ class VWAPProStrategy(EliteStrategy):
                                 if not math.isfinite(prior_volume) or prior_volume <= 0:
                                     self._no_vote("trend_momentum_prior_bar_no_trades")
                                     return None
+                                prior_geometry = prior_premium_geometry(prior)
+                                if prior_geometry is None:
+                                    self._no_vote("trend_momentum_prior_geometry_invalid")
+                                    return None
+                                _, _, prior_low, prior_close = prior_geometry
                                 # This research-only retest must not compare a
                                 # prior candle to today's *current* VWAP.
                                 at_vwap = getattr(
                                     self._indicator_engine, "get_session_vwap_at", None
                                 )
-                                reference = (
+                                reference = _optional_float(
                                     at_vwap(symbol, prior_ts)
                                     if callable(at_vwap) else None
                                 )
-                                if reference is None or not (
-                                    math.isfinite(float(reference))
-                                    and float(reference) > 0
-                                ):
+                                if reference is None or reference <= 0:
                                     self._no_vote(
                                         "trend_momentum_prior_vwap_unavailable"
                                     )
                                     return None
-                                trend_momentum_prior_session_vwap = float(reference)
+                                trend_momentum_prior_session_vwap = reference
                                 trend_momentum_retest_confirmed = bool(
-                                    float(prior["low"])
+                                    prior_low
                                     < trend_momentum_prior_session_vwap
-                                    and float(prior["close"])
+                                    and prior_close
                                     >= trend_momentum_prior_session_vwap
                                     and confirmed_low >= vwap
                                     and open_price >= vwap
@@ -1498,9 +1508,11 @@ class VWAPProStrategy(EliteStrategy):
                     prior_ts = datetime.fromisoformat(
                         _normalize_thesis_anchor(prior["timestamp"])
                     )
-                    prior_high = float(prior["high"])
-                    prior_low = float(prior["low"])
-                    prior_close = float(prior["close"])
+                    prior_geometry = prior_premium_geometry(prior)
+                    if prior_geometry is None:
+                        self._no_vote("vwap_continuation_prior_geometry_invalid")
+                        return None
+                    prior_open, prior_high, prior_low, prior_close = prior_geometry
                     prior_volume = float(prior["volume"])
                     current_high = float(confirmed_bar["high"])
                     current_low = float(confirmed_bar["low"])
@@ -1510,10 +1522,7 @@ class VWAPProStrategy(EliteStrategy):
                     valid_prior = (
                         prior.get("is_complete") is True
                         and is_observed_completed_row(prior)
-                        and all(math.isfinite(v) for v in (
-                            prior_high, prior_low, prior_close, prior_volume
-                        ))
-                        and prior_low <= prior_close <= prior_high
+                        and math.isfinite(prior_volume)
                         and prior_volume > 0
                     )
                     close_location = (close - current_low) / (current_high - current_low)
@@ -1565,7 +1574,7 @@ class VWAPProStrategy(EliteStrategy):
                     prior_vwap_getter = getattr(
                         self._indicator_engine, "get_session_vwap_at", None
                     )
-                    prior_vwap = (
+                    prior_vwap = _optional_float(
                         prior_vwap_getter(symbol, prior_ts)
                         if (fresh_breakout or expired_trend_breakout)
                         and callable(prior_vwap_getter)
@@ -1573,9 +1582,8 @@ class VWAPProStrategy(EliteStrategy):
                     )
                     retest = bool(
                         prior_vwap is not None
-                        and math.isfinite(float(prior_vwap))
-                        and float(prior_vwap) > 0
-                        and prior_low <= float(prior_vwap) <= prior_close
+                        and 0 < prior_vwap
+                        and prior_low <= prior_vwap <= prior_close
                         and current_low >= vwap
                         and close > open_price
                     )
@@ -1588,7 +1596,6 @@ class VWAPProStrategy(EliteStrategy):
                         # session VWAP may anchor this exact local rebreak, never a
                         # rolling timestamp or a mutation of the original thesis.
                         if self._research_local_anchor:
-                            prior_open = float(prior["open"])
                             bid = _optional_float(indicators.get("bid"))
                             ask = _optional_float(indicators.get("ask"))
                             volume_samples = []
@@ -1613,10 +1620,8 @@ class VWAPProStrategy(EliteStrategy):
                                 and is_observed_completed_row(prior)
                                 and is_observed_completed_row(confirmed_bar)
                                 and prior_vwap is not None
-                                and math.isfinite(float(prior_vwap))
-                                and 0 < float(prior_vwap) < prior_low
-                                and math.isfinite(prior_open)
-                                and prior_low <= prior_close < prior_open <= prior_high
+                                and 0 < prior_vwap < prior_low
+                                and prior_close < prior_open
                                 and vwap <= current_low <= prior_close
                                 and close > open_price
                                 and len(volume_samples) >= 5
@@ -1654,15 +1659,12 @@ class VWAPProStrategy(EliteStrategy):
                         # Keep the original thesis age, completed-bar RVOL and
                         # breakout requirements. Demand a real preceding
                         # pullback and cap the executable ask relative to its high.
-                        prior_open = float(prior["open"])
                         ask = _optional_float(indicators.get("ask"))
                         if not (
                             fresh_breakout
                             and prior_vwap is not None
-                            and math.isfinite(float(prior_vwap))
-                            and 0 < float(prior_vwap) <= prior_close
-                            and math.isfinite(prior_open)
-                            and prior_low <= prior_close < prior_open <= prior_high
+                            and 0 < prior_vwap <= prior_close
+                            and prior_close < prior_open
                             and current_low <= prior_close
                             and ask is not None
                             and ask <= prior_high + 1.25 * atr_safe
