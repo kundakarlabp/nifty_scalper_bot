@@ -927,7 +927,7 @@ def test_independent_cash_fallback_fails_closed(monkeypatch, change) -> None:
 
 
 @pytest.mark.parametrize(
-    "nearer_invalid", ["stale_quote", "unaffordable_ask", "stale_bar"]
+    "nearer_invalid", ["stale_quote", "unaffordable_ask", "stale_bar", "wide_spread"]
 )
 def test_cash_fallback_ignores_nearer_contract_without_current_proof(
     monkeypatch, nearer_invalid
@@ -977,11 +977,40 @@ def test_cash_fallback_ignores_nearer_contract_without_current_proof(
         quotes[nearer]["tick_age_ms"] = 100_000
     elif nearer_invalid == "unaffordable_ask":
         quotes[nearer].update(ltp=140.0, bid=139.9, ask=140.1)
+    elif nearer_invalid == "wide_spread":
+        monkeypatch.setenv("SPREAD_MAX_PCT", "12.5")
+        monkeypatch.setenv("EXECUTION_MAX_OPTION_SPREAD_PCT", "0.75")
+        # Both legs still fit cash capacity, but only the farther leg
+        # satisfies the binding execution spread cap.
+        quotes[nearer].update(bid=94.0, ask=95.0)
     else:
         bot._last_bar_ts[nearer] = datetime.now(timezone.utc) - timedelta(minutes=5)
 
     assert bot._entry_evaluation_route(nearer) == EntryEvaluationRoute.CONTEXT_ONLY
     assert bot._entry_evaluation_route(farther) == EntryEvaluationRoute.OPTION_CANDIDATE
+    assert (
+        bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
+    )
+
+
+@pytest.mark.parametrize("cash_fallback", [False, True])
+@pytest.mark.parametrize("cap, expected", [("0.75", False), ("1.25", True)])
+def test_independent_fallback_uses_binding_execution_spread(
+    monkeypatch, cash_fallback, cap, expected
+) -> None:
+    bot, _manager, _risk, _orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch, cash_fallback=cash_fallback)
+    )
+    monkeypatch.setenv("SPREAD_MAX_PCT", "12.5")
+    monkeypatch.setenv("EXECUTION_MAX_OPTION_SPREAD_PCT", cap)
+    monkeypatch.setenv("MAX_OPTION_SPREAD_PCT_FOR_EVAL", "1.5")
+    price = quotes[candidate]["ltp"]
+    quotes[candidate].update(bid=price * 0.995, ask=price * 1.005)
+
+    assert bot._independent_premium_fallback_eligible(candidate) is expected
+    assert (
+        bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.OPTION_CANDIDATE
+    ) is expected
     assert (
         bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
     )
