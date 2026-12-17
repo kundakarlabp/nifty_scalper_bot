@@ -474,15 +474,14 @@ class OrderFlowStrategy(EliteStrategy):
                 and direction_available
             )
             context_alignment_source: str | None = None
-            if ofi_evidence_invalid or ofi_3s_conflicts_side:
-                pass
-            elif ofi_directional:
+            if ofi_directional:
                 if ofi_sustained_confirmation and not strong_depth_conflicts_side:
                     context_alignment_source = "temporal_ofi"
-            elif depth_supports_side and flow_supports_side and not flow_conflicts_side:
-                context_alignment_source = "depth_plus_flow"
-            elif strong_depth_supports_side and not flow_conflicts_side:
-                context_alignment_source = "strong_depth"
+            elif not ofi_evidence_invalid and not flow_conflicts_side:
+                if depth_supports_side and flow_supports_side:
+                    context_alignment_source = "depth_plus_flow"
+                elif strong_depth_supports_side:
+                    context_alignment_source = "strong_depth"
             # Temporal OFI covers one second, not a recent adverse-to-positive
             # reversal. Keep the existing context authority, but avoid approving
             # a live entry on the first brief positive window after opposition.
