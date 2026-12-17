@@ -500,6 +500,14 @@ def test_reserved_structural_rejection_rolls_back_before_reset(
             "atm_strike": 25000,
             "vwap_structural_invalidation": absolute_vwap,
             "bracket_anchor_mode": "absolute_level" if absolute_vwap else "distance",
+            **(
+                {
+                    "setup_invalidation_premium": signal.stop_loss,
+                    "setup_target_premium": signal.take_profit,
+                }
+                if absolute_vwap
+                else {}
+            ),
             "candidate_snapshots": [
                 {
                     "symbol": "NFO:CE",
