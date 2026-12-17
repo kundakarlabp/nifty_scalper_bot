@@ -12,7 +12,10 @@ import logging
 import types
 from typing import Any
 
+import pytest
+
 from nifty_scalper_bot.execution.order_manager import OrderManager, TradePlan
+from nifty_scalper_bot.strategies.premium_risk_geometry import apply_premium_risk_contract
 from nifty_scalper_bot.strategies.runner import StrategyRunner
 from nifty_scalper_bot.strategies.signal_generator import Signal
 
@@ -148,39 +151,60 @@ def test_materialized_explicit_premium_stop_is_marked_absolute() -> None:
     assert out.metadata["bracket_anchor_mode"] == "absolute_level"
 
 
-def test_materialized_vwap_completed_bar_invalidation_stays_absolute() -> None:
-    runner = types.SimpleNamespace(
-        _logger=logging.getLogger("materialize-test"),
-        _validate_long_option_geometry=lambda **kwargs: kwargs["signal"],
-        _anchor_sl_tp_to_execution=lambda **kwargs: kwargs["signal"],
-    )
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    ("entry", "stop", "target", "proof_stop", "proof_target", "error"),
+    [
+        (104.1, 97.95, 114.1, 97.95, 114.1, None),
+        (97.95, 97.95, 114.1, 97.95, 114.1, "invalid"),
+        (115.0, 97.95, 114.1, 97.95, 114.1, "invalid"),
+        (104.1, None, 114.1, 97.95, 114.1, "invalid"),
+        (104.1, 97.95, None, 97.95, 114.1, "invalid"),
+        (104.1, float("nan"), 114.1, 97.95, 114.1, "invalid"),
+        (104.1, 97.95, 114.1, 97.95, None, "invalid"),
+        (104.1, 98.0, 114.1, 97.95, 114.1, "invalid"),
+        (100.0, 20.0, 250.0, 20.0, 250.0, "normalization_required"),
+    ],
+)
+def test_materialized_vwap_completed_bar_invalidation_stays_absolute(
+    side, entry, stop, target, proof_stop, proof_target, error
+) -> None:
+    runner = object.__new__(StrategyRunner)
+    runner._logger = logging.getLogger("materialize-test")
     signal = Signal(
         action="BUY",
-        symbol="NFO:NIFTY2662324050CE",
+        symbol=f"NFO:NIFTY2662324050{side}",
         quantity=65,
         confidence=1.0,
         reason="vwap_reclaim",
-        stop_loss=97.95,
-        take_profit=114.1,
+        stop_loss=stop,
+        take_profit=target,
         metadata={
             "strategy": "VWAPPro",
             "bracket_anchor_mode": "absolute_level",
             "vwap_structural_invalidation": True,
-            "setup_invalidation_premium": 97.95,
-            "setup_target_premium": 114.1,
+            "setup_invalidation_premium": proof_stop,
+            "setup_target_premium": proof_target,
+            "premium_stop_distance": 5.0,
+            "premium_target_rr": 2.0,
+            "invalidation_level_domain": "option_premium",
         },
     )
-    out = StrategyRunner._materialize_option_trade_plan(
-        runner,
-        signal,
-        execution_price=104.1,
-        atr=5.0,
-        entry_side="BUY",
+    prepared = apply_premium_risk_contract(signal, entry)
+    assert prepared is signal
+    if error is not None:
+        with pytest.raises(ValueError, match=f"vwap_absolute_bracket_{error}"):
+            runner._materialize_option_trade_plan(
+                prepared, execution_price=entry, atr=5.0, entry_side="BUY"
+            )
+        return
+    out = runner._materialize_option_trade_plan(
+        prepared, execution_price=entry, atr=5.0, entry_side="BUY"
     )
-    assert out.stop_loss == 97.95
-    assert out.take_profit == 114.1
+    assert out.stop_loss == stop
+    assert out.take_profit == target
+    assert out.metadata["premium_geometry_validated"] is True
     assert out.metadata["bracket_anchor_mode"] == "absolute_level"
-
 
 async def test_submit_reanchors_instead_of_rejecting(monkeypatch: Any) -> None:
     """End-to-end: ordinary quote drift is re-anchored, not rejected."""
