@@ -5,6 +5,7 @@ Responsibilities:
 - Judge actual bracket economics; hypothetical distance floors are diagnostic.
 - Validate selected replacement contract geometry before execution handoff.
 - Reject non-finite numeric proof and never widen a selected candidate stop.
+- Preserve verified VWAP absolute levels or reject instead of rebuilding them.
 
 Safety: final quote/risk/broker checks remain with StrategyRunner and
 OrderManager. The module never places orders or changes live risk thresholds.
@@ -232,6 +233,12 @@ def apply_premium_risk_contract(signal: Any, premium: float) -> Any:
     metadata = getattr(signal, "metadata", {})
     if not isinstance(metadata, Mapping):
         return signal
+    if (
+        metadata.get("vwap_structural_invalidation") is True
+        and metadata.get("bracket_anchor_mode") == "absolute_level"
+    ):
+        # Fixed technical levels cannot be filled from a distance template.
+        return signal
     distance = _positive_float(metadata.get("premium_stop_distance"))
     if distance is None:
         return signal
@@ -372,14 +379,31 @@ def validate_option_premium_geometry(
     entry_side: str,
     atr: float,
 ) -> Any:
-    """Return domain-safe option SL/TP without using underlying-scale distances."""
+    """Validate premium geometry; never reconstruct a verified VWAP bracket."""
     del self
     entry = float(entry_price or 0.0)
     side = str(entry_side or "BUY").upper()
+    metadata = _metadata(signal)
+    verified_vwap_absolute = (
+        metadata.get("vwap_structural_invalidation") is True
+        and metadata.get("bracket_anchor_mode") == "absolute_level"
+    )
+    if verified_vwap_absolute:
+        fixed_stop = _positive_float(getattr(signal, "stop_loss", None))
+        fixed_target = _positive_float(getattr(signal, "take_profit", None))
+        if (
+            not isfinite(entry)
+            or side not in {"BUY", "SELL"}
+            or fixed_stop is None
+            or fixed_target is None
+            or not _side_geometry_valid(side, entry, fixed_stop, fixed_target)
+            or fixed_stop != _positive_float(metadata.get("setup_invalidation_premium"))
+            or fixed_target != _positive_float(metadata.get("setup_target_premium"))
+        ):
+            raise ValueError("vwap_absolute_bracket_invalid")
     if entry <= 0.0 or side not in {"BUY", "SELL"}:
         return signal
 
-    metadata = _metadata(signal)
     distance, rr, source, trusted = _risk_distance(
         signal,
         entry_price=entry,
@@ -447,6 +471,19 @@ def validate_option_premium_geometry(
         else:
             stop = entry + distance
             target = max(_TICK_SIZE, entry - distance * rr)
+
+    if verified_vwap_absolute:
+        # The existing premium-domain bounds still apply. A proposed repair
+        # is evidence of invalid geometry, not permission to change the thesis.
+        if (
+            existing_stop is None
+            or existing_target is None
+            or abs(max(_TICK_SIZE, stop) - existing_stop) > 1e-9
+            or abs(max(_TICK_SIZE, target) - existing_target) > 1e-9
+        ):
+            raise ValueError("vwap_absolute_bracket_normalization_required")
+        stop = existing_stop
+        target = existing_target
 
     updated = dict(metadata)
     updated.update(
