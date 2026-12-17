@@ -365,6 +365,7 @@ def test_entry_plan_preserves_target_research_facts(monkeypatch, adjusted):
             **signal.metadata,
             "premium_cost_target_adjusted": adjusted,
             "premium_cost_floor_original_target": 115.0,
+            "premium_cost_floor_original_distance": 5.0,
             "premium_cost_adjusted_target": 120.0,
         },
     )
@@ -380,6 +381,7 @@ def test_entry_plan_preserves_target_research_facts(monkeypatch, adjusted):
     plan = runner._order_manager.plans[0]
     assert plan.trade_provenance["premium_cost_target_adjusted"] is adjusted
     assert plan.trade_provenance["premium_cost_floor_original_target"] == 115.0
+    assert plan.trade_provenance["premium_cost_floor_original_distance"] == 5.0
     assert plan.trade_provenance["premium_cost_adjusted_target"] == 120.0
     assert plan.trade_provenance["contract_expiry"] == plan.contract_expiry
 
