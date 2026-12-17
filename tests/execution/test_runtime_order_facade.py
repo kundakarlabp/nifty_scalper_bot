@@ -13,6 +13,10 @@ import nifty_scalper_bot.execution as execution
 from nifty_scalper_bot.execution import order_manager, order_manager_core
 from nifty_scalper_bot.execution.native_entry_gate import NO_BLOCK
 from nifty_scalper_bot.execution.runtime_order_manager import RuntimeOrderManager
+from nifty_scalper_bot.risk.cost_model import (
+    cost_half_spread_for_buy_entry,
+    evaluate_net_reward_risk,
+)
 
 
 class _Logger:
@@ -1232,6 +1236,35 @@ def test_open_live_entry_reprices_same_order_within_small_budget(monkeypatch) ->
     RuntimeOrderManager._apply_broker_order_update(manager, payload)
     assert modified == []
     entry.trade_provenance.pop("entry_open_reprice_restored")
+
+    # The next limit may clear fees alone, yet fail after reserving the
+    # future exit crossing. Isolate this exact boundary with the real model
+    # and deliberately permissive downstream affordability stub.
+    geometry = {
+        "entry_price": 101.0,
+        "stop_price": 95.5,
+        "target_price": 112.5,
+        "quantity": 65,
+    }
+    fees_only = evaluate_net_reward_risk(**geometry)
+    spread_cost = cost_half_spread_for_buy_entry(
+        entry_price=101.0,
+        ask_price=quote["ask"],
+        observed_half_spread=(quote["ask"] - quote["bid"]) / 2.0,
+    )
+    actual = evaluate_net_reward_risk(**geometry, half_spread=spread_cost)
+    assert actual.net_rr < fees_only.net_rr
+    with monkeypatch.context() as cost_case:
+        cost_case.setenv(
+            "MIN_NET_REWARD_RISK", str((actual.net_rr + fees_only.net_rr) / 2.0)
+        )
+        assert evaluate_net_reward_risk(**geometry).allowed
+        assert not evaluate_net_reward_risk(**geometry, half_spread=spread_cost).allowed
+        RuntimeOrderManager._apply_broker_order_update(manager, payload)
+        assert modified == []
+        assert entry.price == 100.5
+        assert not entry.trade_provenance.get("entry_open_reprice_count")
+
     RuntimeOrderManager._apply_broker_order_update(manager, payload)
     assert modified == [("ENTRY-REPRICE", {"price": 101.0})]
     assert entry.price == 101.0
