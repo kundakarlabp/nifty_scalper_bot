@@ -2,7 +2,8 @@
 
 Responsibilities:
 - evaluate_minimum_lot_affordability combines cash, lot, margin and stop risk;
-  materialized plans reserve the protected BUY limit, not just the ask.
+  materialized plans reserve the protected BUY limit, not just the ask;
+  verified absolute stops remain fixed when the protected entry changes.
 - MinimumLotAffordability reports determinate/blocked state and reasons.
 - Reuse shared cost and margin estimators, not duplicate heuristics.
 
@@ -224,6 +225,7 @@ def evaluate_minimum_lot_affordability(
     fallback_balance: Any | None = None,
     plan_entry_price: Any | None = None,
     plan_stop_loss: Any | None = None,
+    plan_stop_is_absolute: bool = False,
     risk_snapshot: Any | None = None,
 ) -> MinimumLotAffordability:
     """Evaluate whether one supplied BUY option lot is cash executable.
@@ -238,8 +240,9 @@ def evaluate_minimum_lot_affordability(
     option lot exceeds the known daily budget. In particular,
     ``candidate_min_risk_distance`` is a transaction-cost/net-R:R modelling
     quantity, not an actual strategy stop, so it must never veto a contract.
-    The final materialized stop is still enforced by MarginEngine and
-    RiskManager immediately before broker submission.
+    A verified absolute stop is reserved at its unchanged price; a distance
+    stop retains its original risk distance. The final materialized stop is
+    still enforced by MarginEngine and RiskManager before broker submission.
     """
 
     normalized_symbol = str(symbol or "").strip()
@@ -377,11 +380,18 @@ def evaluate_minimum_lot_affordability(
     plan_cost_inclusive_risk: float | None = None
     plan_risk_affordable: bool | None = None
     plan_stop_limit_cost_inclusive_risk: float | None = None
+    protected_stop: float | None = None
     if plan_entry is not None and plan_stop is not None and plan_entry > plan_stop:
-        plan_stop_distance = plan_entry - plan_stop
-        # Mirror OrderManager's protected BUY price and distance reanchoring so
-        # candidate selection cannot understate final one-lot loss exposure.
-        protected_stop = max(0.0, protected_entry - plan_stop_distance)
+        if plan_stop_is_absolute:
+            if 0.0 < plan_stop < protected_entry:
+                protected_stop = plan_stop
+                plan_stop_distance = protected_entry - protected_stop
+        else:
+            plan_stop_distance = plan_entry - plan_stop
+            protected_stop = max(0.0, protected_entry - plan_stop_distance)
+    # Match the bracket anchor mode used by final order submission. Never
+    # translate an absolute technical invalidation to manufacture affordability.
+    if protected_stop is not None and plan_stop_distance is not None:
         bid = _finite_float(_field(quote, "bid", "best_bid"), minimum=0.0)
         observed_half_spread = (
             max(0.0, (ask - bid) / 2.0) if bid is not None and ask >= bid else 0.0

@@ -655,3 +655,101 @@ def test_materialized_cash_boundary_selects_affordable_protected_limit() -> None
     assert decisions[preferred.symbol]["executable_capacity"] == pytest.approx(6501.6)
     assert decisions[preferred.symbol]["capacity_blocker"] == "cash"
     assert decisions[fallback.symbol]["affordable"] is True
+
+
+@pytest.mark.parametrize(
+    ("entry", "ask", "stop", "expected_affordable"),
+    [(110.0, 100.0, 95.0, True), (100.0, 110.0, 95.0, False)],
+)
+def test_absolute_stop_capacity_matches_protected_order_risk(
+    monkeypatch, entry, ask, stop, expected_affordable
+) -> None:
+    monkeypatch.setenv("STOP_LIMIT_BUFFER_PCT", "5.0")
+    manager = _order_manager()
+    manager._risk_manager.settings.per_trade_risk_pct = 5.0
+    manager._risk_manager._switches.max_day_loss = 750.0
+    quote = {"bid": ask - 0.10, "ask": ask}
+    args = {
+        "symbol": "NFO:NIFTY2691523500PE",
+        "quote": quote,
+        "order_manager": manager,
+        "fallback_balance": 15_000.0,
+        "plan_entry_price": entry,
+        "plan_stop_loss": stop,
+    }
+    absolute = evaluate_minimum_lot_affordability(**args, plan_stop_is_absolute=True)
+    distance = evaluate_minimum_lot_affordability(**args)
+    final = evaluate_final_net_rr(
+        OrderSignal(
+            symbol=args["symbol"],
+            side="BUY",
+            quantity=65,
+            price=ask + 0.05,
+            stop_loss=stop,
+            take_profit=130.0,
+            metadata=quote,
+        )
+    )
+
+    assert final is not None
+    assert absolute.plan_stop_distance == pytest.approx(ask + 0.05 - stop)
+    assert absolute.plan_cost_inclusive_risk == pytest.approx(final.net_risk)
+    assert absolute.plan_stop_limit_cost_inclusive_risk == pytest.approx(
+        final.stop_limit_net_risk
+    )
+    assert absolute.affordable is expected_affordable
+    assert distance.affordable is not expected_affordable
+    assert distance.plan_stop_distance == pytest.approx(entry - stop)
+    assert absolute.required == distance.required
+
+
+def test_absolute_stop_invalid_at_protected_entry_fails_closed() -> None:
+    result = evaluate_minimum_lot_affordability(
+        symbol="NFO:NIFTY2691523500PE",
+        quote={"bid": 94.8, "ask": 94.9},
+        order_manager=_order_manager(),
+        fallback_balance=15_000.0,
+        plan_entry_price=100.0,
+        plan_stop_loss=95.0,
+        plan_stop_is_absolute=True,
+    )
+    assert result.cash_affordable is True
+    assert result.affordable is False
+    assert result.reason == "materialized_stop_invalid"
+    assert result.plan_stop_distance is None
+
+
+def test_runner_preserves_absolute_stop_for_preferred_candidate_only() -> None:
+    runner = object.__new__(StrategyRunner)
+    runner._logger = _Logger()
+    runner._order_manager = _order_manager()
+    runner._order_manager._risk_manager.settings.per_trade_risk_pct = 5.0
+    runner._order_manager._risk_manager._switches.max_day_loss = 750.0
+    runner._risk_manager = SimpleNamespace(available_balance=15_000.0)
+    runner._data_hub = None
+    runner._is_symbol_execution_ready = lambda _symbol: True
+    preferred = SimpleNamespace(
+        symbol="NFO:NIFTY2691523500PE", entry_price=100.0, stop_loss=95.0
+    )
+    fallback = SimpleNamespace(
+        symbol="NFO:NIFTY2691523450PE", entry_price=55.0, stop_loss=51.0
+    )
+    runner._active_option_symbols = {preferred.symbol, fallback.symbol}
+    selected, decisions = runner._select_capital_eligible_candidate(
+        ranked_candidates=[preferred, fallback],
+        candidate_snapshots=[
+            {"symbol": preferred.symbol, "bid": 109.9, "ask": 110.0},
+            {"symbol": fallback.symbol, "bid": 79.9, "ask": 80.0},
+        ],
+        is_live_mode=True,
+        trace_id="absolute-preferred-only",
+        preferred_symbol=preferred.symbol,
+        preferred_entry_price=100.0,
+        preferred_stop_loss=95.0,
+        preferred_stop_is_absolute=True,
+    )
+    assert selected is fallback
+    assert decisions[preferred.symbol]["plan_stop_distance"] == pytest.approx(15.05)
+    assert decisions[preferred.symbol]["plan_risk_affordable"] is False
+    assert decisions[fallback.symbol]["plan_stop_distance"] == pytest.approx(4.0)
+    assert decisions[fallback.symbol]["plan_risk_affordable"] is True

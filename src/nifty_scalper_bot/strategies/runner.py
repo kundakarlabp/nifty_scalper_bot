@@ -32,7 +32,8 @@ Runtime role:
   from StrategyManager, not an unwritten local counter.
 - Persists bounded, read-only candidate cash/risk and replacement-contract
   rejection evidence in the existing trade-decision journal without adding a
-  second risk authority.
+  second risk authority. Verified absolute technical stops remain fixed in
+  the candidate-capacity estimate at the protected entry.
 - Checks independent original/replacement expiry, strike, side, premium,
   and basket eligibility before affordability and again before final order routing.
 - Routes independently qualified nearby options when the selected premium is
@@ -5003,6 +5004,7 @@ class StrategyRunner:
         preferred_symbol: str | None = None,
         preferred_entry_price: float | None = None,
         preferred_stop_loss: float | None = None,
+        preferred_stop_is_absolute: bool = False,
     ) -> tuple[Any | None, dict[str, dict[str, object]]]:
         """Prefer the signal contract; use ranked alternatives only as fallback."""
         snapshots_by_symbol = {
@@ -5138,6 +5140,9 @@ class StrategyRunner:
                     preferred_stop_loss
                     if ranked_symbol == preferred
                     else getattr(ranked, "stop_loss", None)
+                ),
+                plan_stop_is_absolute=(
+                    ranked_symbol == preferred and preferred_stop_is_absolute
                 ),
             )
             capacity_details = capacity.to_dict()
@@ -19760,6 +19765,14 @@ class StrategyRunner:
                             preferred_symbol=signal.symbol,
                             preferred_entry_price=trade_price,
                             preferred_stop_loss=preferred_stop_for_capacity,
+                            preferred_stop_is_absolute=bool(
+                                signal.stop_loss is not None
+                                and metadata.get("bracket_anchor_mode") == "absolute_level"
+                                and (
+                                    metadata.get("vwap_structural_invalidation") is True
+                                    or metadata.get("range_option_flow_verified") is True
+                                )
+                            ),
                         )
                     )
                     if candidate is not None:
