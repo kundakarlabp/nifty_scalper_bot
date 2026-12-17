@@ -233,12 +233,6 @@ def apply_premium_risk_contract(signal: Any, premium: float) -> Any:
     metadata = getattr(signal, "metadata", {})
     if not isinstance(metadata, Mapping):
         return signal
-    if (
-        metadata.get("vwap_structural_invalidation") is True
-        and metadata.get("bracket_anchor_mode") == "absolute_level"
-    ):
-        # Fixed technical levels cannot be filled from a distance template.
-        return signal
     distance = _positive_float(metadata.get("premium_stop_distance"))
     if distance is None:
         return signal
@@ -248,6 +242,14 @@ def apply_premium_risk_contract(signal: Any, premium: float) -> Any:
 
     existing_sl = _positive_float(getattr(signal, "stop_loss", None))
     existing_tp = _positive_float(getattr(signal, "take_profit", None))
+    if (
+        metadata.get("vwap_structural_invalidation") is True
+        and metadata.get("bracket_anchor_mode") == "absolute_level"
+        and (existing_sl is None or existing_tp is None)
+    ):
+        # Do not synthesize fixed levels; preserve normal provenance for
+        # complete brackets.
+        return signal
     rr = _positive_float(metadata.get("premium_target_rr")) or 2.0
 
     if action == "BUY":
