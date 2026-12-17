@@ -27,6 +27,7 @@ def _evaluate(
     enabled=True,
     retest=False,
     execution_mode="LIVE",
+    cached_thesis_anchor=None,
     **updates,
 ):
     monkeypatch.setenv("EXECUTION_MODE", execution_mode)
@@ -114,8 +115,12 @@ def _evaluate(
             return indicators.get("prior_session_vwap", 100.0)
 
     strategy = VWAPProStrategy(VWAPProStrategyConfig(), _CompletedBarEngine())
+    symbol = f"NFO:NIFTY2691523400{side}"
+    if cached_thesis_anchor is not None:
+        session = datetime.fromisoformat(indicators["latest_bar_ts"]).date().isoformat()
+        strategy._thesis_anchor_by_scope[(symbol, session)] = cached_thesis_anchor
     signal = strategy._evaluate_signal(
-        f"NFO:NIFTY2691523400{side}",
+        symbol,
         indicators,
         indicators.get("current_price", 103.0),
     )
@@ -1889,3 +1894,103 @@ def test_observed_vwap_touch_can_retest_without_bearish_candle_requirement(
     )
     assert signal is not None
     assert signal.metadata["vwap_continuation_proof"] == "retest_rebreak"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_missed_completed_session_vwap_touch_recovers_expired_cache(
+    monkeypatch, side, live_entry_policy_mode
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    old_anchor = "2026-09-10 04:20:00+00:00"
+    new_anchor = "2026-09-10 04:29:00+00:00"
+    inputs = dict(
+        side=side,
+        enabled=False,
+        execution_mode=live_entry_policy_mode,
+        low=100.0,
+        prior_high=102.0,
+    )
+    strategy, recovered = _evaluate(
+        monkeypatch, **inputs, cached_thesis_anchor=old_anchor
+    )
+    assert recovered is not None
+    scope = (f"NFO:NIFTY2691523400{side}", "2026-09-10")
+    assert strategy._thesis_anchor_by_scope[scope] == new_anchor
+    assert recovered.metadata["vwap_missed_touch_recovered"] is True
+    assert recovered.metadata["vwap_original_thesis_anchor"] == old_anchor
+    assert recovered.metadata["vwap_continuation_proof"] == "retest_rebreak"
+    assert recovered.metadata["setup_candle_timestamp"] == new_anchor
+    assert recovered.metadata["vwap_local_anchor_admitted"] is False
+
+    # The same completed touch already observed by an uninterrupted evaluator
+    # owns exactly the same structural identity and executable risk geometry.
+    _, uninterrupted = _evaluate(
+        monkeypatch, **inputs, cached_thesis_anchor=new_anchor
+    )
+    assert uninterrupted is not None
+    assert uninterrupted.metadata["vwap_missed_touch_recovered"] is False
+    assert recovered.metadata["setup_id"] == uninterrupted.metadata["setup_id"]
+    assert recovered.entry_price == uninterrupted.entry_price
+    assert recovered.stop_loss == uninterrupted.stop_loss
+    assert recovered.target == uninterrupted.target
+    assert (
+        recovered.metadata["premium_stop_distance"]
+        == uninterrupted.metadata["premium_stop_distance"]
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"prior_session_vwap": None},
+        {"prior_session_vwap": "invalid"},
+        {"prior_low": 100.0},
+        {"prior_open": 101.5, "prior_low": 100.5},
+        {"exchange_vwap": 100.0},
+        {"session_vwap": None},
+        {"prior_synthetic": True},
+        {"prior_gap_minutes": 2},
+        {"prior_volumes": [900.0] * 9 + [0.0]},
+        {"immediate_prior_overrides": {"open": 200.0}},
+        {"history_volume": 400.0},
+    ],
+)
+def test_expired_cache_cannot_renew_without_actual_same_domain_touch(
+    monkeypatch, changes
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    old_anchor = "2026-09-10 04:20:00+00:00"
+    inputs = dict(
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        cached_thesis_anchor=old_anchor,
+    )
+    strategy, signal = _evaluate(monkeypatch, **{**inputs, **changes})
+    assert signal is None
+    scope = ("NFO:NIFTY2691523400CE", "2026-09-10")
+    assert strategy._thesis_anchor_by_scope[scope] == old_anchor
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"bid": 102.0}, "vwap_trend_rebreak_bid_lost"),
+        ({"quote_depth_valid": False}, "vwap_trend_rebreak_quote_invalid"),
+    ],
+)
+def test_recovered_touch_does_not_bypass_executable_rebreak(
+    monkeypatch, changes, reason
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    inputs = dict(
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        cached_thesis_anchor="2026-09-10 04:20:00+00:00",
+    )
+    strategy, signal = _evaluate(monkeypatch, **{**inputs, **changes})
+    assert signal is None
+    assert strategy.last_no_vote_reason == reason
+    scope = ("NFO:NIFTY2691523400CE", "2026-09-10")
+    assert strategy._thesis_anchor_by_scope[scope] == "2026-09-10 04:29:00+00:00"
