@@ -20,6 +20,7 @@ from typing import Any, Mapping
 
 from nifty_scalper_bot.execution.margin_engine import estimate_fallback_cash_required
 from nifty_scalper_bot.risk.cost_model import (
+    cost_half_spread_for_buy_entry,
     estimate_protective_stop_limit_loss,
     estimate_round_trip_cost,
 )
@@ -398,7 +399,11 @@ def evaluate_minimum_lot_affordability(
         )
         # The protected entry is already at the executable ask. The canonical
         # final gate therefore reserves only the future SELL crossing.
-        cost_model_half_spread = observed_half_spread / 2.0
+        cost_model_half_spread = cost_half_spread_for_buy_entry(
+            entry_price=protected_entry,
+            ask_price=ask,
+            observed_half_spread=observed_half_spread,
+        )
         stop_cost = estimate_round_trip_cost(
             entry_price=protected_entry,
             exit_price=protected_stop,
