@@ -462,7 +462,10 @@ def test_unreserved_structural_rejection_preserves_research_context(monkeypatch)
     assert runner._order_manager.plans == []
 
 
-def test_reserved_structural_rejection_rolls_back_before_reset(monkeypatch):
+@pytest.mark.parametrize("absolute_vwap", [True, False])
+def test_reserved_structural_rejection_rolls_back_before_reset(
+    monkeypatch, absolute_vwap
+):
     runner, _ = _execution_runner(monkeypatch, ce_ok=True, pe_ok=False)
     events = []
     runner._mark_directional_dedup_failed = lambda **kwargs: events.append(
@@ -479,11 +482,14 @@ def test_reserved_structural_rejection_rolls_back_before_reset(monkeypatch):
         net_rr=1.8,
         spread_pct=1.0,
     )
+    selection_args = {}
     runner._trade_candidate_selector = SimpleNamespace(
         _last_rejects={},
         min_option_premium=25.0,
         max_option_premium=650.0,
-        select_ranked_candidates=lambda **kwargs: [candidate],
+        select_ranked_candidates=lambda **kwargs: (
+            selection_args.update(kwargs) or [candidate]
+        ),
     )
     runner._select_capital_eligible_candidate = lambda **kwargs: (candidate, {})
     signal = _signal("NFO:CE")
@@ -492,6 +498,8 @@ def test_reserved_structural_rejection_rolls_back_before_reset(monkeypatch):
         metadata={
             **signal.metadata,
             "atm_strike": 25000,
+            "vwap_structural_invalidation": absolute_vwap,
+            "bracket_anchor_mode": "absolute_level" if absolute_vwap else "distance",
             "candidate_snapshots": [
                 {
                     "symbol": "NFO:CE",
@@ -516,6 +524,9 @@ def test_reserved_structural_rejection_rolls_back_before_reset(monkeypatch):
         100.0,
         datetime.now(timezone.utc),
         trace_id="characterize",
+    )
+    assert selection_args["absolute_bracket"] == (
+        ("NFO:CE", 90.0, 120.0) if absolute_vwap else None
     )
     assert result.reason == "direction_contract_not_passed", result
     assert result.details["research_context"]["marker"] == "research"

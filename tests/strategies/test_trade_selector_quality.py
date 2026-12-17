@@ -340,3 +340,95 @@ def test_candidate_cost_floor_does_not_charge_executable_entry_spread_twice(
     assert economics.allowed
     assert candidate.net_rr == pytest.approx(economics.net_rr)
     assert candidate.entry_price == 50.0
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_verified_absolute_bracket_uses_actual_economics_not_synthetic_floor(
+    monkeypatch, side
+):
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    monkeypatch.setenv("NIFTY_LOT_SIZE", "65")
+    symbol = f"NFO:NIFTY123{side}"
+    snapshot = base(symbol=symbol, side=side, ltp=100.0, bid=99.9, ask=100.0)
+    selector = TradeCandidateSelector()
+    args = dict(direction_bias=side, atm_strike=22000, gross_rr=1.5)
+
+    assert selector.select_ranked_candidates(**args, snapshots=[dict(snapshot)]) == []
+    ranked = selector.select_ranked_candidates(
+        **args,
+        snapshots=[snapshot],
+        absolute_bracket=(symbol, 95.0, 115.0),
+    )
+    assert len(ranked) == 1
+    candidate = ranked[0]
+    assert (candidate.entry_price, candidate.stop_loss, candidate.target) == (
+        100.0,
+        95.0,
+        115.0,
+    )
+    assert "verified_absolute_bracket" in candidate.reasons
+    assert "candidate_min_risk_distance" not in snapshot
+    economics = evaluate_net_reward_risk(
+        entry_price=100.0,
+        stop_price=95.0,
+        target_price=115.0,
+        quantity=65,
+        half_spread=(100.0 - 99.9) / 4.0,
+    )
+    assert economics.allowed
+    assert candidate.net_rr == pytest.approx(economics.net_rr)
+
+
+def test_absolute_bracket_does_not_change_other_contract_economics(monkeypatch):
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    selector = TradeCandidateSelector()
+    original = base(ltp=100.0, bid=99.9, ask=100.0)
+    other = base(symbol="NFO:NIFTYOTHERCE", strike=22050, bid=119.9, ask=120.0)
+    args = dict(direction_bias="CE", atm_strike=22000)
+    baseline = selector.select_ranked_candidates(**args, snapshots=[dict(other)])
+    ranked = selector.select_ranked_candidates(
+        **args,
+        snapshots=[original, other],
+        absolute_bracket=(original["symbol"], 95.0, 115.0),
+    )
+    assert len(baseline) == 1
+    assert len(ranked) == 2
+    assert next(c for c in ranked if c.symbol == other["symbol"]) == baseline[0]
+
+
+@pytest.mark.parametrize(
+    ("stop", "target", "quote_changes"),
+    [
+        (None, 115.0, {}),
+        (float("nan"), 115.0, {}),
+        (100.0, 115.0, {}),
+        (95.0, 100.0, {}),
+        (95.0, 108.0, {}),
+        (95.0, 115.0, {"tick_age_s": 99}),
+        (95.0, 115.0, {"bid": 90.0}),
+    ],
+)
+def test_absolute_bracket_cannot_bypass_geometry_cost_or_quote_gates(
+    monkeypatch, stop, target, quote_changes
+):
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    monkeypatch.setenv("NIFTY_LOT_SIZE", "65")
+    snapshot = base(**{"ltp": 100.0, "bid": 99.9, "ask": 100.0, **quote_changes})
+    selector = TradeCandidateSelector(max_option_spread_pct=1.0)
+    assert not selector.select_ranked_candidates(
+        direction_bias="CE",
+        atm_strike=22000,
+        snapshots=[snapshot],
+        absolute_bracket=(snapshot["symbol"], stop, target),
+    )
