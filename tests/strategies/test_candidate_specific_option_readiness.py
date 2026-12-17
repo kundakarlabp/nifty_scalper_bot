@@ -487,7 +487,9 @@ def test_reserved_structural_rejection_rolls_back_before_reset(
         _last_rejects={},
         min_option_premium=25.0,
         max_option_premium=650.0,
-        select_ranked_candidates=lambda **kwargs: selection_args.update(kwargs) or [candidate],
+        select_ranked_candidates=lambda **kwargs: (
+            selection_args.update(kwargs) or [candidate]
+        ),
     )
     runner._select_capital_eligible_candidate = lambda **kwargs: (candidate, {})
     signal = _signal("NFO:CE")
