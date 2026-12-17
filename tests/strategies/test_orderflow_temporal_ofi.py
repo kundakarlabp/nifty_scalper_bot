@@ -225,7 +225,8 @@ def test_verified_adverse_long_window_vetoes_neutral_short_and_depth(
         assert signal.metadata["effective_context_alignment"] is False
         assert signal.metadata["context_alignment_source"] is None
         assert (
-            signal.metadata["context_alignment_block_reason"] == "adverse_microstructure"
+            signal.metadata["context_alignment_block_reason"]
+            == "adverse_microstructure"
         )
 
 
@@ -250,7 +251,8 @@ def test_incomplete_long_window_is_not_verified_adverse_or_support(
     assert signal.metadata["ofi_3s_conflicts_side"] is False
     assert signal.metadata["effective_context_alignment"] is False
     assert (
-        signal.metadata["context_alignment_block_reason"] == "ofi_3s_insufficient_coverage"
+        signal.metadata["context_alignment_block_reason"]
+        == "ofi_3s_insufficient_coverage"
     )
 
 
@@ -280,7 +282,31 @@ def test_invalid_claimed_ofi_proof_cannot_fall_back_to_depth(
         assert signal is not None
         assert signal.metadata["ofi_evidence_invalid"] is True
         assert signal.metadata["effective_context_alignment"] is False
-        assert signal.metadata["context_alignment_block_reason"] == "ofi_evidence_invalid"
+        assert (
+            signal.metadata["context_alignment_block_reason"] == "ofi_evidence_invalid"
+        )
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"ofi_1s_complete": False}, "ofi_evidence_invalid"),
+        ({"ofi_3s_normalized": -0.5}, "adverse_microstructure"),
+        ({}, "underlying_direction_mismatch"),
+    ],
+)
+def test_direction_mismatch_cannot_hide_invalid_or_adverse_flow(
+    monkeypatch, changes, expected
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.5, supports=True)
+    indicators["direction_bias"] = "PE"
+    indicators.update(changes)
+    signal = _strategy()._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert signal is not None
+    assert signal.metadata["effective_context_conflict"] is True
+    assert signal.metadata["effective_context_alignment"] is False
+    assert signal.metadata["context_alignment_block_reason"] == expected
 
 
 def test_explicitly_stale_context_cannot_confirm_despite_fresh_numeric_age(
@@ -300,7 +326,9 @@ def test_explicitly_stale_context_cannot_confirm_despite_fresh_numeric_age(
     "interruption",
     [{"stale_data_used": True}, {"bid": 0.0}, {"depth": {}}],
 )
-def test_depth_persistence_does_not_bridge_invalid_book(monkeypatch, interruption) -> None:
+def test_depth_persistence_does_not_bridge_invalid_book(
+    monkeypatch, interruption
+) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     clock = [100.0]
     monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
