@@ -37,7 +37,7 @@ Runtime role:
   and basket eligibility before affordability and again before final order routing.
 - Routes independently qualified nearby options when the selected premium is
   too low or one lot is cash-unaffordable. Reuses the app's bounded capacity
-  evidence, canonical quotes and existing contract/strike guards; never
+  evidence, canonical quotes, execution spread cap and existing contract/strike guards; never
   transplants a selected option's thesis or authorizes an order from readiness.
 - Rejects changed-contract premium plans whose materialized stop widens beyond
   the selected candidate or lacks finite, same-contract entry/exit geometry.
@@ -14095,6 +14095,11 @@ class StrategyRunner:
         ceiling = policy.max_premium
         max_age_ms = float(app_settings.ORDER_MAX_QUOTE_AGE_MS)
         max_spread_pct = float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5")
+        # The selected leg is reference evidence, not an order candidate.
+        # An alternative, however, must satisfy the binding execution spread
+        # cap before it can suppress a farther eligible leg. Preserve any
+        # tighter pre-existing reference/route limit.
+        candidate_spread_pct = min(max_spread_pct, policy.execution_max_spread_pct)
         for quote_symbol in (selected, candidate):
             quote = self._get_cached_quote_for_live_entry(quote_symbol)
             if not isinstance(quote, Mapping):
@@ -14107,7 +14112,9 @@ class StrategyRunner:
                 quote,
                 live_mode=True,
                 max_tick_age_ms=max_age_ms,
-                max_spread_pct=max_spread_pct,
+                max_spread_pct=(
+                    candidate_spread_pct if quote_symbol == candidate else max_spread_pct
+                ),
                 require_depth=False,
                 min_real_ticks_last_60s=0,
             )
