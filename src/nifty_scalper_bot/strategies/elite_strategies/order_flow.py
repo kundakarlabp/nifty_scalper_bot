@@ -10,7 +10,10 @@ Observability: _should_log_context_evidence emits one per-symbol evidence
 snapshot every five minutes, or a material state change at most once per
 minute. Numeric tick, OFI and depth churn do not cause additional INFO logs.
 Expose elapsed monotonic holdoff time beside its effective configured duration.
-Safety: logging cadence does not change context votes or signal metadata.
+Safety: a verified adverse three-second OFI window vetoes confirmation even
+when one-second OFI is unavailable or positive. Incomplete windows remain
+unverified; distinct-book depth persistence cannot bridge invalid evidence.
+Logging cadence does not change context votes or signal metadata.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from __future__ import annotations
 import os
 import time
 import zlib
+from math import isfinite
 from typing import Any, Mapping
 
 from nifty_scalper_bot.core.orderflow_shadow_bus import publish_orderflow_research
@@ -97,9 +101,9 @@ def _depth_conflicts_side(
 def _safe_float_value(value: Any) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return number if number == number else None
+    return number if isfinite(number) else None
 
 
 def _stable_quote_version(value: Any) -> int:
@@ -217,11 +221,13 @@ class OrderFlowStrategy(EliteStrategy):
         try:
             self._no_vote("stale_or_invalid_data")
             if current_price <= 0 or bool(indicators.get("stale_data_used")):
+                self._last_live_depth_support.pop(symbol, None)
                 return None
 
             bid = float(indicators.get("bid") or 0.0)
             ask = float(indicators.get("ask") or 0.0)
             if bid <= 0.0 or ask <= bid:
+                self._last_live_depth_support.pop(symbol, None)
                 self._no_vote("missing_bid_ask")
                 return None
             spread_pct = float(
@@ -244,6 +250,7 @@ class OrderFlowStrategy(EliteStrategy):
                 else 0.0
             )
             if total_bid + total_ask <= 0.0:
+                self._last_live_depth_support.pop(symbol, None)
                 self._no_vote("missing_depth")
                 return None
 
@@ -387,13 +394,41 @@ class OrderFlowStrategy(EliteStrategy):
                     threshold=ofi_threshold,
                 )
             )
+            # Validate the longer window independently of one-second readiness.
+            # A complete adverse window must never become neutral just because
+            # the shorter window is missing, weak or temporarily positive.
+            ofi_3s_covered = bool(
+                indicators.get("ofi_3s_complete") is True
+                and ofi_3s_updates >= 3
+                and ofi_3s_span >= 1.5
+            )
+            ofi_3s_verified = ofi_3s_covered and ofi_3s_value is not None
+            ofi_3s_conflicts_side = bool(
+                ofi_3s_verified
+                and ofi_3s_value is not None
+                and _depth_conflicts_side(
+                    ofi_3s_value,
+                    side=side,
+                    option_premium_domain=option_premium_domain,
+                    threshold=ofi_threshold,
+                )
+            )
+            ofi_evidence_invalid = bool(
+                (
+                    ofi_ready
+                    and (
+                        ofi_value is None
+                        or indicators.get("ofi_1s_complete") is False
+                    )
+                )
+                or (ofi_3s_covered and ofi_3s_value is None)
+            )
             # Book update count alone is not persistence: require actual
             # elapsed coverage and same-side flow over the longer window.
             ofi_sustained_confirmation = bool(
                 ofi_supports_side
-                and indicators.get("ofi_3s_complete") is True
-                and ofi_3s_updates >= 3
-                and ofi_3s_span >= 1.5
+                and not ofi_evidence_invalid
+                and ofi_3s_verified
                 and ofi_3s_value is not None
                 and _depth_supports_side(
                     ofi_3s_value,
@@ -407,18 +442,24 @@ class OrderFlowStrategy(EliteStrategy):
             tick_conflicts_side = bool(
                 not ofi_directional and tick_directional and not tick_supports_side
             )
-            flow_supports_side = (
-                ofi_supports_side if ofi_directional else tick_supports_side
+            flow_supports_side = bool(
+                not ofi_evidence_invalid
+                and not ofi_3s_conflicts_side
+                and (ofi_supports_side if ofi_directional else tick_supports_side)
             )
-            flow_conflicts_side = ofi_conflicts_side or tick_conflicts_side
+            flow_conflicts_side = (
+                ofi_conflicts_side or ofi_3s_conflicts_side or tick_conflicts_side
+            )
             flow_confirmation_source = (
                 "temporal_ofi" if ofi_directional else "tick_direction"
             )
 
             context_age_seconds = resolve_context_age_seconds(indicators)
             max_context_age = safe_float_env("ORDERFLOW_MAX_CONTEXT_AGE_SECONDS", 5.0)
-            context_fresh = context_age_seconds <= max_context_age and not bool(
-                indicators.get("stale_data_used")
+            context_fresh = bool(
+                context_age_seconds <= max_context_age
+                and indicators.get("context_fresh") is not False
+                and not indicators.get("stale_data_used")
             )
             direction_available = direction in {"CE", "PE"}
             side_aligns = bool(direction_available and direction == side)
@@ -433,7 +474,9 @@ class OrderFlowStrategy(EliteStrategy):
                 and direction_available
             )
             context_alignment_source: str | None = None
-            if ofi_directional:
+            if ofi_evidence_invalid or ofi_3s_conflicts_side:
+                pass
+            elif ofi_directional:
                 if ofi_sustained_confirmation and not strong_depth_conflicts_side:
                     context_alignment_source = "temporal_ofi"
             elif depth_supports_side and flow_supports_side and not flow_conflicts_side:
@@ -566,7 +609,9 @@ class OrderFlowStrategy(EliteStrategy):
 
             microstructure_supports_side = context_alignment_source is not None
             microstructure_conflicts_side = bool(
-                (ofi_directional and ofi_conflicts_side) or strong_depth_conflicts_side
+                ofi_conflicts_side
+                or ofi_3s_conflicts_side
+                or strong_depth_conflicts_side
             )
             effective_context_alignment = bool(
                 context_quality_eligible
@@ -591,14 +636,12 @@ class OrderFlowStrategy(EliteStrategy):
                     context_alignment_block_reason = "underlying_direction_mismatch"
                 elif microstructure_conflicts_side:
                     context_alignment_block_reason = "adverse_microstructure"
+                elif ofi_evidence_invalid:
+                    context_alignment_block_reason = "ofi_evidence_invalid"
                 elif ofi_reversal_holdoff_active:
                     context_alignment_block_reason = "ofi_reversal_holdoff"
                 elif ofi_directional and ofi_supports_side:
-                    if (
-                        indicators.get("ofi_3s_complete") is not True
-                        or ofi_3s_updates < 3
-                        or ofi_3s_span < 1.5
-                    ):
+                    if not ofi_3s_verified:
                         context_alignment_block_reason = "ofi_3s_insufficient_coverage"
                     else:
                         context_alignment_block_reason = "ofi_3s_not_aligned"
@@ -662,6 +705,9 @@ class OrderFlowStrategy(EliteStrategy):
                 "ofi_3s_span_seconds": ofi_3s_span,
                 "ofi_3s_complete": indicators.get("ofi_3s_complete") is True,
                 "ofi_sustained_confirmation": ofi_sustained_confirmation,
+                "ofi_3s_verified": ofi_3s_verified,
+                "ofi_3s_conflicts_side": ofi_3s_conflicts_side,
+                "ofi_evidence_invalid": ofi_evidence_invalid,
                 "ofi_source": indicators.get("ofi_source"),
                 "ofi_unavailable_reason": ofi_unavailable_reason,
                 "ofi_threshold": ofi_threshold,
@@ -781,6 +827,9 @@ class OrderFlowStrategy(EliteStrategy):
                         "ofi_update_count_3s": ofi_3s_updates,
                         "ofi_3s_complete": indicators.get("ofi_3s_complete") is True,
                         "ofi_sustained_confirmation": ofi_sustained_confirmation,
+                        "ofi_3s_verified": ofi_3s_verified,
+                        "ofi_3s_conflicts_side": ofi_3s_conflicts_side,
+                        "ofi_evidence_invalid": ofi_evidence_invalid,
                         "ofi_reversal_holdoff_active": ofi_reversal_holdoff_active,
                         "ofi_unavailable_reason": ofi_unavailable_reason,
                         "depth_imbalance": round(depth_imbalance, 4),
@@ -789,6 +838,7 @@ class OrderFlowStrategy(EliteStrategy):
                 )
             return signal
         except Exception as exc:
+            self._last_live_depth_support.pop(symbol, None)
             LOGGER.error(
                 "Failure in OrderFlowStrategy._evaluate_signal: %s",
                 exc,
