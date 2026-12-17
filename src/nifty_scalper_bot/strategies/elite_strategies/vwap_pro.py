@@ -20,6 +20,8 @@ Directional VOLATILE admission in LIVE and replay requires a completed VWAP rete
 causal option volume and an executable quote within the continuation band.
 Strict TREND and momentum use the same completed-bar volume baseline.
 LIVE continuations require a fresh bid above the rebreak and an in-band ask.
+The ordinary TREND executable distance check uses the ask's own ATR floor,
+consistent with the false-LTP-veto recovery; configured ceilings are unchanged.
 A strict TREND continuation can correct an outlying LTP distance veto using
 an in-band executable ask, without widening either distance limit.
 Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
@@ -1677,6 +1679,24 @@ class VWAPProStrategy(EliteStrategy):
                         bid = _optional_float(indicators.get("bid"))
                         ask = _optional_float(indicators.get("ask"))
                         quote_failure = None
+                        quote_atr = atr_safe
+                        quote_distance_fraction = continuation_allowed_distance
+                        # Use the executable price for both sides of the
+                        # distance calculation, as in the earlier LTP recovery.
+                        # Preserve the distinct research and VOLATILE policies.
+                        if (
+                            is_live
+                            and trend_momentum_regime == MarketRegime.TREND
+                            and not self._research_adaptive_continuation_distance
+                            and not self._research_local_anchor
+                            and ask is not None
+                            and ask > 0
+                        ):
+                            quote_atr = max(atr, ask * 0.01, 1.0)
+                            quote_distance_fraction = max(
+                                self._max_distance_fraction,
+                                self._max_atr_distance_mult * quote_atr / vwap,
+                            )
                         if (
                             bid is None or ask is None
                             or not 0 < bid < ask
@@ -1691,8 +1711,8 @@ class VWAPProStrategy(EliteStrategy):
                         elif bid <= max(prior_high, vwap):
                             quote_failure = "vwap_trend_rebreak_bid_lost"
                         elif (
-                            (ask - vwap) / atr_safe > continuation_distance_limit
-                            or (ask - vwap) / vwap > continuation_allowed_distance
+                            (ask - vwap) / quote_atr > continuation_distance_limit
+                            or (ask - vwap) / vwap > quote_distance_fraction
                         ):
                             quote_failure = "vwap_trend_rebreak_ask_outside_band"
                         if quote_failure:
