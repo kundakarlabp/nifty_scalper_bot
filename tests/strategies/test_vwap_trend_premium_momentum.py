@@ -1924,9 +1924,7 @@ def test_missed_completed_session_vwap_touch_recovers_expired_cache(
 
     # The same completed touch already observed by an uninterrupted evaluator
     # owns exactly the same structural identity and executable risk geometry.
-    _, uninterrupted = _evaluate(
-        monkeypatch, **inputs, cached_thesis_anchor=new_anchor
-    )
+    _, uninterrupted = _evaluate(monkeypatch, **inputs, cached_thesis_anchor=new_anchor)
     assert uninterrupted is not None
     assert uninterrupted.metadata["vwap_missed_touch_recovered"] is False
     assert recovered.metadata["setup_id"] == uninterrupted.metadata["setup_id"]
@@ -1975,7 +1973,7 @@ def test_expired_cache_cannot_renew_without_actual_same_domain_touch(
 @pytest.mark.parametrize(
     ("changes", "reason"),
     [
-        ({"bid": 102.0}, "vwap_trend_rebreak_bid_lost"),
+        ({"bid": 102.0, "ask": 102.1}, "vwap_trend_rebreak_bid_lost"),
         ({"quote_depth_valid": False}, "vwap_trend_rebreak_quote_invalid"),
     ],
 )
