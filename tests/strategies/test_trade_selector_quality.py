@@ -47,9 +47,10 @@ def test_valid_selected_and_rr():
         stop_price=candidate.stop_loss,
         target_price=candidate.target,
         quantity=65,
-        half_spread=1.0,
+        half_spread=0.5,
     )
     assert economics.allowed is True
+    assert candidate.net_rr == pytest.approx(economics.net_rr)
 
 
 def test_far_otm_rejected():
@@ -293,3 +294,49 @@ def test_nonfinite_live_age_env_cannot_relax_bound(monkeypatch):
     assert is_live is True
     assert age <= 2.5
     assert selector_module._float_env("LIVE_CANDIDATE_MAX_TICK_AGE_S", 2.5) == 2.5
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_candidate_cost_floor_does_not_charge_executable_entry_spread_twice(
+    monkeypatch, side
+):
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+    from nifty_scalper_bot.risk.net_rr_gate import minimum_risk_distance_for_net_rr
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    monkeypatch.setenv("NIFTY_LOT_SIZE", "65")
+    snapshot = base(
+        symbol=f"NFO:NIFTY123{side}",
+        side=side,
+        ltp=50.0,
+        bid=49.65,
+        ask=50.0,
+        atr_option=1.0,
+    )
+    selector = TradeCandidateSelector()
+    ranked = selector.select_ranked_candidates(
+        direction_bias=side, atm_strike=22000, snapshots=[snapshot]
+    )
+    assert len(ranked) == 1
+    candidate = ranked[0]
+    exit_only_half_spread = (50.0 - 49.65) / 4.0
+    expected_floor = minimum_risk_distance_for_net_rr(
+        entry_price=50.0,
+        gross_rr=2.0,
+        quantity=65,
+        half_spread=exit_only_half_spread,
+        maximum_distance=30.0,
+    )
+    assert snapshot["candidate_min_risk_distance"] == expected_floor
+    economics = evaluate_net_reward_risk(
+        entry_price=50.0,
+        stop_price=candidate.stop_loss,
+        target_price=candidate.target,
+        quantity=65,
+        half_spread=exit_only_half_spread,
+    )
+    assert economics.allowed
+    assert candidate.net_rr == pytest.approx(economics.net_rr)
+    assert candidate.entry_price == 50.0

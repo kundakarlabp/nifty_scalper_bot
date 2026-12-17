@@ -305,7 +305,19 @@ def test_duplicate_terminal_callbacks_remain_idempotent(tmp_path) -> None:
     assert pm._terminal_orders["exit-1"].lifecycle_applied is True
 
 
-def test_persistent_position_after_grace_gets_orphan_protection(tmp_path) -> None:
+def test_persistent_position_after_grace_gets_orphan_protection(
+    tmp_path, monkeypatch
+) -> None:
+    from nifty_scalper_bot.execution import position_manager as pm_module
+
+    # Drive only the position manager's clock; scheduler or persistence delays
+    # must not consume the simulated broker-settlement interval.
+    clock = [time.monotonic()]
+    monkeypatch.setattr(
+        pm_module,
+        "time",
+        SimpleNamespace(time=time.time, monotonic=lambda: clock[0]),
+    )
     pm = _position_manager(tmp_path)
     bm = _bracket_manager()
     pm._recently_flat_exit_grace_seconds = 0.25
@@ -316,8 +328,7 @@ def test_persistent_position_after_grace_gets_orphan_protection(tmp_path) -> Non
     assert pm.get_position(SYMBOL) is None
     assert bm.is_symbol_managed(SYMBOL) is False
 
-    pm._recently_flat_exit_until_monotonic[SYMBOL] = 0.0
-    pm._recently_flat_exit_metadata[SYMBOL].grace_until_monotonic = 0.0
+    clock[0] += 0.26
     pm.synchronize_with_broker([_broker_row()])
     restored = pm.get_position(SYMBOL)
     assert restored is not None
