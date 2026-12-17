@@ -471,3 +471,43 @@ def test_replacement_fail_closed_on_invalid_final_evidence(
     field: str, value: object, reason: str
 ) -> None:
     assert _replacement_reason(**{field: value}) == reason
+
+
+@pytest.mark.parametrize(
+    ("target", "gross_rr", "floor_viable", "repair_viable", "adjusted"),
+    [
+        (95.0, 1.5, False, True, False),
+        (85.35, 1.5, False, True, True),
+        (83.0, 1.5, False, False, False),
+        (83.0, 4.0, True, False, False),
+    ],
+)
+def test_actual_bracket_economics_override_hypothetical_floor(
+    monkeypatch, target, gross_rr, floor_viable, repair_viable, adjusted
+):
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    monkeypatch.setenv("MAX_NET_RR_TARGET_UPLIFT_R", "0.75")
+    monkeypatch.setenv("MAX_NET_RR_TARGET_UPLIFT_PCT", "2.5")
+    signal = _signal(
+        stop_loss=77.47,
+        take_profit=target,
+        premium_target_rr=gross_rr,
+        bracket_anchor_mode="distance",
+        entry_price=80.10,
+        bid=79.90,
+        ask=80.10,
+    )
+    result = apply_cost_aware_risk_floor(
+        signal, entry_price=80.10, quantity=65, half_spread=0.10
+    )
+    assert result.metadata["premium_cost_floor_viable"] is floor_viable
+    assert result.metadata["premium_cost_target_repair_viable"] is repair_viable
+    assert bool(result.metadata.get("premium_cost_target_adjusted")) is adjusted
+    assert result.stop_loss == signal.stop_loss
+    assert result.quantity == signal.quantity
+    final = evaluate_final_net_rr(result)
+    assert final is not None and final.allowed is repair_viable
+    if adjusted:
+        assert target < result.take_profit <= target + 0.75 * (80.10 - 77.47)
+    else:
+        assert result.take_profit == target
