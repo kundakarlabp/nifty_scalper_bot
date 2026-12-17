@@ -8,7 +8,8 @@ Rates current as of June 2026 (post Budget 2026-27, effective 1 Apr 2026):
 - GST: 18% on (brokerage + exchange txn charge + SEBI charges)
 - Stamp duty: 0.003% of premium, buy side only
 
-Responsibility: Own transaction-fee and protective stop-limit loss estimates.
+Responsibility: Own transaction-fee, executable-entry spread accounting and
+protective stop-limit loss estimates.
 Safety: A stop-limit reserve assumes execution at the limit; it is not a
 maximum-loss guarantee.
 
@@ -73,6 +74,26 @@ def minimum_net_reward_risk() -> float:
     except (TypeError, ValueError):
         return 1.5
     return max(0.0, parsed) if math.isfinite(parsed) else 1.5
+
+
+def cost_half_spread_for_buy_entry(
+    *, entry_price: float, ask_price: float | None, observed_half_spread: float
+) -> float:
+    """Convert observed half-spread to the round-trip model's per-side input.
+
+    At an executable BUY ask or higher, the entry crossing is already in the
+    premium. Reserve only the future exit crossing. Without that evidence,
+    retain the full two-sided spread reserve.
+    """
+    spread = max(0.0, float(observed_half_spread))
+    if (
+        ask_price is not None
+        and math.isfinite(ask_price)
+        and ask_price > 0.0
+        and entry_price + 1e-9 >= ask_price
+    ):
+        return spread / 2.0
+    return spread
 
 
 def estimate_order_cost(*, turnover: float, side: str) -> float:
