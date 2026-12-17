@@ -13,7 +13,8 @@ Runtime role:
   callback path; reuses the already-bound canonical CandleEngine per symbol.
 - On an accepted signal, prepares execution state and hands off to the order
   path (OrderManager) for placement; there is no separate runner executor.
-  Preserves original target-cost geometry for the final cumulative uplift cap.
+  Preserves original target-cost geometry for the final cumulative uplift cap;
+  a hypothetical economic floor cannot veto verified viable bracket economics.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
@@ -20632,7 +20633,10 @@ class StrategyRunner:
                     half_spread=quote_half_spread,
                 )
                 metadata = dict(signal.metadata or {})
-                if metadata.get("premium_cost_floor_viable") is False:
+                if (
+                    metadata.get("premium_cost_floor_viable") is False
+                    and metadata.get("premium_cost_target_repair_viable") is not True
+                ):
                     return _reject_after_dedup(
                         reason="premium_cost_geometry_unviable",
                         details={

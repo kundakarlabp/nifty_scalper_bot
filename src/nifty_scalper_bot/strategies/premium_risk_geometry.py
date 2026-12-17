@@ -2,6 +2,7 @@
 
 Responsibilities:
 - Provide side-effect-free premium stop/target materialization and one-shot cost repair.
+- Judge actual bracket economics; hypothetical distance floors are diagnostic.
 - Validate selected replacement contract geometry before execution handoff.
 - Reject non-finite numeric proof and never widen a selected candidate stop.
 
@@ -280,7 +281,8 @@ def apply_cost_aware_risk_floor(
     cap for an indivisible option lot.  The strategy stop is now immutable here.
     When costs erode an otherwise-valid distance-anchored setup, only the target
     may receive the existing bounded uplift; the final net-R:R and risk gates
-    remain authoritative immediately before broker submission.
+    remain authoritative immediately before broker submission. The hypothetical
+    fixed-R distance floor is diagnostic, not proof of actual bracket viability.
     """
 
     entry = float(entry_price or 0.0)
@@ -327,19 +329,12 @@ def apply_cost_aware_risk_floor(
     updated["premium_cost_floor_quantity"] = int(quantity)
     updated["premium_cost_floor_half_spread"] = spread
     updated["premium_cost_floor_applied"] = False
-    if floor is None:
-        updated["premium_cost_floor_viable"] = False
-        updated["premium_cost_target_repair_viable"] = False
-        return dataclasses.replace(signal, metadata=updated)
+    updated["premium_cost_floor_viable"] = floor is not None
 
-    updated["premium_cost_floor_viable"] = True
-    if current_distance + 1e-9 >= floor:
-        updated["premium_cost_target_repair_viable"] = True
-        return dataclasses.replace(signal, metadata=updated)
-
-    # Feed the exact execution entry and spread into the existing target-only
-    # repair helper.  This keeps stop distance and therefore one-lot loss risk
-    # unchanged.  A repair outside the bounded target-uplift policy fails closed.
+    # The actual target can differ from the hypothetical fixed-R target. The
+    # canonical target helper returns the existing target when actual net RR
+    # already passes, a bounded repair when possible, or None otherwise.
+    # Never infer actual viability from the hypothetical distance floor.
     updated["entry_price"] = entry
     updated["half_spread"] = spread
     # Signal.quantity is strategy lots; the cost helper requires broker units.
