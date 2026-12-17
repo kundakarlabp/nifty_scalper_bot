@@ -7,6 +7,7 @@ Key responsibilities:
     - Reject costly VWAP continuation retries against durable first-attempt prices.
     - Revalidate original entry limits before repricing an unfilled broker order.
     - Finalize automatic TP1 only after protected entry price and sizing are final.
+    - Preserve the original cumulative target-cost repair allowance.
     - Own bracket-anchor provenance and execution preflight quote selection directly;
       extract cached quote diagnostics once per candidate.
     - Delegate unchanged order operations to ``order_manager_core``.
@@ -184,8 +185,8 @@ def _cost_adjust_entry_target(manager: Any, kwargs: dict[str, Any]) -> dict[str,
 
     The stop, entry, quantity and final risk gate are never changed. Explicit
     technical/absolute targets are immutable. If transaction costs require more
-    than the bounded uplift allowed by ``minimum_target_for_net_rr``, this helper
-    returns the order unchanged so the final risk gate still rejects it.
+    than the original cumulative uplift allowed by ``minimum_target_for_net_rr``,
+    return the order unchanged so the final risk gate still rejects it.
     """
     if not bool(kwargs.get("check_risk", True)):
         return kwargs
@@ -215,6 +216,30 @@ def _cost_adjust_entry_target(manager: Any, kwargs: dict[str, Any]) -> dict[str,
     if not (stop < entry < target):
         return kwargs
 
+    uplift_origin = None
+    base_target = target
+    if provenance.get("premium_cost_target_adjusted") is True:
+        arrival = _positive_float(provenance.get("entry_arrival_price"))
+        original_risk = _positive_float(
+            provenance.get("premium_cost_floor_original_distance")
+        )
+        original_target = _positive_float(
+            provenance.get("premium_cost_floor_original_target")
+        )
+        runner_target = _positive_float(provenance.get("premium_cost_adjusted_target"))
+        if (
+            arrival is None
+            or original_risk is None
+            or original_target is None
+            or runner_target is None
+            or not (original_risk < arrival < original_target < runner_target)
+            or abs(target - (runner_target + (entry - arrival))) > 0.01
+        ):
+            # Missing or inconsistent provenance cannot grant another uplift.
+            return kwargs
+        uplift_origin = (arrival, original_risk, original_target)
+        base_target = entry + (original_target - arrival)
+
     metadata: dict[str, Any] = {}
     quote_getter = getattr(manager, "_get_latest_quote_safe", None)
     diagnostics = getattr(manager, "_extract_quote_diagnostics", None)
@@ -239,16 +264,16 @@ def _cost_adjust_entry_target(manager: Any, kwargs: dict[str, Any]) -> dict[str,
         take_profit=target,
         metadata=metadata,
     )
-    adjusted_target = minimum_target_for_net_rr(signal)
+    adjusted_target = minimum_target_for_net_rr(signal, uplift_origin=uplift_origin)
     if adjusted_target is None or adjusted_target <= target + 1e-9:
         return kwargs
 
     risk_points = entry - stop
-    old_rr = (target - entry) / risk_points
+    old_rr = (base_target - entry) / risk_points
     new_rr = (adjusted_target - entry) / risk_points
     adjusted_provenance = dict(provenance)
     adjusted_provenance["net_rr_target_adjusted"] = True
-    adjusted_provenance.setdefault("original_take_profit", float(target))
+    adjusted_provenance.setdefault("original_take_profit", float(base_target))
     adjusted_provenance["cost_adjusted_take_profit"] = float(adjusted_target)
     adjusted_provenance["net_rr_target_adjustment_r"] = float(new_rr - old_rr)
 
@@ -264,7 +289,7 @@ def _cost_adjust_entry_target(manager: Any, kwargs: dict[str, Any]) -> dict[str,
             symbol,
             entry,
             stop,
-            target,
+            base_target,
             adjusted_target,
             old_rr,
             new_rr,
@@ -273,7 +298,7 @@ def _cost_adjust_entry_target(manager: Any, kwargs: dict[str, Any]) -> dict[str,
                 "symbol": symbol,
                 "entry": entry,
                 "stop_loss": stop,
-                "original_take_profit": target,
+                "original_take_profit": base_target,
                 "adjusted_take_profit": adjusted_target,
                 "old_gross_rr": old_rr,
                 "new_gross_rr": new_rr,

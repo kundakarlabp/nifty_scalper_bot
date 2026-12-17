@@ -9,6 +9,10 @@ from nifty_scalper_bot.risk.net_rr_gate import (
     evaluate_final_net_rr,
     minimum_target_for_net_rr,
 )
+from nifty_scalper_bot.strategies.premium_risk_geometry import (
+    apply_cost_aware_risk_floor,
+)
+from nifty_scalper_bot.strategies.signal_generator import Signal
 
 
 SYMBOL = "NFO:NIFTY2681824200CE"
@@ -203,3 +207,144 @@ def test_target_repair_uses_same_executable_ask_spread_model_as_final_gate(
     )
     previous = evaluate_final_net_rr(previous_tick)
     assert previous is not None and not previous.allowed
+
+
+@pytest.mark.parametrize(
+    ("risk_cap", "pct_cap", "bid", "can_repair"),
+    [
+        ("0.60", "2.5", 79.95, True),
+        ("0.60", "2.5", 79.70, False),
+        ("0.75", "1.8", 79.70, False),
+    ],
+)
+def test_runtime_uses_only_remaining_original_target_allowance(
+    monkeypatch, risk_cap, pct_cap, bid, can_repair
+) -> None:
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    monkeypatch.setenv("MAX_NET_RR_TARGET_UPLIFT_R", risk_cap)
+    monkeypatch.setenv("MAX_NET_RR_TARGET_UPLIFT_PCT", pct_cap)
+    initial = Signal(
+        symbol=LIVE_SYMBOL,
+        action="BUY",
+        quantity=1,
+        confidence=0.85,
+        reason="setup",
+        stop_loss=77.47,
+        take_profit=85.35,
+        metadata={
+            "entry_price": 80.10,
+            "bid": 79.90,
+            "ask": 80.10,
+            "bracket_anchor_mode": "distance",
+        },
+    )
+    repaired = apply_cost_aware_risk_floor(
+        initial, entry_price=80.10, quantity=65, half_spread=0.10
+    )
+    assert repaired.metadata["premium_cost_target_adjusted"] is True
+    assert repaired.take_profit > initial.take_profit
+    # A repeated runner invocation cannot consume another repair allowance.
+    assert (
+        apply_cost_aware_risk_floor(
+            repaired, entry_price=80.10, quantity=65, half_spread=0.30
+        )
+        is repaired
+    )
+
+    # Match the order manager's protected price and translated distance bracket.
+    entry = 80.35
+    delta = entry - 80.10
+    stop = round(initial.stop_loss + delta, 2)
+    target = round(repaired.take_profit + delta, 2)
+    provenance = {
+        **repaired.metadata,
+        "entry_arrival_price": 80.10,
+    }
+    quote = {"bid": bid, "ask": 80.30}
+    manager = SimpleNamespace(
+        _get_latest_quote_safe=lambda _symbol: quote,
+        _extract_quote_diagnostics=lambda snapshot: snapshot,
+    )
+    kwargs = {
+        "symbol": LIVE_SYMBOL,
+        "side": "BUY",
+        "quantity": 65,
+        "price": entry,
+        "stop_loss": stop,
+        "take_profit": target,
+        "check_risk": True,
+        "intent": "ENTRY",
+        "trade_provenance": provenance,
+    }
+    original_at_entry = initial.take_profit + delta
+    cap = original_at_entry + min(
+        (80.10 - initial.stop_loss) * float(risk_cap),
+        80.10 * float(pct_cap) / 100,
+    )
+    fresh_signal = SimpleNamespace(
+        symbol=LIVE_SYMBOL,
+        action="BUY",
+        quantity=65,
+        entry_price=entry,
+        stop_loss=stop,
+        take_profit=target,
+        metadata=quote,
+    )
+    assert not evaluate_final_net_rr(fresh_signal).allowed
+    # Before the correction the second stage would grant a fresh full cap.
+    unconstrained = minimum_target_for_net_rr(fresh_signal)
+    assert unconstrained is not None and unconstrained > target
+    adjusted = _cost_adjust_entry_target(manager, kwargs)
+    if can_repair:
+        assert adjusted["take_profit"] > target
+        assert adjusted["take_profit"] <= cap + 1e-9
+        assert adjusted["stop_loss"] == stop
+        assert adjusted["quantity"] == 65
+        assert adjusted["price"] == entry
+        assert adjusted["trade_provenance"]["original_take_profit"] == pytest.approx(
+            original_at_entry
+        )
+        assert adjusted["trade_provenance"]["net_rr_target_adjustment_r"] == (
+            pytest.approx(
+                (adjusted["take_profit"] - original_at_entry) / (entry - stop)
+            )
+        )
+        final = SimpleNamespace(
+            **{**fresh_signal.__dict__, "take_profit": adjusted["take_profit"]}
+        )
+        assert evaluate_final_net_rr(final).allowed
+        assert _cost_adjust_entry_target(manager, adjusted) is adjusted
+    else:
+        assert unconstrained > cap
+        assert adjusted is kwargs
+        assert not evaluate_final_net_rr(fresh_signal).allowed
+
+
+@pytest.mark.parametrize(
+    "missing_or_bad",
+    [
+        {"entry_arrival_price": None},
+        {"premium_cost_floor_original_distance": None},
+        {"premium_cost_floor_original_target": float("nan")},
+        {"premium_cost_adjusted_target": 86.0},
+    ],
+)
+def test_runtime_cannot_replenish_uplift_with_unverified_origin(missing_or_bad):
+    kwargs = {
+        "symbol": LIVE_SYMBOL,
+        "side": "BUY",
+        "quantity": 65,
+        "price": 80.35,
+        "stop_loss": 77.72,
+        "take_profit": 86.85,
+        "trade_provenance": {
+            "bracket_anchor_mode": "distance",
+            "premium_cost_target_adjusted": True,
+            "entry_arrival_price": 80.10,
+            "premium_cost_floor_original_distance": 2.63,
+            "premium_cost_floor_original_target": 85.35,
+            "premium_cost_adjusted_target": 86.60,
+            **missing_or_bad,
+        },
+    }
+    assert _cost_adjust_entry_target(SimpleNamespace(), kwargs) is kwargs

@@ -4,6 +4,7 @@ Responsibilities:
 - NetRRResult reports net and gross reward/risk with execution friction.
 - Final gate combines selected stop, target, quantity and cost assumptions.
 - Reuse cost_model for fees instead of separate approximations.
+- Bound cumulative target repair from the original distance geometry.
 
 Boundaries: This pure risk check does not submit, resize or reconcile broker orders.
 Safety: Infeasible or uncertain net expectancy fails the final entry gate.
@@ -198,15 +199,22 @@ def evaluate_final_net_rr(signal: Any) -> NetRRResult | None:
     )
 
 
-def minimum_target_for_net_rr(signal: Any, *, tick_size: float = 0.05) -> float | None:
+def minimum_target_for_net_rr(
+    signal: Any,
+    *,
+    tick_size: float = 0.05,
+    uplift_origin: tuple[float, float, float] | None = None,
+) -> float | None:
     """Return the smallest bounded BUY-option target satisfying final net RR.
 
     The final gate remains authoritative. This helper only compensates
     transaction-cost erosion of an already valid distance-based strategy target.
     The repair is bounded independently in risk units and as a percentage of
     entry premium, so tight stops can absorb fixed one-lot costs without allowing
-    an unbounded or unrealistic target expansion. If the configured net RR cannot
-    be reached inside both caps, ``None`` is returned and the caller fails closed.
+    an unbounded or unrealistic target expansion. For a previously repaired
+    distance bracket, uplift_origin is (original entry, stop distance, target).
+    Translate that target to the current entry without replenishing either cap.
+    If the configured net RR cannot be reached inside both caps, return None.
     """
     current = evaluate_final_net_rr(signal)
     if current is None:
@@ -231,11 +239,24 @@ def minimum_target_for_net_rr(signal: Any, *, tick_size: float = 0.05) -> float 
     risk_points = entry - stop
     if risk_points <= 0.0 or target <= entry:
         return None
-    current_gross_rr = (target - entry) / risk_points
-    cap_rr_target = entry + risk_points * (
-        current_gross_rr + _max_target_uplift_r()
-    )
-    cap_pct_target = target + entry * _max_target_uplift_pct() / 100.0
+    base_target = target
+    cap_entry = entry
+    cap_risk = risk_points
+    if uplift_origin is not None:
+        origin_entry, origin_risk, origin_target = uplift_origin
+        if not (
+            all(math.isfinite(v) for v in uplift_origin)
+            and 0.0 < origin_risk < origin_entry < origin_target
+        ):
+            return None
+        base_target = entry + (origin_target - origin_entry)
+        if target < base_target - 1e-9:
+            return None
+        # Repricing or a tightened stop must not replenish the allowance.
+        cap_entry = min(entry, origin_entry)
+        cap_risk = min(risk_points, origin_risk)
+    cap_rr_target = base_target + cap_risk * _max_target_uplift_r()
+    cap_pct_target = base_target + cap_entry * _max_target_uplift_pct() / 100.0
     cap_target = min(cap_rr_target, cap_pct_target)
     tick = float(tick_size) if math.isfinite(float(tick_size)) and tick_size > 0 else 0.05
     max_tick_target = math.floor((cap_target + 1e-12) / tick) * tick
