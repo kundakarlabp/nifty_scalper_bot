@@ -3,6 +3,7 @@
 Responsibilities: Reuse canonical quote/spread and entry-policy decisions,
 enforce premium/freshness limits, and rank by executable net economics using
 only the remaining spread crossing when entry is already the executable ask.
+Evaluate supplied verified absolute levels on their own contract, never on a replacement.
 Boundaries: Quote parsing and LIVE policy belong to execution.readiness
 and config.entry_policy; risk approval and broker orders remain external.
 Safety: Invalid quote proof or non-finite premium cannot authorize an entry.
@@ -30,6 +31,7 @@ from nifty_scalper_bot.risk.cost_model import (
 from nifty_scalper_bot.risk.expiry_gate import expiry_theta_block, midday_pause_block
 from nifty_scalper_bot.risk.net_rr_gate import minimum_risk_distance_for_net_rr
 from nifty_scalper_bot.utils.logging import get_logger, log_once_or_throttled
+from nifty_scalper_bot.utils.symbols import normalize_symbol
 
 LOGGER = get_logger(__name__)
 
@@ -195,6 +197,7 @@ class TradeCandidateSelector:
         atm_strike: int,
         snapshots: list[dict[str, Any]],
         gross_rr: float = 2.0,
+        absolute_bracket: tuple[str, float | None, float | None] | None = None,
     ) -> list[TradeCandidate]:
         blocked, gate_reason = expiry_theta_block()
         if not blocked:
@@ -254,6 +257,11 @@ class TradeCandidateSelector:
             "net_rr_insufficient": 0,
         }
         ltp_only_used = 0
+        absolute_symbol = (
+            normalize_symbol(absolute_bracket[0])
+            if absolute_bracket is not None
+            else ""
+        )
 
         for s in snapshots:
             side = str(s.get("side") or s.get("option_type") or "").upper()
@@ -446,33 +454,58 @@ class TradeCandidateSelector:
                 ask_price=ask if has_bid_ask else None,
                 observed_half_spread=half_spread,
             )
-            strategy_rr = rr_value
-            economic_floor = minimum_risk_distance_for_net_rr(
-                entry_price=entry,
-                gross_rr=strategy_rr,
-                quantity=parse_int_env(os.getenv("NIFTY_LOT_SIZE"), 65),
-                half_spread=cost_half_spread,
-                maximum_distance=entry * 0.60,
-            )
-            if economic_floor is None:
-                rejects["net_rr_insufficient"] += 1
-                self._log_reject(
-                    "net_rr_insufficient",
-                    symbol,
-                    throttle_key_parts=("net_rr_insufficient", symbol),
-                    entry=entry,
+            if (
+                absolute_bracket is not None
+                and absolute_symbol
+                and normalize_symbol(symbol) == absolute_symbol
+            ):
+                sl = self._f(absolute_bracket[1])
+                target = self._f(absolute_bracket[2])
+                # Fixed technical levels must remain intact. The actual ask
+                # must still lie strictly between them.
+                if sl is None or target is None or not (0.0 < sl < entry < target):
+                    rejects["invalid_rr"] += 1
+                    self._log_reject(
+                        "invalid_rr",
+                        symbol,
+                        throttle_key_parts=("invalid_rr", symbol, "absolute_bracket"),
+                        entry=entry,
+                        stop_loss=sl,
+                        target=target,
+                        reason="absolute_bracket_invalid",
+                    )
+                    continue
+                s.pop("candidate_min_risk_distance", None)
+                s["candidate_gross_rr"] = (target - entry) / (entry - sl)
+                reasons.append("verified_absolute_bracket")
+            else:
+                strategy_rr = rr_value
+                economic_floor = minimum_risk_distance_for_net_rr(
+                    entry_price=entry,
                     gross_rr=strategy_rr,
-                    reason="no_viable_distance",
+                    quantity=parse_int_env(os.getenv("NIFTY_LOT_SIZE"), 65),
+                    half_spread=cost_half_spread,
+                    maximum_distance=entry * 0.60,
                 )
-                continue
-            s["candidate_min_risk_distance"] = float(economic_floor)
-            s["candidate_gross_rr"] = float(strategy_rr)
-            risk = max(atr * 0.8, entry * 0.08, 5.0)
-            risk = max(min(18.0, max(4.0, risk)), economic_floor)
-            sl = entry - risk
-            if sl <= 0:
-                continue
-            target = entry + strategy_rr * risk
+                if economic_floor is None:
+                    rejects["net_rr_insufficient"] += 1
+                    self._log_reject(
+                        "net_rr_insufficient",
+                        symbol,
+                        throttle_key_parts=("net_rr_insufficient", symbol),
+                        entry=entry,
+                        gross_rr=strategy_rr,
+                        reason="no_viable_distance",
+                    )
+                    continue
+                s["candidate_min_risk_distance"] = float(economic_floor)
+                s["candidate_gross_rr"] = float(strategy_rr)
+                risk = max(atr * 0.8, entry * 0.08, 5.0)
+                risk = max(min(18.0, max(4.0, risk)), economic_floor)
+                sl = entry - risk
+                if sl <= 0:
+                    continue
+                target = entry + strategy_rr * risk
             rr = (target - entry) / (entry - sl)
             if rr < 1.5:
                 rejects["invalid_rr"] += 1
