@@ -89,6 +89,8 @@ def _evaluate(
                     start=1,
                 )
             ]
+            if prior:
+                prior[0].update(indicators.get("immediate_prior_overrides", {}))
             bars = list(reversed(prior)) + [
                 {
                     "timestamp": indicators.get(
@@ -1811,3 +1813,79 @@ def test_verified_ask_preserves_neutral_slope_absolute_geometry(monkeypatch, sid
     assert signal.target == pytest.approx(114.1)
     assert signal.metadata["premium_stop_distance"] == pytest.approx(4.25)
     assert signal.metadata["bracket_anchor_mode"] == "absolute_level"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"open": None},
+        {"open": float("nan")},
+        {"open": float("inf")},
+        {"open": 97.0},
+        {"open": 102.5},
+        {"low": 0.0},
+        {"close": 97.0},
+    ],
+)
+def test_strict_breakout_rejects_impossible_prior_geometry(
+    monkeypatch, side, overrides
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setattr(
+        VWAPProStrategy,
+        "_recover_thesis_anchor_from_history",
+        lambda self, *args, **kwargs: "2026-09-10T09:59:00+05:30",
+    )
+    strategy, signal = _evaluate(
+        monkeypatch,
+        side=side,
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        immediate_prior_overrides=overrides,
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "vwap_continuation_prior_geometry_invalid"
+
+
+@pytest.mark.parametrize("reference", [None, "invalid", float("nan"), -1.0])
+def test_unavailable_prior_vwap_is_momentum_not_retest(monkeypatch, reference):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    _, signal = _evaluate(
+        monkeypatch,
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        prior_session_vwap=reference,
+    )
+    assert signal is not None
+    assert signal.metadata["vwap_continuation_proof"] == "momentum_breakout"
+
+
+@pytest.mark.parametrize("prior_open", [97.0, 104.0, None, float("inf")])
+def test_optional_retest_requires_valid_prior_geometry(monkeypatch, prior_open):
+    strategy, signal = _evaluate(
+        monkeypatch,
+        retest=True,
+        low=100.0,
+        immediate_prior_overrides={"open": prior_open},
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "trend_momentum_prior_geometry_invalid"
+
+
+@pytest.mark.parametrize("prior_open", [99.0, 100.0, 101.5])
+def test_observed_vwap_touch_can_retest_without_bearish_candle_requirement(
+    monkeypatch, prior_open
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    _, signal = _evaluate(
+        monkeypatch,
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        prior_open=prior_open,
+    )
+    assert signal is not None
+    assert signal.metadata["vwap_continuation_proof"] == "retest_rebreak"
