@@ -701,6 +701,67 @@ def _independent_fallback_runner(monkeypatch, *, cash_fallback=False):
     return bot, manager, risk, orders, selected, candidate, quotes
 
 
+@pytest.mark.parametrize(
+    ("quality", "expected_tradable", "expected_depth"),
+    [
+        ({"tradable_quote": False}, False, True),
+        ({"hard_readiness_eligible": False}, False, True),
+        ({"depth": {"buy": [], "sell": []}}, True, False),
+        ({"depth": None, "depth_available": False}, True, False),
+        ({"tradable_quote": True}, True, True),
+    ],
+)
+def test_runner_preserves_canonical_quote_quality_in_strategy_context(
+    monkeypatch, quality, expected_tradable, expected_depth
+):
+    bot, manager, _risk, orders, _selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch)
+    )
+    manager.generate_signal.return_value = None
+    captured = Mock()
+    bot._indicator_engine.set_runtime_context = captured
+    price = quotes[candidate]["ltp"]
+    depth = {
+        "buy": [{"price": 54.85, "quantity": 100}],
+        "sell": [{"price": 55.05, "quantity": 100}],
+    }
+    canonical = {
+        **quotes[candidate],
+        "tradable_quote": True,
+        "depth": depth,
+        "depth_available": True,
+        **quality,
+    }
+    bot.get_quote = lambda symbol: canonical if symbol == candidate else None
+    bot._on_tick(
+        candidate,
+        {
+            "symbol": candidate,
+            "ltp": price,
+            "last_price": price,
+            "bid": quotes[candidate]["bid"],
+            "ask": quotes[candidate]["ask"],
+            "depth": depth,
+            "depth_available": True,
+            "tradable_quote": True,
+            "timestamp": time.time(),
+            "source": "ws",
+            "trace_id": "canonical-quote-quality",
+        },
+    )
+
+    snapshots = [
+        call.args[1]
+        for call in captured.call_args_list
+        if call.args[0] == candidate and "tradable_quote" in call.args[1]
+    ]
+    assert snapshots
+    assert snapshots[-1]["tradable_quote"] is expected_tradable
+    assert snapshots[-1]["depth_available"] is expected_depth
+    assert snapshots[-1]["quote_depth_valid"] is expected_depth
+    orders.submit.assert_not_called()
+
+
 @pytest.mark.parametrize("cash_fallback", [False, True])
 def test_independent_fallback_evaluates_own_signal(monkeypatch, cash_fallback) -> None:
     bot, manager, _risk, orders, selected, candidate, quotes = (

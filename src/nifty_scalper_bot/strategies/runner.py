@@ -7,6 +7,8 @@ Runtime role:
 - add_symbol returns false on denied admission without activating symbol state.
 - Receives DataHub or market-data callbacks and evaluates the active basket
   using cached bars, live quotes, readiness, regime, and quality gates.
+  Preserves explicit non-tradability and authoritative depth evidence in
+  the strategy snapshot; a valid-looking BBO cannot override a negative verdict.
 - Profiles slow tick stages without moving position protection off the ordered
   callback path; reuses the already-bound canonical CandleEngine per symbol.
 - On an accepted signal, prepares execution state and hands off to the order
@@ -16670,7 +16672,18 @@ class StrategyRunner:
                             )
                         else:
                             tick_map = {}
-                        depth_payload = quote_map.get("depth") or tick_map.get("depth")
+                        # DataHub delegates to the canonical MDM quote. An
+                        # explicit empty/negative current book must not revive
+                        # a cached runner tick's older depth.
+                        quote_quality_source = quote_map or tick_map
+                        depth_source = (
+                            quote_map
+                            if "depth" in quote_map
+                            or isinstance(quote_map.get("depth_available"), bool)
+                            or isinstance(quote_map.get("quote_depth_valid"), bool)
+                            else tick_map
+                        )
+                        depth_payload = depth_source.get("depth")
                         bid = (
                             quote_map.get("bid")
                             or quote_map.get("best_bid")
@@ -16721,13 +16734,32 @@ class StrategyRunner:
                             mid_f = _extract_float({"value": mid}, "value")
                             if spread_f is not None and mid_f not in (None, 0.0):
                                 spread_pct = (spread_f / mid_f) * 100.0
-                        tradable_quote = bool(quote_map.get("tradable_quote"))
-                        if (
-                            not tradable_quote
-                            and bid_f is not None
-                            and ask_f is not None
-                        ):
-                            tradable_quote = ask_f > bid_f
+                        # Reuse the existing execution quote contract for its
+                        # quality fields, not its eligibility verdict. Preserve
+                        # all existing freshness/spread/entry gates below.
+                        quote_proof = evaluate_execution_quote(
+                            symbol,
+                            {
+                                **quote_quality_source,
+                                "bid": bid_f,
+                                "ask": ask_f,
+                                "best_bid": bid_f,
+                                "best_ask": ask_f,
+                                "depth": depth_payload,
+                                "depth_available": depth_source.get("depth_available"),
+                                "quote_depth_valid": depth_source.get("quote_depth_valid"),
+                            },
+                            live_mode=live_direction_mode,
+                            max_tick_age_ms=float(app_settings.ORDER_MAX_QUOTE_AGE_MS),
+                            max_spread_pct=float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5"),
+                            require_depth=False,
+                        )
+                        tradable_quote = quote_proof.tradable_quote
+                        depth_known = (
+                            isinstance(depth_payload, Mapping)
+                            or isinstance(depth_source.get("depth_available"), bool)
+                            or isinstance(depth_source.get("quote_depth_valid"), bool)
+                        )
                         quote_age_s = self._runtime_quote_age_seconds(
                             symbol,
                             quote_map,
@@ -16762,8 +16794,11 @@ class StrategyRunner:
                                 or tick_map.get("sell_qty")
                                 or ask_qty,
                                 "depth": depth_payload,
-                                "depth_available": bool(
-                                    quote_map.get("depth_available") or depth_payload
+                                "depth_available": quote_proof.depth_available,
+                                # Clear obsolete per-symbol evidence on a new
+                                # snapshot with no explicit depth observation.
+                                "quote_depth_valid": (
+                                    quote_proof.depth_available if depth_known else None
                                 ),
                                 "tradable_quote": tradable_quote,
                                 "spread": spread,
