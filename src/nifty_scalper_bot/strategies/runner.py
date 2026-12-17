@@ -13,6 +13,7 @@ Runtime role:
   callback path; reuses the already-bound canonical CandleEngine per symbol.
 - On an accepted signal, prepares execution state and hands off to the order
   path (OrderManager) for placement; there is no separate runner executor.
+  Preserves original target-cost geometry for the final cumulative uplift cap.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
@@ -21081,6 +21082,7 @@ class StrategyRunner:
                     "contract_expiry": str(_contract_expiry) if _contract_expiry else None,
                     "premium_cost_target_adjusted": bool(metadata.get("premium_cost_target_adjusted", False)),
                     "premium_cost_floor_original_target": metadata.get("premium_cost_floor_original_target"),
+                    "premium_cost_floor_original_distance": metadata.get("premium_cost_floor_original_distance"),
                     "premium_cost_adjusted_target": metadata.get("premium_cost_adjusted_target"),
                     "decision_ts": now_epoch,
                     "entry_submit_ts": _entry_submit_ts,
