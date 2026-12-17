@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from nifty_scalper_bot.risk.cost_model import (
+    cost_half_spread_for_buy_entry,
     estimate_protective_stop_limit_loss,
     estimate_round_trip_cost,
     evaluate_net_reward_risk,
@@ -101,12 +102,11 @@ def estimate_half_spread(signal: Any, entry: float) -> float:
 
 def _cost_model_half_spread(signal: Any, entry: float, half_spread: float) -> float:
     """Avoid charging an entry crossing already embedded in executable ask."""
-    spread = max(0.0, float(half_spread))
-    if spread <= 0.0:
-        return 0.0
     metadata = _metadata(signal)
     ask = _positive(metadata.get("ask") or metadata.get("best_ask"))
-    return spread / 2.0 if ask is not None and entry + 1e-9 >= ask else spread
+    return cost_half_spread_for_buy_entry(
+        entry_price=entry, ask_price=ask, observed_half_spread=half_spread
+    )
 
 
 def _minimum_net_rr() -> float:
