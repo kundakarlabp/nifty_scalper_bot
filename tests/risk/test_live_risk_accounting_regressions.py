@@ -313,6 +313,6 @@ def test_live_admission_reuses_one_economic_result(monkeypatch) -> None:
         return evaluate_final_net_rr(order)
 
     monkeypatch.setattr(risk_manager, "evaluate_final_net_rr", counted)
-    monkeypatch.setattr(risk, "_check_order_core", lambda *_args: (True, ""))
+    monkeypatch.setattr(RiskManager, "_check_order_core", lambda *_args: (True, ""))
     assert risk.check_order(signal, live_enabled=True)[0]
     assert calls == [signal]
