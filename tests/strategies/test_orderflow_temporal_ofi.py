@@ -192,7 +192,140 @@ def test_live_opposing_three_second_flow_cannot_confirm_positive_one_second(
     assert signal is not None
     assert signal.metadata["ofi_sustained_confirmation"] is False
     assert signal.metadata["effective_context_alignment"] is False
-    assert signal.metadata["context_alignment_block_reason"] == "ofi_3s_not_aligned"
+    assert signal.metadata["ofi_3s_conflicts_side"] is True
+    assert signal.metadata["effective_context_conflict"] is True
+    assert signal.metadata["context_alignment_block_reason"] == "adverse_microstructure"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("short_ready", [False, True])
+def test_verified_adverse_long_window_vetoes_neutral_short_and_depth(
+    monkeypatch, side, short_ready
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.0, supports=True)
+    indicators.update(
+        direction_bias=side,
+        ofi_ready=short_ready,
+        ofi_update_count_1s=2 if short_ready else 1,
+        ofi_3s_normalized=-0.5,
+    )
+    symbol = SYMBOL.replace("CE", side)
+    for timestamp, version in ((100.0, 3), (101.2, 4)):
+        clock[0] = timestamp
+        indicators["quote_update_version"] = version
+        signal = strategy._evaluate_signal(symbol, indicators, 100.25)
+        assert signal is not None
+        assert signal.metadata["ofi_3s_verified"] is True
+        assert signal.metadata["ofi_3s_conflicts_side"] is True
+        assert signal.metadata["effective_context_conflict"] is True
+        assert signal.metadata["effective_context_alignment"] is False
+        assert signal.metadata["context_alignment_source"] is None
+        assert (
+            signal.metadata["context_alignment_block_reason"] == "adverse_microstructure"
+        )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ofi_3s_complete": False},
+        {"ofi_update_count_3s": 2},
+        {"ofi_3s_span_seconds": 1.0},
+    ],
+)
+def test_incomplete_long_window_is_not_verified_adverse_or_support(
+    monkeypatch, changes
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.5, supports=True)
+    indicators["ofi_3s_normalized"] = -0.5
+    indicators.update(changes)
+    signal = _strategy()._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert signal is not None
+    assert signal.metadata["ofi_3s_verified"] is False
+    assert signal.metadata["ofi_3s_conflicts_side"] is False
+    assert signal.metadata["effective_context_alignment"] is False
+    assert (
+        signal.metadata["context_alignment_block_reason"] == "ofi_3s_insufficient_coverage"
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ofi_1s_normalized": float("inf")},
+        {"ofi_1s_normalized": float("nan")},
+        {"ofi_1s_complete": False},
+        {"ofi_3s_normalized": float("inf")},
+        {"ofi_3s_normalized": None},
+    ],
+)
+def test_invalid_claimed_ofi_proof_cannot_fall_back_to_depth(
+    monkeypatch, changes
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.5, supports=True)
+    indicators.update(changes)
+    for timestamp, version in ((100.0, 3), (101.2, 4)):
+        clock[0] = timestamp
+        indicators["quote_update_version"] = version
+        signal = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+        assert signal is not None
+        assert signal.metadata["ofi_evidence_invalid"] is True
+        assert signal.metadata["effective_context_alignment"] is False
+        assert signal.metadata["context_alignment_block_reason"] == "ofi_evidence_invalid"
+
+
+def test_explicitly_stale_context_cannot_confirm_despite_fresh_numeric_age(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.5, supports=True)
+    indicators["context_fresh"] = False
+    signal = _strategy()._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert signal is not None
+    assert signal.metadata["context_fresh"] is False
+    assert signal.metadata["context_quality_eligible"] is False
+    assert signal.metadata["effective_context_alignment"] is False
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [{"stale_data_used": True}, {"bid": 0.0}, {"depth": {}}],
+)
+def test_depth_persistence_does_not_bridge_invalid_book(monkeypatch, interruption) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.0, supports=True)
+    indicators["ofi_ready"] = False
+    first = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert first is not None
+    assert first.metadata["effective_context_alignment"] is False
+
+    clock[0] = 100.5
+    interrupted = {**indicators, **interruption, "quote_update_version": 4}
+    assert strategy._evaluate_signal(SYMBOL, interrupted, 100.25) is None
+
+    clock[0] = 101.2
+    indicators["quote_update_version"] = 5
+    next_book = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert next_book is not None
+    assert next_book.metadata["effective_context_alignment"] is False
+
+    clock[0] = 102.3
+    indicators["quote_update_version"] = 6
+    recovered = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert recovered is not None
+    assert recovered.metadata["effective_context_alignment"] is True
 
 
 def test_live_strong_depth_without_ofi_requires_distinct_temporal_snapshots(
@@ -348,6 +481,7 @@ def test_recent_opposing_live_ofi_cannot_instantly_confirm_smc_context(
     # then +0.47 at 14:15:29 (only 12 seconds later).
     clock[0] = 112.0
     indicators["ofi_1s_normalized"] = 0.47
+    indicators["ofi_3s_normalized"] = 0.47
     indicators["quote_update_version"] = 4
     premature = strategy._evaluate_signal(SYMBOL, indicators, current_price=100.25)
     assert premature is not None
