@@ -22,9 +22,9 @@ class _HistoryEngine:
     def __init__(self, rows):
         self.rows = list(rows)
 
-    def get_history(self, _symbol, field=None):
+    def get_history(self, _symbol, count=None, field=None):
         assert field in (None, "bars")
-        return list(self.rows)
+        return list(self.rows[-count:] if count is not None else self.rows)
 
 
 def _bar(
@@ -658,3 +658,80 @@ def test_delayed_reset_cannot_rewind_same_session_thesis(monkeypatch):
     later = dict(reset, latest_bar_ts="2026-09-08T10:06:00+05:30")
     assert strategy._evaluate_signal(symbol, later, 99.5) is None
     assert strategy._thesis_anchor_by_scope[scope] == "2026-09-08 04:36:00+00:00"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"is_complete": False},
+        {"is_provisional": True},
+        {"synthetic": True},
+        {"volume": 0.0},
+        {"low": 98.0},
+        {"high": 104.0},
+    ],
+)
+def test_unverified_live_touch_cannot_renew_existing_thesis(monkeypatch, side, changes):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    symbol = f"NFO:NIFTY2690823650{side}"
+    scope = (symbol, "2026-09-08")
+    old = "2026-09-08 04:30:00+00:00"
+    reset = _bar("2026-09-08T10:04:00", open_=101, high=102, low=99, close=99.5)
+    history = _HistoryEngine([dict(reset, **changes)])
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), history)
+    strategy._thesis_anchor_by_scope[scope] = old
+    indicators = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:04:00+05:30"
+    )
+    indicators.update(
+        open=101.0,
+        high=102.0,
+        low=99.0,
+        close=99.5,
+        direction_bias=side,
+        underlying_direction_bias=side,
+    )
+    assert strategy._evaluate_signal(symbol, indicators, 99.5) is None
+    assert strategy.last_no_vote_reason == "vwap_signal_bar_unconfirmed"
+    assert strategy._thesis_anchor_by_scope[scope] == old
+
+    # When the actual completed bar arrives, renew exactly once.
+    history.rows = [reset]
+    assert strategy._evaluate_signal(symbol, indicators, 99.5) is None
+    assert strategy.last_no_vote_reason == "vwap_thesis_reset"
+    assert strategy._thesis_anchor_by_scope[scope] == "2026-09-08 04:34:00+00:00"
+
+
+def test_strict_live_touch_rejects_explicit_provisional_snapshot(monkeypatch):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    symbol = "NFO:NIFTY2690823650CE"
+    row = _bar("2026-09-08T10:04:00", open_=101, high=102, low=99, close=99.5)
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine([row]))
+    indicators = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:04:00+05:30"
+    )
+    indicators.update(open=101.0, high=102.0, low=99.0, close=99.5, is_complete=False)
+    assert strategy._evaluate_signal(symbol, indicators, 99.5) is None
+    assert strategy.last_no_vote_reason == "vwap_signal_bar_unconfirmed"
+    assert strategy._thesis_anchor_by_scope == {}
+
+
+def test_strict_live_flat_traded_bar_can_reset_thesis(monkeypatch):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    symbol = "NFO:NIFTY2690823650CE"
+    row = _bar("2026-09-08T10:04:00", open_=99, high=99, low=99, close=99)
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _HistoryEngine([row]))
+    indicators = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:04:00+05:30"
+    )
+    indicators.update(open=99.0, high=99.0, low=99.0, close=99.0)
+    assert strategy._evaluate_signal(symbol, indicators, 99.0) is None
+    assert strategy.last_no_vote_reason == "vwap_thesis_reset"
+    assert (
+        strategy._thesis_anchor_by_scope[(symbol, "2026-09-08")]
+        == "2026-09-08 04:34:00+00:00"
+    )

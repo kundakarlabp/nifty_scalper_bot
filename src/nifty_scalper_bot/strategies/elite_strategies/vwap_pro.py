@@ -20,7 +20,8 @@ Directional VOLATILE admission in LIVE and replay requires a completed VWAP rete
 causal option volume and an executable quote within the continuation band.
 Strict TREND and momentum use the same completed-bar volume baseline.
 Finalized-bar proof requires matching OHLC and positive observed volume;
-structural decisions cannot combine different candle snapshots.
+structural decisions cannot combine different candle snapshots. Strict LIVE
+thesis touches require the same observed completed bar before mutating state.
 LIVE continuations require a fresh bid above the rebreak and an in-band ask.
 The ordinary TREND executable distance check uses the ask's own ATR floor,
 consistent with the false-LTP-veto recovery; configured ceilings are unchanged.
@@ -804,6 +805,50 @@ class VWAPProStrategy(EliteStrategy):
                             futures_volume_source = "completed_bar_stale_or_future"
                     except (TypeError, ValueError, OverflowError, OSError):
                         futures_volume_source = "completed_bar_timestamp_invalid"
+            # A touch may change the durable setup identity before any entry
+            # gate is reached. Load the same canonical completed-bar proof for
+            # that state change and reuse it later if the entry profile needs it.
+            def completed_signal_history() -> list[Mapping[str, Any]]:
+                getter = getattr(self._indicator_engine, "get_history", None)
+                try:
+                    bars = getter(symbol, count=21, field="bars") if callable(getter) else []
+                    bar = bars[-1] if bars else None
+                    if not (
+                        isinstance(bar, Mapping)
+                        and is_observed_completed_row(bar)
+                        and bar.get("is_complete") is True
+                        and bar_anchor is not None
+                        and bar.get("timestamp") is not None
+                        and _normalize_thesis_anchor(bar["timestamp"])
+                        == _normalize_thesis_anchor(bar_anchor)
+                        and is_observed_completed_row(indicators)
+                        and float(bar["open"]) == open_price
+                        and float(bar["close"]) == close
+                        and float(bar["high"]) == high
+                        and float(bar["low"]) == low
+                    ):
+                        return []
+                    observed_volume = float(bar["volume"])
+                    if not math.isfinite(observed_volume) or observed_volume <= 0:
+                        return []
+                    return list(bars)
+                except (TypeError, ValueError, AttributeError, IndexError, KeyError, OverflowError):
+                    return []
+
+            last_bars = []
+            confirmed_bar = None
+            thesis_touch = bool(
+                bar_anchor is not None and (close < vwap or open_price < vwap or low < vwap)
+            )
+            if thesis_touch and self._uses_live_entry_policy and self._strict_continuation_enabled:
+                last_bars = completed_signal_history()
+                if not last_bars:
+                    self._no_vote(
+                        "trend_momentum_bar_unconfirmed"
+                        if self._trend_momentum_enabled else "vwap_signal_bar_unconfirmed"
+                    )
+                    return None
+
             session_scope = _resolve_session_token(indicators, bar_anchor)
             thesis_scope = (symbol_scope, session_scope)
             thesis_recovered_from_history = False
@@ -832,9 +877,7 @@ class VWAPProStrategy(EliteStrategy):
                             "source": "own_completed_history",
                         },
                     )
-            if bar_anchor is not None and (
-                close < vwap or open_price < vwap or low < vwap
-            ):
+            if thesis_touch:
                 reset_anchor = _normalize_thesis_anchor(bar_anchor)
                 # A delayed observation must not rewind a newer structural
                 # thesis, change its setup identity, or expire it prematurely.
@@ -1151,73 +1194,26 @@ class VWAPProStrategy(EliteStrategy):
                     self._no_vote("trend_momentum_underlying_quality_unconfirmed")
                     return None
 
-            confirmed_bar = None
-            last_bars = []
             strict_continuation_bar_required = bool(
                 self._strict_continuation_enabled
                 and continuation_confirmed
                 and not pullback_flag
             )
             if premium_momentum_required or self._require_finalized_signal_bar or strict_continuation_bar_required:
-                # Confirm exactly the completed premium candle used by this vote.
-                # One proof owner serves both entry profiles without a second
-                # signal path or any alternate order execution authority.
-                bar_getter = getattr(self._indicator_engine, "get_history", None)
-                try:
-                    last_bars = (
-                        bar_getter(symbol, count=21, field="bars")
-                        if callable(bar_getter) else []
-                    )
-                    confirmed_bar = last_bars[-1] if last_bars else None
-                    bar_confirmed = bool(
-                        isinstance(confirmed_bar, Mapping)
-                        and is_observed_completed_row(confirmed_bar)
-                        and confirmed_bar.get("is_complete") is True
-                        and confirmed_bar.get("is_provisional") is not True
-                        and bar_anchor is not None
-                        and _normalize_thesis_anchor(confirmed_bar.get("timestamp"))
-                        == _normalize_thesis_anchor(bar_anchor)
-                        and float(confirmed_bar.get("open")) == open_price
-                        and float(confirmed_bar.get("close")) == close
-                    )
-                except (TypeError, ValueError, AttributeError, IndexError):
-                    bar_confirmed = False
-                if not bar_confirmed:
+                # One completed-bar proof owns both thesis mutation and entry.
+                if not last_bars:
+                    last_bars = completed_signal_history()
+                confirmed_bar = last_bars[-1] if last_bars else None
+                if confirmed_bar is None or low >= high:
                     self._no_vote(
                         "trend_momentum_bar_unconfirmed"
                         if premium_momentum_required
                         else "vwap_signal_bar_unconfirmed"
                     )
                     return None
-                try:
-                    confirmed_high = float(confirmed_bar["high"])
-                    confirmed_low = float(confirmed_bar["low"])
-                    confirmed_volume = float(confirmed_bar["volume"])
-                except (TypeError, ValueError, KeyError):
-                    self._no_vote(
-                        "trend_momentum_bar_unconfirmed"
-                        if premium_momentum_required
-                        else "vwap_signal_bar_unconfirmed"
-                    )
-                    return None
-                if not (
-                    all(
-                        math.isfinite(value)
-                        for value in (confirmed_high, confirmed_low, confirmed_volume)
-                    )
-                    and confirmed_low == low
-                    and confirmed_high == high
-                    and confirmed_low < confirmed_high
-                    and confirmed_low <= open_price <= confirmed_high
-                    and confirmed_low <= close <= confirmed_high
-                    and confirmed_volume > 0
-                ):
-                    self._no_vote(
-                        "trend_momentum_bar_unconfirmed"
-                        if premium_momentum_required
-                        else "vwap_signal_bar_unconfirmed"
-                    )
-                    return None
+                confirmed_high = float(confirmed_bar["high"])
+                confirmed_low = float(confirmed_bar["low"])
+                confirmed_volume = float(confirmed_bar["volume"])
 
             trend_retest_extension_confirmed = False
             if premium_momentum_required:

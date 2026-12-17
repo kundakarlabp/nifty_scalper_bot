@@ -11,7 +11,6 @@ from nifty_scalper_bot.strategies.elite_strategies.vwap_pro import VWAPProStrate
 def _evaluate(monkeypatch, side, underlying, generic, **updates):
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     monkeypatch.setenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_LIVE", "true")
-    strategy = VWAPProStrategy(VWAPProStrategyConfig(), None)
     indicators = {
         "vwap": 100.0,
         "atr": 5.0,
@@ -31,6 +30,22 @@ def _evaluate(monkeypatch, side, underlying, generic, **updates):
         "futures_volume_ratio": 1.1,
     }
     indicators.update(updates)
+
+    class _CompletedBarEngine:
+        def get_history(self, _symbol, count=None, field=None):
+            assert field == "bars"
+            return [
+                {
+                    **{
+                        key: indicators[key]
+                        for key in ("open", "high", "low", "close", "volume")
+                    },
+                    "timestamp": indicators["latest_bar_ts"],
+                    "is_complete": True,
+                }
+            ]
+
+    strategy = VWAPProStrategy(VWAPProStrategyConfig(), _CompletedBarEngine())
     signal = strategy._evaluate_signal(f"NFO:NIFTY2691523400{side}", indicators, 103.0)
     return strategy, signal
 
