@@ -1,7 +1,7 @@
 """Canonical option-premium risk geometry.
 
 Responsibilities:
-- Provide side-effect-free premium stop/target materialization and cost repair.
+- Provide side-effect-free premium stop/target materialization and one-shot cost repair.
 - Validate selected replacement contract geometry before execution handoff.
 - Reject non-finite numeric proof and never widen a selected candidate stop.
 
@@ -296,6 +296,7 @@ def apply_cost_aware_risk_floor(
         or int(quantity or 0) <= 0
         or action != "BUY"
         or not resolved_contract
+        or metadata.get("premium_cost_target_adjusted") is True
         or str(metadata.get("bracket_anchor_mode") or "distance").lower()
         != "distance"
     ):
