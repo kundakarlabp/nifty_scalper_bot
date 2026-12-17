@@ -417,8 +417,7 @@ class OrderFlowStrategy(EliteStrategy):
                 (
                     ofi_ready
                     and (
-                        ofi_value is None
-                        or indicators.get("ofi_1s_complete") is False
+                        ofi_value is None or indicators.get("ofi_1s_complete") is False
                     )
                 )
                 or (ofi_3s_covered and ofi_3s_value is None)
@@ -631,12 +630,12 @@ class OrderFlowStrategy(EliteStrategy):
             if not effective_context_alignment:
                 if not context_quality_eligible:
                     context_alignment_block_reason = "context_quality_unready"
-                elif not side_aligns:
-                    context_alignment_block_reason = "underlying_direction_mismatch"
                 elif microstructure_conflicts_side:
                     context_alignment_block_reason = "adverse_microstructure"
                 elif ofi_evidence_invalid:
                     context_alignment_block_reason = "ofi_evidence_invalid"
+                elif not side_aligns:
+                    context_alignment_block_reason = "underlying_direction_mismatch"
                 elif ofi_reversal_holdoff_active:
                     context_alignment_block_reason = "ofi_reversal_holdoff"
                 elif ofi_directional and ofi_supports_side:
