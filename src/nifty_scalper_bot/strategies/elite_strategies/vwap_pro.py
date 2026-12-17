@@ -25,6 +25,8 @@ thesis touches require the same observed completed bar before mutating state.
 LIVE continuations require a fresh bid above the rebreak and an in-band ask.
 The ordinary TREND executable distance check uses the ask's own ATR floor,
 consistent with the false-LTP-veto recovery; configured ceilings are unchanged.
+Accepted ordinary LIVE TREND continuations emit that verified ask and its
+entry-band metrics, preserving the existing structural target and risk distance.
 A strict TREND continuation can correct an outlying LTP distance veto using
 an in-band executable ask, without widening either distance limit.
 Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
@@ -1474,6 +1476,8 @@ class VWAPProStrategy(EliteStrategy):
             # bar and either a genuine as-of-VWAP retest or strong momentum.
             # OFI remains a separate context vote and cannot waive this proof.
             continuation_proof = None
+            verified_continuation_ask = None
+            verified_continuation_atr = None
             original_thesis_anchor = thesis_anchor
             local_anchor_admitted = False
             if self._strict_continuation_enabled and setup_type == "vwap_continuation":
@@ -1680,14 +1684,13 @@ class VWAPProStrategy(EliteStrategy):
                         # Use the executable price for both sides of the
                         # distance calculation, as in the earlier LTP recovery.
                         # Preserve the distinct research and VOLATILE policies.
-                        if (
+                        ordinary_live_trend = bool(
                             is_live
                             and trend_momentum_regime == MarketRegime.TREND
                             and not self._research_adaptive_continuation_distance
                             and not self._research_local_anchor
-                            and ask is not None
-                            and ask > 0
-                        ):
+                        )
+                        if ordinary_live_trend and ask is not None and ask > 0:
                             quote_atr = max(atr, ask * 0.01, 1.0)
                             quote_distance_fraction = max(
                                 self._max_distance_fraction,
@@ -1717,6 +1720,9 @@ class VWAPProStrategy(EliteStrategy):
                                 if directional_volatile else quote_failure
                             )
                             return None
+                        if ordinary_live_trend:
+                            verified_continuation_ask = ask
+                            verified_continuation_atr = quote_atr
                     if qualified_breakout:
                         continuation_proof = "retest_rebreak" if retest else "momentum_breakout"
                 except (KeyError, TypeError, ValueError, OverflowError, IndexError, ZeroDivisionError):
@@ -1868,6 +1874,27 @@ class VWAPProStrategy(EliteStrategy):
                 if not structural_stop < ask < structural_target:
                     self._no_vote("neutral_slope_structural_geometry_invalid")
                     return None
+            # Use the very quote that passed the continuation band for the
+            # emitted entry and its distance evidence. Leave candle geometry,
+            # ATR stop distance and any absolute structural target unchanged;
+            # the runner still validates executable risk and broker fills.
+            distance_atr_reference = atr_safe
+            if verified_continuation_ask is not None and verified_continuation_atr is not None:
+                current_price = verified_continuation_ask
+                distance_atr_reference = verified_continuation_atr
+                distance_points = current_price - vwap
+                distance_pct = distance_points / vwap
+                distance_atr = distance_points / distance_atr_reference
+                allowed_distance = max(
+                    self._max_distance_fraction,
+                    self._max_atr_distance_mult * distance_atr_reference / vwap,
+                )
+                continuation_allowed_distance = allowed_distance
+                near_configured_vwap = distance_pct <= configured_proximity_fraction
+                vwap_distance_sigma = (
+                    distance_points / vwap_stddev
+                    if vwap_stddev is not None and vwap_stddev > 0 else None
+                )
             metadata = {
                 "strategy": "VWAPPro",
                 "strategy_name": "VWAPPro",
@@ -1954,6 +1981,11 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_executable_distance_recovered": executable_distance_recovered,
                 "vwap_observed_ltp": observed_ltp,
                 "vwap_distance_price": current_price,
+                "vwap_entry_reference_source": (
+                    "verified_ask" if verified_continuation_ask is not None
+                    or executable_distance_recovered else "observed_ltp"
+                ),
+                "vwap_distance_atr_reference": distance_atr_reference,
                 "distance_pct": round(distance_pct, 4),
                 "vwap_distance_atr": round(distance_atr, 4),
                 "vwap_stddev": vwap_stddev,
