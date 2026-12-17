@@ -659,6 +659,7 @@ def test_delayed_reset_cannot_rewind_same_session_thesis(monkeypatch):
     assert strategy._evaluate_signal(symbol, later, 99.5) is None
     assert strategy._thesis_anchor_by_scope[scope] == "2026-09-08 04:36:00+00:00"
 
+
 @pytest.mark.parametrize("side", ["CE", "PE"])
 @pytest.mark.parametrize(
     "changes",
