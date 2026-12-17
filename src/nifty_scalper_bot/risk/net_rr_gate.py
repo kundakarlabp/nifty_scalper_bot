@@ -2,7 +2,8 @@
 
 Responsibilities:
 - NetRRResult reports net and gross reward/risk with execution friction.
-- Final gate combines selected stop, target, quantity and cost assumptions.
+- Final gate distinguishes BUY-option applicability from invalid economics.
+- Reject nonfinite prices, costs and protective loss estimates.
 - Reuse cost_model for fees instead of separate approximations.
 - Bound cumulative target repair from the original distance geometry.
 
@@ -45,7 +46,7 @@ class NetRRResult:
 def _positive(value: Any) -> float | None:
     with suppress(TypeError, ValueError):
         parsed = float(value)
-        if parsed > 0.0:
+        if math.isfinite(parsed) and parsed > 0.0:
             return parsed
     return None
 
@@ -93,11 +94,9 @@ def estimate_half_spread(signal: Any, entry: float) -> float:
     if spread_pct is not None:
         return entry * spread_pct / 200.0
     with suppress(TypeError, ValueError):
-        fallback_pct = max(
-            0.0,
-            float(os.getenv("COST_FALLBACK_HALF_SPREAD_PCT", "0.25") or 0.25),
-        )
-        return entry * fallback_pct / 100.0
+        fallback_pct = float(os.getenv("COST_FALLBACK_HALF_SPREAD_PCT", "0.25") or 0.25)
+        if math.isfinite(fallback_pct):
+            return entry * max(0.0, fallback_pct) / 100.0
     return entry * 0.0025
 
 
@@ -142,15 +141,20 @@ def _max_target_uplift_pct() -> float:
     return max(0.0, parsed)
 
 
-def evaluate_final_net_rr(signal: Any) -> NetRRResult | None:
-    """Return final BUY-option net RR, or None when the gate is not applicable."""
+def is_buy_option_entry(signal: Any) -> bool:
+    """Identify the long-option economics domain; callers exclude reducing intent."""
     symbol = str(getattr(signal, "symbol", "") or "").strip().upper()
     side = str(
         getattr(signal, "action", "")
         or getattr(signal, "transaction_type", "")
         or getattr(signal, "side", "")
     ).strip().upper()
-    if not symbol.endswith(("CE", "PE")) or side != "BUY":
+    return symbol.endswith(("CE", "PE")) and side == "BUY"
+
+
+def evaluate_final_net_rr(signal: Any) -> NetRRResult | None:
+    """Return net RR, or None for non-applicable or invalid economics."""
+    if not is_buy_option_entry(signal):
         return None
 
     entry = _price(
@@ -179,6 +183,34 @@ def evaluate_final_net_rr(signal: Any) -> NetRRResult | None:
         quantity=quantity,
         half_spread=cost_half_spread,
     )
+    stop_limit_risk = estimate_protective_stop_limit_loss(
+        entry_price=entry,
+        stop_price=stop,
+        quantity=quantity,
+        half_spread=cost_half_spread,
+    )
+    if not (
+        all(
+            math.isfinite(value)
+            for value in (
+                half_spread,
+                economics.net_rr,
+                economics.minimum,
+                economics.gross_reward,
+                economics.gross_risk,
+                economics.net_reward,
+                economics.net_risk,
+                economics.target_cost.total,
+                economics.stop_cost.total,
+                stop_limit_risk,
+            )
+        )
+        and economics.net_risk > 0.0
+        and stop_limit_risk > 0.0
+        and economics.target_cost.total >= 0.0
+        and economics.stop_cost.total >= 0.0
+    ):
+        return None
     return NetRRResult(
         allowed=economics.allowed,
         net_rr=economics.net_rr,
@@ -190,12 +222,7 @@ def evaluate_final_net_rr(signal: Any) -> NetRRResult | None:
         target_cost=economics.target_cost.total,
         stop_cost=economics.stop_cost.total,
         half_spread=half_spread,
-        stop_limit_net_risk=estimate_protective_stop_limit_loss(
-            entry_price=entry,
-            stop_price=stop,
-            quantity=quantity,
-            half_spread=cost_half_spread,
-        ),
+        stop_limit_net_risk=stop_limit_risk,
     )
 
 
@@ -395,6 +422,7 @@ __all__ = [
     "NetRRResult",
     "estimate_half_spread",
     "evaluate_final_net_rr",
+    "is_buy_option_entry",
     "minimum_risk_distance_for_net_rr",
     "minimum_target_for_net_rr",
 ]
