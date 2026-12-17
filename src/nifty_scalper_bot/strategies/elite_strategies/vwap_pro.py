@@ -19,6 +19,8 @@ opt into research-only continuation or directional VOLATILE eligibility.
 Directional VOLATILE admission in LIVE and replay requires a completed VWAP retest and rebreak,
 causal option volume and an executable quote within the continuation band.
 Strict TREND and momentum use the same completed-bar volume baseline.
+Finalized-bar proof requires matching OHLC and positive observed volume;
+structural decisions cannot combine different candle snapshots.
 LIVE continuations require a fresh bid above the rebreak and an in-band ask.
 The ordinary TREND executable distance check uses the ask's own ATR floor,
 consistent with the false-LTP-veto recovery; configured ceilings are unchanged.
@@ -932,10 +934,6 @@ class VWAPProStrategy(EliteStrategy):
                 self._no_vote("distance_outside_band")
                 LOGGER.debug("STRATEGY_NO_VOTE strategy=VWAPPro reason=overextended")
                 return None
-            if stale_data:
-                self._no_vote("stale_data")
-                LOGGER.debug("STRATEGY_NO_VOTE strategy=VWAPPro reason=stale_data")
-                return None
             max_spread_pct = canonical_max_spread_pct()
             if spread_pct > max_spread_pct:
                 self._no_vote("wide_spread")
@@ -1207,10 +1205,12 @@ class VWAPProStrategy(EliteStrategy):
                         math.isfinite(value)
                         for value in (confirmed_high, confirmed_low, confirmed_volume)
                     )
+                    and confirmed_low == low
+                    and confirmed_high == high
                     and confirmed_low < confirmed_high
                     and confirmed_low <= open_price <= confirmed_high
                     and confirmed_low <= close <= confirmed_high
-                    and confirmed_volume >= 0
+                    and confirmed_volume > 0
                 ):
                     self._no_vote(
                         "trend_momentum_bar_unconfirmed"

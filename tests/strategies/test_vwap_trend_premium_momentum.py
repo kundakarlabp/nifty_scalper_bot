@@ -266,6 +266,46 @@ def test_invalid_completed_bar_geometry_never_authorizes_entry(monkeypatch):
     assert strategy.last_no_vote_reason == "trend_momentum_bar_unconfirmed"
 
 
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"history_high": 105.0},
+        {"history_low": 97.0},
+        {"history_volume": 0.0},
+    ],
+)
+def test_momentum_requires_one_traded_completed_candle(monkeypatch, side, changes):
+    strategy, signal = _evaluate(monkeypatch, side=side, **changes)
+    assert signal is None
+    assert strategy.last_no_vote_reason == "trend_momentum_bar_unconfirmed"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_strict_continuation_rejects_mixed_candle_low(monkeypatch, side):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    strategy, signal = _evaluate(
+        monkeypatch,
+        side=side,
+        enabled=False,
+        low=100.0,
+        history_low=99.0,
+        prior_high=102.0,
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "vwap_signal_bar_unconfirmed"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_finalized_bar_proof_rejects_zero_observed_volume(monkeypatch, side):
+    monkeypatch.setenv("VWAP_REQUIRE_FINALIZED_SIGNAL_BAR", "true")
+    strategy, signal = _evaluate(
+        monkeypatch, side=side, enabled=False, history_volume=0.0
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "vwap_signal_bar_unconfirmed"
+
+
 def test_opt_in_refuses_rolling_vwap_without_session_reference(monkeypatch):
     strategy, signal = _evaluate(monkeypatch, session_vwap=None)
 
