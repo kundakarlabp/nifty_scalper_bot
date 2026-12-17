@@ -104,8 +104,10 @@ def _cost_model_half_spread(signal: Any, entry: float, half_spread: float) -> fl
     """Avoid charging an entry crossing already embedded in executable ask."""
     metadata = _metadata(signal)
     ask = _positive(metadata.get("ask") or metadata.get("best_ask"))
-    return cost_half_spread_for_buy_entry(
-        entry_price=entry, ask_price=ask, observed_half_spread=half_spread
+    return float(
+        cost_half_spread_for_buy_entry(
+            entry_price=entry, ask_price=ask, observed_half_spread=half_spread
+        )
     )
 
 
