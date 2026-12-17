@@ -1048,3 +1048,32 @@ def test_latest_terminal_execution_rejection_survives_later_acceptance() -> None
     )
     assert accepted is True
     assert runner._latest_execution_rejection == latest
+
+
+@pytest.mark.parametrize("actual_viable", [True, False])
+def test_runner_does_not_veto_actual_viable_bracket_for_hypothetical_floor(
+    monkeypatch, actual_viable
+):
+    from nifty_scalper_bot.strategies import runner as runner_module
+
+    runner, _ = _execution_runner(monkeypatch, ce_ok=True, pe_ok=False)
+    monkeypatch.setattr(
+        runner_module,
+        "apply_cost_aware_risk_floor",
+        lambda signal, **kwargs: signal.with_metadata(
+            premium_cost_floor_viable=False,
+            premium_cost_target_repair_viable=actual_viable,
+        ),
+    )
+    result = runner._handle_entry_signal_inner(
+        _signal("NFO:CE"),
+        "NSE:NIFTY",
+        "NFO:CE",
+        100.0,
+        datetime.now(timezone.utc),
+        trace_id="actual-bracket",
+    )
+    assert result.accepted is actual_viable
+    assert len(runner._order_manager.plans) == int(actual_viable)
+    if not actual_viable:
+        assert result.reason == "premium_cost_geometry_unviable"
