@@ -472,7 +472,7 @@ class TradeCandidateSelector:
                         entry=entry,
                         stop_loss=sl,
                         target=target,
-                        reason="absolute_bracket_invalid",
+                        detail="absolute_bracket_invalid",
                     )
                     continue
                 s.pop("candidate_min_risk_distance", None)
@@ -495,7 +495,7 @@ class TradeCandidateSelector:
                         throttle_key_parts=("net_rr_insufficient", symbol),
                         entry=entry,
                         gross_rr=strategy_rr,
-                        reason="no_viable_distance",
+                        detail="no_viable_distance",
                     )
                     continue
                 s["candidate_min_risk_distance"] = float(economic_floor)
