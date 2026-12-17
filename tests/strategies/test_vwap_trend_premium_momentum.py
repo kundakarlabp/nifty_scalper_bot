@@ -1751,3 +1751,63 @@ def test_live_trend_rebreak_distance_uses_executable_atr_floor(
     else:
         assert signal.metadata["vwap_executable_distance_recovered"] is False
         assert signal.metadata["vwap_continuation_proof"] == "retest_rebreak"
+        assert signal.entry_price == ask
+        assert signal.metadata["vwap_distance_price"] == ask
+        assert signal.metadata["vwap_distance_atr_reference"] == pytest.approx(
+            ask * 0.01
+        )
+        assert signal.metadata["vwap_distance_atr"] == pytest.approx(
+            round((ask - 150.0) / (ask * 0.01), 4)
+        )
+        assert signal.metadata["premium_stop_distance"] == pytest.approx(1.515)
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("ltp", [101.5, 104.0])
+def test_accepted_live_trend_emits_verified_ask_without_changing_stop_distance(
+    monkeypatch, side, ltp, live_entry_policy_mode
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    _, signal = _evaluate(
+        monkeypatch,
+        side=side,
+        enabled=False,
+        execution_mode=live_entry_policy_mode,
+        current_price=ltp,
+        low=100.0,
+        prior_high=102.0,
+        bid=102.95,
+        ask=103.05,
+    )
+    assert signal is not None
+    assert signal.entry_price == 103.05
+    assert signal.metadata["vwap_entry_reference_source"] == "verified_ask"
+    assert signal.metadata["vwap_executable_distance_recovered"] is False
+    assert signal.metadata["vwap_observed_ltp"] == ltp
+    assert signal.metadata["vwap_distance_price"] == 103.05
+    assert signal.metadata["distance_pct"] == pytest.approx(0.0305)
+    assert signal.metadata["vwap_distance_atr"] == pytest.approx(0.61)
+    assert signal.metadata["premium_stop_distance"] == pytest.approx(5.0)
+    assert signal.metadata["setup_invalidation_premium"] == pytest.approx(98.05)
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_verified_ask_preserves_neutral_slope_absolute_geometry(monkeypatch, side):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    _, signal = _evaluate(
+        monkeypatch,
+        side=side,
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        current_price=104.1,
+        bid=104.0,
+        ask=104.2,
+        futures_vwap_slope=0.0001 if side == "CE" else -0.0001,
+    )
+    assert signal is not None
+    assert signal.entry_price == 104.2
+    assert signal.stop_loss == pytest.approx(99.95)
+    assert signal.target == pytest.approx(114.1)
+    assert signal.metadata["premium_stop_distance"] == pytest.approx(4.25)
+    assert signal.metadata["bracket_anchor_mode"] == "absolute_level"
