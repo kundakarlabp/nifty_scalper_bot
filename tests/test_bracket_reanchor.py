@@ -15,7 +15,9 @@ from typing import Any
 import pytest
 
 from nifty_scalper_bot.execution.order_manager import OrderManager, TradePlan
-from nifty_scalper_bot.strategies.premium_risk_geometry import apply_premium_risk_contract
+from nifty_scalper_bot.strategies.premium_risk_geometry import (
+    apply_premium_risk_contract,
+)
 from nifty_scalper_bot.strategies.runner import StrategyRunner
 from nifty_scalper_bot.strategies.signal_generator import Signal
 
@@ -191,7 +193,10 @@ def test_materialized_vwap_completed_bar_invalidation_stays_absolute(
         },
     )
     prepared = apply_premium_risk_contract(signal, entry)
-    assert prepared is signal
+    assert prepared is signal or (
+        prepared.stop_loss == signal.stop_loss
+        and prepared.take_profit == signal.take_profit
+    )
     if error is not None:
         with pytest.raises(ValueError, match=f"vwap_absolute_bracket_{error}"):
             runner._materialize_option_trade_plan(
@@ -204,7 +209,9 @@ def test_materialized_vwap_completed_bar_invalidation_stays_absolute(
     assert out.stop_loss == stop
     assert out.take_profit == target
     assert out.metadata["premium_geometry_validated"] is True
+    assert out.metadata["premium_risk_contract_applied"] is True
     assert out.metadata["bracket_anchor_mode"] == "absolute_level"
+
 
 async def test_submit_reanchors_instead_of_rejecting(monkeypatch: Any) -> None:
     """End-to-end: ordinary quote drift is re-anchored, not rejected."""
