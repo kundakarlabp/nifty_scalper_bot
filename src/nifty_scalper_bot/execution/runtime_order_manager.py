@@ -5,7 +5,8 @@ Key responsibilities:
     - Apply unresolved-exit entry blocking before broker submission.
     - Run bounded entry recovery and finalize partial-entry reconciliation.
     - Reject costly VWAP continuation retries against durable first-attempt prices.
-    - Revalidate original entry limits before repricing an unfilled broker order.
+    - Revalidate original entry limits and executable spread costs before
+      repricing an unfilled broker order.
     - Finalize automatic TP1 only after protected entry price and sizing are final.
     - Preserve the original cumulative target-cost repair allowance.
     - Own bracket-anchor provenance and execution preflight quote selection directly;
@@ -57,6 +58,7 @@ from nifty_scalper_bot.execution.native_entry_gate import (
 from nifty_scalper_bot.execution.position_snapshot import decode_position_snapshot
 from nifty_scalper_bot.execution.readiness import resolve_quote_bid_ask_spread
 from nifty_scalper_bot.risk.cost_model import (
+    cost_half_spread_for_buy_entry,
     estimate_protective_stop_limit_loss,
     estimate_round_trip_cost,
     evaluate_net_reward_risk,
@@ -534,11 +536,19 @@ def _maybe_reprice_open_entry(
     ):
         return False
     delta = new_price - anchor_price
+    # The quote was already verified above. Reserve the unpaid crossing
+    # exactly as the initial entry and affordability gates do.
+    cost_half_spread = cost_half_spread_for_buy_entry(
+        entry_price=new_price,
+        ask_price=ask,
+        observed_half_spread=(ask - bid) / 2.0,
+    )
     economics = evaluate_net_reward_risk(
         entry_price=new_price,
         stop_price=stop_price + delta,
         target_price=target_price + delta,
         quantity=quantity,
+        half_spread=cost_half_spread,
     )
     if not economics.allowed:
         logger = getattr(manager, "_logger", None)
@@ -570,7 +580,7 @@ def _maybe_reprice_open_entry(
             entry_price=new_price,
             stop_price=stop_price + delta,
             quantity=quantity,
-            half_spread=max(0.0, (ask - bid) / 4.0),
+            half_spread=cost_half_spread,
         )
         if (
             budget is None
