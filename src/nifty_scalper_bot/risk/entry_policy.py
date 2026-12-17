@@ -4,7 +4,7 @@
 Responsibilities:
 - Distinguish reducing intent from new broker-live risk.
 - Derive daily risk, re-entry and stop-distance block reasons.
-- Delegate reward/risk computation to the canonical net_rr_gate module.
+- Format rejection from an already evaluated canonical net-RR result.
 
 Boundaries: Callers gather state and own broker authorization/execution.
 Safety: Reducing exposure must remain distinct from authorizing new risk.
@@ -16,7 +16,7 @@ import os
 from contextlib import suppress
 from typing import Any
 
-from nifty_scalper_bot.risk.net_rr_gate import NetRRResult, evaluate_final_net_rr
+from nifty_scalper_bot.risk.net_rr_gate import NetRRResult
 
 REDUCING_INTENTS = {"EXIT", "REDUCE", "FLATTEN", "SQUARE_OFF", "SQUAREOFF"}
 _TRUE_VALUES = {"1", "true", "yes", "y", "on"}
@@ -152,15 +152,13 @@ def _stop_reentry_block_reason(position_manager: Any, signal: Any) -> str | None
     return None
 
 
-def _net_rr_block_reason(signal: Any) -> tuple[str, NetRRResult] | None:
-    with suppress(Exception):
-        result = evaluate_final_net_rr(signal)
-        if result is not None and not result.allowed:
-            return (
-                "net reward-risk insufficient: "
-                f"{result.net_rr:.2f}/{result.minimum:.2f}",
-                result,
-            )
+def _net_rr_block_reason(result: NetRRResult | None) -> tuple[str, NetRRResult] | None:
+    if result is not None and not result.allowed:
+        return (
+            "net reward-risk insufficient: "
+            f"{result.net_rr:.2f}/{result.minimum:.2f}",
+            result,
+        )
     return None
 
 
