@@ -13,6 +13,8 @@ Expose elapsed monotonic holdoff time beside its effective configured duration.
 Safety: a verified adverse three-second OFI window vetoes confirmation even
 when one-second OFI is unavailable or positive. Incomplete windows remain
 unverified; distinct-book depth persistence cannot bridge invalid evidence.
+Use canonical executable spread and renew depth proof only on distinct fresh
+books, without periodically expiring uninterrupted confirmed support.
 Logging cadence does not change context votes or signal metadata.
 """
 
@@ -165,7 +167,7 @@ class OrderFlowStrategy(EliteStrategy):
         self._cfg = config
         # Only one owner tracks whether a live tick-only confirmation persists.
         # Temporal OFI already measures persistence upstream.
-        self._last_live_depth_support: dict[str, tuple[int, float]] = {}
+        self._last_live_depth_support: dict[str, tuple[int, float, float, bool]] = {}
         self._last_live_adverse_ofi: dict[str, tuple[object | None, float]] = {}
         # Observability only; never reused as signal or execution evidence.
         self._context_log_state: dict[str, tuple[tuple[Any, ...], float]] = {}
@@ -230,10 +232,7 @@ class OrderFlowStrategy(EliteStrategy):
                 self._last_live_depth_support.pop(symbol, None)
                 self._no_vote("missing_bid_ask")
                 return None
-            spread_pct = float(
-                indicators.get("spread_pct")
-                or (((ask - bid) / ((ask + bid) / 2.0)) * 100.0)
-            )
+            spread_pct = ((ask - bid) / ((ask + bid) / 2.0)) * 100.0
 
             depth = indicators.get("depth") or {}
             bids = depth.get("buy", []) if isinstance(depth, dict) else []
@@ -297,6 +296,8 @@ class OrderFlowStrategy(EliteStrategy):
                 max_spread_pct=max_spread_pct,
                 require_depth=True,
             )
+            if quote_readiness.spread_pct is not None:
+                spread_pct = quote_readiness.spread_pct
             # OrderFlow is context-only. Preserve observable evidence even when
             # execution quote readiness fails; the producer-owned
             # context_quality_eligible flag below prevents unusable context from
@@ -469,7 +470,6 @@ class OrderFlowStrategy(EliteStrategy):
                 quote_readiness.allowed
                 and depth_available
                 and context_fresh
-                and spread_pct <= max_spread_pct
                 and direction_available
             )
             context_alignment_source: str | None = None
@@ -586,20 +586,29 @@ class OrderFlowStrategy(EliteStrategy):
                     quote_version = 0
                 now = time.monotonic()
                 previous = self._last_live_depth_support.get(symbol)
-                persisted = bool(
-                    quote_version > 0
-                    and previous is not None
-                    and previous[0] != quote_version
-                    and 1.0 <= now - previous[1] <= 12.0
-                )
-                # Anchor the start of continuous support, not the newest
-                # quote. Subsecond quote versions must not perpetually reset
-                # the one-second persistence window.
-                if quote_version > 0 and (previous is None or now - previous[1] > 12.0):
+                persisted = False
+                if quote_version <= 0:
+                    self._last_live_depth_support.pop(symbol, None)
+                elif previous is None or not 0.0 <= now - previous[2] <= 12.0:
                     self._last_live_depth_support[symbol] = (
                         quote_version,
                         now,
+                        now,
+                        False,
                     )
+                else:
+                    last_version, started_at, _, persisted = previous
+                    if quote_version != last_version:
+                        # Renew established support on a distinct fresh book.
+                        # Preserve the initial anchor during subsecond churn.
+                        persisted = persisted or now - started_at >= 1.0
+                        self._last_live_depth_support[symbol] = (
+                            quote_version,
+                            started_at,
+                            now,
+                            persisted,
+                        )
+                    # Repeated evaluation cannot renew the distinct-book clock.
                 if not persisted:
                     context_alignment_source = None
             elif is_live:
