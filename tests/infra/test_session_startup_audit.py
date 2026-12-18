@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
 from nifty_scalper_bot.infra.session_startup_audit import audit_session_startups
 
 
@@ -258,3 +265,73 @@ def test_missing_armed_checklists_remain_unobserved() -> None:
     assert summary["first_runtime_armed_at_ist"] is None
     assert summary["last_runtime_armed_at_ist"] is None
     assert summary["opening_window_runtime_armed_observed"] is False
+
+
+def test_archive_receiver_retains_optional_runtime_armed_fields(tmp_path: Path) -> None:
+    """Execute the real TypeScript sanitizer with Node's native type stripping."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is unavailable for the Edge Function contract test")
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "supabase/functions/nifty-log-archive-ingest/index.ts").read_text(
+        encoding="utf-8"
+    )
+    # Isolate the actual pure validator; never start Deno or send an HTTP request.
+    validator = source.split("function cleanStartupAudit(", 1)[1].split(
+        "// Status-only publication", 1
+    )[0]
+    program = "function cleanStartupAudit(" + validator + """
+const payload = JSON.parse(process.argv[2]);
+const fields = [
+  'runtime_armed_checklist_count', 'first_runtime_armed_at_ist',
+  'last_runtime_armed_at_ist', 'opening_window_runtime_armed_observed',
+];
+const old = {...payload};
+for (const key of fields) delete old[key];
+const malformed = [
+  {...payload, runtime_armed_checklist_count: -1},
+  {...payload, first_runtime_armed_at_ist: '25:00:00'},
+  {...payload, last_runtime_armed_at_ist: 9},
+  {...payload, opening_window_runtime_armed_observed: 'true'},
+];
+console.log(JSON.stringify([
+  cleanStartupAudit(payload), cleanStartupAudit(old),
+  ...malformed.map(cleanStartupAudit),
+]));
+"""
+    script = tmp_path / "archive_contract.mts"
+    script.write_text(program, encoding="utf-8")
+    payload = audit_session_startups(
+        line(
+            "09:15:15",
+            "LIVE_VALIDATION_CHECKLIST live_mode=True market_open=True "
+            "evaluation_ready=True execution_ready=True broker_auth_ok=True "
+            "broker_balance_ok=True emergency_clear=True risk_green=True "
+            "live_orders_armed=True",
+        )
+    )
+    result = subprocess.run(
+        [
+            node,
+            "--experimental-strip-types",
+            str(script),
+            json.dumps(payload),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if "bad option: --experimental-strip-types" in result.stderr:
+        pytest.skip("Node version lacks native TypeScript support")
+    assert result.returncode == 0, result.stderr
+    current, legacy, *invalid = json.loads(result.stdout)
+    for key in (
+        "runtime_armed_checklist_count",
+        "first_runtime_armed_at_ist",
+        "last_runtime_armed_at_ist",
+        "opening_window_runtime_armed_observed",
+    ):
+        assert current[key] == payload[key]
+        assert key not in legacy
+    assert invalid == [None] * 4
