@@ -31,7 +31,8 @@ structural decisions cannot combine different candle snapshots. Strict LIVE
 thesis touches require the same observed completed bar before mutating state.
 LIVE continuations require a fresh bid above the rebreak and an in-band ask.
 The ordinary TREND executable distance check uses the ask's own ATR floor,
-consistent with the false-LTP-veto recovery; configured ceilings are unchanged.
+consistent with the false-LTP-veto recovery. A recovered ask does not change
+the pre-quote ATR used for the completed-candle and protective geometry.
 Accepted ordinary LIVE TREND continuations emit that verified ask and its
 entry-band metrics, preserving the existing structural target and risk distance.
 A strict TREND continuation can correct an outlying LTP distance veto using
@@ -717,6 +718,8 @@ class VWAPProStrategy(EliteStrategy):
             entry_bid = _optional_float(indicators.get("bid"))
             entry_ask = _optional_float(indicators.get("ask"))
             executable_distance_recovered = False
+            atr_safe = max(atr, observed_ltp * 0.01, 1.0)
+            distance_atr_reference = atr_safe
             if (
                 self._uses_live_entry_policy
                 and self._strict_continuation_enabled
@@ -736,11 +739,10 @@ class VWAPProStrategy(EliteStrategy):
                 and indicators.get("quote_depth_valid") is not False
                 and (entry_ask - entry_bid) / entry_bid * 100.0 <= canonical_max_spread_pct()
             ):
-                ltp_atr = max(atr, observed_ltp * 0.01, 1.0)
                 ask_atr = max(atr, entry_ask * 0.01, 1.0)
                 ltp_band = max(
                     self._max_distance_fraction,
-                    self._max_atr_distance_mult * ltp_atr / vwap,
+                    self._max_atr_distance_mult * atr_safe / vwap,
                 )
                 ask_band = max(
                     self._max_distance_fraction,
@@ -749,24 +751,23 @@ class VWAPProStrategy(EliteStrategy):
                 executable_distance_recovered = bool(
                     (
                         (observed_ltp - vwap) / vwap > ltp_band
-                        or (observed_ltp - vwap) / ltp_atr > self._quality_max_distance_atr
+                        or (observed_ltp - vwap) / atr_safe > self._quality_max_distance_atr
                     )
                     and (entry_ask - vwap) / vwap <= ask_band
                     and (entry_ask - vwap) / ask_atr <= self._quality_max_distance_atr
                 )
                 if executable_distance_recovered:
                     current_price = entry_ask
-
-            atr_safe = max(atr, current_price * 0.01, 1.0)
+                    distance_atr_reference = ask_atr
             distance_points = abs(current_price - vwap)
             distance_pct = distance_points / max(vwap, 1e-9)
-            distance_atr = distance_points / atr_safe
+            distance_atr = distance_points / distance_atr_reference
             configured_proximity_pct = max(0.0, float(self._cfg.proximity_pct))
             configured_proximity_fraction = configured_proximity_pct / 100.0
             near_configured_vwap = distance_pct <= configured_proximity_fraction
             allowed_distance = max(
                 self._max_distance_fraction,
-                self._max_atr_distance_mult * atr_safe / max(vwap, 1e-9),
+                self._max_atr_distance_mult * distance_atr_reference / max(vwap, 1e-9),
             )
             vwap_distance_sigma = (
                 distance_points / vwap_stddev
@@ -1998,7 +1999,6 @@ class VWAPProStrategy(EliteStrategy):
             # emitted entry and its distance evidence. Leave candle geometry,
             # ATR stop distance and any absolute structural target unchanged;
             # the runner still validates executable risk and broker fills.
-            distance_atr_reference = atr_safe
             if verified_continuation_ask is not None and verified_continuation_atr is not None:
                 current_price = verified_continuation_ask
                 distance_atr_reference = verified_continuation_atr
