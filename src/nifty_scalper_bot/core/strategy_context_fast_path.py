@@ -1,6 +1,7 @@
 """Refresh non-tradable spot/futures context without strategy evaluation.
 
-Keep unchanged context-skip diagnostics periodic without throttling snapshots.
+Responsibilities: Refresh each input snapshot and sample unchanged diagnostics.
+Safety: Spot and futures remain context only; logging does not gate updates.
 """
 
 from __future__ import annotations
