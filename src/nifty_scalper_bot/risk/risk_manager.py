@@ -8,7 +8,8 @@ capacity, per-trade and daily loss budgets, trading switches and cooldowns.
 Key interfaces: RiskManager.check_order, RiskSnapshot, RiskState, OrderSignal.
 Boundaries: Strategy produces intent; broker order submission and fill truth live
 in execution/position management. This module must not place broker orders.
-Safety: Protective risk-reducing exits are not equivalent to new BUY entries;
+Safety: Real BUY-option entries require one valid net-RR evaluation for both
+admission and the cost-inclusive budget. Protective exits remain distinct;
 manual loss allowance rebases are at most once per IST trading day, durable,
 and never bypass live exposure, margin, loss streak or protective exits.
 """
@@ -40,7 +41,7 @@ from nifty_scalper_bot.risk.entry_policy import (
     _stop_reentry_block_reason,
 )
 from nifty_scalper_bot.risk.limits import RiskSwitches
-from nifty_scalper_bot.risk.net_rr_gate import evaluate_final_net_rr
+from nifty_scalper_bot.risk.net_rr_gate import evaluate_final_net_rr, is_buy_option_entry
 from nifty_scalper_bot.utils.env import get_float
 from nifty_scalper_bot.utils.logging import get_logger, log_once_or_throttled
 from nifty_scalper_bot.utils.market_hours import (
@@ -789,8 +790,21 @@ class RiskManager:
                 )
 
         broker_live = _real_broker_live(live_enabled)
-        if broker_live:
-            net_rr_block = _net_rr_block_reason(signal)
+        economics = None
+        if broker_live and is_buy_option_entry(signal):
+            try:
+                economics = evaluate_final_net_rr(signal)
+            except Exception as exc:
+                return self._final_order_block(
+                    signal, "net reward-risk calculation failed",
+                    "NET_RR_UNAVAILABLE", error_type=type(exc).__name__,
+                )
+            if economics is None:
+                return self._final_order_block(
+                    signal, "net reward-risk inputs or costs invalid",
+                    "NET_RR_UNAVAILABLE",
+                )
+            net_rr_block = _net_rr_block_reason(economics)
             if net_rr_block is not None:
                 reason, result = net_rr_block
                 return self._final_order_block(
@@ -830,18 +844,16 @@ class RiskManager:
         effective_budget = remaining
         stop_limit_risk = None
         if broker_live:
-            with suppress(Exception):
-                economics = evaluate_final_net_rr(signal)
-                if economics is not None:
-                    prospective_risk = max(
-                        float(economics.net_risk), float(stop_risk or 0.0)
-                    )
-                    cost_reserve = max(
-                        prospective_risk - float(stop_risk or 0.0), 0.0
-                    )
-                    stop_limit_risk = economics.stop_limit_net_risk
-                    if stop_limit_risk is not None:
-                        prospective_risk = max(prospective_risk, stop_limit_risk)
+            if economics is not None:
+                prospective_risk = max(
+                    float(economics.net_risk), float(stop_risk or 0.0)
+                )
+                cost_reserve = max(
+                    prospective_risk - float(stop_risk or 0.0), 0.0
+                )
+                stop_limit_risk = economics.stop_limit_net_risk
+                if stop_limit_risk is not None:
+                    prospective_risk = max(prospective_risk, stop_limit_risk)
             with suppress(TypeError, ValueError, AttributeError):
                 balance = max(float(self.account_balance or 0.0), 0.0)
                 risk_pct = max(float(self.settings.per_trade_risk_pct or 0.0), 0.0)
