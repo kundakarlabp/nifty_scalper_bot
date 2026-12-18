@@ -21,6 +21,7 @@ Runtime role:
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
+  Fresh frozen direction is resolved before canonical candidate eligibility.
 - Exposes inspect_recent_canonical_history for a bounded, read-only OHLCV
   check of latest completed MDM, runner and indicator candles after reseeding;
   count-based readiness is not misreported as full content parity.
@@ -13433,19 +13434,11 @@ class StrategyRunner:
         details["context_age_seconds"] = ctx_age
         if ctx_age is not None and ctx_age > max_context_age:
             return _finish(False, "context_stale")
-        eligible, eligibility_reason, eligibility_details = (
-            self._live_entry_candidate_eligibility(
-                symbol_norm,
-                direction_bias=direction_bias,
-            )
-        )
-        details.update(eligibility_details)
-        # Issue D: freeze direction context at signal generation. If eligibility
-        # rejects on a direction conflict caused by the LIVE bias flipping after
-        # the signal was generated, honor the signal's own generation-time side
-        # (its frozen bias) when the context is still fresh. A momentary one-tick
-        # flip within MAX_CONTEXT_AGE_SECONDS must not block a fresh signal.
-        if not eligible and eligibility_reason == "context_direction_conflict":
+        # Resolve a fresh frozen direction before applying all candidate policies.
+        # A direction override is not an executable-candidate approval.
+        if str(direction_bias or "").upper() in {"CE", "PE"} and (
+            str(direction_bias or "").upper() != self._contract_side_from_symbol(symbol_norm)
+        ):
             meta = (getattr(signal, "metadata", {}) or {}) if signal is not None else {}
             frozen_bias = str(
                 meta.get("frozen_direction_bias")
@@ -13462,8 +13455,7 @@ class StrategyRunner:
                 and context_fresh
                 and quote_fresh
             ):
-                eligible = True
-                eligibility_reason = "frozen_direction_context_honored"
+                direction_bias = frozen_bias
                 details["frozen_direction_bias"] = frozen_bias
                 details["context_direction_conflict_overridden"] = True
                 self._logger.info(
@@ -13479,6 +13471,13 @@ class StrategyRunner:
                         "contract_side": contract_side,
                     },
                 )
+        eligible, eligibility_reason, eligibility_details = (
+            self._live_entry_candidate_eligibility(
+                symbol_norm,
+                direction_bias=direction_bias,
+            )
+        )
+        details.update(eligibility_details)
         if not eligible and eligibility_reason in {
             "candidate_not_selected_or_near_atm",
             "candidate_distance_unknown",
