@@ -321,6 +321,7 @@ def test_stale_context_rejection_cannot_bypass_same_bar_throttle(monkeypatch) ->
         ("regime_volume_alignment_pending", "regime_gate", True, True),
         ("regime_volume_alignment_pending", "regime_gate", False, False),
         ("regime_unknown", "regime_gate", True, False),
+        ("regime_low_activity", "regime_gate", True, False),
         ("regime_transition_unconfirmed", "regime_gate", True, False),
         ("regime_volume_alignment_pending", "context_contract", True, False),
     ],
@@ -363,8 +364,12 @@ def test_selected_same_bar_retries_only_recoverable_regime_pairing(
         assert runner._same_bar_eval_reason(**kwargs) is None
 
 
+@pytest.mark.parametrize(
+    "prior_reason", ["regime_transition_unconfirmed", "regime_low_activity"]
+)
 def test_selected_option_retries_after_regime_confirms_without_new_candle(
     monkeypatch,
+    prior_reason: str,
 ) -> None:
     runner = _runner()
     manager = DirectionAwareStrategyManager()
@@ -393,12 +398,16 @@ def test_selected_option_retries_after_regime_confirms_without_new_candle(
             adjustments={"completed_bar_timestamp": bar},
         )
 
+    if prior_reason == "regime_low_activity":
+        regime.ingest_snapshot(snapshot("low_activity", 780.0, 998.0))
+        runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
     regime.ingest_snapshot(snapshot("range", 840.0, 999.0))
-    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+    if prior_reason != "regime_low_activity":
+        runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
     manager.decision = SimpleNamespace(
         blocked_at="regime_gate",
         final_block_reason="regime_gate_block",
-        reason="regime_transition_unconfirmed",
+        reason=prior_reason,
         created_ts=1000.1,
     )
     wall_clock[0] = 1001.0
@@ -415,3 +424,33 @@ def test_selected_option_retries_after_regime_confirms_without_new_candle(
     assert runner._same_bar_eval_reason(**kwargs) is None
     regime.ingest_snapshot(snapshot("unknown", 960.0, 1021.0))
     assert runner._same_bar_eval_reason(**kwargs) is None
+
+
+def test_pairing_hold_does_not_retry_when_only_confirmation_disappears(
+    monkeypatch,
+) -> None:
+    runner = _runner()
+    manager = DirectionAwareStrategyManager()
+    marker = [("regime_confirmation", 840, "range")]
+    manager._regime_manager = SimpleNamespace(
+        get_confirmed_directional_generation=lambda: marker[0] if marker else None,
+    )
+    runner._strategy_manager = manager
+    wall_clock = [1000.0]
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner.time.time", lambda: wall_clock[0]
+    )
+    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+    manager.decision = SimpleNamespace(
+        blocked_at="regime_gate",
+        final_block_reason="regime_gate_block",
+        reason="regime_volume_alignment_pending",
+        created_ts=1000.1,
+    )
+    wall_clock[0] = 1001.0
+    marker.clear()
+    assert not runner._direction_context_retry_due(OPTION)[
+        "direction_context_retry_due"
+    ]
+    runner._candle_versions[FUT] += 1
+    assert runner._direction_context_retry_due(OPTION)["direction_context_retry_due"]
