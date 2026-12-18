@@ -238,6 +238,16 @@ def test_distance_veto_reports_quantitative_reason_without_admitting_entry(
         (option_premium - 100.0) / 100.0
     )
     assert diagnostic["allowed_fraction"] >= 0.18
+    assert diagnostic["extension_max_atr"] == strategy._trend_retest_extension_max_atr
+    assert diagnostic["extension_max_fraction"] == pytest.approx(
+        diagnostic["allowed_fraction"] * 1.25
+    )
+    assert diagnostic["extension_atr_failed"] is (
+        diagnostic["distance_atr"] > diagnostic["extension_max_atr"]
+    )
+    assert diagnostic["extension_fraction_failed"] is (
+        diagnostic["distance_fraction"] > diagnostic["extension_max_fraction"]
+    )
     assert observed[0]["interval_sec"] == 60.0
 
 
