@@ -599,15 +599,25 @@ acquire_release_entry_hold() {
     log "release entry hold/lock path is a symlink"
     return 1
   fi
-  exec 8>"$RELEASE_ENTRY_LOCK_FILE"
-  chmod 600 "$RELEASE_ENTRY_LOCK_FILE"
+  exec 8>"$RELEASE_ENTRY_LOCK_FILE" || return 1
+  chmod 600 "$RELEASE_ENTRY_LOCK_FILE" || return 1
   # An in-flight LIVE BUY holds a shared lock until the broker call completes.
-  # Taking the exclusive lock therefore drains active order submissions.
-  if ! flock -w 10 8; then
-    log "release entry submission still in flight; retry automatically"
-    return 1
+  # Retry a real timeout once within this validated AUTO attempt. No hold
+  # marker exists while waiting, and no test proof is reused across attempts.
+  local lock_rc
+  if flock -E 75 -w 10 8; then
+    :
+  else
+    lock_rc=$?
+    if [ "${AUTO_MODE:-false}" != true ] || [ "$lock_rc" -ne 75 ]; then
+      return 1
+    fi
+    log "entry submission busy; retrying handoff with the validated candidate"
+    if ! flock -E 75 -w 10 8; then
+      return 1
+    fi
   fi
-  printf '%s\n' "$BASHPID" > "$RELEASE_HOLD_FILE"
+  printf '%s\n' "$BASHPID" > "$RELEASE_HOLD_FILE" || return 1
   # Trap cleanup must own the marker even if chmod fails under set -e.
   RELEASE_HOLD_ACTIVE=true
   chmod 600 "$RELEASE_HOLD_FILE"
