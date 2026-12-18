@@ -13440,6 +13440,7 @@ class StrategyRunner:
             )
         )
         details.update(eligibility_details)
+        effective_direction_bias = direction_bias
         # Issue D: freeze direction context at signal generation. If eligibility
         # rejects on a direction conflict caused by the LIVE bias flipping after
         # the signal was generated, honor the signal's own generation-time side
@@ -13462,8 +13463,14 @@ class StrategyRunner:
                 and context_fresh
                 and quote_fresh
             ):
-                eligible = True
-                eligibility_reason = "frozen_direction_context_honored"
+                effective_direction_bias = frozen_bias
+                eligible, eligibility_reason, eligibility_details = (
+                    self._live_entry_candidate_eligibility(
+                        symbol_norm,
+                        direction_bias=effective_direction_bias,
+                    )
+                )
+                details.update(eligibility_details)
                 details["frozen_direction_bias"] = frozen_bias
                 details["context_direction_conflict_overridden"] = True
                 self._logger.info(
@@ -13507,7 +13514,7 @@ class StrategyRunner:
                     eligible, eligibility_reason, eligibility_details = (
                         self._live_entry_candidate_eligibility(
                             symbol_norm,
-                            direction_bias=direction_bias,
+                            direction_bias=effective_direction_bias,
                         )
                     )
                     details.update(eligibility_details)
