@@ -1110,6 +1110,10 @@ def test_runner_does_not_veto_actual_viable_bracket_for_hypothetical_floor(
 
 
 @pytest.mark.parametrize(
+    "frozen_key", ["frozen_direction_bias", "frozen_underlying_direction_bias"]
+)
+@pytest.mark.parametrize("signal_age", [1.0, 6.0, -1.0])
+@pytest.mark.parametrize(
     ("selected", "in_basket", "distance", "selected_only", "expected"),
     [
         (True, True, 0, False, "option_token_missing"),
@@ -1120,7 +1124,14 @@ def test_runner_does_not_veto_actual_viable_bracket_for_hypothetical_floor(
     ],
 )
 def test_frozen_direction_preserves_candidate_policy(
-    monkeypatch, selected, in_basket, distance, selected_only, expected
+    monkeypatch,
+    selected,
+    in_basket,
+    distance,
+    selected_only,
+    expected,
+    frozen_key,
+    signal_age,
 ):
     runner = _runner()
     runner._logger = _Logger()
@@ -1147,11 +1158,22 @@ def test_frozen_direction_preserves_candidate_policy(
     runner._is_option_symbol_tick_fresh = lambda *a, **k: True
     monkeypatch.setenv("LIVE_ENTRY_SELECTED_ONLY", "1" if selected_only else "0")
     monkeypatch.setenv("LIVE_ENTRY_MAX_NEAR_ATM_DISTANCE", "100")
-    signal = SimpleNamespace(metadata={"frozen_direction_bias": "CE"})
+    monkeypatch.setenv("SIGNAL_MAX_EXECUTION_AGE_SECONDS", "5")
+    signal = SimpleNamespace(
+        metadata={
+            frozen_key: "CE",
+            "signal_age_seconds": signal_age,
+            "trigger_conditions_met": signal_age != 1.0,
+        }
+    )
 
     ready, reason, details = runner._symbol_live_entry_ready(symbol, signal=signal)
 
     assert not ready
-    assert reason == expected
-    assert details["direction_bias"] == "CE"
-    assert details["context_direction_conflict_overridden"] is True
+    if signal_age == 1.0:
+        assert reason == expected
+        assert details["direction_bias"] == "CE"
+        assert details["context_direction_conflict_overridden"] is True
+    else:
+        assert reason == "context_direction_conflict"
+        assert details["direction_bias"] == "PE"

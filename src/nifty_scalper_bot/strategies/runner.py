@@ -13392,7 +13392,7 @@ class StrategyRunner:
             )
             frozen_context_fresh = bool(
                 frozen_bias == contract_side
-                and (signal_age_s is None or signal_age_s <= max_signal_age_s)
+                and (signal_age_s is None or 0 <= signal_age_s <= max_signal_age_s)
             )
             if frozen_context_fresh:
                 details["frozen_direction_bias"] = frozen_bias
@@ -13409,10 +13409,16 @@ class StrategyRunner:
                         "frozen_bias": frozen_bias,
                     },
                 )
-            elif not orderflow_confirmed:
-                return _finish(False, "context_direction_conflict")
-            else:
+                direction_bias = frozen_bias
+            elif orderflow_confirmed and not frozen_bias and (
+                str(meta.get("option_side") or meta.get("direction_bias") or "").upper()
+                == contract_side
+                and (signal_age_s is None or 0 <= signal_age_s <= max_signal_age_s)
+            ):
+                direction_bias = contract_side
                 details["context_direction_conflict_overridden"] = True
+            else:
+                return _finish(False, "context_direction_conflict")
         required_bars = max(
             self._required_bars_for_symbol(symbol),
             safe_positive_int_env("OPTION_EXECUTION_MIN_BARS", 5, minimum=1),
@@ -13434,43 +13440,6 @@ class StrategyRunner:
         details["context_age_seconds"] = ctx_age
         if ctx_age is not None and ctx_age > max_context_age:
             return _finish(False, "context_stale")
-        # Resolve a fresh frozen direction before applying all candidate policies.
-        # A direction override is not an executable-candidate approval.
-        if str(direction_bias or "").upper() in {"CE", "PE"} and (
-            str(direction_bias or "").upper() != self._contract_side_from_symbol(symbol_norm)
-        ):
-            meta = (getattr(signal, "metadata", {}) or {}) if signal is not None else {}
-            frozen_bias = str(
-                meta.get("frozen_direction_bias")
-                or meta.get("option_side")
-                or meta.get("direction_bias")
-                or ""
-            ).upper()
-            contract_side = self._contract_side_from_symbol(symbol_norm)
-            context_fresh = ctx_age is None or ctx_age <= max_context_age
-            if (
-                frozen_bias
-                and contract_side
-                and frozen_bias == contract_side
-                and context_fresh
-                and quote_fresh
-            ):
-                direction_bias = frozen_bias
-                details["frozen_direction_bias"] = frozen_bias
-                details["context_direction_conflict_overridden"] = True
-                self._logger.info(
-                    "FROZEN_DIRECTION_CONTEXT_HONORED symbol=%s frozen_bias=%s contract_side=%s ctx_age=%s",
-                    symbol_norm,
-                    frozen_bias,
-                    contract_side,
-                    ctx_age,
-                    extra={
-                        "event": "FROZEN_DIRECTION_CONTEXT_HONORED",
-                        "symbol": symbol_norm,
-                        "frozen_bias": frozen_bias,
-                        "contract_side": contract_side,
-                    },
-                )
         eligible, eligibility_reason, eligibility_details = (
             self._live_entry_candidate_eligibility(
                 symbol_norm,
