@@ -3,10 +3,12 @@
 Responsibilities: Reuse canonical quote/spread and entry-policy decisions,
 enforce premium/freshness limits, and rank by executable net economics using
 only the remaining spread crossing when entry is already the executable ask.
+Use the canonical contract lot resolver for both economic calculations.
 Evaluate verified absolute levels only on their own contract.
 Boundaries: Quote parsing and LIVE policy belong to execution.readiness
 and config.entry_policy; risk approval and broker orders remain external.
-Safety: Invalid quote proof or non-finite premium cannot authorize an entry.
+Safety: Invalid quote proof, non-finite premium or unresolved LIVE lot size
+cannot authorize an entry.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import logging
 import os
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any
+from typing import Any, Callable
 
 from nifty_scalper_bot.config.entry_policy import resolve_entry_policy
 from nifty_scalper_bot.config.env_utils import parse_int_env
@@ -80,11 +82,13 @@ class TradeCandidateSelector:
         max_option_spread_pct: float | None = None,
         require_real_ticks_last_60s: int | None = None,
         option_metrics_getter: Any | None = None,
+        lot_size_resolver: Callable[[str], int] | None = None,
     ) -> None:
         self.quality_mode = quality_mode
         self.option_metrics_getter = (
             option_metrics_getter if callable(option_metrics_getter) else None
         )
+        self._lot_size_resolver = lot_size_resolver
         self.option_strike_window_each_side = option_strike_window_each_side
         # EXECUTION policy: the binding premium floor. Owned by
         # config.entry_policy so it cannot drift from the evaluation floor.
@@ -254,6 +258,7 @@ class TradeCandidateSelector:
             "tick_stale": 0,
             "insufficient_ticks": 0,
             "invalid_rr": 0,
+            "lot_size_unresolved": 0,
             "net_rr_insufficient": 0,
         }
         ltp_only_used = 0
@@ -443,6 +448,30 @@ class TradeCandidateSelector:
                 ltp_only_used += 1
                 reasons.append("ltp_only_fallback")
 
+            # Use the same contract size as runner affordability and final sizing.
+            # An unavailable LIVE resolver/result must not use a synthetic lot.
+            lot_size: int | None = None
+            try:
+                if self._lot_size_resolver is not None:
+                    lot_size = self._lot_size_resolver(symbol)
+                elif not is_live:
+                    lot_size = parse_int_env(os.getenv("NIFTY_LOT_SIZE"), 65)
+            except Exception:
+                lot_size = None
+            if (
+                isinstance(lot_size, bool)
+                or not isinstance(lot_size, int)
+                or lot_size <= 0
+            ):
+                rejects["lot_size_unresolved"] += 1
+                self._log_reject(
+                    "lot_size_unresolved",
+                    symbol,
+                    throttle_key_parts=("lot_size_unresolved", symbol),
+                    resolver_available=self._lot_size_resolver is not None,
+                )
+                continue
+
             atr = self._f(s.get("atr_option")) or max(
                 entry * 0.012, max((ask or 0.0) - (bid or 0.0), 0.0) * 1.5, 1.0
             )
@@ -483,7 +512,7 @@ class TradeCandidateSelector:
                 economic_floor = minimum_risk_distance_for_net_rr(
                     entry_price=entry,
                     gross_rr=strategy_rr,
-                    quantity=parse_int_env(os.getenv("NIFTY_LOT_SIZE"), 65),
+                    quantity=lot_size,
                     half_spread=cost_half_spread,
                     maximum_distance=entry * 0.60,
                 )
@@ -520,7 +549,6 @@ class TradeCandidateSelector:
                     min_rr=1.5,
                 )
                 continue
-            lot_size = parse_int_env(os.getenv("NIFTY_LOT_SIZE"), 65)
             economics = evaluate_net_reward_risk(
                 entry_price=entry,
                 stop_price=sl,
