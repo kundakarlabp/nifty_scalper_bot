@@ -23,7 +23,8 @@ Runtime role:
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
   Fresh frozen direction is resolved before canonical candidate eligibility.
   Retry selected options on new underlying evidence or freshly confirmed
-  directional regime after transient context gates.
+  directional regime after a recoverable context gate, including quiet recovery.
+  Loss of a confirmation alone never schedules a pairing retry.
 - Exposes inspect_recent_canonical_history for a bounded, read-only OHLCV
   check of latest completed MDM, runner and indicator candles after reseeding;
   count-based readiness is not misreported as full content parity.
@@ -12507,27 +12508,36 @@ class StrategyRunner:
             or getattr(decision, "reason", "")
             or ""
         )
-        pairing_pending = (
-            getattr(decision, "blocked_at", None) == "regime_gate"
-            and getattr(decision, "reason", None) == "regime_volume_alignment_pending"
-        )
         previous_reason = getattr(decision, "reason", None)
+        regime_gate = getattr(decision, "blocked_at", None) == "regime_gate"
         confirmed_now = (
             current_generation[-1]
             if current_generation and current_generation[-1][0] == "regime_confirmation"
             else None
         )
+        new_confirmation = confirmed_now is not None and confirmed_now not in last_generation
+        current_bars = tuple(x for x in current_generation if x[0] != "regime_confirmation")
+        previous_bars = tuple(x for x in last_generation if x[0] != "regime_confirmation")
+        bars_changed = current_bars != previous_bars
+        # Losing a previously confirmed marker is not new evidence to retry on.
+        pairing_recovered = bool(
+            regime_gate
+            and previous_reason == "regime_volume_alignment_pending"
+            and (bars_changed or new_confirmation)
+        )
+        # This schedules a full re-evaluation, never trades the quiet regime.
         confirmed_regime_retry = bool(
-            getattr(decision, "blocked_at", None) == "regime_gate"
-            and previous_reason in {"regime_transition_unconfirmed", "regime_unknown"}
-            and confirmed_now is not None
-            and confirmed_now not in last_generation
+            regime_gate
+            and previous_reason in {
+                "regime_transition_unconfirmed",
+                "regime_unknown",
+                "regime_low_activity",
+            }
+            and new_confirmation
             and self._is_selected_option_symbol(symbol_norm)
         )
-        if not (pairing_pending or confirmed_regime_retry):
-            current_bars = tuple(x for x in current_generation if x[0] != "regime_confirmation")
-            previous_bars = tuple(x for x in last_generation if x[0] != "regime_confirmation")
-            if current_bars == previous_bars or reason not in {
+        if not (pairing_recovered or confirmed_regime_retry):
+            if not bars_changed or reason not in {
                 "underlying_direction_conflict",
                 "underlying_direction_unresolved",
                 "direction_context_missing_live",
@@ -12550,7 +12560,7 @@ class StrategyRunner:
             return details
         details["direction_context_retry_due"] = True
         details["previous_context_block_reason"] = (
-            previous_reason if pairing_pending or confirmed_regime_retry else reason
+            previous_reason if pairing_recovered or confirmed_regime_retry else reason
         )
         return details
 
