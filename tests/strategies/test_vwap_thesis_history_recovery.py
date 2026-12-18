@@ -655,6 +655,14 @@ def test_delayed_reset_cannot_rewind_same_session_thesis(monkeypatch):
     assert strategy.last_no_vote_reason == "vwap_thesis_observation_out_of_order"
     assert strategy._thesis_anchor_by_scope[scope] == newer_anchor
 
+    # An earlier above-VWAP continuation cannot borrow the later thesis.
+    delayed_continuation = _indicators(
+        session_date="2026-09-08", latest_bar_ts="2026-09-08T10:03:00+05:30"
+    )
+    assert strategy._evaluate_signal(symbol, delayed_continuation, 103.0) is None
+    assert strategy.last_no_vote_reason == "vwap_thesis_observation_out_of_order"
+    assert strategy._thesis_anchor_by_scope[scope] == newer_anchor
+
     current = _indicators(
         session_date="2026-09-08", latest_bar_ts="2026-09-08T10:05:00+05:30"
     )

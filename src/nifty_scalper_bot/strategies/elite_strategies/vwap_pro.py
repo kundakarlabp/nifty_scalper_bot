@@ -904,23 +904,25 @@ class VWAPProStrategy(EliteStrategy):
                             "source": "own_completed_history",
                         },
                     )
+            # Neither a delayed reset nor a delayed continuation may use a
+            # thesis established after its own completed observation.
+            if bar_anchor is not None and thesis_anchor:
+                try:
+                    observation_ts = datetime.fromisoformat(
+                        _normalize_thesis_anchor(bar_anchor)
+                    )
+                    armed_ts = datetime.fromisoformat(
+                        _normalize_thesis_anchor(thesis_anchor)
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    # Legacy non-temporal anchors retain their old behavior.
+                    pass
+                else:
+                    if observation_ts < armed_ts:
+                        self._no_vote("vwap_thesis_observation_out_of_order")
+                        return None
             if thesis_touch:
                 reset_anchor = _normalize_thesis_anchor(bar_anchor)
-                # A delayed observation must not rewind a newer structural
-                # thesis, change its setup identity, or expire it prematurely.
-                if thesis_anchor:
-                    try:
-                        reset_ts = datetime.fromisoformat(reset_anchor)
-                        armed_ts = datetime.fromisoformat(
-                            _normalize_thesis_anchor(thesis_anchor)
-                        )
-                    except (TypeError, ValueError, OverflowError):
-                        # Legacy non-temporal anchors retain their old behavior.
-                        pass
-                    else:
-                        if reset_ts < armed_ts:
-                            self._no_vote("vwap_thesis_observation_out_of_order")
-                            return None
                 self._thesis_anchor_by_scope[thesis_scope] = reset_anchor
                 thesis_anchor = reset_anchor
 
@@ -1884,7 +1886,7 @@ class VWAPProStrategy(EliteStrategy):
                 and momentum_continuation_confirmed
                 and confirmed_bar is not None
                 and completed_option_rvol is not None
-                and completed_option_rvol >= self._trend_momentum_option_rvol_min
+                # The momentum branch already enforced its RVOL floor.
                 and vol_support
                 and fut_vol_support
             )

@@ -4024,6 +4024,23 @@ class StrategyManager(_BaseStrategyManager):
         eval_id = f"{symbol}:{int(time.time())}"
         indicators.setdefault("eval_id", eval_id)
         strategy_reasons: dict[str, str] = {}
+        # Aliases of the same canonical regime cannot impose distinct vetoes.
+        # Still evaluate every genuinely different effective/stable/raw state.
+        eligibility_regimes = (
+            tuple(
+                dict.fromkeys(
+                    normalize_regime(value)
+                    for value in (
+                        indicators.get("regime"),
+                        stable_regime_name,
+                        raw_regime_name,
+                    )
+                    if value is not None
+                )
+            )
+            if symbol_is_option and indicators.get("regime") is not None
+            else ()
+        )
         for strategy in self._strategies:
             if strategy.name in self._disabled_strategies:
                 disabled.append(strategy.name)
@@ -4037,29 +4054,11 @@ class StrategyManager(_BaseStrategyManager):
                 )
                 continue
             strategy_name = str(getattr(strategy, "name", "") or "")
-            regime_blocked = bool(
-                symbol_is_option
-                and indicators.get("regime") is not None
-                and (
-                    not strategy_regime_eligible(
-                        strategy_name, indicators.get("regime"),
-                        symbol=symbol, context=indicators,
-                    )
-                    or (
-                        stable_regime_name is not None
-                        and not strategy_regime_eligible(
-                            strategy_name, stable_regime_name,
-                            symbol=symbol, context=indicators,
-                        )
-                    )
-                    or (
-                        raw_regime_name is not None
-                        and not strategy_regime_eligible(
-                            strategy_name, raw_regime_name,
-                            symbol=symbol, context=indicators,
-                        )
-                    )
+            regime_blocked = any(
+                not strategy_regime_eligible(
+                    strategy_name, regime, symbol=symbol, context=indicators
                 )
+                for regime in eligibility_regimes
             )
             direction_blocked = bool(
                 symbol_is_option

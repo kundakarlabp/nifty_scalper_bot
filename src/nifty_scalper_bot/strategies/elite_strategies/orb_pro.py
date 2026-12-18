@@ -823,8 +823,20 @@ class ORBProStrategy(EliteStrategy):
 
         key = (str(snapshot["session_date"]), str(snapshot["symbol"]), side)
         current_ts = snapshot["current_ts"]
-        if self._last_bar_by_key.get(key) == current_ts:
-            self._no_vote("orb_bar_already_evaluated")
+        last_bar = self._last_bar_by_key.get(key)
+        if last_bar is not None and current_ts <= last_bar:
+            self._no_vote(
+                "orb_bar_already_evaluated"
+                if current_ts == last_bar
+                else "orb_bar_out_of_order"
+            )
+            return None
+        existing_event = self._events.get(key)
+        if (
+            existing_event is not None
+            and current_ts < existing_event["breakout_timestamp"]
+        ):
+            self._no_vote("orb_bar_out_of_order")
             return None
         direction = str(
             indicators.get("underlying_direction_bias")
@@ -976,7 +988,10 @@ class ORBProStrategy(EliteStrategy):
                     if self._recoverable_structural_context_gap():
                         # Keep this completed-bar event awaiting a future causal
                         # retest; never re-emit same-bar momentum on recovery.
-                        self._last_bar_by_key.pop(key, None)
+                        if last_bar is None:
+                            self._last_bar_by_key.pop(key, None)
+                        else:
+                            self._last_bar_by_key[key] = last_bar
                         self._no_vote("orb_futures_vwap_slope_not_aligned")
                         return None
                     event["status"] = "CONTRACT_REJECTED"
@@ -1119,7 +1134,10 @@ class ORBProStrategy(EliteStrategy):
             if self._recoverable_structural_context_gap():
                 # Recheck only this same completed retest bar as asynchronous
                 # context arrives; never replay the retest on a later bar.
-                self._last_bar_by_key.pop(key, None)
+                if last_bar is None:
+                    self._last_bar_by_key.pop(key, None)
+                else:
+                    self._last_bar_by_key[key] = last_bar
                 self._no_vote("orb_futures_vwap_slope_not_aligned")
                 return None
             event["status"] = "CONTRACT_REJECTED"

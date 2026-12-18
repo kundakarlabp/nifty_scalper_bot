@@ -694,6 +694,12 @@ def test_live_smc_declining_premium_past_initial_risk_invalidates_setup(
     signal = strategy.generate_signal(PE, context, 138.60)
     assert signal is not None
     assert strategy.generate_signal(PE, context, 134.65) is not None
+    delayed = _indicators("PE", latest_bar_ts=rows[-2]["timestamp"])
+    assert strategy.generate_signal(PE, delayed, 138.60) is None
+    assert strategy.last_no_vote_reason == "smc_observation_out_of_order"
+    recovered = strategy.generate_signal(PE, context, 134.65)
+    assert recovered is not None
+    assert recovered.metadata["setup_id"] == signal.metadata["setup_id"]
     assert strategy.generate_signal(PE, context, 131.55) is None
     assert strategy.last_no_vote_reason == "smc_pre_entry_premium_invalidated"
     # The same underlying confirmation cannot be silently re-armed.
