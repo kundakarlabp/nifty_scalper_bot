@@ -52,6 +52,7 @@ function cleanStartupAudit(raw: unknown): Record<string, unknown> | null {
     'observed_repeat_startup_count', 'market_window_startup_count',
     'stop_armed_event_count', 'stop_unverified_event_count',
     'stop_not_armed_event_count', 'stop_ratchet_confirmed_event_count',
+    'runtime_armed_checklist_count',
   ]) {
     if (input[name] === undefined) continue
     const count = input[name]
@@ -74,15 +75,22 @@ function cleanStartupAudit(raw: unknown): Record<string, unknown> | null {
     safe[name] = value
   }
   // Optional fields must not reject previously deployed archive senders.
-  if (input.first_live_ready_at_ist !== undefined) {
-    const first = input.first_live_ready_at_ist
-    if (first !== null && (typeof first !== 'string' ||
-        !/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(first))) return null
-    safe.first_live_ready_at_ist = first
+  for (const name of [
+    'first_live_ready_at_ist', 'first_runtime_armed_at_ist', 'last_runtime_armed_at_ist',
+  ]) {
+    const value = input[name]
+    if (value === undefined) continue
+    if (value !== null && (typeof value !== 'string' ||
+        !/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(value))) return null
+    safe[name] = value
   }
-  if (input.opening_window_ready_event_observed !== undefined) {
-    if (typeof input.opening_window_ready_event_observed !== 'boolean') return null
-    safe.opening_window_ready_event_observed = input.opening_window_ready_event_observed
+  for (const name of [
+    'opening_window_ready_event_observed', 'opening_window_runtime_armed_observed',
+  ]) {
+    const value = input[name]
+    if (value === undefined) continue
+    if (typeof value !== 'boolean') return null
+    safe[name] = value
   }
   const lag = input.max_startup_to_ready_seconds
   if (lag !== null && (typeof lag !== 'number' ||
