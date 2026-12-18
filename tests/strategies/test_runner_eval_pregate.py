@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from types import SimpleNamespace
 
+import pytest
+
 from nifty_scalper_bot.strategies.runner import StrategyRunner, StrategyRunnerConfig
 
 OPTION = "NFO:NIFTY26JUN23800CE"
@@ -308,3 +310,51 @@ def test_stale_context_rejection_cannot_bypass_same_bar_throttle(monkeypatch) ->
         == "same_bar_periodic_eval_throttled"
     )
     assert evaluator.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("reason", "blocked_at", "advance", "retry"),
+    [
+        ("regime_volume_alignment_pending", "regime_gate", True, True),
+        ("regime_volume_alignment_pending", "regime_gate", False, False),
+        ("regime_unknown", "regime_gate", True, False),
+        ("regime_transition_unconfirmed", "regime_gate", True, False),
+        ("regime_volume_alignment_pending", "context_contract", True, False),
+    ],
+)
+def test_selected_same_bar_retries_only_recoverable_regime_pairing(
+    monkeypatch, reason, blocked_at, advance, retry
+) -> None:
+    runner = _runner()
+    manager = DirectionAwareStrategyManager()
+    runner._strategy_manager = manager
+    runner._required_bars_for_symbol = lambda _: 5
+    runner._last_same_bar_eval_ts_by_symbol = {OPTION: 1000.0}
+    runner._last_eval_price_by_symbol = {OPTION: 100.0}
+    runner._last_same_bar_eval_block_reason_by_symbol = {}
+    runner._last_same_bar_eval_block_detail_by_symbol = {}
+    monkeypatch.setenv("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", "true")
+    monkeypatch.setenv("RUNNER_INTRABAR_EVAL_SELECTED_SECONDS", "10")
+    wall_clock = [1000.0]
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner.time.time", lambda: wall_clock[0]
+    )
+    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+    wall_clock[0] = 1001.0
+    manager.decision = SimpleNamespace(
+        final_block_reason="regime_gate_block",
+        blocked_at=blocked_at,
+        reason=reason,
+        created_ts=1000.1,
+    )
+    if advance:
+        runner._candle_versions[FUT] += 1
+    kwargs = dict(symbol=OPTION, price=100.0, tick={}, candle_count=50, now_ts=1001.0)
+    assert runner._same_bar_eval_reason(**kwargs) == (
+        "same_bar_context_generation_eval" if retry else None
+    )
+    skipped, _, _ = runner._should_skip_symbol_eval(OPTION, {}, bar_key="bar-1")
+    assert skipped is not retry
+    if retry:
+        runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+        assert runner._same_bar_eval_reason(**kwargs) is None
