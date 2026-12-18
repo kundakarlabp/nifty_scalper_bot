@@ -8538,8 +8538,8 @@ class StrategyRunner:
             ) and self._should_log_throttled(
                 f"global_readiness_ctx:{normalized_symbol}",
                 float(
-                    os.getenv("RUNNER_GLOBAL_READINESS_LOG_INTERVAL_SECONDS", "60")
-                    or "60"
+                    os.getenv("RUNNER_GLOBAL_READINESS_LOG_INTERVAL_SECONDS", "300")
+                    or "300"
                 ),
             ):
                 self._logger.info(
@@ -14301,7 +14301,8 @@ class StrategyRunner:
         """Args: symbol + trace_id. Returns: bool gate verdict. Raises: none."""
         try:
             if self._is_context_symbol(symbol):
-                self._logger.info(
+                # The routine INFO sample belongs to tick ingress.
+                self._logger.debug(
                     "RUNNER_GLOBAL_READINESS_DECISION symbol=%s allowed=%s reason=%s",
                     symbol,
                     True,

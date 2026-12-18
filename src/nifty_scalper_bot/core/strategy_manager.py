@@ -113,7 +113,10 @@ from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_
 from nifty_scalper_bot.core.strategy_context_builder import (
     build_strategy_history_context,
 )
-from nifty_scalper_bot.core.strategy_context_fast_path import _generate_context_only
+from nifty_scalper_bot.core.strategy_context_fast_path import (
+    CONTEXT_SKIP_LOG_INTERVAL_SECONDS,
+    _generate_context_only,
+)
 from nifty_scalper_bot.strategies.signal_generator import Signal
 from nifty_scalper_bot.strategies.signal_generator import (
     StrategyManager as _BaseStrategyManager,
@@ -3410,7 +3413,7 @@ class StrategyManager(_BaseStrategyManager):
                     f"symbol={symbol} role={symbol_role} "
                     "reason=context_only_no_trade_strategy_eval"
                 ),
-                interval_sec=30.0,
+                interval_sec=CONTEXT_SKIP_LOG_INTERVAL_SECONDS,
                 level=logging.INFO,
                 extra={
                     "event": "CONTEXT_SYMBOL_STRATEGY_EVAL_SKIPPED",

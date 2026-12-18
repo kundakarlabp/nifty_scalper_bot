@@ -159,12 +159,13 @@ The automatic release timer checks `origin/main` 30 seconds after its previous r
 are not deployed until merged into `main` (unreviewed PR heads must never
 replace production). After a merge, the updater additionally requires a
 **completed successful push-triggered GitHub CI run for the exact main SHA**
-before candidate validation or checkout mutation. It uses the public GitHub
-Actions API without storing a token. Pending CI produces `deferred_ci`; failed
-CI produces `ci_failed`; an unreachable/rate-limited/invalid CI API response
-produces `ci_unavailable`. All three leave the current runtime untouched and
-retry on the next timer invocation. An already deployed revision does not need
-a new CI request to remain healthy or restart under the existing safety policy.
+before candidate validation or checkout mutation. The updater pins one
+candidate SHA per cycle and checks its `nifty-ci-passed/<SHA>` proof tag first.
+The public GitHub Actions API is a token-free fallback. Pending CI produces
+`deferred_ci`; failed CI produces `ci_failed`; unavailable proof produces
+`ci_unavailable`. The existing runtime stays in place and the next timer
+invocation retries. An already deployed revision does not need fresh CI proof
+to stay healthy or restart under the existing safety policy.
 
 When a new CI-approved main SHA is available, the updater validates the
 candidate in a detached worktree before attempting a release. The 30-second

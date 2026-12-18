@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # File purpose: Validate and deploy the production AWS Lightsail release.
-# Key responsibilities: Preserve host secrets, validate candidate code, restart systemd services, verify readiness, and roll back failed bot revisions.
+# Key responsibilities: Pin one candidate per cycle, preserve host secrets, validate releases, verify systemd readiness, and roll back failures.
 # Operational constraints: Secrets live outside the Git checkout; only one deployment runs at a time; host smoke tests are bounded before entry hold; Streamlit failure must not interrupt a healthy trading engine.
 set -euo pipefail
 
@@ -834,10 +834,14 @@ if [ "$SYSTEMD_ENTRYPOINT_MIGRATED" = true ]; then
   FORCE_RESTART=true
 fi
 
-BEFORE="$(git rev-parse HEAD)"
-write_status fetching "checking origin/main from ${BEFORE:0:7}"
-git fetch --quiet origin main || { write_status fetch_failed "git fetch failed"; exit 1; }
-AFTER="$(git rev-parse origin/main)"
+# Automatic preflight already pinned BEFORE/AFTER under the deployment lock.
+# Reuse that pair, so the CI proof validates the candidate checked in preflight.
+if [ "$AUTO_MODE" != true ]; then
+  BEFORE="$(git rev-parse HEAD)"
+  write_status fetching "checking origin/main from ${BEFORE:0:7}"
+  git fetch --quiet origin main || { write_status fetch_failed "git fetch failed"; exit 1; }
+  AFTER="$(git rev-parse origin/main)"
+fi
 current_runtime_sha="$(first_nonempty_env GIT_COMMIT_SHA 2>/dev/null || true)"
 
 # Do not deploy a just-merged main commit until the *push* CI run for that

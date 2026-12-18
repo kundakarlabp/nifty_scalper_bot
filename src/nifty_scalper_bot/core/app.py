@@ -8868,7 +8868,7 @@ async def _live_readiness_rearm_loop(ctx: BotContext) -> None:
             except Exception:
                 market_open_now = False
             if market_open_now:
-                LOGGER.info("LIVE_READINESS_REARM_CHECK")
+                LOGGER.debug("LIVE_READINESS_REARM_CHECK")
             if not market_open_now:
                 # Market closed: nothing to rearm. Sleep the post-market
                 # interval (default 300s) to keep the loop near-idle overnight.
