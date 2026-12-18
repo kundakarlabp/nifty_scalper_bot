@@ -15,6 +15,8 @@ live trade safeguards merely to increase candidate frequency. The default-on
 continuation-quality profile checks completed-bar breakout/retest provenance
 and distinguishes expired otherwise-qualified TREND structure from generic
 quality failure without admitting the expired thesis.
+Throttled rejection diagnostics expose the existing extension caps and exact
+completed continuation proof, without changing entry decisions.
 The live retest extension requires a held breakout bid and an ask within the
 existing extension and rebreak distance limits.
 Isolated no-network/no-broker replay uses the same LIVE entry policy and may
@@ -964,7 +966,8 @@ class VWAPProStrategy(EliteStrategy):
                 log_throttled(
                     LOGGER,
                     f"vwap_distance_outside_band:{symbol_scope}",
-                    "VWAP_DISTANCE_REJECTED symbol=%s premium=%.4f vwap=%.4f distance_fraction=%.4f allowed_fraction=%.4f distance_atr=%.3f allowed_atr=%.3f fraction_failed=%s atr_failed=%s trend_confirmed=%s futures_volume_source=%s completed_ratio=%s quote_counter_ratio=%s",
+                    "VWAP_DISTANCE_REJECTED symbol=%s premium=%.4f vwap=%.4f distance_fraction=%.4f allowed_fraction=%.4f distance_atr=%.3f allowed_atr=%.3f fraction_failed=%s atr_failed=%s trend_confirmed=%s futures_volume_source=%s completed_ratio=%s quote_counter_ratio=%s "
+                    "vwap_source=%s retest_extension_enabled=%s extension_max_atr=%.3f extension_max_fraction=%.4f extension_atr_failed=%s extension_fraction_failed=%s bid=%s ask=%s",
                     symbol_scope,
                     current_price,
                     vwap,
@@ -978,6 +981,14 @@ class VWAPProStrategy(EliteStrategy):
                     futures_volume_source,
                     _fmt_optional(futures_volume_ratio, 4),
                     _fmt_optional(quote_counter_volume_ratio, 4),
+                    vwap_source,
+                    self._trend_retest_extension_enabled,
+                    self._trend_retest_extension_max_atr,
+                    allowed_distance * 1.25,
+                    distance_atr > self._trend_retest_extension_max_atr,
+                    distance_pct > allowed_distance * 1.25,
+                    _fmt_optional(entry_bid, 4),
+                    _fmt_optional(entry_ask, 4),
                     interval_sec=60.0,
                     extra={
                         "event": "VWAP_DISTANCE_REJECTED",
@@ -997,6 +1008,12 @@ class VWAPProStrategy(EliteStrategy):
                         "futures_completed_bar_age_s": futures_completed_bar_age_s,
                         "futures_quote_counter_ratio": quote_counter_volume_ratio,
                         "retest_extension_enabled": self._trend_retest_extension_enabled,
+                        "extension_max_atr": self._trend_retest_extension_max_atr,
+                        "extension_max_fraction": allowed_distance * 1.25,
+                        "extension_atr_failed": distance_atr > self._trend_retest_extension_max_atr,
+                        "extension_fraction_failed": distance_pct > allowed_distance * 1.25,
+                        "bid": entry_bid,
+                        "ask": entry_ask,
                     },
                 )
                 self._no_vote("distance_outside_band")
@@ -1781,6 +1798,51 @@ class VWAPProStrategy(EliteStrategy):
                             verified_continuation_atr = quote_atr
                     if qualified_breakout:
                         continuation_proof = "retest_rebreak" if retest else "momentum_breakout"
+                    else:
+                        # Explain an evaluated broad quality veto with causal
+                        # completed-bar inputs; never create another proof gate.
+                        log_throttled(
+                            LOGGER,
+                            f"vwap_continuation_proof_rejected:{symbol_scope}",
+                            "VWAP_CONTINUATION_PROOF_REJECTED symbol=%s bar_ts=%s prior_ts=%s "
+                            "contiguous=%s prior_traded=%s close=%.4f prior_high=%.4f "
+                            "close_location=%.4f distance_atr=%.3f allowed_atr=%.3f "
+                            "completed_option_rvol=%s original_thesis_age_s=%.1f "
+                            "price_structure=%s breakout_structure=%s fresh_breakout=%s "
+                            "retest=%s strong_momentum=%s",
+                            symbol_scope,
+                            current_ts.isoformat(),
+                            prior_ts.isoformat(),
+                            contiguous,
+                            valid_prior,
+                            close,
+                            prior_high,
+                            close_location,
+                            distance_atr,
+                            continuation_distance_limit,
+                            _fmt_optional(option_volume_ratio, 4),
+                            thesis_age,
+                            price_structure,
+                            breakout_structure,
+                            fresh_breakout,
+                            retest,
+                            strong_momentum,
+                            interval_sec=60.0,
+                            extra={
+                                "event": "VWAP_CONTINUATION_PROOF_REJECTED",
+                                "symbol": symbol_scope,
+                                "price_structure": price_structure,
+                                "breakout_structure": breakout_structure,
+                                "fresh_breakout": fresh_breakout,
+                                "close": close,
+                                "prior_high": prior_high,
+                                "contiguous": contiguous,
+                                "prior_traded": valid_prior,
+                                "completed_option_rvol": option_volume_ratio,
+                                "retest": retest,
+                                "strong_momentum": strong_momentum,
+                            },
+                        )
                 except (KeyError, TypeError, ValueError, OverflowError, IndexError, ZeroDivisionError):
                     continuation_proof = None
                 if continuation_proof is None:

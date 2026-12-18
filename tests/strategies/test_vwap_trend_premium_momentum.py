@@ -1054,6 +1054,15 @@ def test_directional_volatile_requires_executable_retest(monkeypatch, side, mode
 
 
 def test_strict_continuation_rejects_no_breakout(monkeypatch):
+    import nifty_scalper_bot.strategies.elite_strategies.vwap_pro as vwap_module
+
+    observed = []
+
+    def capture(_logger, _key, message, *args, **kwargs):
+        if kwargs.get("extra", {}).get("event") == "VWAP_CONTINUATION_PROOF_REJECTED":
+            observed.append((message % args, kwargs["extra"]))
+
+    monkeypatch.setattr(vwap_module, "log_throttled", capture)
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     strategy, signal = _evaluate(
         monkeypatch,
@@ -1064,6 +1073,13 @@ def test_strict_continuation_rejects_no_breakout(monkeypatch):
     )
     assert signal is None
     assert strategy.last_no_vote_reason == "vwap_continuation_quality_unconfirmed"
+    assert len(observed) == 1
+    message, diagnostic = observed[0]
+    assert diagnostic["close"] <= diagnostic["prior_high"]
+    assert diagnostic["price_structure"] is False
+    assert diagnostic["breakout_structure"] is False
+    assert diagnostic["fresh_breakout"] is False
+    assert "close=" in message and "prior_high=" in message
 
 
 def test_strict_continuation_rejects_range_regime(monkeypatch):
@@ -1476,6 +1492,9 @@ def test_vwap_distance_rejection_reports_causal_futures_volume(
         "VWAP_DISTANCE_REJECTED" in event
         and "futures_volume_source=verified_completed_futures_1m" in event
         and "completed_ratio=1.8000" in event
+        and "extension_max_atr=" in event
+        and "extension_atr_failed=" in event
+        and "retest_extension_enabled=" in event
         for event in observed
     )
 
