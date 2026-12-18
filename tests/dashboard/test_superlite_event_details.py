@@ -235,3 +235,55 @@ def test_signal_event_is_classified() -> None:
     event = parse_event("[2026-06-23 09:35:00 IST] SIGNAL_GENERATED BUY")
     assert event is not None
     assert event["type"] == "SIGNAL"
+
+
+def test_diagnostic_and_strategy_rollup_are_not_trades() -> None:
+    stamp = "[2026-12-18 13:52:00 IST] ✅ "
+    for name in ("PNL_BROKER_DIAGNOSTIC", "STRATEGY_STATUS_REPORT"):
+        event = parse_event(stamp + name + " reason=regime_low_activity pnl=0")
+        assert event and event["type"] == "SYSTEM" and event["event"] == name
+    for name in ("ORDER_SUBMITTED", "ORDER_FILL_CONFIRMED", "ORDER_FILLED"):
+        assert (event := parse_event(stamp + name + " symbol=NFO:NIFTYXCE"))
+        assert event["type"] == "TRADE" and event["event"] == name
+
+
+def test_recent_decisions_exclude_old_future_and_unselected_contracts() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from dashboard.superlite_events import recent_entry_blocks
+
+    ce = "NFO:NIFTYXCE"
+    pe = "NFO:NIFTYXPE"
+    lines = [
+        ("13:50:00", pe, "old"),
+        ("13:53:01", ce, "regime_unknown"),
+        ("13:53:42", ce, "regime_low_activity"),
+        ("13:53:43", "NFO:NIFTYOLDCE", "wrong_contract"),
+        ("13:55:01", pe, "future"),
+    ]
+    rows = [
+        event
+        for time_of_day, symbol, reason in lines
+        if (
+            event := parse_event(
+                f"[2026-12-18 {time_of_day} IST] ✅ STRATEGY_BLOCKER_TRACE "
+                f"symbol={symbol} stage=regime_gate reason={reason}"
+            )
+        )
+    ]
+    now = datetime(2026, 12, 18, 13, 54, tzinfo=ZoneInfo("Asia/Kolkata"))
+    assert recent_entry_blocks(rows, {"ce": ce, "pe": pe}, now) == [
+        {
+            "side": "CE",
+            "symbol": ce,
+            "stage": "regime_gate",
+            "reason": "regime_low_activity",
+            "timestamp_ist": "2026-12-18 13:53:42 IST",
+        }
+    ]
+
+
+def test_journal_csv_neutralizes_formula_prefix() -> None:
+    raw = csv_bytes([{"timestamp_ist": "", "type": "SYSTEM", "message": " =1+1"}])
+    assert "' =1+1" in raw.decode("utf-8-sig")

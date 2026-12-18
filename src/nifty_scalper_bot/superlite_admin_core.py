@@ -2,6 +2,7 @@
 
 Responsibilities:
 - Read release state, engine health and bounded operator quality diagnostics.
+- Report runtime provenance separately from checkout and cached Git refs.
 - Verify host-local engine/admin/Streamlit HTTP liveness independently.
 - Keep admin settings and journal operations outside the trading engine.
 
@@ -128,7 +129,9 @@ def _http_json(path: str) -> dict[str, Any]:
     try:
         with urllib.request.urlopen(ENGINE_URL + path, timeout=1.2) as response:
             value = json.loads(response.read().decode("utf-8"))
-            return value if isinstance(value, dict) else {}
+            if isinstance(value, dict):
+                return value
+            return {"_error": "ENGINE HTTP INVALID RESPONSE"}
     except TimeoutError:
         return {"_error": "ENGINE HTTP TIMEOUT"}
     except urllib.error.URLError as exc:
@@ -410,16 +413,30 @@ def status_snapshot() -> dict[str, Any]:
     livez = _http_json("/livez")
     trading = _http_json("/health/trading")
     mode = _http_json("/trading/status")
-    engine_http_responsive = not any((payload or {}).get("_error") for payload in (livez, trading, mode))
-    blockers = [str(value) for value in trading.get("blockers") or [] if str(value).strip()]
-    execution_only = {"not_live_mode", "market_closed", "exchange_holiday", "outside_session"}
+    engine_http_responsive = all(
+        payload and not payload.get("_error") for payload in (livez, trading, mode)
+    )
+    blockers = [
+        str(value) for value in trading.get("blockers") or [] if str(value).strip()
+    ]
+    execution_only = {
+        "not_live_mode",
+        "market_closed",
+        "exchange_holiday",
+        "outside_session",
+    }
     operational_blockers = [value for value in blockers if value not in execution_only]
-    recent = bounded_logs(180)
-    selected_options = _extract_selected_from_structured(trading, mode) or _extract_selected_from_logs(recent)
-    selected_source = selected_options.pop("_source", None) if isinstance(selected_options, dict) else None
+    selected_options = _extract_selected_from_structured(trading, mode)
+    if not selected_options:
+        selected_options = _extract_selected_from_logs(bounded_logs(180))
+    selected_source = (
+        selected_options.pop("_source", None)
+        if isinstance(selected_options, dict)
+        else None
+    )
     checkout, remote = _git_ref("HEAD"), _git_ref("origin/main")
     runtime_sha = str(trading.get("build_sha") or mode.get("build_sha") or "").strip()
-    running = runtime_sha[:7] if runtime_sha else checkout
+    running = runtime_sha[:7] if runtime_sha else "—"
     runtime_checkout_mismatch = bool(
         runtime_sha
         and checkout not in {"", "—"}
@@ -459,6 +476,8 @@ def status_snapshot() -> dict[str, Any]:
         ),
         "no_trade_reason": no_trade.get("reason"),
         "market_regime": regime.get("stable_regime"),
+        "market_regime_reason": regime.get("stable_reason"),
+        "latest_execution_rejection": signals.get("latest_execution_rejection"),
         "regime_confidence": regime.get("stable_confidence"),
         "risk_known": risk.get("known"),
         "per_trade_risk_pct": risk.get("per_trade_risk_pct"),
@@ -469,27 +488,70 @@ def status_snapshot() -> dict[str, Any]:
     strategy_readiness = trading.get("strategy_readiness") or {}
     if not engine_http_responsive:
         strategy_readiness = {}
+    proof = (
+        livez.get("install_proof")
+        or trading.get("install_proof")
+        or mode.get("install_proof")
+    )
     data = {
         "service_process_known": _service_process_known(),
+        "engine_liveness": (
+            {"responsive": True, "loaded": livez.get("bot_loaded") is True}
+            if livez and not livez.get("_error")
+            else {"responsive": False, "loaded": None}
+        ),
+        "install_proof": proof if isinstance(proof, dict) else {},
         "process_up": bool(livez) and engine_http_responsive,
         "engine_http_responsive": engine_http_responsive,
-        "engine_http_status": "RESPONSIVE" if engine_http_responsive else (livez.get("_error") or trading.get("_error") or mode.get("_error") or "ENGINE HTTP UNRESPONSIVE"),
+        "engine_http_status": (
+            "RESPONSIVE"
+            if engine_http_responsive
+            else (
+                livez.get("_error")
+                or trading.get("_error")
+                or mode.get("_error")
+                or "ENGINE HTTP UNRESPONSIVE"
+            )
+        ),
+        "quiet": livez.get("quiet") is True and not livez.get("_error"),
         "bot_loaded": bool(livez.get("bot_loaded")) if engine_http_responsive else None,
-        "engine_loaded": bool(livez.get("bot_loaded")) if engine_http_responsive else False,
-        "operational_ready": bool(livez.get("bot_loaded")) and engine_http_responsive and not operational_blockers,
-        "evaluation_ready": bool(trading.get("evaluation_ready") or trading.get("ready")) if engine_http_responsive else None,
-        "live_orders_armed": bool(trading.get("live_orders_armed")) if engine_http_responsive else False,
+        "engine_loaded": (
+            bool(livez.get("bot_loaded")) if engine_http_responsive else False
+        ),
+        "operational_ready": bool(livez.get("bot_loaded"))
+        and engine_http_responsive
+        and not operational_blockers,
+        "evaluation_ready": (
+            trading.get("evaluation_ready", trading.get("ready"))
+            if engine_http_responsive
+            else None
+        ),
+        "live_orders_armed": (
+            bool(trading.get("live_orders_armed")) if engine_http_responsive else False
+        ),
         "broker_authenticated": (
-            trading.get("broker_authentication")
-            or (trading.get("broker") or {}).get("authentication")
-            or "unknown"
-        ) if engine_http_responsive else "unknown",
-        "reconciled": (trading.get("reconciliation") or {}).get("completed") if engine_http_responsive else None,
-        "mode": str(mode.get("execution_mode") or ("ENGINE HTTP TIMEOUT" if not engine_http_responsive else "UNKNOWN")).upper(),
+            (
+                trading.get("broker_authentication")
+                or (trading.get("broker") or {}).get("authentication")
+                or "unknown"
+            )
+            if engine_http_responsive
+            else "unknown"
+        ),
+        "reconciled": (
+            (trading.get("reconciliation") or {}).get("completed")
+            if engine_http_responsive
+            else None
+        ),
+        "mode": str(
+            mode.get("execution_mode")
+            or ("ENGINE HTTP TIMEOUT" if not engine_http_responsive else "UNKNOWN")
+        ).upper(),
         "broker": trading.get("broker") or {},
         "reconciliation": trading.get("reconciliation") or {},
         "strategy_readiness": strategy_readiness,
-        "primary_blocker": trading.get("primary_blocker") or (blockers[0] if blockers else None),
+        "primary_blocker": trading.get("primary_blocker")
+        or (blockers[0] if blockers else None),
         "blockers": blockers,
         "operational_blockers": operational_blockers,
         "selected": selected_options,
@@ -500,7 +562,15 @@ def status_snapshot() -> dict[str, Any]:
         "remote": remote,
         "remote_source": "cached_local_origin/main",
         "runtime_checkout_mismatch": runtime_checkout_mismatch,
-        "stale": running not in {"—", ""} and remote not in {"—", ""} and running != remote,
+        "stale": bool(
+            runtime_sha
+            and remote not in {"—", ""}
+            and not runtime_sha.startswith(remote)
+        ),
+        "status_checked_at": int(time.time()),
+        "trade_pipeline": (
+            trading.get("trade_pipeline_state") or {} if engine_http_responsive else {}
+        ),
         "updater": _update_state(),
         "trade_scorecard": scorecard,
     }
@@ -508,16 +578,23 @@ def status_snapshot() -> dict[str, Any]:
     return data
 
 
-def exchange_request_token(api_key: str, api_secret: str, request_token: str) -> tuple[bool, str]:
+def exchange_request_token(
+    api_key: str, api_secret: str, request_token: str
+) -> tuple[bool, str]:
     try:
-        checksum = hashlib.sha256((api_key + request_token + api_secret).encode()).hexdigest()
+        checksum = hashlib.sha256(
+            (api_key + request_token + api_secret).encode()
+        ).hexdigest()
         payload = urllib.parse.urlencode(
             {"api_key": api_key, "request_token": request_token, "checksum": checksum}
         ).encode()
         request = urllib.request.Request(
             "https://api.kite.trade/session/token",
             data=payload,
-            headers={"X-Kite-Version": "3", "Content-Type": "application/x-www-form-urlencoded"},
+            headers={
+                "X-Kite-Version": "3",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
         )
         with urllib.request.urlopen(request, timeout=15) as response:
             result = json.loads(response.read().decode("utf-8"))

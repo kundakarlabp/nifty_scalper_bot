@@ -4,6 +4,7 @@ import ast
 import os
 from pathlib import Path
 
+import pytest
 from starlette.requests import Request
 
 
@@ -207,7 +208,9 @@ def test_broker_auth_unknown_is_not_reported_authenticated(monkeypatch) -> None:
     assert status["broker_authenticated"] == "unknown"
 
 
-def test_status_selected_prefers_structured_top_level_dynamic_fields(monkeypatch) -> None:
+def test_status_selected_prefers_structured_top_level_dynamic_fields(
+    monkeypatch,
+) -> None:
     import nifty_scalper_bot.superlite_admin_core as core
 
     def fake_json(path: str):
@@ -458,3 +461,47 @@ def test_trade_scorecard_uses_engine_counters_not_log_occurrences(monkeypatch) -
     assert card["market_regime"] == "RANGE"
     assert card["per_trade_budget_rupees"] is None
     assert card["performance_evidence"] == "canonical_ledger_report_required"
+
+
+def test_dashboard_runtime_provenance_handles_missing_and_variable_prefix(
+    monkeypatch,
+) -> None:
+    import nifty_scalper_bot.superlite_admin_core as core
+
+    build = {"sha": "4107bcc543cfda75bc94aca03d8974fe9f7cc755"}
+    monkeypatch.setattr(
+        core,
+        "_http_json",
+        lambda path: {
+            "/livez": {"bot_loaded": True},
+            "/health/trading": {
+                "build_sha": build["sha"],
+                "evaluation_ready": False,
+                "ready": True,
+                "trade_pipeline_state": {"stage": "SIGNAL_WAITING"},
+            },
+            "/trading/status": {
+                "execution_mode": "LIVE",
+                "selected_options": {"ce": "TESTCE"},
+            },
+        }[path],
+    )
+    monkeypatch.setattr(core, "_git_ref", lambda _: "4107bcc5")
+    monkeypatch.setattr(
+        core,
+        "bounded_logs",
+        lambda *_: pytest.fail("structured pair must not read logs"),
+    )
+    core.STATUS_CACHE.update({"at": 0.0, "data": {}})
+    first = core.status_snapshot()
+    assert not first["stale"] and not first["runtime_checkout_mismatch"]
+    assert first["evaluation_ready"] is False
+    assert first["trade_pipeline"] == {"stage": "SIGNAL_WAITING"}
+    assert first["status_checked_at"] > 0
+
+    build["sha"] = ""
+    core.STATUS_CACHE.update({"at": 0.0, "data": {}})
+    second = core.status_snapshot()
+    assert second["running"] == "—"
+    assert second["checkout_sha"] == "4107bcc5"
+    assert not second["stale"]
