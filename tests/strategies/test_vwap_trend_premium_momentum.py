@@ -1789,6 +1789,42 @@ def test_live_trend_rebreak_distance_uses_executable_atr_floor(
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
+def test_live_distance_recovery_preserves_existing_atr_stop(monkeypatch, side):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setenv("VWAP_MAX_OPTION_DISTANCE_FRACTION", "0.001")
+    monkeypatch.setenv("VWAP_MAX_ATR_DISTANCE_MULT", "2.0")
+    monkeypatch.setenv("VWAP_QUALITY_MAX_DISTANCE_ATR", "2.0")
+    _, signal = _evaluate(
+        monkeypatch,
+        side=side,
+        enabled=False,
+        execution_mode="LIVE",
+        vwap=150.0,
+        session_vwap=150.0,
+        prior_session_vwap=150.0,
+        atr=1.0,
+        open=150.5,
+        high=152.7,
+        low=150.5,
+        close=152.5,
+        prior_open=150.0,
+        prior_low=149.0,
+        prior_high=152.0,
+        prior_close=151.0,
+        current_price=165.0,
+        bid=153.0,
+        ask=153.05,
+        data_age_seconds=0.1,
+    )
+    assert signal is not None
+    assert signal.metadata["vwap_executable_distance_recovered"] is True
+    assert signal.entry_price == 153.05
+    assert signal.metadata["vwap_distance_atr_reference"] == pytest.approx(1.5305)
+    assert signal.metadata["premium_stop_distance"] == pytest.approx(1.65)
+    assert signal.metadata["setup_invalidation_premium"] == pytest.approx(153.05 - 1.65)
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
 @pytest.mark.parametrize("ltp", [101.5, 104.0])
 def test_accepted_live_trend_emits_verified_ask_without_changing_stop_distance(
     monkeypatch, side, ltp, live_entry_policy_mode
