@@ -1055,3 +1055,58 @@ def test_runtime_summary_reports_missing_capture_dates_without_assuming_market_d
     header = json.loads(runtime_research_log_lines(report)[0].split(" ", 1)[1])
     assert header["missing_calendar_dates"] == 2
     assert header["full_requested_period_covered"] is False
+
+
+def test_logged_setup_funnel_preserves_full_identity_and_repeated_votes(tmp_path):
+    from nifty_scalper_bot.infra.market_research_report import _logged_setup_funnel
+
+    day = date(2026, 12, 17)
+    moment = "[2026-12-17 09:33:28 IST]"
+    other_day = "[2026-12-16 09:33:28 IST]"
+    identity_a = "vwap:CE:2026-12-17 04:01:00+00:00:2026-12-17:" + CONTRACT
+    identity_b = "vwap:CE:2026-12-17 04:02:00+00:00:2026-12-17:" + CONTRACT
+    fields = f"strategy=VWAPPro symbol={CONTRACT} side=CE setup_id="
+    vote = f"STRATEGY_TRIGGER_VOTE {fields}"
+    lifecycle = "SETUP_LIFECYCLE stage="
+    journal = "\n".join(
+        [
+            f"{moment} {lifecycle}TRIGGER_QUALIFIED {fields}{identity_a} reason=None",
+            f"{moment} {vote}{identity_a} setup_anchor={identity_a}",
+            f"{moment} {vote}{identity_a} quote_update_version=2",
+            f"{moment} {vote}{identity_b} quote_update_version=3",
+            f"{moment} {lifecycle}TRIGGER_QUALIFIED {fields}{identity_a} reason=None",
+            f"{moment} {lifecycle}BROKER_ACCEPTED {fields}{identity_a} reason=None",
+            f"{other_day} {vote}different-date quote_update_version=9",
+            f"{moment} {vote}None quote_update_version=10",
+        ]
+    )
+
+    summary = _logged_setup_funnel(journal, day)
+    assert summary["unresolved_marker_lines"] == 1
+    assert summary["broker_fills_verified"] is False
+    assert summary["by_strategy"]["vwappro"] == {
+        "observed_unique_setups": 2,
+        "unique_trigger_setups": 2,
+        "trigger_vote_lines": 3,
+        "unique_voted_setups": 2,
+        "repeated_vote_lines": 1,
+        "unique_logged_stage_counts": {
+            "BROKER_ACCEPTED": 1,
+            "TRIGGER_QUALIFIED": 1,
+        },
+    }
+
+    # Log evidence remains useful even when no replay or ledger can be scored.
+    report = build_session_research_report(
+        session_date=day,
+        journal=journal,
+        replay_path=tmp_path / "missing.jsonl",
+        trade_db=tmp_path / "missing.db",
+        output_path=tmp_path / "report.json",
+    )
+    assert report["status"] == "unavailable"
+    assert report["independent_setup_count"] == 0
+    assert report["logged_setup_funnel"] == summary
+    archived = json.loads(research_report_log_lines(report)[0].split(" ", 1)[1])
+    assert archived["logged_setup_funnel"] == summary
+    assert report["eligible_for_entry_filter_change"] is False
