@@ -774,9 +774,10 @@ class MarketRegimeManager:
             if (
                 self._indicator_settings.get("require_completed_evidence") is not True
                 or self._pending_volume_bar is not None
-                or snapshot is None
                 or snapshot is not self._raw_current
             ):
+                return None
+            if snapshot is None:
                 return None
             regime = normalize_regime(snapshot.regime)
             evidence_at = snapshot.adjustments.get("completed_bar_timestamp")
