@@ -1107,3 +1107,51 @@ def test_runner_does_not_veto_actual_viable_bracket_for_hypothetical_floor(
     assert len(runner._order_manager.plans) == int(actual_viable)
     if not actual_viable:
         assert result.reason == "premium_cost_geometry_unviable"
+
+
+@pytest.mark.parametrize(
+    ("selected", "in_basket", "distance", "selected_only", "expected"),
+    [
+        (True, True, 0, False, "option_token_missing"),
+        (False, True, 50, True, "non_executable_candidate"),
+        (False, False, 50, False, "candidate_not_in_active_basket"),
+        (False, True, 150, False, "candidate_not_selected_or_near_atm"),
+        (False, True, 50, False, "option_token_missing"),
+    ],
+)
+def test_frozen_direction_preserves_candidate_policy(
+    monkeypatch, selected, in_basket, distance, selected_only, expected
+):
+    runner = _runner()
+    runner._logger = _Logger()
+    symbol = "NFO:NIFTY2681124700CE"
+    runner._active_selected_ce = symbol if selected else "NFO:OTHERCE"
+    runner._active_option_symbols = {symbol} if in_basket else set()
+    runner._active_atm_strike = 24700 - distance
+    runner._extract_strike_from_symbol = lambda _: 24700
+    runner._runtime_indicators = {
+        symbol: {"underlying_direction_bias": "PE", "context_age_seconds": 1.0}
+    }
+    runner._runtime_data_hard_ready = True
+    runner._runtime_evaluation_ready = True
+    runner._runtime_readiness_reason = "ready"
+    runner._resolve_execution_mode_snapshot = lambda: ExecutionModeSnapshot(
+        "live", True, False, False, True, True
+    )
+    runner._order_manager_kill_switch_status_for_entry = lambda: (False, {})
+    runner._risk_kill_switch_triggered = lambda: False
+    runner._get_cached_quote_for_live_entry = lambda _: None
+    runner._is_tradable_symbol = lambda _: True
+    runner._required_bars_for_symbol = lambda _: 50
+    runner._indicator_engine = SimpleNamespace(get_history=lambda _: [1] * 50)
+    runner._is_option_symbol_tick_fresh = lambda *a, **k: True
+    monkeypatch.setenv("LIVE_ENTRY_SELECTED_ONLY", "1" if selected_only else "0")
+    monkeypatch.setenv("LIVE_ENTRY_MAX_NEAR_ATM_DISTANCE", "100")
+    signal = SimpleNamespace(metadata={"frozen_direction_bias": "CE"})
+
+    ready, reason, details = runner._symbol_live_entry_ready(symbol, signal=signal)
+
+    assert not ready
+    assert reason == expected
+    assert details["direction_bias"] == "CE"
+    assert details["context_direction_conflict_overridden"] is True
