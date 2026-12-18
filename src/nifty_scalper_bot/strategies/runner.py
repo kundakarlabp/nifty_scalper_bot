@@ -22,6 +22,7 @@ Runtime role:
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
   Fresh frozen direction is resolved before canonical candidate eligibility.
+  Retry selected options on new underlying evidence after transient context gates.
 - Exposes inspect_recent_canonical_history for a bounded, read-only OHLCV
   check of latest completed MDM, runner and indicator candles after reseeding;
   count-based readiness is not misreported as full content parity.
@@ -12087,6 +12088,8 @@ class StrategyRunner:
             interval = float(
                 os.getenv("RUNNER_INTRABAR_EVAL_SELECTED_SECONDS", "10") or "10"
             )
+        if is_selected_option and self._direction_context_retry_due(normalized)["direction_context_retry_due"]:
+            return "same_bar_context_generation_eval"
         last_eval_ts = float(self._last_same_bar_eval_ts_by_symbol.get(symbol, 0.0))
         if now_ts - last_eval_ts >= interval:
             self._last_same_bar_eval_block_reason_by_symbol.pop(symbol, None)
@@ -12462,7 +12465,7 @@ class StrategyRunner:
         return tuple(generation)
 
     def _direction_context_retry_due(self, symbol: str) -> dict[str, Any]:
-        """Allow one prompt retry after a context-only direction rejection."""
+        """Allow one prompt retry after a recoverable underlying-context rejection."""
         symbol_norm = normalize_symbol(symbol)
         current_generation = self._current_direction_context_generation()
         last_generation = (
@@ -12493,7 +12496,11 @@ class StrategyRunner:
             or getattr(decision, "reason", "")
             or ""
         )
-        if reason not in {
+        pairing_pending = (
+            getattr(decision, "blocked_at", None) == "regime_gate"
+            and getattr(decision, "reason", None) == "regime_volume_alignment_pending"
+        )
+        if not pairing_pending and reason not in {
             "underlying_direction_conflict",
             "underlying_direction_unresolved",
             "direction_context_missing_live",
@@ -12515,7 +12522,9 @@ class StrategyRunner:
         if decision_created_ts < last_eval_wall_ts:
             return details
         details["direction_context_retry_due"] = True
-        details["previous_context_block_reason"] = reason
+        details["previous_context_block_reason"] = (
+            "regime_volume_alignment_pending" if pairing_pending else reason
+        )
         return details
 
     def _compute_eval_option_whitelist(
