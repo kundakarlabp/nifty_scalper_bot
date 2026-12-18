@@ -781,7 +781,7 @@ def test_release_hold_precedes_checkout_and_engine_restart() -> None:
     checkout = release.index('git reset --hard --quiet "$AFTER"', checked)
     restarted = release.index('sudo systemctl restart "$SERVICE"', checkout)
     assert acquired < checked < checkout < restarted
-    assert "flock -w 10 8" in release
+    assert "flock -E 75 -w 10 8" in release
     assert 'rm -f "$RELEASE_HOLD_FILE"' in release
     assert "release_entry_hold_active" in _text("src/nifty_scalper_bot/main.py")
     assert "live_entry_submission_slot" in _text(
@@ -1183,3 +1183,65 @@ def test_admin_status_link_is_valid_on_engine_and_isolated_admin() -> None:
     assert 'href="/admin/status.json">Service status</a>' in page
     assert 'href="/health">Health</a>' not in page
     assert '@router.get("/admin/status.json")' in page
+
+
+@pytest.mark.parametrize(
+    ("auto", "first", "second", "calls", "acquired"),
+    [
+        ("true", "75", "0", "2", "true"),
+        ("true", "75", "75", "2", "false"),
+        ("true", "66", "0", "1", "false"),
+        ("false", "75", "0", "1", "false"),
+        ("true", "0", "75", "1", "true"),
+    ],
+)
+def test_validated_auto_handoff_retries_only_contention_once(
+    tmp_path: Path, auto: str, first: str, second: str, calls: str, acquired: str
+) -> None:
+    release = _text("deploy/lightsail_release.sh")
+    start = release.index("acquire_release_entry_hold() {")
+    end = release.index("\n# A confirmed QUIET", start)
+    shell = release[start:end] + """
+CONFIG_DIR="$1"
+AUTO_MODE="$2"
+RELEASE_HOLD_FILE="$CONFIG_DIR/hold"
+RELEASE_ENTRY_LOCK_FILE="$CONFIG_DIR/entry-lock"
+RELEASE_HOLD_ACTIVE=false
+attempts=0
+first="$3"
+second="$4"
+log() { :; }
+flock() {
+  [ ! -e "$RELEASE_HOLD_FILE" ] || return 99
+  attempts=$((attempts + 1))
+  if [ "$attempts" -eq 1 ]; then return "$first"; fi
+  return "$second"
+}
+if acquire_release_entry_hold; then
+  test -f "$RELEASE_HOLD_FILE"
+else
+  test ! -e "$RELEASE_HOLD_FILE"
+fi
+test "$attempts" = "$5"
+test "$RELEASE_HOLD_ACTIVE" = "$6"
+"""
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            shell,
+            "release-test",
+            str(tmp_path),
+            auto,
+            first,
+            second,
+            calls,
+            acquired,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
