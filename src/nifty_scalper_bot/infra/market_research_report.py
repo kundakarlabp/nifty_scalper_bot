@@ -268,7 +268,9 @@ def _logged_setup_funnel(journal: str, session_date: date) -> dict[str, Any]:
     identity = r"strategy=(\w+) symbol=(\S+) side=(CE|PE) setup_id=(.*?)"
     lifecycle = re.compile(r"SETUP_LIFECYCLE stage=(\w+) " + identity + r" reason=")
     vote = re.compile(
-        r"STRATEGY_TRIGGER_VOTE " + identity + r" (?:setup_anchor|quote_update_version)="
+        r"STRATEGY_TRIGGER_VOTE "
+        + identity
+        + r" (?:setup_anchor|quote_update_version)="
     )
     stage_ids: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     vote_rows: Counter[str] = Counter()
