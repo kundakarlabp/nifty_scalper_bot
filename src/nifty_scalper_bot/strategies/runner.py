@@ -22,7 +22,8 @@ Runtime role:
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
   Fresh frozen direction is resolved before canonical candidate eligibility.
-  Retry selected options on new underlying evidence after transient context gates.
+  Retry selected options on new underlying evidence or freshly confirmed
+  directional regime after transient context gates.
 - Exposes inspect_recent_canonical_history for a bounded, read-only OHLCV
   check of latest completed MDM, runner and indicator candles after reseeding;
   count-based readiness is not misreported as full content parity.
@@ -12439,7 +12440,7 @@ class StrategyRunner:
     def _current_direction_context_generation(
         self,
     ) -> tuple[tuple[str, int, str], ...]:
-        """Return the completed-bar identity of authoritative context sources."""
+        """Return the completed-bar and accepted-regime generations."""
         versions = getattr(self, "_candle_versions", {}) or {}
         last_bars = getattr(self, "_last_bar_ts", {}) or {}
         generation: list[tuple[str, int, str]] = []
@@ -12462,6 +12463,16 @@ class StrategyRunner:
                     bar_identity,
                 )
             )
+        regime_manager = getattr(
+            getattr(self, "_strategy_manager", None), "_regime_manager", None
+        )
+        confirmed_generation = getattr(
+            regime_manager, "get_confirmed_directional_generation", None
+        )
+        if callable(confirmed_generation):
+            confirmed = confirmed_generation()
+            if confirmed is not None:
+                generation.append(confirmed)
         return tuple(generation)
 
     def _direction_context_retry_due(self, symbol: str) -> dict[str, Any]:
@@ -12500,15 +12511,31 @@ class StrategyRunner:
             getattr(decision, "blocked_at", None) == "regime_gate"
             and getattr(decision, "reason", None) == "regime_volume_alignment_pending"
         )
-        if not pairing_pending and reason not in {
-            "underlying_direction_conflict",
-            "underlying_direction_unresolved",
-            "direction_context_missing_live",
-            "direction_context_conflict_live",
-            "direction_context_unresolved_live",
-            "direction_context_not_ready",
-        }:
-            return details
+        previous_reason = getattr(decision, "reason", None)
+        confirmed_now = (
+            current_generation[-1]
+            if current_generation and current_generation[-1][0] == "regime_confirmation"
+            else None
+        )
+        confirmed_regime_retry = bool(
+            getattr(decision, "blocked_at", None) == "regime_gate"
+            and previous_reason in {"regime_transition_unconfirmed", "regime_unknown"}
+            and confirmed_now is not None
+            and confirmed_now not in last_generation
+            and self._is_selected_option_symbol(symbol_norm)
+        )
+        if not (pairing_pending or confirmed_regime_retry):
+            current_bars = tuple(x for x in current_generation if x[0] != "regime_confirmation")
+            previous_bars = tuple(x for x in last_generation if x[0] != "regime_confirmation")
+            if current_bars == previous_bars or reason not in {
+                "underlying_direction_conflict",
+                "underlying_direction_unresolved",
+                "direction_context_missing_live",
+                "direction_context_conflict_live",
+                "direction_context_unresolved_live",
+                "direction_context_not_ready",
+            }:
+                return details
         try:
             decision_created_ts = float(getattr(decision, "created_ts", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -12523,7 +12550,7 @@ class StrategyRunner:
             return details
         details["direction_context_retry_due"] = True
         details["previous_context_block_reason"] = (
-            "regime_volume_alignment_pending" if pairing_pending else reason
+            previous_reason if pairing_pending or confirmed_regime_retry else reason
         )
         return details
 

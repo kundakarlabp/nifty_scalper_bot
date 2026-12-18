@@ -17,6 +17,7 @@ An overdue alignment refresh stays fail-closed; a newly published UNKNOWN
 snapshot supersedes the expired wait without concealing missing evidence.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
+The same accepted directional bar can wake a waiting candidate for reevaluation.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Raw EVENT and
@@ -765,6 +766,31 @@ class MarketRegimeManager:
             }:
                 return raw
             return stable
+
+    def get_confirmed_directional_generation(self) -> tuple[str, int, str] | None:
+        """Identify accepted current directional evidence for retry, not admission."""
+        with self._lock:
+            snapshot = self._current
+            if (
+                self._indicator_settings.get("require_completed_evidence") is not True
+                or self._pending_volume_bar is not None
+                or snapshot is not self._raw_current
+            ):
+                return None
+            if snapshot is None:
+                return None
+            regime = normalize_regime(snapshot.regime)
+            evidence_at = snapshot.adjustments.get("completed_bar_timestamp")
+            if (
+                regime not in {MarketRegime.TREND, MarketRegime.RANGE}
+                or not isinstance(evidence_at, (int, float))
+                or isinstance(evidence_at, bool)
+                or not math.isfinite(evidence_at)
+                or evidence_at <= 0
+                or evidence_at % 60 != 0
+            ):
+                return None
+            return ("regime_confirmation", int(evidence_at), regime.value)
 
     def get_raw_snapshot(self) -> RegimeSnapshot | None:
         """Return the freshest detector observation, including pending transitions."""

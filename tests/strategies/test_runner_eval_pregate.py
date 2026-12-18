@@ -5,6 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from nifty_scalper_bot.core.market_regime import RegimeSnapshot
+from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
+from nifty_scalper_bot.data.market_regime import MarketRegimeDetector
 from nifty_scalper_bot.strategies.runner import StrategyRunner, StrategyRunnerConfig
 
 OPTION = "NFO:NIFTY26JUN23800CE"
@@ -358,3 +361,57 @@ def test_selected_same_bar_retries_only_recoverable_regime_pairing(
     if retry:
         runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
         assert runner._same_bar_eval_reason(**kwargs) is None
+
+
+def test_selected_option_retries_after_regime_confirms_without_new_candle(
+    monkeypatch,
+) -> None:
+    runner = _runner()
+    manager = DirectionAwareStrategyManager()
+    regime = MarketRegimeManager(MarketRegimeDetector(), transition_confirmations=2)
+    regime._indicator_settings["require_completed_evidence"] = True
+    manager._regime_manager = regime
+    runner._strategy_manager = manager
+    runner._required_bars_for_symbol = lambda _: 5
+    runner._last_same_bar_eval_ts_by_symbol = {OPTION: 1000.0}
+    runner._last_eval_price_by_symbol = {OPTION: 100.0}
+    runner._last_same_bar_eval_block_reason_by_symbol = {}
+    runner._last_same_bar_eval_block_detail_by_symbol = {}
+    monkeypatch.setenv("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", "true")
+    wall_clock = [1000.0]
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner.time.time", lambda: wall_clock[0]
+    )
+
+    def snapshot(name: str, bar: float, observed: float) -> RegimeSnapshot:
+        return RegimeSnapshot(
+            symbol=regime._indicator_symbol,
+            regime=name,
+            confidence=0.9,
+            reason="test",
+            updated_at=observed,
+            adjustments={"completed_bar_timestamp": bar},
+        )
+
+    regime.ingest_snapshot(snapshot("range", 840.0, 999.0))
+    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+    manager.decision = SimpleNamespace(
+        blocked_at="regime_gate",
+        final_block_reason="regime_gate_block",
+        reason="regime_transition_unconfirmed",
+        created_ts=1000.1,
+    )
+    wall_clock[0] = 1001.0
+    kwargs = dict(symbol=OPTION, price=100.0, tick={}, candle_count=50, now_ts=1001.0)
+    assert runner._same_bar_eval_reason(**kwargs) is None
+
+    regime.ingest_snapshot(snapshot("range", 900.0, 1001.0))
+    assert regime.get_current_regime() == "range"
+    assert runner._same_bar_eval_reason(**kwargs) == "same_bar_context_generation_eval"
+    assert not runner._should_skip_symbol_eval(OPTION, {}, bar_key="bar-1")[0]
+    assert runner._candle_versions == {OPTION: 1, SPOT: 1, FUT: 1}
+
+    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+    assert runner._same_bar_eval_reason(**kwargs) is None
+    regime.ingest_snapshot(snapshot("unknown", 960.0, 1021.0))
+    assert runner._same_bar_eval_reason(**kwargs) is None
