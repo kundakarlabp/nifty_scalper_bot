@@ -15,6 +15,7 @@ Runtime role:
   path (OrderManager) for placement; there is no separate runner executor.
   Preserves original target-cost geometry for the final cumulative uplift cap;
   a hypothetical economic floor cannot veto verified viable bracket economics.
+  Share OrderManager's contract lot resolver with candidate economic ranking.
   Pass verified VWAP absolute levels to the selector for their own contract only;
   never synthesize missing verified absolute levels during materialization.
 - Maintains active history counts and uses shared direction-context resolution;
@@ -1117,7 +1118,8 @@ class StrategyRunner:
                 )
 
         self._trade_candidate_selector = TradeCandidateSelector(
-            option_metrics_getter=getattr(self._data_hub, "get_option_metrics", None)
+            option_metrics_getter=getattr(self._data_hub, "get_option_metrics", None),
+            lot_size_resolver=getattr(self._order_manager, "resolve_lot_size", None),
         )
         self._trade_counter_by_symbol_candle: Dict[str, dict] = {}
         self._settings = get_settings()
