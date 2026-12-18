@@ -6,6 +6,7 @@ full-lot option bid outcomes stressed at the same default slippage as live,
 with frozen local/session target touch and prior-session clock-matched ATR
 research, while preserving the existing structural decisions,
 regime and causal shadow-candidate-stratified minute-sampled rejections,
+date-scoped unique logged setup stages (independent of replay or ledger coverage),
 cost/MAE labels and option volume
 parity evidence. Range admission cohorts distinguish observed markouts from
 risk-verified outcomes and are mirrored in bounded archive telemetry.
@@ -30,7 +31,7 @@ import math
 import os
 import re
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -252,6 +253,86 @@ def _parse_records(
         except (ValueError, TypeError, KeyError):
             continue
     return records
+
+
+def _logged_setup_funnel(journal: str, session_date: date) -> dict[str, Any]:
+    """Count observed structural identities, not votes, fills or inferred stages."""
+    from nifty_scalper_bot.strategies.setup_lifecycle import (
+        SetupLifecycleRegistry,
+        SetupStage,
+    )
+
+    prefix = re.compile(
+        r"^\[(\d{4}-\d{2}-\d{2}) (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d IST\]"
+    )
+    identity = r"strategy=(\w+) symbol=(\S+) side=(CE|PE) setup_id=(.*?)"
+    lifecycle = re.compile(r"SETUP_LIFECYCLE stage=(\w+) " + identity + r" reason=")
+    vote = re.compile(
+        r"STRATEGY_TRIGGER_VOTE " + identity + r" (?:setup_anchor|quote_update_version)="
+    )
+    stage_ids: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    vote_rows: Counter[str] = Counter()
+    unresolved = 0
+    for line in journal.splitlines():
+        if "SETUP_LIFECYCLE " not in line and "STRATEGY_TRIGGER_VOTE " not in line:
+            continue
+        timestamp = prefix.match(line)
+        if timestamp is None:
+            unresolved += 1
+            continue
+        if timestamp[1] != session_date.isoformat():
+            continue
+        if match := lifecycle.search(line):
+            stage, strategy, symbol, side, setup_id = match.groups()
+            try:
+                stage = SetupStage(stage).value
+            except ValueError:
+                unresolved += 1
+                continue
+        elif match := vote.search(line):
+            strategy, symbol, side, setup_id = match.groups()
+            stage = "TRIGGER_VOTE"
+        else:
+            unresolved += 1
+            continue
+        setup_id = setup_id.strip()
+        if (
+            not setup_id
+            or setup_id.lower() in {"none", "null"}
+            or not symbol.endswith(side)
+        ):
+            unresolved += 1
+            continue
+        strategy = strategy.lower()
+        key = SetupLifecycleRegistry.key(strategy, setup_id, side)
+        stage_ids[strategy][stage].add(key)
+        if stage == "TRIGGER_VOTE":
+            vote_rows[strategy] += 1
+
+    by_strategy = {}
+    for strategy, stages in sorted(stage_ids.items()):
+        voted = stages.get("TRIGGER_VOTE", set())
+        qualified = stages.get(SetupStage.TRIGGER_QUALIFIED.value, set())
+        by_strategy[strategy] = {
+            "observed_unique_setups": len(
+                {key for keys in stages.values() for key in keys}
+            ),
+            "unique_trigger_setups": len(voted | qualified),
+            "trigger_vote_lines": vote_rows[strategy],
+            "unique_voted_setups": len(voted),
+            "repeated_vote_lines": vote_rows[strategy] - len(voted),
+            "unique_logged_stage_counts": {
+                stage: len(keys)
+                for stage, keys in sorted(stages.items())
+                if stage != "TRIGGER_VOTE"
+            },
+        }
+    return {
+        "evidence": "observed_log_markers_only",
+        "broker_fills_verified": False,
+        "unresolved_marker_lines": unresolved,
+        "by_strategy": by_strategy,
+    }
 
 
 def _local_regime_minutes(
@@ -1195,6 +1276,7 @@ def build_session_research_report(
         "structural_outcomes": [],
         "structural_strata": [],
         "independent_setup_count": 0,
+        "logged_setup_funnel": _logged_setup_funnel(journal, session_date),
         "range_excursion_opportunities": [],
         "local_regime_minutes": local_minutes,
         "local_regime_summary": local_summary,
@@ -1297,6 +1379,7 @@ def research_report_log_lines(report: Mapping[str, Any]) -> list[str]:
         "replay_sha256": report.get("replay_sha256"),
         "tradable_ws_quote_ticks": report.get("tradable_ws_quote_ticks"),
         "independent_setup_count": report["independent_setup_count"],
+        "logged_setup_funnel": report.get("logged_setup_funnel"),
         "range_excursions": len(report["range_excursion_opportunities"]),
         "range_excursion_duplicate_observations": report[
             "range_excursion_duplicate_observations"
