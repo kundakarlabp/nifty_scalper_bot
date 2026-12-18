@@ -16,8 +16,8 @@ Runtime role:
   Preserves original target-cost geometry for the final cumulative uplift cap;
   a hypothetical economic floor cannot veto verified viable bracket economics.
   Share OrderManager's contract lot resolver with candidate economic ranking.
-  Pass verified VWAP absolute levels to the selector for their own contract only;
-  never synthesize missing verified absolute levels during materialization.
+  Pass verified Trend and Range VWAP absolute levels to the selector for their
+  own contract only; keep the verified VWAP materialization safety checks.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
@@ -19717,6 +19717,14 @@ class StrategyRunner:
                             )
                     except (TypeError, ValueError):
                         preferred_stop_for_capacity = None
+                contract_bound_bracket = (
+                    metadata.get("vwap_structural_invalidation") is True
+                    or metadata.get("range_option_flow_verified") is True
+                )
+                verified_absolute_bracket = (
+                    contract_bound_bracket
+                    and metadata.get("bracket_anchor_mode") == "absolute_level"
+                )
                 try:
                     ranked_candidates = (
                         self._trade_candidate_selector.select_ranked_candidates(
@@ -19726,8 +19734,7 @@ class StrategyRunner:
                             gross_rr=float(metadata.get("premium_target_rr") or 2.0),
                             absolute_bracket=(
                                 (signal.symbol, signal.stop_loss, signal.take_profit)
-                                if metadata.get("vwap_structural_invalidation") is True
-                                and metadata.get("bracket_anchor_mode") == "absolute_level"
+                                if verified_absolute_bracket
                                 else None
                             ),
                         )
@@ -19762,10 +19769,9 @@ class StrategyRunner:
                                 item for item in ranked_candidates
                                 if normalize_symbol(item.symbol) == selected_live
                             ]
-                    if metadata.get("vwap_structural_invalidation") is True:
-                        # Absolute option-price levels belong to their own
-                        # qualified contract. Other strikes require their own
-                        # independent strategy evaluation.
+                    if contract_bound_bracket:
+                        # Structural and range proof belong to the qualified
+                        # option contract. Never transfer to another strike.
                         ranked_candidates = [
                             item
                             for item in ranked_candidates
@@ -19783,11 +19789,7 @@ class StrategyRunner:
                             preferred_stop_loss=preferred_stop_for_capacity,
                             preferred_stop_is_absolute=bool(
                                 signal.stop_loss is not None
-                                and metadata.get("bracket_anchor_mode") == "absolute_level"
-                                and (
-                                    metadata.get("vwap_structural_invalidation") is True
-                                    or metadata.get("range_option_flow_verified") is True
-                                )
+                                and verified_absolute_bracket
                             ),
                         )
                     )

@@ -462,10 +462,13 @@ def test_unreserved_structural_rejection_preserves_research_context(monkeypatch)
     assert runner._order_manager.plans == []
 
 
-@pytest.mark.parametrize("absolute_vwap", [True, False])
+@pytest.mark.parametrize("bracket_kind", ["vwap", "range", "distance"])
 def test_reserved_structural_rejection_rolls_back_before_reset(
-    monkeypatch, absolute_vwap
+    monkeypatch, bracket_kind
 ):
+    absolute_vwap = bracket_kind == "vwap"
+    absolute_range = bracket_kind == "range"
+    absolute = absolute_vwap or absolute_range
     runner, _ = _execution_runner(monkeypatch, ce_ok=True, pe_ok=False)
     events = []
     runner._mark_directional_dedup_failed = lambda **kwargs: events.append(
@@ -483,15 +486,19 @@ def test_reserved_structural_rejection_rolls_back_before_reset(
         spread_pct=1.0,
     )
     selection_args = {}
+    capacity_args = {}
+    alternate = SimpleNamespace(symbol="NFO:OTHERCE")
     runner._trade_candidate_selector = SimpleNamespace(
         _last_rejects={},
         min_option_premium=25.0,
         max_option_premium=650.0,
         select_ranked_candidates=lambda **kwargs: (
-            selection_args.update(kwargs) or [candidate]
+            selection_args.update(kwargs) or [candidate, alternate]
         ),
     )
-    runner._select_capital_eligible_candidate = lambda **kwargs: (candidate, {})
+    runner._select_capital_eligible_candidate = lambda **kwargs: (
+        capacity_args.update(kwargs) or (candidate, {})
+    )
     signal = _signal("NFO:CE")
     signal = dataclasses.replace(
         signal,
@@ -499,7 +506,8 @@ def test_reserved_structural_rejection_rolls_back_before_reset(
             **signal.metadata,
             "atm_strike": 25000,
             "vwap_structural_invalidation": absolute_vwap,
-            "bracket_anchor_mode": "absolute_level" if absolute_vwap else "distance",
+            "range_option_flow_verified": absolute_range,
+            "bracket_anchor_mode": "absolute_level" if absolute else "distance",
             **(
                 {
                     "setup_invalidation_premium": signal.stop_loss,
@@ -534,8 +542,11 @@ def test_reserved_structural_rejection_rolls_back_before_reset(
         trace_id="characterize",
     )
     assert selection_args["absolute_bracket"] == (
-        ("NFO:CE", 90.0, 120.0) if absolute_vwap else None
+        ("NFO:CE", 90.0, 120.0) if absolute else None
     )
+    assert capacity_args["preferred_stop_is_absolute"] is absolute
+    if absolute:
+        assert capacity_args["ranked_candidates"] == [candidate]
     assert result.reason == "direction_contract_not_passed", result
     assert result.details["research_context"]["marker"] == "research"
     assert result.details["research_context"]["rejection_stage"] == "execution"
