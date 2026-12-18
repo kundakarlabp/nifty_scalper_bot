@@ -267,24 +267,21 @@ def test_missing_armed_checklists_remain_unobserved() -> None:
     assert summary["opening_window_runtime_armed_observed"] is False
 
 
-def test_archive_receiver_retains_optional_runtime_armed_fields() -> None:
+def test_archive_receiver_retains_optional_runtime_armed_fields(tmp_path: Path) -> None:
     """Execute the real TypeScript sanitizer with Node's native type stripping."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node is unavailable for the Edge Function contract test")
     root = Path(__file__).resolve().parents[2]
-    source = (
-        root / "supabase/functions/nifty-log-archive-ingest/index.ts"
-    ).read_text(encoding="utf-8")
+    source = (root / "supabase/functions/nifty-log-archive-ingest/index.ts").read_text(
+        encoding="utf-8"
+    )
     # Isolate the actual pure validator; never start Deno or send an HTTP request.
     validator = source.split("function cleanStartupAudit(", 1)[1].split(
         "// Status-only publication", 1
     )[0]
-    program = (
-        "function cleanStartupAudit("
-        + validator
-        + """
-const payload = JSON.parse(process.argv[1]);
+    program = "function cleanStartupAudit(" + validator + """
+const payload = JSON.parse(process.argv[2]);
 const fields = [
   'runtime_armed_checklist_count', 'first_runtime_armed_at_ist',
   'last_runtime_armed_at_ist', 'opening_window_runtime_armed_observed',
@@ -302,7 +299,8 @@ console.log(JSON.stringify([
   ...malformed.map(cleanStartupAudit),
 ]));
 """
-    )
+    script = tmp_path / "archive_contract.mts"
+    script.write_text(program, encoding="utf-8")
     payload = audit_session_startups(
         line(
             "09:15:15",
@@ -316,9 +314,7 @@ console.log(JSON.stringify([
         [
             node,
             "--experimental-strip-types",
-            "--input-type=module",
-            "-e",
-            program,
+            str(script),
             json.dumps(payload),
         ],
         check=False,

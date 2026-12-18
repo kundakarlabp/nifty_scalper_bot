@@ -105,7 +105,7 @@ def test_final_net_rr_rejects_grossly_valid_but_net_weak_trade(monkeypatch) -> N
     signal = _signal(target=112.0)
 
     result = evaluate_final_net_rr(signal)
-    blocked = _net_rr_block_reason(signal)
+    blocked = _net_rr_block_reason(result)
 
     assert result is not None
     assert (target_rr := (112.0 - 100.0) / (100.0 - 92.0)) == 1.5
@@ -222,4 +222,4 @@ def test_non_option_and_exit_orders_are_not_gated() -> None:
 
     assert evaluate_final_net_rr(non_option) is None
     assert evaluate_final_net_rr(exit_order) is None
-    assert _net_rr_block_reason(exit_order) is None
+    assert _net_rr_block_reason(evaluate_final_net_rr(exit_order)) is None
