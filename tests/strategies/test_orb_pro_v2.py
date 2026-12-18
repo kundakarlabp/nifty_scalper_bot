@@ -1353,3 +1353,34 @@ def test_first_post_range_futures_bar_evaluated_once_across_strike_rotation(
     assert strategy.generate_signal(CE, next_indicators, 50.0) is None
     assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
     assert len(strategy._last_bar_by_key) == 1
+
+
+def test_delayed_option_bar_cannot_rewind_orb_consumed_minute(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15, open_=24_008, high=24_034, low=24_006, close=24_030, volume=3_000
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    first = _base_indicators("CE", rows[-1]["timestamp"])
+    signal = strategy.generate_signal(CE, first, 50.0)
+    assert signal is not None
+    strategy.notify_entry_accepted("CE", setup_id=signal.metadata["setup_id"])
+    rows.append(
+        _bar(
+            16, open_=24_030, high=24_036, low=24_026, close=24_032, volume=1_200
+        )
+    )
+    current = _base_indicators("CE", rows[-1]["timestamp"])
+    assert strategy.generate_signal(CE, current, 50.0) is None
+    key = ("2026-09-01", FUTURE, "CE")
+    latest = strategy._last_bar_by_key[key]
+    assert strategy.generate_signal(CE, first, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_out_of_order"
+    assert strategy._last_bar_by_key[key] == latest
+    assert strategy._events[key]["status"] == "EMITTED"
+    assert strategy.generate_signal(CE, current, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"

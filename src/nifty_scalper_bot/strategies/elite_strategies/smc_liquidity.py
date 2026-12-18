@@ -988,8 +988,13 @@ class SMCStrategy(EliteStrategy):
             current = snapshot["current"]
             current_ts = snapshot["current_ts"]
             event_key = (underlying_symbol, contract_side)
-            if self._last_emitted_bar.get(event_key) == current_ts:
-                self._no_vote("smc_duplicate_confirmation_bar")
+            last_emitted = self._last_emitted_bar.get(event_key)
+            if last_emitted is not None and current_ts <= last_emitted:
+                self._no_vote(
+                    "smc_duplicate_confirmation_bar"
+                    if current_ts == last_emitted
+                    else "smc_observation_out_of_order"
+                )
                 return None
 
             event = self._events.get(event_key)
@@ -1085,6 +1090,16 @@ class SMCStrategy(EliteStrategy):
                         self._last_emitted_bar[event_key] = current_ts
                         self._no_vote("smc_pre_entry_premium_invalidated")
                         return None
+
+                # A lagging option observation must not invalidate a newer
+                # underlying sweep or replay an earlier confirmation. Quote
+                # expiry and premium risk checks above remain authoritative.
+                if current_ts < event["sweep_ts"] or (
+                    isinstance(first_confirmation_ts, datetime)
+                    and current_ts < first_confirmation_ts
+                ):
+                    self._no_vote("smc_observation_out_of_order")
+                    return None
 
                 side = str(event["side"])
                 if side == "CE" and float(current["close"]) <= float(
