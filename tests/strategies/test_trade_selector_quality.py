@@ -432,3 +432,99 @@ def test_absolute_bracket_cannot_bypass_geometry_cost_or_quote_gates(
         snapshots=[snapshot],
         absolute_bracket=(snapshot["symbol"], stop, target),
     )
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_candidate_economics_reuses_resolved_contract_lot(monkeypatch, absolute):
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+    from nifty_scalper_bot.risk.net_rr_gate import minimum_risk_distance_for_net_rr
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    monkeypatch.setenv("NIFTY_LOT_SIZE", "65")
+    snapshot = base(ltp=100.0, bid=99.9, ask=100.0, tick_age_s=0.1)
+    symbol = snapshot["symbol"]
+    calls = []
+
+    def resolve(contract):
+        calls.append(contract)
+        return 25
+
+    selector = TradeCandidateSelector(lot_size_resolver=resolve)
+    ranked = selector.select_ranked_candidates(
+        direction_bias="CE",
+        atm_strike=22000,
+        snapshots=[snapshot],
+        absolute_bracket=(symbol, 85.0, 140.0) if absolute else None,
+    )
+    assert len(ranked) == 1
+    assert calls == [symbol]
+    candidate = ranked[0]
+    half_spread = (100.0 - 99.9) / 4.0
+    economics = evaluate_net_reward_risk(
+        entry_price=100.0,
+        stop_price=candidate.stop_loss,
+        target_price=candidate.target,
+        quantity=25,
+        half_spread=half_spread,
+    )
+    assert economics.allowed
+    assert candidate.net_rr == pytest.approx(economics.net_rr)
+    if not absolute:
+        assert snapshot["candidate_min_risk_distance"] == (
+            minimum_risk_distance_for_net_rr(
+                entry_price=100.0,
+                gross_rr=2.0,
+                quantity=25,
+                half_spread=half_spread,
+                maximum_distance=60.0,
+            )
+        )
+    else:
+        assert (candidate.stop_loss, candidate.target) == (85.0, 140.0)
+
+
+@pytest.mark.parametrize("invalid", [None, False, 0, -1, 25.5, "25", "raises"])
+def test_unresolved_contract_lot_rejects_only_affected_candidate(monkeypatch, invalid):
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    invalid_symbol = "NFO:NIFTYINVALIDCE"
+    valid_symbol = "NFO:NIFTYVALIDCE"
+
+    def resolve(contract):
+        if contract == invalid_symbol:
+            if invalid == "raises":
+                raise ValueError("lot_size_unresolved")
+            return invalid
+        return 65
+
+    selector = TradeCandidateSelector(lot_size_resolver=resolve)
+    ranked = selector.select_ranked_candidates(
+        direction_bias="CE",
+        atm_strike=22000,
+        snapshots=[
+            base(symbol=invalid_symbol),
+            base(symbol=valid_symbol, strike=22050),
+        ],
+    )
+    assert [entry.symbol for entry in ranked] == [valid_symbol]
+    assert selector._last_rejects["lot_size_unresolved"] == 1
+
+
+def test_live_candidate_does_not_use_default_without_lot_resolver(monkeypatch):
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("NIFTY_LOT_SIZE", "65")
+    selector = TradeCandidateSelector()
+    # Isolate the exact LIVE branch; policy ownership is tested separately.
+    monkeypatch.setattr(selector, "_effective_limits", lambda: (2.0, 2.5, 2, True))
+    snapshot = base(ltp=100.0, bid=99.9, ask=100.0, tick_age_s=0.1)
+    assert not selector.select_ranked_candidates(
+        direction_bias="CE", atm_strike=22000, snapshots=[snapshot]
+    )
+    assert selector._last_rejects["lot_size_unresolved"] == 1
