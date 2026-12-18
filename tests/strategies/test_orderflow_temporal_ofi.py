@@ -830,3 +830,48 @@ def test_ofi_recovery_ablation_requires_isolation_and_clean_window(
     recovered = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
     assert recovered is not None
     assert recovered.metadata["range_research_holdoff_active"] is (not released)
+
+
+@pytest.mark.parametrize("cached_spread", [5.0, "unavailable"])
+def test_context_uses_executable_spread_not_cached_summary(
+    monkeypatch, cached_spread
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ORDERFLOW_CONTEXT_MAX_SPREAD_PCT", "0.75")
+    indicators = _indicators(buy=300.0, sell=100.0, ofi_value=0.5, supports=True)
+    indicators["spread_pct"] = cached_spread
+    signal = _strategy()._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert signal is not None
+    assert signal.metadata["quote_readiness_allowed"] is True
+    assert signal.metadata["effective_context_alignment"] is True
+    assert signal.metadata["spread_pct"] == pytest.approx(0.4988)
+
+    indicators.update(ask=102.0, spread_pct=0.1)
+    wide = _strategy()._evaluate_signal(SYMBOL, indicators, 100.25)
+    assert wide is not None
+    assert wide.metadata["quote_readiness_allowed"] is False
+    assert wide.metadata["effective_context_alignment"] is False
+
+
+def test_live_depth_renews_only_on_distinct_fresh_books(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    clock = [100.0]
+    monkeypatch.setattr(order_flow_module.time, "monotonic", lambda: clock[0])
+    strategy = _strategy()
+    indicators = _indicators(buy=400.0, sell=100.0, ofi_value=0.0, supports=True)
+    indicators.update(ofi_ready=False, tick_direction="NONE")
+    for timestamp, version, expected in (
+        (100.0, 3, False),
+        (101.2, 4, True),
+        (107.0, 5, True),
+        (112.1, 6, True),
+        (118.0, 6, True),
+        (124.2, 6, False),
+        (124.5, 7, False),
+        (125.4, 8, True),
+    ):
+        clock[0] = timestamp
+        indicators["quote_update_version"] = version
+        signal = strategy._evaluate_signal(SYMBOL, indicators, 100.25)
+        assert signal is not None
+        assert signal.metadata["effective_context_alignment"] is expected
