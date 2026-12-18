@@ -21,7 +21,7 @@ def test_streamlit_console_renders_without_script_exception(monkeypatch) -> None
     assert "UNKNOWN" in " ".join(w.value for w in app.warning)
 
 
-def test_dashboard_shows_strategy_and_execution_as_different_states(
+def test_single_dashboard_shows_strategy_logs_and_build_without_switching_views(
     monkeypatch,
 ) -> None:
     import io
@@ -41,7 +41,9 @@ def test_dashboard_shows_strategy_and_execution_as_different_states(
         "broker_authenticated": "authenticated",
         "reconciled": True,
         "status_checked_at": int(now.timestamp()),
-        "selected": {"ce": ce, "pe": pe},
+        "selected": {"ce": ce, "pe": pe, "atm": 25750},
+        "running": "demoabc",
+        "host_memory": {"mem_used_pct": 51},
         "selected_source": "health_trading.selected",
         "trade_scorecard": {"available": True, "market_regime": "LOW_ACTIVITY"},
     }
@@ -50,6 +52,10 @@ def test_dashboard_shows_strategy_and_execution_as_different_states(
         f"symbol={symbol} stage=regime_gate reason=regime_low_activity"
         for symbol in (ce, pe)
     )
+    close_line = (
+        f"\n[{now:%Y-%m-%d %H:%M:%S} IST] BRACKET_CLOSED bracket_id=b1 pnl=14.0"
+    )
+    journal += close_line * 2
 
     def status_response(url, **_options):
         if not url.endswith("/admin/api/status"):
@@ -72,5 +78,14 @@ def test_dashboard_shows_strategy_and_execution_as_different_states(
     assert (
         "CE: Low market activity" in overview and "PE: Low market activity" in overview
     )
-    assert "Trade events" not in overview and "Log realised" not in overview
-    assert not app.button
+    assert ce in overview and pe in overview and "25750" in overview
+    assert "demoabc" in overview and "51%" in overview
+    assert "₹14.00 (recent logs)" in overview and "₹28.00" not in overview
+    assert "prefers-color-scheme:dark" in overview
+    assert "BRACKET_CLOSED" in overview
+    assert [x.value for x in app.subheader] == [
+        "Entry decisions",
+        "Recent logs",
+        "Build and service status",
+    ]
+    assert not app.radio and not app.tabs and not app.button

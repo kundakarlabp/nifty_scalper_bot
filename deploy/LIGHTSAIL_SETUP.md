@@ -7,17 +7,20 @@ console runs as `niftybot-streamlit` on port `8501`. Admin controls and the
 read-only review page are isolated processes; neither overwrites unspecified
 external environment settings.
 
-### Operator review views
+### Single-page operator review
 
-- **Overview** separates engine liveness and live-entry permission from the
+Session, strategy decisions, recent logs and build status are visible on one
+scrollable dashboard. Light and dark styling follow the browser system theme.
+
+- **Session and entries** separate engine liveness and live-entry permission from the
   strategy's latest evidence. Recent decision rows refer to the selected CE/PE
   only, and do not substitute for engine readiness or broker position truth.
-- **Journal** uses a bounded host journal. Its Decisions, Orders & fills, and
-  Errors & warnings lenses leave the underlying operator audit intact. Export is
+- **Recent logs** use a bounded host journal. Decisions, Orders & fills, and
+  Errors & warnings filters leave the underlying operator audit intact. Export is
   the visible selection only. No rows in that window does not mean no fills.
   Use Kite order history for broker execution and the canonical completed-trade
   ledger for net P&L.
-- **Operations** distinguishes running build, local checkout and cached
+- **Build and service status** distinguishes running build, local checkout and cached
   `origin/main`, alongside updater state and timestamp. Restart, update and
   token actions stay in the existing HTTPS admin view. No new route, listener,
   background reader or broker call is needed.

@@ -1,8 +1,9 @@
 """Purpose: Render the low-memory read-only Streamlit operations console.
 
 Responsibilities:
-- Show readiness and current decision evidence before the bounded journal.
-- Separate filtered journal observations from verified execution and release state.
+- Show the live session, selected contracts, strategy evidence and bounded journal
+  in one system-themed page. Keep deployment details visible without a view switch.
+- Separate journal observations from verified execution and release state.
 - Display labels distinguish missing evidence from confirmed broker state.
 
 Boundaries: Console does not run strategy, orders or release activation.
@@ -14,6 +15,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.parse
@@ -79,18 +81,26 @@ st.set_page_config(page_title="NIFTY Live", page_icon="⚡", layout="wide")
 st.markdown(
     """
 <style>
-.block-container{max-width:76rem;padding-top:1.4rem}
+.block-container{max-width:80rem;padding-top:1.25rem}
+:root{color-scheme:light dark;--nifty-border:#8491a3;--nifty-accent:#824a00}
+@media(prefers-color-scheme:dark){
+:root{--nifty-border:#526175;--nifty-accent:#e9ae48}}
+
 .status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));
 gap:.55rem;margin:.6rem 0}
-.status-card{border:1px solid #64748b;border-radius:.75rem;
-padding:.65rem .8rem;min-width:0}
+.status-card{border:1px solid var(--nifty-border);border-radius:.7rem;
+background:color-mix(in srgb,currentColor 4%,transparent);
+padding:.6rem .7rem;min-width:0}
 .status-label{font-size:.79rem;letter-spacing:.025em}
 .status-value{font-weight:700;overflow-wrap:anywhere}
-.decision{border-left:.3rem solid #e9ae48;padding:.55rem .85rem;margin:.75rem 0}
+.decision{border-left:.3rem solid var(--nifty-accent);
+padding:.55rem .85rem;margin:.75rem 0}
 .decision h2{font-size:1.18rem;margin:0 0 .25rem}
 .decision p{margin:.3rem 0}
-.journal{border:1px solid #64748b;border-radius:.65rem;max-height:38rem;overflow:auto}
-.journal-row{padding:.55rem .7rem;border-bottom:1px solid #64748b;font-size:.875rem}
+.journal{border:1px solid var(--nifty-border);border-radius:.65rem;
+max-height:38rem;overflow:auto}
+.journal-row{padding:.55rem .7rem;border-bottom:1px solid var(--nifty-border);
+font-size:.875rem}
 .journal-row:last-child{border-bottom:0}
 .journal-row time{font-variant-numeric:tabular-nums}
 .journal-row .message{margin:.25rem 0 0;overflow-wrap:anywhere}
@@ -122,12 +132,6 @@ def _get_json(path: str) -> dict:
 @st.cache_data(ttl=STATUS_TTL, show_spinner=False)
 def status_snapshot() -> dict:
     return _get_json("/admin/api/status")
-
-
-@st.cache_data(ttl=STATUS_TTL, show_spinner=False)
-def service_health_snapshot() -> dict:
-    """Read only independent host-local HTTP liveness, not trading readiness."""
-    return _get_json("/admin/api/service-health")
 
 
 @st.cache_data(ttl=EVENT_TTL, show_spinner=False)
@@ -192,8 +196,9 @@ def _display_reason(reason: str) -> str:
     }.get(reason, reason.replace("_", " ").strip().capitalize() or "Unknown")
 
 
-def render_overview(status: dict) -> None:
-    now = datetime.now(IST)
+def render_session(
+    status: dict, rows: list[dict[str, str]], available: bool, now: datetime
+) -> None:
     recon = status.get("reconciliation") or {}
     broker = {
         "authenticated": "Authenticated",
@@ -219,11 +224,28 @@ def render_overview(status: dict) -> None:
     )
     entry = "Armed" if armed is True else "Not armed" if armed is False else "Unknown"
     mode = status.get("mode") or "Unknown"
+    selected = status.get("selected") or {}
+    source = status.get("selected_source") or ""
+    blockers = status.get("blockers") or []
+    if status.get("quiet") is True or {
+        "market_closed",
+        "exchange_holiday",
+        "outside_session",
+    }.intersection(blockers):
+        session = "Closed / quiet"
+    elif armed is True:
+        session = "Open"
+    else:
+        session = "Unknown"
     status_cards(
+        ("Session", session),
         ("Engine", engine),
         ("Live entry", f"{entry} · {mode}"),
         ("Broker", broker),
         ("Position check", recon_state),
+        ("ATM strike", selected.get("atm") or "Unknown"),
+        ("Selected CE", selected.get("ce") or "Unknown"),
+        ("Selected PE", selected.get("pe") or "Unknown"),
     )
     seen = status.get("status_checked_at")
     age = now.timestamp() - seen if isinstance(seen, (int, float)) else None
@@ -233,7 +255,13 @@ def render_overview(status: dict) -> None:
         else "unknown or stale"
     )
     st.caption(f"Engine snapshot: {as_of} · {_age_label(age)}")
-    blockers = status.get("blockers") or []
+    if source:
+        label = (
+            "Latest journal selection"
+            if source.startswith("journal:")
+            else "Engine selection"
+        )
+        st.caption(f"{label}: {source}")
     if blockers:
         st.warning(
             "Engine restrictions: "
@@ -249,17 +277,14 @@ def render_overview(status: dict) -> None:
 
     st.subheader("Entry decisions")
     score = status.get("trade_scorecard") or {}
-    selected = status.get("selected") or {}
     # Do not promote a historical log-selected contract into a current decision.
-    source = status.get("selected_source") or ""
     selected_live = (
         selected if source.startswith(("health_trading.", "trading_status.")) else {}
     )
     want_decisions = bool(
         selected_live and score.get("available") and not blockers and armed is True
     )
-    rows, available = recent_events() if want_decisions else ([], True)
-    blocks = recent_entry_blocks(rows, selected_live, now)
+    blocks = recent_entry_blocks(rows, selected_live, now) if want_decisions else []
     if blocks:
         reasons = {_display_reason(x["reason"]) for x in blocks}
         heading = (
@@ -294,33 +319,107 @@ def render_overview(status: dict) -> None:
             "Journal unavailable; recent gate and event evidence cannot be confirmed."
         )
     if score.get("available"):
+        strategy = status.get("strategy_readiness") or {}
+        orb = strategy.get("ORBPro") or {}
+        smc = strategy.get("SMC") or {}
+        vwap = strategy.get("VWAPPro") or {}
+        needed = vwap.get("required_bars", "?")
+        ce_bars = (vwap.get("ce") or {}).get("usable_bars", "?")
+        pe_bars = (vwap.get("pe") or {}).get("usable_bars", "?")
         status_cards(
             (
                 "Market regime",
-                str(score.get("market_regime") or "Unknown").replace("_", " "),
+                _display_reason(str(score.get("market_regime") or "Unknown")),
             ),
             ("Last evaluation", _age_label(score.get("runner_last_eval_age_sec"))),
+            ("ORB range", _display_reason(str(orb.get("state") or "Unknown"))),
+            ("SMC setup", _display_reason(str(smc.get("state") or "Unknown"))),
+            ("VWAP history", f"CE {ce_bars}/{needed} · PE {pe_bars}/{needed}"),
+            (
+                "Candidates since start",
+                observed(score.get("candidate_generated_since_start")),
+            ),
+            (
+                "Approved since start",
+                observed(score.get("candidate_approved_since_start")),
+            ),
+            ("Per-trade risk budget", rupees(score.get("per_trade_budget_rupees"))),
+            ("Daily loss cap", rupees(score.get("daily_loss_cap_rupees"))),
         )
-        with st.expander("Strategy evidence and risk"):
-            if selected:
-                st.write(
-                    "Selected contracts",
-                    {k: selected.get(k) for k in ("atm", "ce", "pe")},
+        reasons = score.get("top_no_vote_reason_by_strategy") or {}
+        if reasons:
+            st.caption("Recent strategy checks (evaluations, not unique setups)")
+            st.write(
+                " · ".join(
+                    f"{name}: {_display_reason(str(info.get('reason') or 'Unknown'))}"
+                    for name, info in reasons.items()
+                    if isinstance(info, dict)
                 )
-                st.caption(f"Selection source: {source or 'unknown'}")
-            if blocks:
-                st.dataframe(blocks, hide_index=True, width="stretch")
-            st.caption("Counters reset on restart. Rejections count evaluations.")
-            st.json(score)
+            )
 
 
-def render_journal() -> None:
-    rows, available = recent_events()
-    kind = st.selectbox(
-        "Show", ("Decisions", "Orders & fills", "Errors & warnings", "All")
+def observed(value: object) -> object:
+    return value if value is not None else "Unknown"
+
+
+def rupees(value: object) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"₹{value:,.2f}"
+    return "Unknown"
+
+
+def _recent_close_subtotal(
+    rows: list[dict[str, str]], now: datetime
+) -> tuple[str, str]:
+    # Same-day subset of the bounded journal, not canonical realized P&L.
+    closes: dict[str, float] = {}
+    date_key = now.strftime("%Y-%m-%d")
+    for row in rows:
+        if row.get("event") != "BRACKET_CLOSED" or not row["timestamp_ist"].startswith(
+            date_key
+        ):
+            continue
+        message = row["message"]
+        bracket = re.search(r"\bbracket_id=([^\s,}]+)", message)
+        pnl = re.search(r"\bpnl=(-?\d+(?:\.\d+)?)(?:\s|$)", message)
+        if bracket and pnl:
+            closes[bracket.group(1)] = float(pnl.group(1))
+    if not closes:
+        return "No close records", "No close records"
+    return str(len(closes)), f"{rupees(sum(closes.values()))} (recent logs)"
+
+
+def render_journal(rows: list[dict[str, str]], available: bool, now: datetime) -> None:
+    st.subheader("Recent logs")
+    closes, pnl = (
+        _recent_close_subtotal(rows, now) if available else ("Unknown", "Unknown")
     )
-    query = st.text_input("Find in journal", placeholder="Symbol, reason or trace ID")
-    limit = st.selectbox("Maximum rows", (25, 50, 100), index=1)
+    status_cards(
+        ("Recent journal rows", len(rows) if available else "Unknown"),
+        (
+            "Recent signal logs",
+            sum(r.get("type") == "SIGNAL" for r in rows) if available else "Unknown",
+        ),
+        (
+            "Recent order-related logs",
+            sum(r.get("type") == "TRADE" for r in rows) if available else "Unknown",
+        ),
+        (
+            "Recent error logs",
+            sum(r.get("type") == "ERROR" for r in rows) if available else "Unknown",
+        ),
+        ("Recent closed brackets", closes),
+        ("Close P&L subtotal", pnl),
+    )
+    st.caption("Recent log window only. Broker order history is the source for fills.")
+    filters = st.columns((1, 2, 1))
+    kind = filters[0].selectbox(
+        "Show", ("All", "Decisions", "Orders & fills", "Errors & warnings")
+    )
+    query = filters[1].text_input(
+        "Find in journal", placeholder="Symbol, reason, trace ID"
+    )
+    limit = filters[2].selectbox("Maximum rows", (25, 50, 100), index=1)
     if kind == "Decisions":
         rows = [
             r
@@ -333,10 +432,7 @@ def render_journal() -> None:
             for r in rows
             if r.get("type") == "TRADE" or r.get("event") in ORDER_JOURNAL_EVENTS
         ]
-        st.caption(
-            "Journal events are not broker-confirmed fill totals or session P&L."
-        )
-        st.link_button("Open Zerodha orders", "https://kite.zerodha.com/orders")
+
     elif kind == "Errors & warnings":
         rows = [r for r in rows if r.get("type") in {"ERROR", "WARNING"}]
     rows = filter_events(rows, "ALL", query)[-limit:]
@@ -362,13 +458,40 @@ def render_journal() -> None:
         )
 
 
-def render_operations(status: dict) -> None:
+def render_deployment(status: dict) -> None:
+    st.subheader("Build and service status")
     release = status.get("updater") or {}
+    proof = status.get("install_proof_display") or install_proof_display(
+        status.get("install_proof") or {}
+    )
+    memory = (status.get("host_memory") or {}).get("mem_used_pct")
+    hooks = proof.get("hook_counts") or {}
+    missing = proof.get("missing")
+    if not isinstance(missing, list):
+        missing = None
     status_cards(
         ("Engine build", status.get("running") or "Unknown"),
         ("Checked-out build", status.get("checkout_sha") or "Unknown"),
         ("Locally cached main", status.get("remote") or "Unknown"),
         ("Release state", str(release.get("state") or "Unknown").replace("_", " ")),
+        ("Host memory", f"{memory}%" if memory is not None else "Unknown"),
+        ("Hardening", proof.get("label") or "Unknown"),
+        (
+            "Installed hooks",
+            f"Core {hooks.get('core_app', '?')} · Data {hooks.get('datahub', '?')}",
+        ),
+        (
+            "Missing hardening",
+            (
+                ", ".join(str(row) for row in missing)
+                if missing
+                else (
+                    "None"
+                    if missing == [] and proof.get("all_installed") is True
+                    else "Unknown"
+                )
+            ),
+        ),
     )
     if status.get("runtime_checkout_mismatch") is True:
         st.warning("The running build does not match the checkout.")
@@ -379,46 +502,30 @@ def render_operations(status: dict) -> None:
     st.link_button("Open secure admin", ADMIN_PUBLIC)
     st.link_button("Paste request token", ADMIN_PUBLIC)
     st.caption("Use secure admin to request changes. Queued does not mean deployed.")
-    with st.expander("Technical details"):
-        proof = status.get("install_proof_display") or install_proof_display(
-            status.get("install_proof") or {}
-        )
-        memory = (status.get("host_memory") or {}).get("mem_used_pct")
-        st.write("Host memory (%)", memory if memory is not None else "Unknown")
-        st.json(proof)
+    st.link_button("Open Zerodha orders", "https://kite.zerodha.com/orders")
+    with st.expander("Raw diagnostics (optional)"):
         st.json(status)
-    if st.toggle("Check host service liveness", value=False):
-        services = service_health_snapshot()
-        if services and not services.get("engine_http_status"):
-            st.json(services)
-        else:
-            st.warning("Host service liveness unavailable.")
-        st.caption(
-            "Local service health does not prove broker readiness or internet access."
-        )
 
 
 st.title("NIFTY Live")
-view = st.radio(
-    "View",
-    ("Overview", "Journal", "Operations"),
-    horizontal=True,
-    label_visibility="collapsed",
+header = st.columns((2, 1))
+header[0].caption("Live status, selected contracts and logs · IST")
+auto = header[1].toggle("Auto-refresh", value=not LOW_MEMORY_MODE)
+refresh = (
+    header[1].selectbox("Refresh interval", (20, 30, 60, 120), index=1) if auto else 30
 )
-auto = st.toggle("Auto-refresh every 30 seconds", value=False)
-st.caption("Read-only review · IST")
 
 
 def render() -> None:
-    if view == "Journal":
-        render_journal()
-    elif view == "Operations":
-        render_operations(status_snapshot())
-    else:
-        render_overview(status_snapshot())
+    status = status_snapshot()
+    rows, available = recent_events()
+    now = datetime.now(IST)
+    render_session(status, rows, available, now)
+    render_journal(rows, available, now)
+    render_deployment(status)
 
 
 if auto and hasattr(st, "fragment"):
-    st.fragment(run_every="30s")(render)()
+    st.fragment(run_every=f"{refresh}s")(render)()
 else:
     render()
