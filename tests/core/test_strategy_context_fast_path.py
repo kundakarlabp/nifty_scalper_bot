@@ -63,6 +63,25 @@ def test_context_fast_path_uses_compact_indicator_contract() -> None:
     assert "NSE:NIFTY" not in manager._last_no_signal_decision_by_symbol
 
 
+def test_routine_context_log_is_sampled_without_sampling_snapshot(monkeypatch) -> None:
+    manager, _engine, updates, _augmented = _manager()
+    intervals: list[float] = []
+
+    def capture(_logger, *, key, msg, interval_sec, **_kwargs) -> None:
+        assert key == "context_symbol_strategy_eval_skipped:NSE:NIFTY"
+        assert "reason=context_only_fast_path" in msg
+        intervals.append(interval_sec)
+
+    monkeypatch.setattr(context_fast_path_module, "log_throttled", capture)
+    for price in (24451.0, 24452.0):
+        assert (
+            _generate_context_only(manager, "NSE:NIFTY", price, "spot_context") is None
+        )
+
+    assert intervals == [300.0, 300.0]
+    assert [update["indicators"]["price"] for update in updates] == [24451.0, 24452.0]
+
+
 def test_context_fast_path_accepts_mapping_like_indicator_result() -> None:
     manager, engine, updates, _ = _manager()
 

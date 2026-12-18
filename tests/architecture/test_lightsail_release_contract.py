@@ -603,6 +603,18 @@ def test_canonical_redeploy_path_replaces_two_unused_force_aliases() -> None:
     assert "git fetch --quiet origin main" in release
 
 
+def test_automatic_release_reuses_candidate_from_preflight_fetch() -> None:
+    release = _text("deploy/lightsail_release.sh")
+    auto = release.index('if [ "$AUTO_MODE" = true ]; then\n  BEFORE=')
+    manual = release.index('if [ "$AUTO_MODE" != true ]; then\n  BEFORE=', auto)
+    proof = release.index("ci_verdict=", manual)
+    fetch = "git fetch --quiet origin main"
+    assert release[auto:manual].count(fetch) == 1
+    assert release[manual:proof].count(fetch) == 1
+    assert 'AFTER="$(git rev-parse origin/main)"\nfi' in release[manual:proof]
+    assert release.count(fetch) == 2
+
+
 def test_release_runner_publishes_exact_runtime_build_sha() -> None:
     release = _text("deploy/lightsail_release.sh")
     assert "set_runtime_build_sha()" in release

@@ -1,4 +1,8 @@
-"""Skip trade-strategy work for non-tradable spot/futures context symbols."""
+"""Refresh non-tradable spot/futures context without strategy evaluation.
+
+Responsibilities: Refresh each input snapshot and sample unchanged diagnostics.
+Safety: Spot and futures remain context only; logging does not gate updates.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,7 @@ from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 from nifty_scalper_bot.utils.symbols import normalize_symbol
 
 _LOG = get_logger(__name__)
+CONTEXT_SKIP_LOG_INTERVAL_SECONDS = 300.0
 
 # Only fields consumed by StrategyManager._update_context_snapshot() and
 # _derive_context_direction(). Strategy-only SMC/ORB/OrderFlow inputs do not
@@ -101,7 +106,7 @@ def _generate_context_only(
             f"symbol={symbol} role={role} "
             "reason=context_only_fast_path"
         ),
-        interval_sec=30.0,
+        interval_sec=CONTEXT_SKIP_LOG_INTERVAL_SECONDS,
         level=logging.INFO,
         extra={
             "event": "CONTEXT_SYMBOL_STRATEGY_EVAL_SKIPPED",
@@ -116,5 +121,6 @@ def _generate_context_only(
 
 __all__ = [
     "CONTEXT_REQUIRED_INDICATORS",
+    "CONTEXT_SKIP_LOG_INTERVAL_SECONDS",
     "_generate_context_only",
 ]
