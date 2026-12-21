@@ -442,6 +442,30 @@ def test_canonical_regime_denial_still_observes_selected_contract() -> None:
     assert kwargs["blocked_reason"] == "canonical_regime_gate_block"
     assert "bid" not in context
     assert context["lot_size"] == 65
+    book = {
+        "bid": 99.0,
+        "ask": 100.0,
+        "bid_qty": 65,
+        "ask_qty": 130,
+        "data_age_seconds": 0.1,
+        "tradable_quote": True,
+        "quote_depth_valid": True,
+    }
+    for change in (
+        {},
+        {"quote_depth_valid": False},
+        {"quote_depth_valid": None},
+        {"data_age_seconds": 2.0},
+        {"tradable_quote": False},
+    ):
+        manager._observe_denied_range_research(
+            symbol, manager._regime_manager, runner_quote={**book, **change}
+        )
+        _, sample, _ = observed.pop()
+        assert sample["regime_gate_allowed"] is False
+        assert ("bid" in sample) == (not change)
+        if not change:
+            assert sample["ask_qty"] == 130
     manager._observe_denied_range_research(
         "NFO:NIFTY26NOV25800CE", manager._regime_manager
     )

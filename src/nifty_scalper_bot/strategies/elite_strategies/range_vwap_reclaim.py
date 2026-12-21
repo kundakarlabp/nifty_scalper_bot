@@ -10,7 +10,7 @@ Shared price-path metrics retain the prior-window and flat-path policies.
 assess_option_cost_risk accepts spot-referenced delta and observed spot/futures
 basis and emits conservative option IV/theta/time-stop and early-exit scenarios.
 RangeVWAPReclaimStrategy records first-seen futures excursions, shadow local
-range evidence including canonical UNKNOWN independently of live admission.
+range evidence and observed book sizes independently of live admission.
 Rolling-center-only reclaims have separate research identities and never reserve
 a live session-VWAP opportunity. An explicit isolated replay may promote a
 center-disagreement-only rejection using the frozen local band and center;
@@ -1099,6 +1099,27 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                         "bypass_filters": True,
                     },
                 )
+        bid = _value(indicators.get("bid"))
+        ask = _value(indicators.get("ask"))
+        lot = indicators.get("lot_size")
+        if type(lot) is not int or lot <= 0:
+            lot = None
+        quote_ok = (
+            bid is not None
+            and ask is not None
+            and 0 < bid < ask
+            and indicators.get("tradable_quote") is True
+        )
+        observed_quote = {
+            "bid": bid if quote_ok else None,
+            "ask": ask if quote_ok else None,
+            "bid_qty": _value(indicators.get("bid_qty")) if quote_ok else None,
+            "ask_qty": _value(indicators.get("ask_qty")) if quote_ok else None,
+            "lot_size": lot,
+            "tradable": quote_ok,
+            "source": str(indicators.get("quote_source") or "")[:32],
+            "age_seconds": _value(indicators.get("data_age_seconds")),
+        }
         local_first = str(structural.get("local_reclaim_previous_bar_timestamp") or "")
         if (
             local_first
@@ -1118,7 +1139,6 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 if new_reclaim:
                     self._research_observed_minute[local_key] = local_first
             if new_reclaim:
-                lot = indicators.get("lot_size")
                 LOGGER.info(
                     "RANGE_VWAP_EXCURSION_OBSERVED %s",
                     json.dumps(
@@ -1147,11 +1167,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                             "rolling_center": _value(
                                 structural.get("rolling_20m_secondary_center")
                             ),
-                            "quote": {
-                                "lot_size": (
-                                    lot if type(lot) is int and lot > 0 else None
-                                ),
-                            },
+                            "quote": observed_quote,
                         },
                         separators=(",", ":"),
                         allow_nan=False,
@@ -1171,17 +1187,6 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 ] = decision_at.isoformat()
                 self._active_opportunity = identity
                 return
-            bid = _value(indicators.get("bid"))
-            ask = _value(indicators.get("ask"))
-            lot = indicators.get("lot_size")
-            if type(lot) is not int or lot <= 0:
-                lot = None
-            quote_ok = (
-                bid is not None
-                and ask is not None
-                and 0 < bid <= ask
-                and indicators.get("tradable_quote") is True
-            )
             record = {
                 "v": 1,
                 "decision_at": decision_at.isoformat(),
@@ -1238,14 +1243,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 "directional_efficiency": _value(
                     structural.get("prior_5m_directional_efficiency")
                 ),
-                "quote": {
-                    "bid": bid if quote_ok else None,
-                    "ask": ask if quote_ok else None,
-                    "lot_size": lot,
-                    "tradable": quote_ok,
-                    "source": str(indicators.get("quote_source") or "")[:32],
-                    "age_seconds": _value(indicators.get("data_age_seconds")),
-                },
+                "quote": observed_quote,
                 "status": "observed_not_traded",
                 "dominant_rejection": None,
                 "identity": identity,

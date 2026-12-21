@@ -12,6 +12,7 @@ Runtime role:
   Preserve one gate decision's raw/stable evidence through final admission.
   Pass that context to the guarded directional VOLATILE VWAP route.
   Age joint direction evidence by the older participating quote.
+  Preserve the runner book for denied research without a quote pull.
   Share shadow metadata extraction across allowed and denied contexts.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
@@ -2853,6 +2854,7 @@ class StrategyManager(_BaseStrategyManager):
 
     def _observe_denied_range_research(
         self, symbol: str, regime_manager: t.Any, *,
+        runner_quote: t.Mapping[str, t.Any] | None = None,
         blocked_reason: str = "canonical_regime_gate_block",
         regime_gate_allowed: bool | None = False,
         gate_decision: RegimeDecision | None = None,
@@ -2890,9 +2892,20 @@ class StrategyManager(_BaseStrategyManager):
                 "regime_transition_pending": normalize_regime(raw_name) is not normalize_regime(stable_name),
                 **self._regime_shadow_context(raw),
             }
-            # Retain only broker-owned lot metadata so the archived full-lot
-            # bid/ask tape can label this observation later. No quote or risk
-            # model is inferred, and no option pricing is performed here.
+            # Keep one runner observation, never combine it with a later book.
+            if isinstance(runner_quote, t.Mapping):
+                age = _safe_float_value(runner_quote.get("data_age_seconds"))
+                if (age is not None and 0 <= age <= 1.5
+                    and not isinstance(runner_quote.get("data_age_seconds"), bool)
+                    and runner_quote.get("tradable_quote") is True
+                    and runner_quote.get("quote_depth_valid") is True
+                    and not runner_quote.get("stale_data_used")):
+                    context.update({k: runner_quote.get(k) for k in (
+                        "bid", "ask", "bid_qty", "ask_qty", "data_age_seconds",
+                        "tradable_quote", "quote_depth_valid",
+                    )})
+                    context["quote_source"] = "runner_context"
+            # Lot metadata remains broker-owned.
             metadata = (
                 basket.get("metadata")
                 if isinstance(basket, t.Mapping)
@@ -3223,7 +3236,7 @@ class StrategyManager(_BaseStrategyManager):
                         "regime_gate_block",
                         {"gate_reasons": reasons, "gate": "regime_manager"},
                     )
-                    self._observe_denied_range_research(symbol, regime_manager, gate_decision=gate_decision)
+                    self._observe_denied_range_research(symbol, regime_manager, gate_decision=gate_decision, runner_quote=indicators_raw)
                     _emit_no_signal("regime_gate_block", {"gate_reasons": reasons})
                     no_signal_reasons.append("regime_gate_block")
                     self._record_no_signal_decision(
@@ -4105,7 +4118,7 @@ class StrategyManager(_BaseStrategyManager):
                     # Use the same atomic selected-basket research boundary as
                     # the canonical denial, not an option indicator's cached identity.
                     self._observe_denied_range_research(
-                        symbol, regime_manager, blocked_reason=reason,
+                        symbol, regime_manager, blocked_reason=reason, runner_quote=indicators_raw,
                         regime_gate_allowed=regime_allowed,
                         gate_decision=gate_decision,
                     )
