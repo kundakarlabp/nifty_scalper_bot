@@ -4,7 +4,8 @@ Responsibilities: refresh timestamped underlying indicators and completed
 in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and futures volume
-anchored to that same bar. Diagnostics preserve canonical failed futures predicates, volume alignment, bar-open/
+anchored to that same bar. Diagnostics preserve canonical failed futures
+predicates, volume alignment, bar-open/
 evaluation epochs, structural selection policy and multi-horizon evidence.
 Missing and recovered volume evidence have independent log throttles.
 Shadow continuation uses the existing bounded history to prove adjacent same-side
