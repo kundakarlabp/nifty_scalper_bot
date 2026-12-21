@@ -9,6 +9,7 @@ Structural V3 uses a 25-bar futures structure before bar 30.
 Completed history ingestion rejects explicitly synthetic or unfinished rows.
 An isolated replay hypothesis can warm ADX with verified prior-session bars;
 current-session EMA, ATR, volume, structure and timestamps remain authoritative.
+Runtime context preserves explicit runner depth validity and its reset.
 Session VWAP and slope validate their anchors against one snapshot per call.
 
 Safety: missing or insufficient underlying bar history must never be turned
@@ -330,6 +331,7 @@ class IndicatorEngine:
                 "sell_qty",
                 "depth",
                 "depth_available",
+                "quote_depth_valid",
                 "tradable_quote",
                 "spread",
                 "mid",
