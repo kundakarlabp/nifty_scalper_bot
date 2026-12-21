@@ -934,16 +934,18 @@ def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
         )
 
     unrelated = {"completed_strategy_evaluations_total": {"VWAPPro": 5}}
-    assert compare(reports[0], dict(reports[1], runner_status=unrelated))[
-        "blocker"
-    ] == "paired_replay_range_evaluation_unproven"
+    assert (
+        compare(reports[0], dict(reports[1], runner_status=unrelated))["blocker"]
+        == "paired_replay_range_evaluation_unproven"
+    )
     if profile == "captured":
         assert row["captured_portfolio_preserved"] is True
         assert row["candidate_net_per_completed_entry"] == 260
         for key in ("futures_structure_v3", "captured_portfolio_preserved"):
-            assert compare(reports[0], dict(reports[1], **{key: False}))[
-                "state"
-            ] == "UNRESOLVED"
+            assert (
+                compare(reports[0], dict(reports[1], **{key: False}))["state"]
+                == "UNRESOLVED"
+            )
 
     assert (
         compare(reports[0], dict(reports[1], adaptive_profit_lock_enabled=False))[
