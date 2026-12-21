@@ -1,6 +1,6 @@
 """Bounded, read-only evidence for selected CE/PE parity and strategy no-votes.
 
-Responsibilities: Preserve once-per-minute rejected SMC, VWAP and ORB
+Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, and ORB
 decision-time scalar evidence and selected-option volume parity in journald.
 For aligned TREND VWAP distance rejections, retain a bounded completed-candle
 pair and causal volume baseline, without generating or changing a strategy vote.
@@ -28,7 +28,7 @@ from nifty_scalper_bot.utils.logging import get_logger
 from nifty_scalper_bot.utils.symbols import normalize_symbol
 
 LOGGER = get_logger(__name__)
-_STRATEGIES = {"SMC", "VWAPPro", "ORBPro"}
+REJECTION_STRATEGIES = frozenset({"SMC", "VWAPPro", "RangeVWAPReclaim", "ORBPro"})
 # Frozen same-decision scalar context, never full books or credentials.
 _REJECTION_CONTEXT_KEYS = (
     "ltp",
@@ -421,7 +421,7 @@ def record_strategy_rejection_sample(
     An absent structural setup ID is NEVER replaced by a fake setup ID. These
     are minute-sampled evaluations, not independent SMC/VWAP/ORB setups.
     """
-    if strategy not in _STRATEGIES:
+    if strategy not in REJECTION_STRATEGIES:
         return None
     contract = normalize_symbol(str(symbol))
     if not contract.startswith("NFO:") or not contract.endswith(("CE", "PE")):
