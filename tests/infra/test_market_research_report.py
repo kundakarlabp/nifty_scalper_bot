@@ -1,4 +1,4 @@
-"""Regression for full-depth WS markouts and reproducible session reporting."""
+"""Regression for Range VWAP, full-depth WS markouts and reproducible session reporting."""
 
 from __future__ import annotations
 
@@ -217,6 +217,19 @@ def test_sampled_regime_denials_separate_causal_shadow_candidates() -> None:
         if row["horizon_seconds"] == 60
     }
     assert groups == {"TREND": 1, "NONE": 1, "UNAVAILABLE": 2}
+
+
+def test_range_rejections_without_quotes_remain_unscored() -> None:
+    row = {
+        "strategy": "RangeVWAPReclaim",
+        "symbol": CONTRACT,
+        "evaluation_minute": DECISION.isoformat(),
+        "decision_at": DECISION.isoformat(),
+        "reason": "reclaim_volume_weak",
+    }
+    samples, _ = _sampled_markouts([row, row], {})
+    assert len(samples) == 5
+    assert all(sample.get("cost_adjusted") is None for sample in samples)
 
 
 def test_dense_replay_path_yields_five_cost_adjusted_horizons() -> None:
