@@ -9,7 +9,7 @@ Structural V3 uses a 25-bar futures structure before bar 30.
 Completed history ingestion rejects explicitly synthetic or unfinished rows.
 An isolated replay hypothesis can warm ADX with verified prior-session bars;
 current-session EMA, ATR, volume, structure and timestamps remain authoritative.
-Session VWAP slope uses the same validated as-of session anchors as VWAP.
+Session VWAP and slope validate their anchors against one snapshot per call.
 
 Safety: missing or insufficient underlying bar history must never be turned
 into fabricated indicator evidence; live broker execution and risk guards live
@@ -1317,12 +1317,15 @@ class IndicatorEngine:
         """
         if not isinstance(timestamp, datetime):
             return None
+        return self._session_vwap_at(self.get_history(symbol, field="bars"), timestamp)
+
+    def _session_vwap_at(self, rows: list[Any], timestamp: datetime) -> float | None:
+        """Validate and price an exact completed minute in a detached history."""
         at = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
         at = at.astimezone(timezone.utc)
         session_open, session_close = self._session_bounds(at)
         if not session_open <= at < session_close:
             return None
-        rows = self.get_history(symbol, field="bars")
         cumulative_turnover = cumulative_volume = 0.0
         found_open = found_target = False
         seen: dict[datetime, tuple[float, float, float, float, float]] = {}
@@ -1393,31 +1396,19 @@ class IndicatorEngine:
         candles and the exact timestamp. Never substitute rolling VWAP.
         """
         try:
-            with self._lock:
-                history = self._histories.get(symbol)
-            if history is None or len(history) == 0:
+            rows = self.get_history(symbol, field="bars")
+            if not rows:
                 return None
-            stamps = history.get_timestamps()
-            complete = history.get_completeness()
-            provisional = history.get_provisional_flags()
-            if (
-                not stamps
-                or len(complete) != len(stamps)
-                or len(provisional) != len(stamps)
-            ):
-                return None
-            session_open, session_close = self._session_bounds(stamps[-1])
-            for index in range(len(stamps) - 1, -1, -1):
-                stamp = stamps[index]
+            latest = rows[-1]["timestamp"]
+            session_open, session_close = self._session_bounds(latest)
+            for row in reversed(rows):
+                stamp = row["timestamp"]
                 if not session_open <= stamp < session_close:
                     break
-                if complete[index] and not provisional[index]:
-                    # The current live minute is frequently unfinished. Use
-                    # its immediately preceding closed bar, never an older
-                    # stale bar or a prior day's VWAP.
-                    if stamps[-1] - stamp > timedelta(minutes=1):
+                if row["is_complete"] and not row["is_provisional"]:
+                    if latest - stamp > timedelta(minutes=1):
                         return None
-                    return self.get_session_vwap_at(symbol, stamp)
+                    return self._session_vwap_at(rows, stamp)
             return None
         except Exception:  # noqa: BLE001 - indicator pipeline must not crash
             return None
@@ -1430,31 +1421,30 @@ class IndicatorEngine:
             # The same immutable history observation must supply both endpoints.
             # Reuse the existing as-of validation rather than trusting partial
             # arrays or constructing an independent cumulative VWAP.
-            with self._lock:
-                rows = self.get_history(symbol, field="bars")
-                if not rows:
-                    return None
-                latest = rows[-1]["timestamp"]
-                session_open, session_close = self._session_bounds(latest)
-                stamps = sorted(
-                    {
-                        row["timestamp"]
-                        for row in rows
-                        if session_open <= row["timestamp"] < session_close
-                        and row.get("is_complete") is True
-                        and row.get("is_provisional") is not True
-                        and float(row["volume"]) > 0
-                    }
-                )
-                if len(stamps) <= lookback:
-                    return None
-                if latest - stamps[-1] > timedelta(minutes=1):
-                    return None
-                current = self.get_session_vwap_at(symbol, stamps[-1])
-                reference = self.get_session_vwap_at(symbol, stamps[-(lookback + 1)])
-                if current is None or reference is None or reference <= 0:
-                    return None
-                return ((current / reference) - 1.0) * 100.0
+            rows = self.get_history(symbol, field="bars")
+            if not rows:
+                return None
+            latest = rows[-1]["timestamp"]
+            session_open, session_close = self._session_bounds(latest)
+            stamps = sorted(
+                {
+                    row["timestamp"]
+                    for row in rows
+                    if session_open <= row["timestamp"] < session_close
+                    and row.get("is_complete") is True
+                    and row.get("is_provisional") is not True
+                    and float(row["volume"]) > 0
+                }
+            )
+            if len(stamps) <= lookback:
+                return None
+            if latest - stamps[-1] > timedelta(minutes=1):
+                return None
+            current = self._session_vwap_at(rows, stamps[-1])
+            reference = self._session_vwap_at(rows, stamps[-(lookback + 1)])
+            if current is None or reference is None or reference <= 0:
+                return None
+            return ((current / reference) - 1.0) * 100.0
         except Exception:  # noqa: BLE001 - indicator pipeline must not crash
             return None
 
