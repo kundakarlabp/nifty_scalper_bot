@@ -123,14 +123,23 @@ def test_zero_volume_series_yields_no_vwap() -> None:
     assert engine.get_session_vwap("NFO:NIFTY2680424400CE") is None
 
 
-def test_session_vwap_slope_uses_finalized_positive_volume_bars() -> None:
+def test_session_vwap_slope_uses_finalized_positive_volume_bars(monkeypatch) -> None:
     engine = _engine_with_bars([_session_bar(i, 100.0 + i, 100) for i in range(5)])
 
+    reads = []
+    original = engine.get_history
+
+    def tracked_history(symbol, *, field):
+        reads.append((symbol, field))
+        return original(symbol, field=field)
+
+    monkeypatch.setattr(engine, "get_history", tracked_history)
     # Session VWAP progresses 100.0, 100.5, ..., 102.0.  Three bars back it
     # was 100.5, so the percentage slope is (102 / 100.5 - 1) * 100.
     assert engine.get_session_vwap_slope(
         "NFO:NIFTY2680424400CE", lookback=3
     ) == pytest.approx((102.0 / 100.5 - 1.0) * 100.0)
+    assert reads == [("NFO:NIFTY2680424400CE", "bars")]
 
 
 def test_session_vwap_slope_fails_closed_without_enough_volume_history() -> None:
