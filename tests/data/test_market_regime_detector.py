@@ -638,3 +638,75 @@ def test_shadow_continuation_distinguishes_unknown_evidence(
     shock = detector.evaluate("NIFTY", dict(inputs, atr=40.0))
     assert shock.regime == "event"
     assert "shadow_continuation_side" not in shock.adjustments
+
+
+@pytest.mark.parametrize(
+    ("slope", "expected_regime", "expected_status", "expected_failures"),
+    [
+        (-0.35386673382786116, "unknown", "structure_ambiguous", ("vwap_slope",)),
+        (-0.2, "unknown", "structure_ambiguous", ("vwap_slope",)),
+        (-0.19, "range", "range", ()),
+        (None, "unknown", "structure_evidence_unavailable", None),
+    ],
+)
+def test_futures_structure_diagnostics_preserve_admission(
+    monkeypatch, slope, expected_regime, expected_status, expected_failures
+) -> None:
+    from nifty_scalper_bot.core import market_regime as module
+
+    # Recorded 21 Dec 11:36 structural features; the short price history
+    # is a deterministic flat-history fixture, not a historical-fill replay.
+    stamp = 1797833100.0
+    monkeypatch.setattr(module.time, "time", lambda: stamp + 61)
+    monkeypatch.setattr(module, "futures_regime_enabled", lambda: True)
+    monkeypatch.setattr(module, "futures_structure_v3_enabled", lambda: True)
+    detector = MarketRegimeDetector()
+    features = {
+        "futures_regime_requested": 1.0,
+        "completed_bar_timestamp": stamp,
+        "verified_completed_bars": 141.0,
+        "price": 25600.0,
+        "price_series": [25600.0, 25600.0],
+        "atr": 11.0,
+        "adx": 18.8395,
+        "ema_fast": 25600.0,
+        "ema_slow": 25601.0,
+        "volume_ratio": 0.872865275142315,
+        "future_completed_bar_timestamp": stamp,
+        "future_verified_completed_bars": 141.0,
+        "future_price": 25640.0,
+        "future_price_series": [25640.0, 25640.0],
+        "future_atr": 11.426348150455786,
+        "future_adx": 16.881946995438515,
+        "future_ema_fast": 25639.65732676101,
+        "future_ema_slow": 25643.507594852093,
+        "future_local_30bar_directional_efficiency": 0.1101055806938225,
+        "future_local_30bar_displacement_atr": -1.916622853744211,
+        "future_local_30bar_center_crossings": 7.0,
+        "future_regime_vwap": 25641.57931464174,
+        "future_regime_vwap_slope_atr": slope,
+    }
+    snapshot = detector.evaluate("NSE:NIFTY", features)
+    assert snapshot.regime == expected_regime
+    assert snapshot.adjustments["futures_structure_status"] == expected_status
+    assert snapshot.adjustments.get("futures_range_failures") == expected_failures
+    if expected_regime == "unknown":
+        assert snapshot.confidence == 0.0
+        assert snapshot.reason == "futures_range_evidence_unverified"
+    else:
+        assert snapshot.reason == "futures_vwap_structure"
+        assert snapshot.confidence == 0.63
+
+    # Missing spot or mismatched futures evidence must never inherit RANGE.
+    missing_spot = detector.evaluate("NSE:NIFTY", {**features, "atr": None})
+    assert missing_spot.regime == "unknown"
+    assert missing_spot.adjustments["futures_structure_status"] == (
+        "spot_reference_missing"
+    )
+    misaligned = detector.evaluate(
+        "NSE:NIFTY", {**features, "future_completed_bar_timestamp": stamp - 60}
+    )
+    assert misaligned.regime == "unknown"
+    assert misaligned.adjustments["futures_structure_status"] == (
+        "paired_evidence_unavailable"
+    )
