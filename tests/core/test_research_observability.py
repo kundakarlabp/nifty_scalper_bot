@@ -1,4 +1,4 @@
-"""Tests for passive selected CE/PE parity and bounded Trend and Range rejection sampling."""
+"""Tests for CE/PE parity and bounded Trend and Range rejection sampling."""
 
 from __future__ import annotations
 
