@@ -101,12 +101,18 @@ def test_runtime_context_depth_keys_are_preserved() -> None:
                 "sell": [{"price": 11.0}],
             },
             "depth_available": True,
+            "quote_depth_valid": False,
             "bid": 10.0,
             "ask": 11.0,
         },
     )
     ctx = engine.get_runtime_context("NFO:NIFTY26MAY24000CE")
     assert ctx["depth_available"] is True
+    assert ctx["quote_depth_valid"] is False
+    symbol = "NFO:NIFTY26MAY24000CE"
+    for verdict in (True, None):
+        engine.set_runtime_context(symbol, {"quote_depth_valid": verdict})
+        assert engine.get_runtime_context(symbol)["quote_depth_valid"] is verdict
     assert ctx["depth"]["buy"][0]["price"] == 10.0
 
 
