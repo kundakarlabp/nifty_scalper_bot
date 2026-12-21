@@ -8,7 +8,8 @@ across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
 Directional VOLATILE, VWAP adaptive-distance, local-anchor and OFI comparisons preserve
-the captured portfolio. Both VWAP arms must actually evaluate VWAPPro.
+the captured portfolio. Captured local range isolates the rolling center under
+futures V3. Each VWAP comparison requires its own strategy in both arms.
 Single-run opening ADX and futures-led regime trials preserve the captured portfolio.
 An isolated 25-bar opening futures trend trial keeps all other rules fixed.
 The coordinated local-center range ablation requires the V2 classifier and
@@ -108,6 +109,7 @@ def compare_paired_reports(
     expected_sha: str,
     slippage_bps: float,
     local_range: bool = False,
+    captured_center: bool = False,
     directional_volatile: bool = False,
     trend_compression: bool = False,
     adaptive_continuation_distance: bool = False,
@@ -215,8 +217,33 @@ def compare_paired_reports(
         ):
             result["blocker"] = "paired_replay_range_policy_or_input_mismatch"
             return result
+        if captured_center:
+            result["candidate_policy"] = "captured_futures_local_center"
+            if not local_range or not all(
+                row.get("regime_profile_source") == "captured_effective"
+                and row.get("captured_portfolio_preserved") is True
+                and row.get("futures_led_regime_source") == "captured_policy"
+                and row.get("futures_led_regime_replay") is True
+                and row.get("futures_structure_v3") is True
+                and row.get("ofi_holdoff_policy") is None
+                and all(
+                    row.get(key) is False
+                    for key in (
+                        "ofi_recovery_replay",
+                        "opening_adx_warmup_replay",
+                        "futures_opening_25_replay",
+                        "vwap_directional_volatile_replay",
+                        "vwap_local_anchor_replay",
+                        "vwap_adaptive_continuation_distance_replay",
+                        "trend_compression_replay",
+                    )
+                )
+                for row in (baseline, adaptive)
+            ):
+                result["blocker"] = "paired_replay_range_policy_or_input_mismatch"
+                return result
         if local_range and not (
-            baseline.get("regime_profile") == "structural_v2"
+            (captured_center or baseline.get("regime_profile") == "structural_v2")
             and baseline.get("range_vwap_local_replay") is False
             and adaptive.get("range_vwap_local_replay") is True
             and baseline.get("range_vwap_research_enabled") is True
@@ -360,8 +387,14 @@ def compare_paired_reports(
                 "paired_replay_vwap_local_anchor_policy_or_input_mismatch"
             )
             return result
-    if adaptive_continuation_distance or directional_volatile or local_anchor:
-        result["captured_portfolio_preserved"] = True
+    if (
+        local_range
+        or adaptive_continuation_distance
+        or directional_volatile
+        or local_anchor
+    ):
+        result["captured_portfolio_preserved"] = captured_center or not local_range
+        strategy = "RangeVWAPReclaim" if local_range else "VWAPPro"
         for row in (baseline, adaptive):
             runner = row.get("runner_status")
             counts = (
@@ -369,9 +402,13 @@ def compare_paired_reports(
                 if isinstance(runner, dict)
                 else None
             )
-            vwap_evals = counts.get("VWAPPro") if isinstance(counts, dict) else None
-            if type(vwap_evals) is not int or vwap_evals <= 0:
-                result["blocker"] = "paired_replay_vwap_evaluation_unproven"
+            calls = counts.get(strategy) if isinstance(counts, dict) else None
+            if type(calls) is not int or calls <= 0:
+                result["blocker"] = (
+                    "paired_replay_range_evaluation_unproven"
+                    if local_range
+                    else "paired_replay_vwap_evaluation_unproven"
+                )
                 return result
     if trend_compression and not (
         baseline.get("trend_compression_replay") is False
@@ -461,7 +498,7 @@ def compare_paired_reports(
     except (KeyError, TypeError, ValueError):
         result["blocker"] = "paired_replay_account_metrics_invalid"
         return result
-    if trend_compression or ofi_recovery or directional_volatile or local_anchor:
+    if entry_policy:
         result["baseline_net_per_completed_entry"] = (
             round(bn / len(lhs), 2) if lhs else None
         )
@@ -572,7 +609,8 @@ def run_paired_replays(
         raise ValueError("paired_replay_tcb_requires_captured_regime")
     if directional_volatile and (local_range or regime_profile != "captured"):
         raise ValueError("paired_replay_vwap_requires_captured_regime")
-    if local_range and regime_profile != "structural_v2":
+    captured_center = local_range and regime_profile == "captured"
+    if local_range and not captured_center and regime_profile != "structural_v2":
         raise ValueError("paired_replay_local_range_requires_structural_v2")
     deadline = time.monotonic() + budget_seconds
     output.mkdir(parents=True, exist_ok=True)
@@ -686,7 +724,10 @@ def run_paired_replays(
                 regime_profile,
             ]
             if local_range:
-                command.append("--range-vwap")
+                if captured_center:
+                    command.append("--preserve-captured-portfolio")
+                else:
+                    command.append("--range-vwap")
                 if enabled:
                     command.append("--range-vwap-local")
             if directional_volatile:
@@ -774,6 +815,7 @@ def run_paired_replays(
             expected_sha=fingerprint,
             slippage_bps=bps,
             local_range=local_range,
+            captured_center=captured_center,
             directional_volatile=directional_volatile,
             trend_compression=trend_compression,
             adaptive_continuation_distance=adaptive_continuation_distance,
@@ -882,8 +924,10 @@ def main() -> int:
         "--stress-bps", type=float, nargs="+", default=[10.0, 25.0, 50.0]
     )
     args = parser.parse_args()
-    if args.range_vwap_local and not args.range_vwap:
-        parser.error("--range-vwap-local requires --range-vwap")
+    if args.range_vwap_local and not (
+        args.range_vwap or args.preserve_captured_portfolio
+    ):
+        parser.error("--range-vwap-local requires Range VWAP or captured portfolio")
     paired = (
         args.compare_adaptive
         or args.compare_local_range
@@ -978,7 +1022,7 @@ def main() -> int:
         args.vwap_directional_volatile or args.vwap_retest_rebreak_only
     ):
         parser.error("--trend-compression requires a single strategy ablation")
-    if paired and args.range_vwap:
+    if paired and (args.range_vwap or args.range_vwap_local):
         parser.error("--range-vwap is for a single recorded-session run")
     if paired and args.vwap_retest_rebreak_only:
         parser.error("--vwap-retest-rebreak-only is for a single recorded-session run")

@@ -1,4 +1,4 @@
-"""Tests for passive selected CE/PE parity and bounded rejection sampling."""
+"""Tests for CE/PE parity and bounded Trend and Range rejection sampling."""
 
 from __future__ import annotations
 
@@ -151,6 +151,16 @@ def test_rejections_are_exact_contract_minute_samples_not_fake_setups(caplog) ->
             indicators={},
             at=at,
         )
+        for expected in (True, False):
+            sample = record_strategy_rejection_sample(
+                owner,
+                strategy="RangeVWAPReclaim",
+                symbol=PE,
+                reason="reclaim_volume_weak",
+                indicators={},
+                at=at,
+            )
+            assert (sample is not None) is expected
     assert a is not None and b is None and c is not None
     assert "setup_id" not in a
     assert "context_fresh" not in a["context"]
@@ -158,7 +168,7 @@ def test_rejections_are_exact_contract_minute_samples_not_fake_setups(caplog) ->
     assert "underlying_direction_state" not in a["context"]
     assert "regime_transition_pending" not in a["context"]
     assert a["decision_at"] == at.isoformat()
-    assert caplog.text.count("RESEARCH_STRATEGY_REJECTION") == 2
+    assert caplog.text.count("RESEARCH_STRATEGY_REJECTION") == 3
     assert (
         record_strategy_rejection_sample(
             owner,

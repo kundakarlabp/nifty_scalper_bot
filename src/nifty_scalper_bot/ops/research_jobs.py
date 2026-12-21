@@ -1351,7 +1351,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                     [
                         "--compare-local-range",
                         "--regime-profile",
-                        "structural_v2",
+                        "captured",
                         "--stress-bps",
                         "25",
                     ]

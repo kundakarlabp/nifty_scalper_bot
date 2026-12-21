@@ -3,7 +3,8 @@
 Responsibilities: Restore captured configuration in an isolated worker, feed
 recorded events, drain evaluations and report modeled fills, account metrics,
 and captured versus explicitly overridden adaptive-policy provenance. An opt-in
-Range VWAP trial, coordinated local-center ablation and VWAP Pro retest-only
+Range VWAP trial, captured futures center-only or legacy coordinated range
+comparison and VWAP Pro retest-only
 or directional VOLATILE arms reuse the simulated strategy and broker path.
 run_runtime_session also admits an isolated trend-compression arm and checks
 captured portfolio preservation for paired TCB, directional VOLATILE and
@@ -528,8 +529,10 @@ def run_runtime_session(
     if preserve_captured_portfolio:
         if (
             regime_profile != "captured"
+            or vwap_retest_rebreak_only
+            or (vwap_directional_volatile and range_vwap_local)
             or (
-                vwap_directional_volatile
+                (vwap_directional_volatile or range_vwap_local)
                 and (
                     range_vwap
                     or trend_compression
@@ -541,8 +544,6 @@ def run_runtime_session(
                     or futures_opening_25
                 )
             )
-            or vwap_retest_rebreak_only
-            or range_vwap_local
         ):
             raise ValueError("replay_captured_portfolio_ablation_conflict")
         captured_profile = snapshot.get("strategy_profile")
@@ -575,8 +576,6 @@ def run_runtime_session(
     effective_regime, regime_source = _resolve_replay_regime_policy(
         configuration, regime_profile
     )
-    if range_vwap_local and (not range_vwap or effective_regime != "structural_v2"):
-        raise ValueError("replay_local_range_requires_range_vwap_and_structural_v2")
     if ofi_holdoff_policy not in (None, "fixed", "adaptive", "evidence_driven"):
         raise ValueError("replay_ofi_holdoff_policy_invalid")
     if ofi_holdoff_policy is not None and ofi_recovery:
@@ -634,8 +633,14 @@ def run_runtime_session(
     captured_v3 = captured_futures and str(
         configuration.get("REGIME_FUTURES_STRUCTURE_V3_ENABLED", "false")
     ).strip().lower() in {"1", "true", "yes", "on"}
-    if effective_futures and range_vwap_local:
-        raise ValueError("replay_futures_regime_conflicts_with_local_range_ablation")
+    if range_vwap_local:
+        if preserve_captured_portfolio:
+            if not (
+                range_vwap and captured_v3 and regime_source == "captured_effective"
+            ):
+                raise ValueError("replay_local_range_requires_captured_v3_and_range")
+        elif effective_futures or not range_vwap or regime_profile != "structural_v2":
+            raise ValueError("replay_local_range_requires_range_vwap_and_structural_v2")
     if futures_opening_25 and (
         captured_v3
         or not effective_futures

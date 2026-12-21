@@ -1145,6 +1145,7 @@ def test_paired_entry_request_reuses_verified_epoch_worker(
 
     def compare(command, *, env, **_kwargs):
         assert flag in command
+        assert command[command.index("--regime-profile") + 1] == "captured"
         assert "--compare-adaptive" not in command
         assert command[command.index("--stress-bps") + 1] == "25"
         assert command[command.index("--session") + 1] == str(shard)
