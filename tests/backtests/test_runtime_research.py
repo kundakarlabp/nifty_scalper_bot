@@ -858,8 +858,9 @@ def test_paired_run_uses_sanitized_isolated_offline_workers(monkeypatch, tmp_pat
     assert report["promotion_eligible"] is False
 
 
+@pytest.mark.parametrize("profile", ["structural_v2", "captured"])
 def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, profile
 ):
     session = tmp_path / "2026-10-21.jsonl"
     session.write_text("immutable archive")
@@ -872,13 +873,29 @@ def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
     def fake_run(command, *, env, **_kwargs):
         assert env["ALLOW_NETWORK"] == env["ALLOW_REAL_BROKER"] == "false"
         assert "ADAPTIVE_PROFIT_LOCK_ENABLED" not in env
-        assert "--range-vwap" in command
-        assert command[command.index("--regime-profile") + 1] == "structural_v2"
+        captured = profile == "captured"
+        assert ("--range-vwap" in command) is not captured
+        assert ("--preserve-captured-portfolio" in command) is captured
+        assert command[command.index("--regime-profile") + 1] == profile
         local = "--range-vwap-local" in command
         row = _paired_report(net=260 if local else 200, price=103 if local else 102)
         row.update(
             range_vwap_research_enabled=True,
             range_vwap_local_replay=local,
+            captured_portfolio_preserved=captured,
+            futures_led_regime_source="captured_policy" if captured else "baseline",
+            futures_led_regime_replay=captured,
+            futures_structure_v3=captured,
+            ofi_recovery_replay=False,
+            opening_adx_warmup_replay=False,
+            futures_opening_25_replay=False,
+            vwap_directional_volatile_replay=False,
+            vwap_local_anchor_replay=False,
+            vwap_adaptive_continuation_distance_replay=False,
+            trend_compression_replay=False,
+            runner_status={
+                "completed_strategy_evaluations_total": {"RangeVWAPReclaim": 2}
+            },
             vwap_retest_rebreak_only=False,
             adaptive_profit_lock_enabled=True,
             adaptive_policy_source="captured_effective",
@@ -894,7 +911,7 @@ def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
         session,
         tmp_path / "out",
         stress_bps=(25,),
-        regime_profile="structural_v2",
+        regime_profile=profile,
         local_range=True,
     )
     assert result["state"] == "MODELED_COMPARISON_ONLY"
@@ -913,7 +930,20 @@ def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
             expected_sha="verified_sha",
             slippage_bps=25,
             local_range=True,
+            captured_center=profile == "captured",
         )
+
+    unrelated = {"completed_strategy_evaluations_total": {"VWAPPro": 5}}
+    assert compare(reports[0], dict(reports[1], runner_status=unrelated))[
+        "blocker"
+    ] == "paired_replay_range_evaluation_unproven"
+    if profile == "captured":
+        assert row["captured_portfolio_preserved"] is True
+        assert row["candidate_net_per_completed_entry"] == 260
+        for key in ("futures_structure_v3", "captured_portfolio_preserved"):
+            assert compare(reports[0], dict(reports[1], **{key: False}))[
+                "state"
+            ] == "UNRESOLVED"
 
     assert (
         compare(reports[0], dict(reports[1], adaptive_profit_lock_enabled=False))[
