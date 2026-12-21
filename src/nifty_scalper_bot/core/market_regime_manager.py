@@ -4,7 +4,8 @@ Responsibilities: refresh timestamped underlying indicators and completed
 in-memory price history, stabilise directional transitions on distinct adjacent
 completed observations, and explain the accepted regime evidence. The live
 path uses the indicator owner's completed spot snapshot and futures volume
-anchored to that same bar. Diagnostics preserve volume alignment, bar-open/
+anchored to that same bar. Diagnostics preserve canonical failed futures
+predicates, volume alignment, bar-open/
 evaluation epochs, structural selection policy and multi-horizon evidence.
 Missing and recovered volume evidence have independent log throttles.
 Shadow continuation uses the existing bounded history to prove adjacent same-side
@@ -1121,7 +1122,9 @@ class MarketRegimeManager:
                     "future_adx=%s future_atr=%s future_ema_fast=%s "
                     "future_ema_slow=%s future_price=%s future_volume_ratio=%s "
                     "future_local_efficiency=%s future_local_displacement_atr=%s "
-                    "future_local_center_crossings=%s"
+                    "future_local_center_crossings=%s "
+                    "futures_structure_status=%s futures_trend_failures=%s "
+                    "futures_range_failures=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -1173,6 +1176,9 @@ class MarketRegimeManager:
                 data.get("future_local_30bar_directional_efficiency"),
                 data.get("future_local_30bar_displacement_atr"),
                 data.get("future_local_30bar_center_crossings"),
+                snapshot.adjustments.get("futures_structure_status"),
+                snapshot.adjustments.get("futures_trend_failures"),
+                snapshot.adjustments.get("futures_range_failures"),
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
@@ -1180,6 +1186,15 @@ class MarketRegimeManager:
                     "regime": snapshot.regime,
                     "regime_reason": snapshot.reason,
                     "volume_alignment": volume_alignment,
+                    "futures_structure_status": snapshot.adjustments.get(
+                        "futures_structure_status"
+                    ),
+                    "futures_trend_failures": snapshot.adjustments.get(
+                        "futures_trend_failures"
+                    ),
+                    "futures_range_failures": snapshot.adjustments.get(
+                        "futures_range_failures"
+                    ),
                     "structural_selection_policy": snapshot.adjustments.get(
                         "structural_selection_policy"
                     ),

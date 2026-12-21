@@ -11,7 +11,9 @@ can select the canonical regime under the production v2 policy or an isolated
 replay comparison, preserving independent volatility protection; the isolated
 local-center comparison tests a wider displacement boundary. A separate shadow
 continuation diagnostic distinguishes incomplete evidence from structural ambiguity
-without selecting a regime or authorizing an entry. Live futures-led classification
+without selecting a regime or authorizing an entry. Futures structure diagnostics
+record missing evidence and failed predicates from the actual classification path.
+Live futures-led classification
 uses aligned rolling VWAP and structure; structural V3 allows earlier
 25-bar trends and a bounded displacement/efficiency trade-off;
 spot retains independent event, volatility and low-activity protection.
@@ -705,6 +707,9 @@ class MarketRegimeDetector:
                 }:
                     spot_size = cast(float, adjustments["sizing_multiplier"])
                     if price is None or effective_atr is None:
+                        adjustments["futures_structure_status"] = (
+                            "spot_reference_missing"
+                        )
                         regime, confidence, reason, future_risk, side = (
                             "unknown",
                             0.0,
@@ -719,6 +724,7 @@ class MarketRegimeDetector:
                                 params,
                                 evidence_at,
                                 require_structure=spot_below_threshold,
+                                diagnostics=adjustments,
                             )
                         )
                     if regime == "volatile":
@@ -1495,6 +1501,7 @@ class MarketRegimeDetector:
         params: RegimeParameters,
         evidence_at: float | None,
         *,
+        diagnostics: Dict[str, object],
         require_structure: bool = False,
     ) -> tuple[str, float, str, float, str | None]:
         """Classify aligned futures, keeping its own independent hazard veto."""
@@ -1521,6 +1528,7 @@ class MarketRegimeDetector:
             or volume is None
             or volume < 0
         ):
+            diagnostics["futures_structure_status"] = "paired_evidence_unavailable"
             return "unknown", 0.0, "futures_evidence_unavailable", 0.0, None
         momentum = self._price_momentum(price, history)
         effective_atr = max(atr, atr * params.atr_reference_index_level / price)
@@ -1540,6 +1548,7 @@ class MarketRegimeDetector:
             require_structure = True
             risk = confidence
         elif regime in {"event", "volatile", "low_activity"} or risk > 0:
+            diagnostics["futures_structure_status"] = "safety_regime_preempts_structure"
             if require_structure and risk > 0 and regime in {"trend", "range"}:
                 # A stronger directional score must not mask a real futures
                 # hazard while resolving an inconclusive spot observation.
@@ -1550,13 +1559,17 @@ class MarketRegimeDetector:
         # fixed participation threshold here suppresses directional structure
         # even when completed futures VWAP, efficiency and trend align.
         # Retain that participation threshold for RANGE admission.
-        candidate = self._futures_structure_candidate(indicators, params, evidence_at)
+        candidate = self._futures_structure_candidate(
+            indicators, params, evidence_at, diagnostics
+        )
         if candidate is not None and (
             candidate[0] == "trend" or volume >= params.calm_volume_multiple
         ):
             regime, side = candidate
             confidence = 0.72 if regime == "trend" else 0.63
             return regime, confidence, "futures_vwap_structure", risk, side
+        if candidate is not None and candidate[0] == "range":
+            diagnostics["futures_structure_status"] = "range_volume_below_floor"
         if require_structure:
             return "unknown", 0.0, "futures_structure_unconfirmed", risk, None
         return regime, confidence, f"futures_{reason}", risk, None
@@ -1566,6 +1579,7 @@ class MarketRegimeDetector:
         indicators: Mapping[str, float | Sequence[float] | None],
         params: RegimeParameters,
         evidence_at: float,
+        diagnostics: Dict[str, object],
     ) -> tuple[str, str | None] | None:
         """Test a causal futures VWAP/structure hypothesis, not an ADX cutoff."""
 
@@ -1595,11 +1609,8 @@ class MarketRegimeDetector:
             or price is None
             or price <= 0
             or atr is None
-            or not 0 < atr < params.atr_volatile_threshold
-            or atr * params.atr_reference_index_level / price
-            >= params.atr_volatile_threshold
+            or atr <= 0
             or momentum is None
-            or abs(momentum) >= params.price_momentum_volatile
             or fast is None
             or slow is None
             or min(fast, slow) <= 0
@@ -1612,6 +1623,15 @@ class MarketRegimeDetector:
             or vwap <= 0
             or slope is None
         ):
+            diagnostics["futures_structure_status"] = "structure_evidence_unavailable"
+            return None
+        if (
+            atr >= params.atr_volatile_threshold
+            or atr * params.atr_reference_index_level / price
+            >= params.atr_volatile_threshold
+            or abs(momentum) >= params.price_momentum_volatile
+        ):
+            diagnostics["futures_structure_status"] = "structure_price_hazard"
             return None
         # Coherent directional structure is the admission evidence. Center
         # crossings and absolute slope size are descriptive: requiring both
@@ -1622,21 +1642,33 @@ class MarketRegimeDetector:
         # A larger normalized move can compensate for modest path noise,
         # but not for weak displacement, opposing direction or missing evidence.
         min_efficiency = 0.30 if structural_v3 and abs(displacement) >= 3.0 else 0.35
-        if (
-            efficiency >= min_efficiency
-            and abs(displacement) >= 2.0
-            and (slope * displacement > 0 or (price - vwap) * displacement > 0)
-            and (fast - slow) * displacement > 0
-        ):
+        trend_checks = (
+            ("efficiency", efficiency >= min_efficiency),
+            ("displacement", abs(displacement) >= 2.0),
+            (
+                "vwap_direction",
+                slope * displacement > 0 or (price - vwap) * displacement > 0,
+            ),
+            ("ema_direction", (fast - slow) * displacement > 0),
+        )
+        range_checks = (
+            ("window", window == 30),
+            ("efficiency", efficiency <= 0.25),
+            ("displacement", abs(displacement) <= 3.0),
+            ("center_crossings", crossings >= 3),
+            ("vwap_slope", abs(slope) < 0.2),
+        )
+        trend_failures = tuple(name for name, passed in trend_checks if not passed)
+        range_failures = tuple(name for name, passed in range_checks if not passed)
+        diagnostics["futures_trend_failures"] = trend_failures
+        diagnostics["futures_range_failures"] = range_failures
+        if not trend_failures:
+            diagnostics["futures_structure_status"] = "trend"
             return "trend", "CE" if displacement > 0 else "PE"
-        if (
-            window == 30
-            and efficiency <= 0.25
-            and abs(displacement) <= 3.0
-            and crossings >= 3
-            and abs(slope) < 0.2
-        ):
+        if not range_failures:
+            diagnostics["futures_structure_status"] = "range"
             return "range", None
+        diagnostics["futures_structure_status"] = "structure_ambiguous"
         return None
 
     def _classify(
