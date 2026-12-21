@@ -254,8 +254,10 @@ profitability evidence, and no live promotion is authorized by this flag.
 The existing repository request accepts `profile=paired_local_range` with
 `mode=runtime`, one completed pinned date and one or two original epoch indexes.
 It reuses the bounded off-market worker, strict upstream/sidecar partitioner and
-paired replay at 25 bps per side. Both arms use structural V2 and explicitly
-arm Range VWAP replay; only the candidate enables the coordinated local rule.
+paired replay at 25 bps per side. Both arms preserve the captured futures V3
+policy and portfolio. Only the candidate enables the local center. Require
+completed RangeVWAPReclaim evaluations on both arms. The structural V2 joint
+trial above remains available from the CLI with an explicit profile.
 Captured adaptive settings are identical. Unlike exit ablation, entries may
 differ; aggregate results describe the full simulated engine, not isolated
 Range VWAP alpha. No-entry pairs are labeled MODELED_NO_ENTRIES with no net
