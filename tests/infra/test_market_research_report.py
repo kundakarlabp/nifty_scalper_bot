@@ -1,4 +1,4 @@
-"""Regression for Range VWAP, full-depth WS markouts and reproducible session reporting."""
+"""Regression for Range VWAP, full-depth WS markouts and session reporting."""
 
 from __future__ import annotations
 
