@@ -5,7 +5,8 @@ first-observed RangeVWAP futures excursions with 5/10/15-minute futures and
 full-lot option bid outcomes stressed at the same default slippage as live,
 with frozen local/session target touch and prior-session clock-matched ATR
 research, while preserving the existing structural decisions,
-regime and causal shadow-candidate-stratified minute-sampled rejections,
+regime and causal shadow-candidate-stratified minute-sampled rejections
+including RangeVWAPReclaim,
 date-scoped unique logged setup stages (independent of replay or ledger coverage),
 cost/MAE labels and option volume
 parity evidence. Range admission cohorts distinguish observed markouts from
@@ -39,6 +40,7 @@ from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.defaults import DEFAULT_REPLAY_CAPTURE_MAX_SESSION_MB
 from nifty_scalper_bot.config.regime_ontology import regime_label
+from nifty_scalper_bot.core.research_observability import REJECTION_STRATEGIES
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
 from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
 from nifty_scalper_bot.strategies.elite_strategies.config_models import (
@@ -54,7 +56,6 @@ _MODELED_QUANTITY_DEFAULT = 65  # Research assumption; verify instrument lot.
 _MODELED_ADVERSE_SLIPPAGE_BPS = 5.0  # Generic sampling, not broker fill.
 _RANGE_VWAP_SLIPPAGE_BPS = RangeVWAPReclaimStrategyConfig().slippage_stress_bps
 _MIN_LABELLED = 10
-_STRATEGIES = {"SMC", "VWAPPro", "ORBPro"}
 
 
 def capture_storage_status(
@@ -635,7 +636,7 @@ def _sampled_markouts(
         contract = normalize_symbol(str(row.get("symbol") or ""))
         minute = str(row.get("evaluation_minute") or "")
         if (
-            strategy not in _STRATEGIES
+            strategy not in REJECTION_STRATEGIES
             or not contract.startswith("NFO:")
             or not contract.endswith(("CE", "PE"))
             or not minute
