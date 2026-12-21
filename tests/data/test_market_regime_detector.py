@@ -644,7 +644,11 @@ def test_shadow_continuation_distinguishes_unknown_evidence(
     ("slope", "expected_regime", "expected_status", "expected_failures"),
     [
         (-0.35386673382786116, "unknown", "structure_ambiguous", ("vwap_slope",)),
-        (-0.2, "unknown", "structure_ambiguous", ("vwap_slope",)),
+        (-0.30, "unknown", "structure_ambiguous", ("vwap_slope",)),
+        (0.30, "unknown", "structure_ambiguous", ("vwap_slope",)),
+        (-0.299, "range", "range", ()),
+        (0.25, "range", "range", ()),
+        (-0.2, "range", "range", ()),
         (-0.19, "range", "range", ()),
         (None, "unknown", "structure_evidence_unavailable", None),
     ],
@@ -696,6 +700,20 @@ def test_futures_structure_diagnostics_preserve_admission(
     else:
         assert snapshot.reason == "futures_vwap_structure"
         assert snapshot.confidence == 0.63
+
+    if slope == 0.25:
+        for override in (
+            {"future_local_30bar_displacement_atr": 2.0},
+            {"future_local_30bar_displacement_atr": -2.0},
+            {"future_local_30bar_center_crossings": 2.0},
+            {"future_local_30bar_directional_efficiency": 0.26},
+            {"volume_ratio": 0.5},
+        ):
+            blocked = detector.evaluate("NSE:NIFTY", {**features, **override})
+            assert blocked.regime == "unknown"
+        with monkeypatch.context() as legacy:
+            legacy.setattr(module, "futures_structure_v3_enabled", lambda: False)
+            assert detector.evaluate("NSE:NIFTY", features).regime == "unknown"
 
     # Missing spot or mismatched futures evidence must never inherit RANGE.
     missing_spot = detector.evaluate("NSE:NIFTY", {**features, "atr": None})
