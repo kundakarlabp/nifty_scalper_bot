@@ -1650,5 +1650,6 @@ def test_rolling_only_reclaim_does_not_reserve_live_opportunity(monkeypatch) -> 
     ]
     assert len(records) == 1
     assert records[0]["excursion_basis"] == "rolling_vwap"
+    assert records[0]["quote"]["ask"] == 100.0
     assert strategy._active_opportunity is None
     assert not strategy.get_research_snapshot()["opportunities"]
