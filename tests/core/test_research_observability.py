@@ -1,4 +1,4 @@
-"""Tests for CE/PE parity and bounded Trend and Range rejection sampling."""
+"""Tests for CE/PE parity and bounded distance and slope rejection sampling."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import logging
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+
+import pytest
 
 from nifty_scalper_bot.core.research_observability import (
     observe_completed_selected_pair,
@@ -310,7 +312,10 @@ def test_rejection_retains_independent_futures_bar_volume() -> None:
     )
 
 
-def test_vwap_rebreak_evidence_uses_only_causal_completed_history() -> None:
+@pytest.mark.parametrize(
+    "reason", ["distance_outside_band", "futures_slope_not_aligned"]
+)
+def test_vwap_rebreak_evidence_uses_only_causal_completed_history(reason) -> None:
     anchor = STAMP + timedelta(minutes=6)
     rows = [_bar(100, STAMP + timedelta(minutes=i)) for i in range(6)]
     rows.append(_bar(200, anchor))
@@ -332,12 +337,12 @@ def test_vwap_rebreak_evidence_uses_only_causal_completed_history() -> None:
         owner,
         strategy="VWAPPro",
         symbol=PE,
-        reason="distance_outside_band",
+        reason=reason,
         indicators=context,
         at=at,
     )
     assert sample is not None
-    assert sample["reason"] == "distance_outside_band"
+    assert sample["reason"] == reason
     assert sample["context"]["tradable_quote"] is True
     assert sample["vwap_rebreak_evidence"] == {
         "status": "observed",
@@ -353,7 +358,7 @@ def test_vwap_rebreak_evidence_uses_only_causal_completed_history() -> None:
             owner,
             strategy="VWAPPro",
             symbol=PE,
-            reason="distance_outside_band",
+            reason=reason,
             indicators=context,
             at=at,
         )
