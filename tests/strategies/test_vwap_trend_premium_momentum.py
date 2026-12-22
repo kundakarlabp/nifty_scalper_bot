@@ -1683,7 +1683,15 @@ def test_live_strict_trend_recovers_only_false_ltp_distance_veto(monkeypatch, si
         ask=103.1,
         data_age_seconds=0.1,
     )
-    _, signal = _evaluate(monkeypatch, **inputs)
+    from unittest.mock import patch
+
+    from nifty_scalper_bot.strategies.elite_strategies import vwap_pro
+
+    with patch.object(
+        vwap_pro, "canonical_max_spread_pct", wraps=vwap_pro.canonical_max_spread_pct
+    ) as spread_policy:
+        _, signal = _evaluate(monkeypatch, **inputs)
+        spread_policy.assert_called_once_with()
     assert signal is not None
     assert signal.entry_price == 103.1
     assert signal.metadata["vwap_executable_distance_recovered"] is True
