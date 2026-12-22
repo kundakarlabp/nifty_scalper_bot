@@ -1,7 +1,8 @@
 """Purpose: Replay archived observations through production decision owners.
 
 Responsibilities: Restore captured configuration in an isolated worker, feed
-recorded events, drain evaluations and report modeled fills, account metrics,
+recorded events, use _drain_evaluations before clock advances and report
+modeled fills, consistent cash and position metrics,
 and captured versus explicitly overridden adaptive-policy provenance. An opt-in
 Range VWAP trial, captured futures center-only or legacy coordinated range
 comparison and VWAP Pro retest-only
@@ -183,7 +184,7 @@ class ArchivedBroker:
             - fees
         )
         open_value = 0.0
-        for position in self.get_positions():
+        for position in self._positions_from_orders(orders):
             quote = self.paper.hub.get_quote(position["symbol"], allow_pull=False) or {}
             open_value += position["quantity"] * float(
                 quote.get("bid") or quote.get("ltp") or 0
@@ -198,8 +199,9 @@ class ArchivedBroker:
     def get_instrument_token(self, symbol: str) -> int:
         if symbol in {"NSE:NIFTY", "NSE:NIFTY 50"}:
             return 256265
-        for row in self.instruments():
-            if str(row.get("tradingsymbol")) == symbol.split(":")[-1]:
+        trading_symbol = symbol.rsplit(":", 1)[-1]
+        for row in self.snapshot["instruments"]:
+            if str(row.get("tradingsymbol")) == trading_symbol:
                 return int(row["instrument_token"])
         raise LookupError("replay_instrument_missing")
 
@@ -228,8 +230,13 @@ class ArchivedBroker:
         return self.paper.get_orders() if self.paper else []
 
     def get_positions(self) -> list[dict[str, Any]]:
+        return self._positions_from_orders(self.get_orders())
+
+    @staticmethod
+    def _positions_from_orders(orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Value inventory and cash from the same paper-order snapshot."""
         quantities: dict[str, int] = {}
-        for order in self.get_orders():
+        for order in orders:
             symbol = str(order.get("symbol") or "")
             quantity = int(order.get("filled_quantity") or 0)
             sign = 1 if order.get("transaction_type") == "BUY" else -1
@@ -468,6 +475,29 @@ def _captured_strategy_roles(profile: Any) -> dict[str, list[str]]:
     if active != triggers | context or triggers & context:
         raise ValueError("replay_captured_strategy_roles_invalid")
     return roles
+
+
+async def _drain_evaluations(runner: Any) -> None:
+    """Finish scheduled evaluations before advancing the recorded clock."""
+    # Yield once to queued callbacks, but do not impose a
+    # millisecond timer on every one of hundreds of thousands
+    # of recorded ticks when there is no pending evaluation.
+    await asyncio.sleep(0)
+    fast_yields = 2
+    max_waits = fast_yields + 500
+    for attempt in range(max_waits + 1):
+        with runner._eval_gate_lock:
+            pending = bool(
+                runner._pending_entry_eval_symbols
+                or runner._entry_eval_active
+                or runner._entry_eval_drain_scheduled
+            )
+        if not pending:
+            return
+        if attempt == max_waits:
+            raise RuntimeError("replay_evaluation_drain_timeout")
+        # Drain already-runnable callbacks before waiting on timers.
+        await asyncio.sleep(0 if attempt < fast_yields else 0.001)
 
 
 def run_runtime_session(
@@ -898,10 +928,11 @@ def run_runtime_session(
             flush_second: int | None = None
             captured_generations: dict[tuple[str, int], tuple[int, int]] = {}
             rebound_generation_count = 0
+
             for event in chain((first_event,), events):
-                frozen.move_to(event["available_at"])
-                payload = event["payload"]
                 observed_at = datetime.fromisoformat(event["available_at"])
+                frozen.move_to(observed_at)
+                payload = event["payload"]
                 observed_epoch = int(observed_at.timestamp())
                 observed_minute = observed_epoch // 60
                 # Match the live rearm cadence without background wall-clock tasks.
@@ -1063,26 +1094,7 @@ def run_runtime_session(
                             ):
                                 opening_25_bar_timestamps.add(float(stamp))
 
-                # Let production queued callbacks run before advancing the clock.
-                async def drain_evaluations() -> None:
-                    # Yield once to queued callbacks, but do not impose a
-                    # millisecond timer on every one of hundreds of thousands
-                    # of recorded ticks when there is no pending evaluation.
-                    await asyncio.sleep(0)
-                    for _ in range(500):
-                        runner = ctx.strategy_runner
-                        with runner._eval_gate_lock:
-                            pending = bool(
-                                runner._pending_entry_eval_symbols
-                                or runner._entry_eval_active
-                                or runner._entry_eval_drain_scheduled
-                            )
-                        if not pending:
-                            return
-                        await asyncio.sleep(0.001)
-                    raise RuntimeError("replay_evaluation_drain_timeout")
-
-                loop.run_until_complete(drain_evaluations())
+                loop.run_until_complete(_drain_evaluations(ctx.strategy_runner))
                 if (
                     event["kind"] == "snapshot"
                     or observed_readiness_interval != readiness_interval
@@ -1105,7 +1117,7 @@ def run_runtime_session(
                     readiness_interval = observed_readiness_interval
                     readiness_refresh_count += 1
                     evaluation_ready_count += int(ctx.evaluation_ready)
-                    loop.run_until_complete(drain_evaluations())
+                    loop.run_until_complete(_drain_evaluations(ctx.strategy_runner))
                 broker.publish_updates()
                 equity = broker.account()["net_equity_pnl"]
                 equity_peak = max(equity_peak, equity)
