@@ -1327,10 +1327,11 @@ def test_paired_budget_reserves_both_epochs_before_market(profile):
     from nifty_scalper_bot.ops import research_jobs as jobs
 
     request = {"mode": "runtime", "profile": profile, "epoch_indexes": [3, 4]}
-    assert jobs._worker_wait_timeout_seconds(request) == 3300
-    late = datetime(2026, 12, 22, 4, 5, tzinfo=jobs.IST)
+    assert jobs._worker_wait_timeout_seconds(request) == 14700
+    late = datetime(2026, 12, 22, 2, 5, tzinfo=jobs.IST)
     with pytest.raises(ValueError, match="insufficient_offmarket_budget"):
         jobs._require_research_offmarket(late, request, label="paired_replay")
     request["epoch_indexes"] = [3]
-    assert jobs._worker_wait_timeout_seconds(request) == 1800
+    assert jobs._worker_wait_timeout_seconds(request) == 7500
+    assert jobs._runtime_budget_seconds(request, per_epoch=True) == 7200
     jobs._require_research_offmarket(late, request, label="paired_replay")
