@@ -10,7 +10,7 @@ Completed history ingestion rejects explicitly synthetic or unfinished rows.
 An isolated replay hypothesis can warm ADX with verified prior-session bars;
 current-session EMA, ATR, volume, structure and timestamps remain authoritative.
 Runtime context preserves explicit runner depth validity and its reset.
-Session VWAP and slope validate their anchors against one snapshot per call.
+Session VWAP and slope validate both anchors in one pass over a single snapshot.
 
 Safety: missing or insufficient underlying bar history must never be turned
 into fabricated indicator evidence; live broker execution and risk guards live
@@ -20,6 +20,7 @@ outside this module.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from collections import deque
@@ -1321,13 +1322,20 @@ class IndicatorEngine:
             return None
         return self._session_vwap_at(self.get_history(symbol, field="bars"), timestamp)
 
-    def _session_vwap_at(self, rows: list[Any], timestamp: datetime) -> float | None:
-        """Validate and price an exact completed minute in a detached history."""
+    def _session_vwap_at(
+        self,
+        rows: list[Any],
+        timestamp: datetime,
+        *,
+        slope_from: datetime | None = None,
+    ) -> float | None:
+        """Price a verified minute or its percentage change from a prior anchor."""
         at = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
         at = at.astimezone(timezone.utc)
         session_open, session_close = self._session_bounds(at)
         if not session_open <= at < session_close:
             return None
+        reference_turnover = reference_volume = 0.0
         cumulative_turnover = cumulative_volume = 0.0
         found_open = found_target = False
         seen: dict[datetime, tuple[float, float, float, float, float]] = {}
@@ -1349,7 +1357,7 @@ class IndicatorEngine:
                     row.get("is_complete") is not True
                     or row.get("is_provisional") is True
                 ):
-                    if observed == at:
+                    if observed == at or observed == slope_from:
                         return None
                     continue
                 values = (
@@ -1361,7 +1369,7 @@ class IndicatorEngine:
                 )
                 opening, high, low, close, volume = values
                 if (
-                    not all(np.isfinite(value) for value in values)
+                    not all(map(math.isfinite, values))
                     or min(opening, high, low, close) <= 0
                     or not low <= min(opening, close) <= max(opening, close) <= high
                     or volume < 0
@@ -1376,8 +1384,12 @@ class IndicatorEngine:
                 found_open |= observed == session_open
                 found_target |= observed == at and volume > 0
                 if volume > 0:
-                    cumulative_turnover += ((high + low + close) / 3.0) * volume
+                    turnover = ((high + low + close) / 3.0) * volume
+                    cumulative_turnover += turnover
                     cumulative_volume += volume
+                    if slope_from is not None and observed <= slope_from:
+                        reference_turnover += turnover
+                        reference_volume += volume
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
         expected_minutes = int((at - session_open).total_seconds() // 60) + 1
@@ -1388,7 +1400,14 @@ class IndicatorEngine:
             and len(seen) == expected_minutes
         ):
             return None
-        return cumulative_turnover / cumulative_volume
+        current = cumulative_turnover / cumulative_volume
+        if slope_from is None:
+            return current
+        # Contiguity through the later endpoint also proves the entire prefix.
+        if slope_from not in seen or seen[slope_from][-1] <= 0 or reference_volume <= 0:
+            return None
+        reference = reference_turnover / reference_volume
+        return ((current / reference) - 1.0) * 100.0 if reference > 0 else None
 
     def get_session_vwap(self, symbol: str) -> float | None:
         """Return a complete-session, finalized typical-price VWAP or None.
@@ -1442,11 +1461,9 @@ class IndicatorEngine:
                 return None
             if latest - stamps[-1] > timedelta(minutes=1):
                 return None
-            current = self._session_vwap_at(rows, stamps[-1])
-            reference = self._session_vwap_at(rows, stamps[-(lookback + 1)])
-            if current is None or reference is None or reference <= 0:
-                return None
-            return ((current / reference) - 1.0) * 100.0
+            return self._session_vwap_at(
+                rows, stamps[-1], slope_from=stamps[-(lookback + 1)]
+            )
         except Exception:  # noqa: BLE001 - indicator pipeline must not crash
             return None
 
@@ -2397,8 +2414,6 @@ class IndicatorEngine:
             if denominator == 0:
                 return None
             slope_m = (n * sum_xy - sum_x * sum_y) / denominator
-
-            import math
 
             return math.degrees(math.atan(slope_m))
 

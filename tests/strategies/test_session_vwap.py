@@ -1,4 +1,4 @@
-"""VWAP must be session-anchored and honestly volume-weighted (P1)."""
+"""Verify session VWAP anchors, volume weighting and single-pass slope parity."""
 
 from __future__ import annotations
 
@@ -140,6 +140,29 @@ def test_session_vwap_slope_uses_finalized_positive_volume_bars(monkeypatch) -> 
         "NFO:NIFTY2680424400CE", lookback=3
     ) == pytest.approx((102.0 / 100.5 - 1.0) * 100.0)
     assert reads == [("NFO:NIFTY2680424400CE", "bars")]
+
+
+def test_slope_matches_two_causal_anchors_with_zero_volume_and_duplicates(
+    monkeypatch,
+) -> None:
+    symbol = "NFO:NIFTY2680424400CE"
+    volumes = [10, 20, 30, 0, 50, 60, 70]
+    engine = _engine_with_bars(
+        [_session_bar(i, 100.0 + i, size) for i, size in enumerate(volumes)]
+    )
+    rows = engine.get_history(symbol, field="bars")
+    rows.insert(1, dict(rows[1]))
+    monkeypatch.setattr(engine, "get_history", lambda *a, **kw: rows)
+    reference = engine.get_session_vwap_at(symbol, rows[3]["timestamp"])
+    current = engine.get_session_vwap_at(symbol, rows[-1]["timestamp"])
+    assert reference and current
+    assert engine.get_session_vwap_slope(symbol) == (current / reference - 1) * 100
+
+    rows.insert(3, dict(rows[3], is_provisional=True))
+    assert engine.get_session_vwap_slope(symbol) is None
+    rows.pop(3)
+    rows.pop(4)  # A missing minute cannot substitute for an observed zero.
+    assert engine.get_session_vwap_slope(symbol) is None
 
 
 def test_session_vwap_slope_fails_closed_without_enough_volume_history() -> None:
