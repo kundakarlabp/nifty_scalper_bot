@@ -16,7 +16,8 @@ The coordinated local-center range ablation requires the V2 classifier and
 Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
-Report which scenario or remaining job budget expired.
+Reuse one verified tape audit per pair. Split the available time between
+the two 25 bps range or distance arms and report the exhausted budget.
 Safety: Require completed strategy invocations in both arms. Reject unresolved
 orders and incomplete evidence; exit comparisons also
 reject divergent entries, while entry-policy comparisons label divergence;
@@ -663,6 +664,8 @@ def run_paired_replays(
         return result
 
     fingerprint = archive_fingerprint(session)
+    if fidelity.get("capture_sha256") != fingerprint:
+        raise ValueError("paired_replay_input_parity_mismatch")
     result["archive_sha256"] = fingerprint
     statuses: list[dict[str, object]] = []
     other = (
@@ -685,12 +688,10 @@ def run_paired_replays(
         arms = [("baseline", False), (other, True)]
         if ofi_recovery:
             arms.insert(1, ("ofi-adaptive", False))
+        split_budget = stress_bps == (25,) and (
+            local_range or adaptive_continuation_distance
+        )
         for name, enabled in arms:
-            remaining = deadline - time.monotonic()
-            if remaining <= 1:
-                result["blocker"] = "paired_replay_budget_exhausted"
-                result["failed_scenario"] = {"policy": name, "slippage_bps": bps}
-                break
             destination = output / f"{name}-{bps:g}bps"
             destination.mkdir(parents=True, exist_ok=True)
             # Never inherit broker credentials or operator env files.
@@ -756,7 +757,21 @@ def run_paired_replays(
                 command.append("--preserve-captured-portfolio")
                 if enabled:
                     command.append("--trend-compression")
-            timeout = min(600.0, remaining)
+            # The diagnostic scan already ran in this parent. Each child still
+            # validates all epochs, sidecars and pre/post replay fingerprints.
+            env["REPLAY_PAIRED_CAPTURE_SHA256"] = fingerprint
+            (destination / "capture-fidelity.json").write_text(
+                json.dumps(fidelity, sort_keys=True, allow_nan=False) + "\n"
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                result["blocker"] = "paired_replay_budget_exhausted"
+                result["failed_scenario"] = {"policy": name, "slippage_bps": bps}
+                break
+            limit = 600.0
+            if split_budget:
+                limit = remaining / 2 if name == "baseline" else 750.0
+            timeout = min(limit, remaining)
             try:
                 process = subprocess.run(
                     command,
@@ -771,7 +786,7 @@ def run_paired_replays(
                 result["blocker"] = "paired_replay_worker_timeout"
                 result["timeout_seconds"] = round(timeout, 3)
                 result["timeout_scope"] = (
-                    "job_budget" if remaining <= 600 else "scenario_budget"
+                    "job_budget" if remaining <= limit else "scenario_budget"
                 )
                 result["failed_scenario"] = {"policy": name, "slippage_bps": bps}
                 break
@@ -1075,7 +1090,21 @@ def main() -> int:
     try:
         from nifty_scalper_bot.backtesting.runtime_research import run_runtime_session
 
-        write_capture_preflight(args.session, args.output)
+        expected = os.environ.get("REPLAY_PAIRED_CAPTURE_SHA256")
+        if expected:
+            from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
+
+            audit = json.loads((args.output / "capture-fidelity.json").read_text())
+            if (
+                not isinstance(audit, dict)
+                or audit.get("capture_sha256") != expected
+                or audit.get("archive_integrity_verified") is not True
+                or audit.get("observed_selected_context_available") is not True
+                or archive_fingerprint(args.session) != expected
+            ):
+                raise ValueError("replay_archive_changed_before_execution")
+        else:
+            write_capture_preflight(args.session, args.output)
         run_runtime_session(
             args.session,
             args.output,
