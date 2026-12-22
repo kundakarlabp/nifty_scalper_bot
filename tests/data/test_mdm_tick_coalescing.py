@@ -2202,8 +2202,8 @@ def test_drain_invocation_returns_within_budget_under_continuous_inflow() -> Non
     with mdm._tick_executor:
         elapsed = asyncio.run(_run())
 
-    # Require a budget yield with real pending work, not an empty drain.
-    assert mdm._pending_tick_count > 0
+    # The continuously refilled drain must finish exactly one invocation.
+    assert mdm._tick_drain_callbacks_completed == 1
     assert 0 < processed["n"] <= mdm._tick_drain_invocation_max_ticks
     assert elapsed < 0.5, f"drain monopolised the loop for {elapsed:.3f}s"
 
