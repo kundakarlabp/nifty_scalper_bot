@@ -2158,6 +2158,11 @@ def test_drain_invocation_returns_within_budget_under_continuous_inflow() -> Non
     returns and starves timer-driven loop work (observed in production as
     EVENT_LOOP_LAG_HIGH up to ~2.3s while a drain was active).
     """
+    import gc
+
+    # Reclaim cycles from previous fixtures before timing the real cold worker.
+    # Keep GC enabled and include executor startup in the original wall limit.
+    gc.collect()
     mdm = _make_mdm()
     mdm._tick_drain_invocation_budget_s = 0.02
     mdm._tick_drain_budget_s = 0.001
@@ -2178,7 +2183,12 @@ def test_drain_invocation_returns_within_budget_under_continuous_inflow() -> Non
         batch = real_pop()
         if not batch:
             return [
-                {"symbol": "NFO:NIFTY26JUN24000CE", "last_price": 1.0} for _ in range(5)
+                {
+                    "symbol": "NFO:NIFTY26JUN24000CE",
+                    "last_price": 1.0,
+                    "_mdm_enqueued_mono": time.monotonic(),
+                }
+                for _ in range(5)
             ]
         return batch
 
@@ -2189,10 +2199,12 @@ def test_drain_invocation_returns_within_budget_under_continuous_inflow() -> Non
         await mdm._drain_latest_ticks()
         return time.monotonic() - started
 
-    elapsed = asyncio.run(_run())
+    with mdm._tick_executor:
+        elapsed = asyncio.run(_run())
 
-    # It returned at all (no infinite loop) and respected the budget.
-    assert processed["n"] > 0
+    # Require a budget yield with real pending work, not an empty drain.
+    assert mdm._pending_tick_count > 0
+    assert 0 < processed["n"] <= mdm._tick_drain_invocation_max_ticks
     assert elapsed < 0.5, f"drain monopolised the loop for {elapsed:.3f}s"
 
 
