@@ -2,7 +2,7 @@
 
 Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, and ORB
 decision-time scalar evidence and selected-option volume parity in journald.
-For aligned TREND VWAP distance rejections, retain a bounded completed-candle
+For aligned TREND VWAP distance or slope rejections, retain a completed-candle
 pair and causal volume baseline, without generating or changing a strategy vote.
 Canonical bar callback: observe_completed_selected_pair checks paired selected
 closed minutes before calling sample_selected_option_parity; no strategy vote.
@@ -467,7 +467,7 @@ def record_strategy_rejection_sample(
     }
     if (
         strategy == "VWAPPro"
-        and reason == "distance_outside_band"
+        and reason in {"distance_outside_band", "futures_slope_not_aligned"}
         and indicators.get("regime") == "trend"
         and indicators.get("regime_gate_allowed") is True
         and indicators.get("context_fresh") is True
