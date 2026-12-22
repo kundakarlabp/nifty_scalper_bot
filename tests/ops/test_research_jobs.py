@@ -10,47 +10,54 @@ from nifty_scalper_bot.ops.research_jobs import validate_request
 
 
 @pytest.mark.parametrize(
-    ("profile", "candidate_arm", "policy_key", "blocked"),
+    ("profile", "candidate_arm", "policy_key", "job_state"),
     [
         (
             "paired_trend_compression",
             "trend-compression",
             "trend_compression_replay",
-            True,
+            "blocked",
         ),
         (
             "paired_directional_volatile",
             "directional-volatile",
             "vwap_directional_volatile_replay",
-            False,
+            "completed",
         ),
         (
             "paired_vwap_local_anchor",
             "local-anchor",
             "vwap_local_anchor_replay",
-            True,
+            "blocked",
         ),
         (
             "paired_vwap_adaptive_distance",
             "adaptive-continuation-distance",
             "vwap_adaptive_continuation_distance_replay",
-            True,
+            "blocked",
+        ),
+        (
+            "paired_vwap_adaptive_distance",
+            "adaptive-continuation-distance",
+            "vwap_adaptive_continuation_distance_replay",
+            "partial",
         ),
     ],
 )
 def test_retained_paired_reports_recover_bounded_gate_counts(
-    tmp_path, profile, candidate_arm, policy_key, blocked
+    tmp_path, profile, candidate_arm, policy_key, job_state
 ):
     from nifty_scalper_bot.infra.market_research_report import (
         runtime_research_log_lines,
     )
     from nifty_scalper_bot.ops.research_jobs import read_status, write_json
 
+    blocked = job_state != "completed"
     sha = "a" * 64
     request = {
         "id": "paired-vwap-test",
         "mode": "runtime",
-        "state": "blocked" if blocked else "completed",
+        "state": job_state,
         "profile": profile,
         "runtime_replay": {
             "sessions": [
@@ -70,6 +77,14 @@ def test_retained_paired_reports_recover_bounded_gate_counts(
             ]
         },
     }
+    if job_state == "partial":
+        request["runtime_replay"]["sessions"].append(
+            {
+                **request["runtime_replay"]["sessions"][0],
+                "epoch_index": 8,
+                "state": "completed",
+            }
+        )
     root = tmp_path / "data/research"
     write_json(root / "latest.json", request)
     directory = root / request["id"] / "runtime/2026-12-03/result-epoch-07"
@@ -118,7 +133,11 @@ def test_retained_paired_reports_recover_bounded_gate_counts(
             },
         )
     status = read_status(tmp_path)
-    _, row = runtime_research_log_lines(status)
+    lines = runtime_research_log_lines(status)
+    assert json.loads(lines[0].split(" ", 1)[1])["state"] == job_state
+    if job_state == "partial":
+        assert json.loads(lines[2].split(" ", 1)[1])["state"] == "completed"
+    row = lines[1]
     result = json.loads(row.split(" ", 1)[1])["stress"][0]
     for arm in ("baseline", "candidate"):
         assert result[f"{arm}_gate_diagnostics_state"] == "retained_report"
@@ -149,13 +168,13 @@ def test_retained_paired_reports_recover_bounded_gate_counts(
     wrong = json.loads(candidate.read_text())
     wrong[policy_key] = False
     write_json(candidate, wrong)
-    _, row = runtime_research_log_lines(read_status(tmp_path))
+    row = runtime_research_log_lines(read_status(tmp_path))[1]
     result = json.loads(row.split(" ", 1)[1])["stress"][0]
     assert result["candidate_gate_diagnostics_state"] == "unavailable"
     assert "candidate_gate_diagnostics" not in result
 
     candidate.unlink()
-    _, row = runtime_research_log_lines(read_status(tmp_path))
+    row = runtime_research_log_lines(read_status(tmp_path))[1]
     result = json.loads(row.split(" ", 1)[1])["stress"][0]
     assert result["candidate_gate_diagnostics_state"] == "unavailable"
     assert "candidate_gate_diagnostics" not in result

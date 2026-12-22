@@ -17,7 +17,8 @@ Date-pinned captured baselines can select original epoch numbers for a bounded
 Original epoch identities survive gap exclusions in reports and deferred work.
 read_status recovers bounded readiness and evaluation evidence from terminal
 paired directional-volatility, local-anchor, adaptive-distance and TCB reports,
-including failed comparisons. Baseline metrics require completed votes.
+including partially completed jobs and failed comparisons. Baseline metrics
+require completed votes.
 Safety: Never import live application entrypoints, send broker orders, invent
 missing quotes or treat an invalid replay as a successful backtest.
 """
@@ -602,7 +603,7 @@ def read_status(root: Path) -> dict[str, Any]:
     if (
         not isinstance(profile, str)
         or profile not in profiles
-        or status.get("state") not in {"completed", "blocked"}
+        or status.get("state") not in {"completed", "partial", "blocked"}
         or not isinstance(status.get("id"), str)
         or re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", status["id"]) is None
     ):
