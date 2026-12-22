@@ -13,6 +13,8 @@ parity evidence. Range admission cohorts distinguish observed markouts from
 risk-verified outcomes and are mirrored in bounded archive telemetry.
 Independent rolling-VWAP reclaims are separate from session-VWAP excursions.
 Range markouts consume causal catalog lots scoped to the observed contract phase.
+Trend VWAP samples require matched full-lot books within one selection phase
+and apply 25 bps per side. Preserve completed rebreak evidence for review.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
@@ -55,6 +57,7 @@ _HORIZONS = (60, 180, 300, 600, 900)
 _MODELED_QUANTITY_DEFAULT = 65  # Research assumption; verify instrument lot.
 _MODELED_ADVERSE_SLIPPAGE_BPS = 5.0  # Generic sampling, not broker fill.
 _RANGE_VWAP_SLIPPAGE_BPS = RangeVWAPReclaimStrategyConfig().slippage_stress_bps
+_TREND_VWAP_SLIPPAGE_BPS = 25.0
 _MIN_LABELLED = 10
 
 
@@ -567,6 +570,7 @@ def _cost_model(
     *,
     quantity: int,
     adverse_slippage_bps: float,
+    depth_verified: bool = False,
 ) -> dict[str, Any]:
     """Apply the canonical fee model to crossed ask/bid, never double-pay spread."""
     ask = float(markout["entry_ask"])
@@ -597,7 +601,7 @@ def _cost_model(
         "quantity_units_assumed": quantity,
         "adverse_slippage_bps_per_side": adverse_slippage_bps,
         "spread_crossed_using_actual_ask_bid": True,
-        "depth_quantity_verified": False,
+        "depth_quantity_verified": depth_verified,
         "actual_stop_executed": None,
     }
 
@@ -625,6 +629,9 @@ def _quote_path_dense(
 def _sampled_markouts(
     records: list[dict[str, Any]],
     quotes: Mapping[str, list[tuple[float, float, float]]],
+    *,
+    books: Mapping[str, list[tuple[float, float, float, int, int, str]]] | None = None,
+    scope_lots: Mapping[tuple[str, str], int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     from scripts.reporting.rejected_setup_forward_markout import observed_markout
 
@@ -660,74 +667,125 @@ def _sampled_markouts(
         except (ValueError, TypeError, KeyError):
             continue
         reason = str(row.get("reason") or "none")[:100]
-        for horizon in _HORIZONS:
-            observation, status = observed_markout(
-                quotes.get(contract, ()),
-                decision_ts=decision_ts,
-                horizon_s=horizon,
-                timestamps=quote_times.get(contract, ()),
-            )
-            raw_context = row.get("context")
-            context: dict[str, Any] = (
-                raw_context if isinstance(raw_context, dict) else {}
-            )
-            regime = (
-                regime_label(context["regime"])
-                if context.get("regime") is not None
-                else "UNRECORDED"
-            )
-            raw_regime = (
-                regime_label(context["regime_raw"])
-                if context.get("regime_raw") is not None
-                else "UNRECORDED"
-            )
-            gate = context.get("regime_gate_allowed")
-            gate_state = (
-                "allowed"
-                if gate is True
-                else "blocked" if gate is False else "unrecorded"
-            )
-            shadow_stamp = context.get("regime_shadow_bar_timestamp")
-            shadow_candidate = context.get("regime_shadow_transition_v2")
-            # The same completed-bar freshness window as the canonical gate.
-            # Legacy samples and future/stale evidence are not negative labels.
-            shadow_label = "UNAVAILABLE"
-            if (
-                isinstance(shadow_stamp, (int, float))
-                and not isinstance(shadow_stamp, bool)
-                and math.isfinite(shadow_stamp)
-                and shadow_stamp % 60 == 0
-                and 60 <= decision_ts - shadow_stamp <= 180
+        raw_context = row.get("context")
+        context: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
+        regime = (
+            regime_label(context["regime"])
+            if context.get("regime") is not None
+            else "UNRECORDED"
+        )
+        raw_regime = (
+            regime_label(context["regime_raw"])
+            if context.get("regime_raw") is not None
+            else "UNRECORDED"
+        )
+        gate = context.get("regime_gate_allowed")
+        gate_state = (
+            "allowed"
+            if gate is True
+            else "blocked" if gate is False else "unrecorded"
+        )
+        shadow_stamp = context.get("regime_shadow_bar_timestamp")
+        shadow_candidate = context.get("regime_shadow_transition_v2")
+        # The same completed-bar freshness window as the canonical gate.
+        # Legacy samples and future/stale evidence are not negative labels.
+        shadow_label = "UNAVAILABLE"
+        if (
+            isinstance(shadow_stamp, (int, float))
+            and not isinstance(shadow_stamp, bool)
+            and math.isfinite(shadow_stamp)
+            and shadow_stamp % 60 == 0
+            and 60 <= decision_ts - shadow_stamp <= 180
+        ):
+            if shadow_candidate in ("TREND", "RANGE"):
+                shadow_label = str(shadow_candidate)
+            elif shadow_candidate is None:
+                shadow_label = "NONE"
+        recorded_lot_size = context.get("lot_size")
+        verified_lot_size = (
+            isinstance(recorded_lot_size, int)
+            and not isinstance(recorded_lot_size, bool)
+            and 0 < recorded_lot_size < 10000
+        )
+        quantity = (
+            recorded_lot_size
+            if isinstance(recorded_lot_size, int) and verified_lot_size
+            else _MODELED_QUANTITY_DEFAULT
+        )
+        selected_side_key = "selected_ce" if contract.endswith("CE") else "selected_pe"
+        selected = str(context.get(selected_side_key) or "")
+        trend = strategy == "VWAPPro"
+        times = quote_times.get(contract, [])
+        ticks = quotes.get(contract, ())
+        lot_source = (
+            "recorded_decision_lot_size"
+            if verified_lot_size
+            else "unverified_default_nifty_lot_assumption"
+        )
+        blocker = None
+        verified_until = len(times)
+        if selected and normalize_symbol(selected) != contract:
+            blocker = "contract_not_selected_at_decision"
+        elif trend:
+            # Never skip a thin latest quote in favour of an older deep book.
+            # Match the actual price path once, then reuse its verified prefix.
+            path = (books or {}).get(contract, [])
+            entry = bisect.bisect_right(times, decision_ts) - 1
+            start = bisect.bisect_right(path, decision_ts, key=lambda x: x[0]) - 1
+            phase = path[start][5] if start >= 0 else ""
+            lot = (scope_lots or {}).get((phase, contract))
+            lot_source = "unverified"
+            if not selected or context.get("is_selected_option") is not True:
+                blocker = "selection_unverified"
+            elif (
+                context.get("tradable_quote") is not True
+                or context.get("quote_depth_valid") is not True
+                or start < 0
+                or entry < 0
+                or path[start][:3] != ticks[entry]
             ):
-                if shadow_candidate in ("TREND", "RANGE"):
-                    shadow_label = str(shadow_candidate)
-                elif shadow_candidate is None:
-                    shadow_label = "NONE"
-            recorded_lot_size = context.get("lot_size")
-            verified_lot_size = (
-                isinstance(recorded_lot_size, int)
-                and not isinstance(recorded_lot_size, bool)
-                and 0 < recorded_lot_size < 10000
-            )
-            quantity = (
-                recorded_lot_size
-                if isinstance(recorded_lot_size, int) and verified_lot_size
-                else _MODELED_QUANTITY_DEFAULT
-            )
-            selected_side_key = (
-                "selected_ce" if contract.endswith("CE") else "selected_pe"
-            )
-            selected = str(context.get(selected_side_key) or "")
-            if selected and normalize_symbol(selected) != contract:
-                observation, status = None, "contract_not_selected_at_decision"
-            continuous = bool(
-                observation is not None
-                and _quote_path_dense(
-                    quote_times.get(contract, ()),
+                blocker = "entry_book_unverified"
+            elif (context.get("bid"), context.get("ask")) != ticks[entry][1:]:
+                blocker = "decision_quote_mismatch"
+            elif type(lot) is not int or not 0 < lot < 10000:
+                blocker = "catalog_lot_unverified"
+            elif recorded_lot_size is not None and (
+                not verified_lot_size or recorded_lot_size != lot
+            ):
+                blocker = "decision_catalog_lot_conflict"
+            else:
+                quantity = lot
+                lot_source = "prior_same_scope_instrument_catalog"
+                end = bisect.bisect_right(times, decision_ts + _HORIZONS[-1])
+                for i in range(entry, end):
+                    j = start + i - entry
+                    if (
+                        j >= len(path)
+                        or path[j][:3] != ticks[i]
+                        or path[j][5] != phase
+                        or (path[j][4] if i == entry else path[j][3]) < lot
+                    ):
+                        verified_until = i
+                        break
+        for horizon in _HORIZONS:
+            status = blocker
+            observation = None
+            if status is None and trend and (
+                bisect.bisect_right(times, decision_ts + horizon) > verified_until
+            ):
+                status = "full_lot_path_unverified"
+            if status is None:
+                observation, status = observed_markout(
+                    ticks,
                     decision_ts=decision_ts,
                     horizon_s=horizon,
+                    timestamps=times,
                 )
+            continuous = observation is not None and _quote_path_dense(
+                times, decision_ts=decision_ts, horizon_s=horizon
             )
+            if trend and observation is not None and not continuous:
+                observation, status = None, "option_full_lot_book_path_gapped"
             result = {
                 "strategy": strategy,
                 "contract": contract,
@@ -742,7 +800,12 @@ def _sampled_markouts(
                     _cost_model(
                         observation,
                         quantity=quantity,
-                        adverse_slippage_bps=_MODELED_ADVERSE_SLIPPAGE_BPS,
+                        adverse_slippage_bps=(
+                            _TREND_VWAP_SLIPPAGE_BPS
+                            if trend
+                            else _MODELED_ADVERSE_SLIPPAGE_BPS
+                        ),
+                        depth_verified=trend,
                     )
                     if observation is not None and continuous
                     else None
@@ -752,10 +815,11 @@ def _sampled_markouts(
                     if continuous
                     else "missing_or_gapped_quote_path"
                 ),
-                "cost_quantity_provenance": (
-                    "recorded_decision_lot_size"
-                    if verified_lot_size
-                    else "unverified_default_nifty_lot_assumption"
+                "cost_quantity_provenance": lot_source,
+                **(
+                    {"vwap_rebreak_evidence": row["vwap_rebreak_evidence"]}
+                    if trend and "vwap_rebreak_evidence" in row
+                    else {}
                 ),
                 "decision_context": context,
                 "regime": regime,
@@ -1294,6 +1358,7 @@ def build_session_research_report(
             "default_lot_size_is_assumption": True,
             "adverse_slippage_bps_per_side": _MODELED_ADVERSE_SLIPPAGE_BPS,
             "range_vwap_adverse_slippage_bps_per_side": _RANGE_VWAP_SLIPPAGE_BPS,
+            "trend_vwap_adverse_slippage_bps_per_side": _TREND_VWAP_SLIPPAGE_BPS,
             "implementation": "risk.cost_model.estimate_round_trip_cost",
             "fills_and_protective_stops_verified": False,
         },
@@ -1335,7 +1400,9 @@ def build_session_research_report(
         if not quote_count:
             report["blocker"] = "no_tradable_depth_ws_quotes"
         else:
-            sampled, strata = _sampled_markouts(rejection_records, quotes)
+            sampled, strata = _sampled_markouts(
+                rejection_records, quotes, books=full_lot_books, scope_lots=scope_lots
+            )
             report["sampled_observations"] = sampled
             report["sampled_strata"] = strata
             if trade_db.is_file():
