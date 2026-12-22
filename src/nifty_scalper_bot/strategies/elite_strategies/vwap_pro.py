@@ -5,6 +5,7 @@
 
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
+One normalized regime and executable quote serve all continuation checks.
 Chronological thesis resets cannot rewind a newer same-session anchor.
 An expired cached LIVE TREND thesis can recover a missed adjacent completed
 session-VWAP crossing using its verified as-of reference, not an above-VWAP
@@ -154,7 +155,6 @@ class VWAPProStrategy(EliteStrategy):
         if max_distance_raw in (None, ""):
             max_distance_raw = os.getenv("VWAP_MAX_OPTION_DISTANCE_PCT", "0.18")
         self._max_distance_fraction = max(0.0, float(max_distance_raw or 0.18))
-        self._max_distance_pct = self._max_distance_fraction  # legacy attribute
 
         self._max_atr_distance_mult = float(
             os.getenv("VWAP_MAX_ATR_DISTANCE_MULT", "1.5") or 1.5
@@ -178,7 +178,6 @@ class VWAPProStrategy(EliteStrategy):
             legacy_slack = float(os.getenv("VWAP_SLACK_ATR_MULT", "1.5") or 1.5)
             reclaim_depth_raw = str(legacy_slack * 0.2)
         self._reclaim_min_depth_atr = max(0.0, float(reclaim_depth_raw))
-        self._slack_atr_mult = self._reclaim_min_depth_atr / 0.2
 
         self._option_volume_min_ratio = max(
             0.0, float(os.getenv("VWAP_OPTION_VOLUME_MIN_RATIO", "0.6") or 0.6)
@@ -290,7 +289,6 @@ class VWAPProStrategy(EliteStrategy):
                 else "1.0"
             )
         self._futures_slope_min_bps = max(0.0, float(slope_bps_raw))
-        self._futures_slope_neutral_eps = self._futures_slope_min_bps / 100.0
 
         # A reclaim thesis belongs to one concrete option contract in one
         # trading session. Keying only by CE/PE allowed ATM rotations to inherit
@@ -715,31 +713,39 @@ class VWAPProStrategy(EliteStrategy):
             # the ask must satisfy the original (stricter) continuation limits
             # with its own ATR floor, and every subsequent proof still applies.
             observed_ltp = current_price
-            entry_bid = _optional_float(indicators.get("bid"))
-            entry_ask = _optional_float(indicators.get("ask"))
+            # Use one quote and one spread policy from recovery through emission.
+            bid = _optional_float(indicators.get("bid"))
+            ask = _optional_float(indicators.get("ask"))
+            max_spread_pct = canonical_max_spread_pct()
+            rebreak_quote_valid = (
+                bid is not None and ask is not None
+                and 0 < bid < ask
+                and indicators.get("data_age_seconds") is not None
+                and data_age is not None
+                and 0 <= data_age <= self._early_trend_max_context_age
+                and indicators.get("tradable_quote") is not False
+                and indicators.get("quote_depth_valid") is not False
+                and (ask - bid) / bid * 100.0 <= max_spread_pct
+            )
+            trend_momentum_regime = normalize_regime(
+                indicators.get("regime") or indicators.get("market_regime")
+            )
             executable_distance_recovered = False
             atr_safe = max(atr, observed_ltp * 0.01, 1.0)
             distance_atr_reference = atr_safe
             if (
                 self._uses_live_entry_policy
                 and self._strict_continuation_enabled
-                and normalize_regime(indicators.get("regime") or indicators.get("market_regime"))
-                == MarketRegime.TREND
+                and trend_momentum_regime == MarketRegime.TREND
                 and vwap_source in {"exchange_vwap", "session_vwap"}
                 and strong_fresh_trend_context
                 and explicit_underlying_direction == preliminary_side
                 and close > open_price >= vwap
                 and low >= vwap
-                and entry_bid is not None and entry_ask is not None
-                and vwap < entry_bid < entry_ask < observed_ltp
-                and indicators.get("data_age_seconds") is not None
-                and data_age is not None
-                and 0 <= data_age <= self._early_trend_max_context_age
-                and indicators.get("tradable_quote") is not False
-                and indicators.get("quote_depth_valid") is not False
-                and (entry_ask - entry_bid) / entry_bid * 100.0 <= canonical_max_spread_pct()
+                and rebreak_quote_valid
+                and vwap < bid and ask < observed_ltp
             ):
-                ask_atr = max(atr, entry_ask * 0.01, 1.0)
+                ask_atr = max(atr, ask * 0.01, 1.0)
                 ltp_band = max(
                     self._max_distance_fraction,
                     self._max_atr_distance_mult * atr_safe / vwap,
@@ -753,11 +759,11 @@ class VWAPProStrategy(EliteStrategy):
                         (observed_ltp - vwap) / vwap > ltp_band
                         or (observed_ltp - vwap) / atr_safe > self._quality_max_distance_atr
                     )
-                    and (entry_ask - vwap) / vwap <= ask_band
-                    and (entry_ask - vwap) / ask_atr <= self._quality_max_distance_atr
+                    and (ask - vwap) / vwap <= ask_band
+                    and (ask - vwap) / ask_atr <= self._quality_max_distance_atr
                 )
                 if executable_distance_recovered:
-                    current_price = entry_ask
+                    current_price = ask
                     distance_atr_reference = ask_atr
             distance_points = abs(current_price - vwap)
             distance_pct = distance_points / max(vwap, 1e-9)
@@ -947,8 +953,7 @@ class VWAPProStrategy(EliteStrategy):
                 and self._strict_continuation_enabled
                 and not retest_extension_candidate
                 and vwap_source in {"exchange_vwap", "session_vwap"}
-                and normalize_regime(indicators.get("regime") or indicators.get("market_regime"))
-                == MarketRegime.TREND
+                and trend_momentum_regime == MarketRegime.TREND
                 and strong_fresh_trend_context
                 and explicit_underlying_direction == preliminary_side
                 and current_price > vwap
@@ -990,8 +995,8 @@ class VWAPProStrategy(EliteStrategy):
                     allowed_distance * 1.25,
                     distance_atr > self._trend_retest_extension_max_atr,
                     distance_pct > allowed_distance * 1.25,
-                    _fmt_optional(entry_bid, 4),
-                    _fmt_optional(entry_ask, 4),
+                    _fmt_optional(bid, 4),
+                    _fmt_optional(ask, 4),
                     interval_sec=60.0,
                     extra={
                         "event": "VWAP_DISTANCE_REJECTED",
@@ -1015,14 +1020,13 @@ class VWAPProStrategy(EliteStrategy):
                         "extension_max_fraction": allowed_distance * 1.25,
                         "extension_atr_failed": distance_atr > self._trend_retest_extension_max_atr,
                         "extension_fraction_failed": distance_pct > allowed_distance * 1.25,
-                        "bid": entry_bid,
-                        "ask": entry_ask,
+                        "bid": bid,
+                        "ask": ask,
                     },
                 )
                 self._no_vote("distance_outside_band")
                 LOGGER.debug("STRATEGY_NO_VOTE strategy=VWAPPro reason=overextended")
                 return None
-            max_spread_pct = canonical_max_spread_pct()
             if spread_pct > max_spread_pct:
                 self._no_vote("wide_spread")
                 LOGGER.debug("STRATEGY_NO_VOTE strategy=VWAPPro reason=wide_spread")
@@ -1172,9 +1176,6 @@ class VWAPProStrategy(EliteStrategy):
                 self._no_vote("underlying_direction_conflict")
                 return None
 
-            trend_momentum_regime = normalize_regime(
-                indicators.get("regime") or indicators.get("market_regime")
-            )
             trend_regime_eligible = strategy_regime_eligible(
                 "VWAPPro", trend_momentum_regime, symbol=symbol, context=indicators
             )
@@ -1379,8 +1380,6 @@ class VWAPProStrategy(EliteStrategy):
                     if is_live:
                         # Apply the same rebreak and VWAP bands to the executable
                         # quote, not only to the completed close or last price.
-                        bid = _optional_float(indicators.get("bid"))
-                        ask = _optional_float(indicators.get("ask"))
                         if (
                             bid is None or ask is None
                             or not previous_high <= bid < ask
@@ -1564,8 +1563,6 @@ class VWAPProStrategy(EliteStrategy):
                         and vwap_source in {"exchange_vwap", "session_vwap"}
                         and (distance_atr > continuation_distance_limit or fraction_extension_candidate)
                     ):
-                        bid = _optional_float(indicators.get("bid"))
-                        ask = _optional_float(indicators.get("ask"))
                         # Do not admit an extension that is only affordable at LTP.
                         if (
                             bid is not None and ask is not None
@@ -1670,8 +1667,6 @@ class VWAPProStrategy(EliteStrategy):
                         # session VWAP may anchor this exact local rebreak, never a
                         # rolling timestamp or a mutation of the original thesis.
                         if self._research_local_anchor:
-                            bid = _optional_float(indicators.get("bid"))
-                            ask = _optional_float(indicators.get("ask"))
                             volume_samples = []
                             last_volume_ts = None
                             for row in last_bars[:-1]:
@@ -1700,14 +1695,8 @@ class VWAPProStrategy(EliteStrategy):
                                 and close > open_price
                                 and len(volume_samples) >= 5
                                 and current_vol >= sum(volume_samples) / len(volume_samples)
-                                and bid is not None and ask is not None
-                                and max(prior_high, vwap) < bid < ask
-                                and indicators.get("data_age_seconds") is not None
-                                and data_age is not None
-                                and 0 <= data_age <= self._early_trend_max_context_age
-                                and indicators.get("tradable_quote") is not False
-                                and indicators.get("quote_depth_valid") is not False
-                                and (ask - bid) / bid * 100.0 <= max_spread_pct
+                                and rebreak_quote_valid
+                                and max(prior_high, vwap) < bid
                                 and (ask - vwap) / atr_safe <= continuation_distance_limit
                                 and (ask - vwap) / vwap <= allowed_distance
                                 and ask <= prior_high + 1.25 * atr_safe
@@ -1733,7 +1722,6 @@ class VWAPProStrategy(EliteStrategy):
                         # Keep the original thesis age, completed-bar RVOL and
                         # breakout requirements. Demand a real preceding
                         # pullback and cap the executable ask relative to its high.
-                        ask = _optional_float(indicators.get("ask"))
                         if not (
                             fresh_breakout
                             and prior_vwap is not None
@@ -1752,8 +1740,6 @@ class VWAPProStrategy(EliteStrategy):
                     if qualified_breakout and (directional_volatile or is_live):
                         # A completed breakout and LTP cannot establish that the
                         # current book still holds the level at an eligible price.
-                        bid = _optional_float(indicators.get("bid"))
-                        ask = _optional_float(indicators.get("ask"))
                         quote_failure = None
                         quote_atr = atr_safe
                         quote_distance_fraction = continuation_allowed_distance
@@ -1772,16 +1758,7 @@ class VWAPProStrategy(EliteStrategy):
                                 self._max_distance_fraction,
                                 self._max_atr_distance_mult * quote_atr / vwap,
                             )
-                        if (
-                            bid is None or ask is None
-                            or not 0 < bid < ask
-                            or indicators.get("data_age_seconds") is None
-                            or data_age is None
-                            or not 0 <= data_age <= self._early_trend_max_context_age
-                            or indicators.get("tradable_quote") is False
-                            or indicators.get("quote_depth_valid") is False
-                            or (ask - bid) / bid * 100.0 > max_spread_pct
-                        ):
+                        if not rebreak_quote_valid:
                             quote_failure = "vwap_trend_rebreak_quote_invalid"
                         elif bid <= max(prior_high, vwap):
                             quote_failure = "vwap_trend_rebreak_bid_lost"
@@ -1978,8 +1955,6 @@ class VWAPProStrategy(EliteStrategy):
             if live_neutral_slope_candidate and neutral_slope_admitted:
                 # Weak underlying slope requires the completed premium breakout
                 # to remain executable, not merely an earlier LTP above VWAP.
-                bid = _optional_float(indicators.get("bid"))
-                ask = _optional_float(indicators.get("ask"))
                 if (
                     bid is None
                     or ask is None
