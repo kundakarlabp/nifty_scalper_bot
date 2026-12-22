@@ -929,6 +929,8 @@ def test_local_range_pair_uses_verified_same_tape_and_preserves_exit_policy(
     def fake_run(command, *, env, **_kwargs):
         assert env["ALLOW_NETWORK"] == env["ALLOW_REAL_BROKER"] == "false"
         assert "ADAPTIVE_PROFIT_LOCK_ENABLED" not in env
+        assert env["REPLAY_PAIRED_CAPTURE_SHA256"] == "verified_sha"
+        assert 600 < _kwargs["timeout"] <= 750
         captured = profile == "captured"
         assert ("--range-vwap" in command) is not captured
         assert ("--preserve-captured-portfolio" in command) is captured
@@ -1215,6 +1217,35 @@ def test_paired_run_does_not_expose_untrusted_worker_failure_text(
     assert report["state"] == "BLOCKED"
     assert report["blocker"] == "paired_replay_worker_failed"
     assert "worker_error_code" not in report
+
+
+def test_paired_child_reuses_audit_only_on_original_tape(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from nifty_scalper_bot.backtesting import runtime_research
+
+    tape = tmp_path / "archive.jsonl"
+    tape.write_text("original")
+    digest = archive.archive_fingerprint(tape)
+    audit = {**_paired_fidelity(), "capture_sha256": digest}
+    (tmp_path / "capture-fidelity.json").write_text(json.dumps(audit))
+    monkeypatch.setenv("REPLAY_PAIRED_CAPTURE_SHA256", digest)
+    monkeypatch.setattr(
+        worker.sys,
+        "argv",
+        ["replay", "--session", str(tape), "--output", str(tmp_path)],
+    )
+    replay = Mock()
+    monkeypatch.setattr(runtime_research, "run_runtime_session", replay)
+    monkeypatch.setattr(
+        worker, "write_capture_preflight", lambda *_: pytest.fail("duplicate audit")
+    )
+    assert worker.main() == 0
+    tape.write_text("changed")
+    assert worker.main() == 1
+    replay.assert_called_once()
+    failure = json.loads((tmp_path / "failure.json").read_text())
+    assert failure["error_code"] == "replay_archive_changed_before_execution"
 
 
 def test_paired_budget_includes_preflight(monkeypatch, tmp_path):

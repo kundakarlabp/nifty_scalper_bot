@@ -1316,3 +1316,21 @@ def test_strict_recorded_baseline_requires_captured_portfolio(
     )
     assert result["state"] == ("completed" if portfolio_preserved else "failed")
     assert bool(result["slippage_stress"]) is portfolio_preserved
+
+
+@pytest.mark.parametrize(
+    "profile", ["paired_local_range", "paired_vwap_adaptive_distance"]
+)
+def test_paired_budget_reserves_both_epochs_before_market(profile):
+    from datetime import datetime
+
+    from nifty_scalper_bot.ops import research_jobs as jobs
+
+    request = {"mode": "runtime", "profile": profile, "epoch_indexes": [3, 4]}
+    assert jobs._worker_wait_timeout_seconds(request) == 3300
+    late = datetime(2026, 12, 22, 4, 5, tzinfo=jobs.IST)
+    with pytest.raises(ValueError, match="insufficient_offmarket_budget"):
+        jobs._require_research_offmarket(late, request, label="paired_replay")
+    request["epoch_indexes"] = [3]
+    assert jobs._worker_wait_timeout_seconds(request) == 1800
+    jobs._require_research_offmarket(late, request, label="paired_replay")

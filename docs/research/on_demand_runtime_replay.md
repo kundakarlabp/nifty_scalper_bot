@@ -4,8 +4,13 @@ The admin dashboard has two actions: **Start research** collects and caches brok
 candles, runs component research and attempts recorded-feed replay; **Replay
 recorded sessions** runs only the captured production feed, without broker login.
 Requests cover 1–90 prior calendar days. Jobs share a single-flight lock. Replay
-sessions have a ten-minute timeout and a total 25-minute replay budget; remaining
-sessions are reported as deferred. No replay worker receives operator credentials.
+sessions normally have a ten-minute timeout and a total 25-minute replay budget.
+Pinned local range and adaptive VWAP distance pairs at 25 bps reserve 25 minutes
+per original epoch (maximum two). The control gets half the remaining comparison
+time after preflight. The candidate gets at most 750 seconds within that same
+deadline. Both children verify the shared audit digest and still validate epoch
+integrity before execution. The off-market gate reserves the full job and grace
+periods. Remaining sessions are reported as deferred. No replay worker receives operator credentials.
 
 The live market-data owner records delivered normalized observations under the
 persistent data directory (`replay_archive`). Capture is enabled by default;
