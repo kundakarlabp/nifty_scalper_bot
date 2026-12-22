@@ -681,9 +681,7 @@ def _sampled_markouts(
         )
         gate = context.get("regime_gate_allowed")
         gate_state = (
-            "allowed"
-            if gate is True
-            else "blocked" if gate is False else "unrecorded"
+            "allowed" if gate is True else "blocked" if gate is False else "unrecorded"
         )
         shadow_stamp = context.get("regime_shadow_bar_timestamp")
         shadow_candidate = context.get("regime_shadow_transition_v2")
@@ -770,8 +768,10 @@ def _sampled_markouts(
         for horizon in _HORIZONS:
             status = blocker
             observation = None
-            if status is None and trend and (
-                bisect.bisect_right(times, decision_ts + horizon) > verified_until
+            if (
+                status is None
+                and trend
+                and (bisect.bisect_right(times, decision_ts + horizon) > verified_until)
             ):
                 status = "full_lot_path_unverified"
             if status is None:
