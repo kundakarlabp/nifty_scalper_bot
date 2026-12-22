@@ -88,3 +88,23 @@ Four additional ordinary dates require **eight** distinct minute-series requests
 The existing encrypted backfill workflow now reads `deploy/breeze_five_date_recovery_20261127.csv`, leaving the original broad plan untouched. It may be invoked through its existing main-branch trigger or a manual `workflow_dispatch`. Broker API credentials stay in GitHub Actions secrets, all acquired candles remain inside AES-GCM CMS artifacts encrypted for the previously recovered private recipient, and the collector never places orders. **An expired/rejected session requires fresh owner-authorized Breeze sign-in; a new encryption key, replay modification or public EOD fallback cannot fix it.** Do not reuse old live credentials outside the intended read-only collection workflow.
 
 To apply any successful repair, first independently verify the new encrypted transport, inner SHA256SUMS, exact previous-session instrument identities, 1-minute timezone/alignment and non-conflicting overlaps; regenerate a new privately versioned intraday SQLite and source summary, and restage all dates with the new source/EOD digests. Preserve missing dates and abstention while acquisition fails. Do not relax trading risk or call this execution-grade backtesting.
+
+## Unified private research entry point
+
+The existing `scripts.run_breeze_offline_batch` command also accepts
+`--recorded-dir /private/replay_archive --recorded-day YYYY-MM-DD`. The day
+must be completed. The directory must contain the genuine recorded JSONL
+(or JSONL.GZ) plus original integrity sidecars. This invokes the existing
+captured-baseline runtime worker, which partitions process epochs and runs
+10/25/50 bps modeled execution stress with the archived strategy portfolio
+required. Missing portfolio metadata blocks that replay. It does not convert Breeze bars to
+quotes or substitute one source for the other. The historical batch retains
+its checksum-verified resume; recorded runs have separate result directories
+so old worker outputs cannot be mistaken for new ones.
+
+The resulting `research-overview.json` links the independent historical
+`aggregate.json` and the captured runtime report. Missing, unavailable or
+failed recordings remain explicit; a partial run is not a completed runtime
+backtest. All output is private research only, not pooled P&L, verified broker
+fills, or live promotion evidence. Run on a separate research workstation,
+not the active trading host during the protected market window.

@@ -149,3 +149,117 @@ def test_attempted_opening_minute_fill_is_never_accepted(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="research_trade_precedes_contract_selection"):
         run_batch(**args)
     assert not list((args["output_dir"] / "runs").glob("*.json"))
+
+
+def test_recorded_lane_preserves_missing_source_as_blocked(tmp_path):
+    from scripts.run_breeze_offline_batch import run_recorded_lane
+
+    archive = tmp_path / "tape"
+    archive.mkdir()
+    output = tmp_path / "research"
+    result = run_recorded_lane(
+        output_dir=output, recorded_dir=archive, recorded_day="2026-10-01"
+    )
+    assert result["state"] == "blocked"
+    assert result["completed_sessions"] == 0
+    assert result["missing_dates"] == ["2026-10-01"]
+    assert result["promotion_eligible"] is False
+    saved = json.loads((output / result["report_file"]).read_text())
+    assert saved["blocker"] == "recorded_live_feed_unavailable"
+    assert not list(archive.iterdir())
+
+
+def test_recorded_lane_rejects_source_output_overlap(tmp_path):
+    from scripts.run_breeze_offline_batch import run_recorded_lane
+
+    with pytest.raises(ValueError, match="recorded_research_output_overlaps_source"):
+        run_recorded_lane(
+            output_dir=tmp_path / "out",
+            recorded_dir=tmp_path / "out" / "source",
+            recorded_day="2026-10-01",
+        )
+    assert not (tmp_path / "out").exists()
+
+
+def test_recorded_lane_reuses_canonical_captured_baseline(tmp_path, monkeypatch):
+    from scripts.run_breeze_offline_batch import run_recorded_lane
+
+    calls = []
+
+    def fake_replay(
+        root, request, *, source_dir, report_dir, preserve_captured_portfolio
+    ):
+        assert preserve_captured_portfolio is True
+        calls.append((root, request, source_dir, report_dir))
+        assert request["profile"] == "captured_baseline"
+        assert request["start"] == request["end"] == "2026-10-01"
+        assert source_dir == (tmp_path / "tape").resolve()
+        return {
+            "scope": "production_composition_recorded_feed_replay",
+            "state": "completed",
+            "completed_sessions": 1,
+            "missing_dates": [],
+        }
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.ops.research_jobs.run_recorded_replays", fake_replay
+    )
+    output = tmp_path / "research"
+    for _ in range(2):
+        result = run_recorded_lane(
+            output_dir=output,
+            recorded_dir=tmp_path / "tape",
+            recorded_day="2026-10-01",
+        )
+        assert result["state"] == "completed"
+        assert result["live_equivalent"] is False
+        assert result["promotion_eligible"] is False
+    assert len(calls) == 2
+    assert calls[0][3] != calls[1][3]
+
+
+def test_combined_research_reports_partial_without_runtime_tape(tmp_path, monkeypatch):
+    from scripts import run_breeze_offline_batch as batch
+
+    output = tmp_path / "out"
+    output.mkdir()
+    monkeypatch.setattr(
+        batch,
+        "run_batch",
+        lambda **kwargs: {
+            "scope": "Breeze_identified_OHLCV_strategy_component_research",
+            "eligible_sessions": 2,
+            "newly_completed": 2,
+            "verified_resume_count": 0,
+            "results": [{"net_pnl": 1000}],
+        },
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_breeze_offline_batch",
+            "--breeze-db",
+            str(tmp_path / "breeze.sqlite"),
+            "--eod-db",
+            str(tmp_path / "eod.sqlite"),
+            "--summary",
+            str(tmp_path / "summary.json"),
+            "--staged-dir",
+            str(tmp_path / "historical"),
+            "--output-dir",
+            str(output),
+            "--recorded-dir",
+            str(tmp_path / "tape"),
+            "--recorded-day",
+            "2026-10-01",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        batch.main()
+    assert exc.value.code == 1
+    result = json.loads((output / "research-overview.json").read_text())
+    assert result["state"] == "partial"
+    assert result["historical"]["eligible_sessions"] == 2
+    assert result["recorded"]["state"] == "blocked"
+    assert "net_pnl" not in result
+    assert result["live_promotion_eligible"] is False

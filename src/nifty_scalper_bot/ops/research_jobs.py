@@ -4,8 +4,10 @@ Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits and runtime replay launches
 strictly outside market hours.
-run_recorded_replays supports captured-config, paired exits, local-range and
-directional VOLATILE VWAP, adaptive continuation distance, local anchor,
+run_recorded_replays accepts explicit offline archive and report directories or
+uses the existing host defaults. It supports captured-config, paired exits,
+local-range and directional VOLATILE VWAP, adaptive continuation distance,
+local anchor,
 TCB and OFI recovery research
 on the host's existing tape and retains paired timeout scope;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
@@ -1047,6 +1049,7 @@ def _run_captured_baseline_stress(
     deadline: float,
     *,
     slippage_scenarios: tuple[int, ...] = (10, 25, 50),
+    preserve_captured_portfolio: bool = False,
 ) -> dict[str, Any]:
     """Replay the captured configuration unchanged at the requested stresses.
 
@@ -1065,6 +1068,7 @@ def _run_captured_baseline_stress(
         "evidence_label": "RESEARCH_CANDIDATE",
         "archive_sha256": source_sha,
         "promotion_eligible": False,
+        "captured_portfolio_required": preserve_captured_portfolio,
         "slippage_stress": [],
     }
     for bps in slippage_scenarios:
@@ -1088,6 +1092,8 @@ def _run_captured_baseline_stress(
             "--regime-profile",
             "captured",
         ]
+        if preserve_captured_portfolio:
+            command.append("--preserve-captured-portfolio")
         timeout = min(600, remaining)
         # No --compare-adaptive and no ADAPTIVE_PROFIT_LOCK_ENABLED override:
         # the original archived configuration selects the live policy.
@@ -1137,6 +1143,10 @@ def _run_captured_baseline_stress(
             or not isinstance(scenario, dict)
             or scenario.get("archive_sha256") != source_sha
             or recorded_bps != bps
+            or (
+                preserve_captured_portfolio
+                and scenario.get("captured_portfolio_preserved") is not True
+            )
         ):
             try:
                 failure = json.loads(
@@ -1187,6 +1197,9 @@ def _run_captured_baseline_stress(
                 "slippage_bps_per_side": bps,
                 "archive_sha256": source_sha,
                 "captured_revision": scenario.get("captured_revision"),
+                "captured_portfolio_preserved": scenario.get(
+                    "captured_portfolio_preserved"
+                ),
                 "regime_profile": scenario.get("regime_profile"),
                 "regime_profile_source": scenario.get("regime_profile_source"),
                 "adaptive_policy_source": scenario.get("adaptive_policy_source"),
@@ -1214,12 +1227,28 @@ def _run_captured_baseline_stress(
     return result
 
 
-def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
-    """Replay each complete captured session in its own credential-free process."""
-    from nifty_scalper_bot.config.paths import get_data_dir
+def run_recorded_replays(
+    root: Path,
+    request: dict[str, Any],
+    *,
+    source_dir: Path | None = None,
+    report_dir: Path | None = None,
+    preserve_captured_portfolio: bool = False,
+) -> dict[str, Any]:
+    """Replay captured sessions in isolated processes, with optional offline paths."""
+    if preserve_captured_portfolio and request.get("profile") != "captured_baseline":
+        raise ValueError("replay_preserved_portfolio_requires_captured_baseline")
+    if source_dir is None:
+        from nifty_scalper_bot.config.paths import get_data_dir
 
-    source = get_data_dir() / "replay_archive"
-    output = root / "data/research" / request["id"] / "runtime"
+        source_dir = get_data_dir() / "replay_archive"
+    source = source_dir.resolve()
+    destination = (
+        report_dir if report_dir is not None else root / "data/research" / request["id"]
+    ).resolve()
+    if source == destination or destination.is_relative_to(source):
+        raise ValueError("replay_output_overlaps_source")
+    output = destination / "runtime"
     report: dict[str, Any] = {
         "scope": "production_composition_recorded_feed_replay",
         "live_equivalent": False,
@@ -1326,6 +1355,7 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                         interpreter,
                         deadline,
                         slippage_scenarios=(25,) if epoch_indexes else (10, 25, 50),
+                        preserve_captured_portfolio=preserve_captured_portfolio,
                     )
                     report["sessions"].append(
                         {
@@ -1534,5 +1564,5 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
     )
     if not report["sessions"]:
         report["blocker"] = "recorded_live_feed_unavailable"
-    write_json(root / "data/research" / request["id"] / "runtime_replay.json", report)
+    write_json(destination / "runtime_replay.json", report)
     return report

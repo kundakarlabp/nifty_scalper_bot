@@ -3,6 +3,8 @@
 
 Responsibilities: Resume session-level offline research safely, authenticate
 SQLite/EOD provenance, aggregate resolved cost-stress P&L and no-vote reasons.
+Optionally invoke the canonical captured-session worker and report both
+evidence scopes separately, without pooling results.
 Ownership: Explicitly invoked research process, never the production runner.
 Safety: Reads private market data locally; cannot call brokers or promote LIVE.
 """
@@ -14,9 +16,10 @@ import hashlib
 import inspect
 import json
 import os
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import asdict
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +71,7 @@ def run_batch(
     _shadow_only()
     if not 1 <= limit <= 1000 or not staged_dir.is_dir():
         raise ValueError("historical_stage_or_limit_invalid")
-    if output_dir.resolve() == staged_dir.resolve():
+    if output_dir.resolve().is_relative_to(staged_dir.resolve()):
         raise ValueError("research_output_must_be_separate_from_source")
     validated = _verify_research_source(breeze_db, summary_path, expected_windows)
     database_digest = str(validated["dataset_sha256"])
@@ -244,6 +247,50 @@ def run_batch(
     return report
 
 
+def run_recorded_lane(
+    *, output_dir: Path, recorded_dir: Path, recorded_day: str
+) -> dict[str, Any]:
+    """Use the same captured-config replay, epoch partitioning and stress worker."""
+    _shadow_only()
+    from nifty_scalper_bot.ops.research_jobs import IST, run_recorded_replays
+
+    day = date.fromisoformat(recorded_day)
+    if day.isoformat() != recorded_day or day >= datetime.now(IST).date():
+        raise ValueError("recorded_research_requires_completed_day")
+    source = recorded_dir.resolve()
+    destination = output_dir.resolve()
+    if destination.is_relative_to(source) or source.is_relative_to(destination):
+        raise ValueError("recorded_research_output_overlaps_source")
+    parent = destination / "recorded"
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A new result directory prevents prior failed/stale worker output being
+    # mistaken for the current replay. Breeze retains its own verified resume.
+    target = Path(tempfile.mkdtemp(prefix=f"{day.isoformat()}-", dir=parent))
+    result = run_recorded_replays(
+        Path(__file__).resolve().parents[1],
+        {
+            "id": target.name,
+            "mode": "runtime",
+            "days": 1,
+            "start": day.isoformat(),
+            "end": day.isoformat(),
+            "profile": "captured_baseline",
+        },
+        source_dir=source,
+        report_dir=target,
+        preserve_captured_portfolio=True,
+    )
+    return {
+        "scope": result["scope"],
+        "state": result["state"],
+        "completed_sessions": result["completed_sessions"],
+        "missing_dates": result["missing_dates"],
+        "report_file": str((target / "runtime_replay.json").relative_to(destination)),
+        "live_equivalent": False,
+        "promotion_eligible": False,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--breeze-db", required=True, type=Path)
@@ -255,7 +302,11 @@ def main() -> None:
     parser.add_argument("--include-partial", action="store_true")
     parser.add_argument("--expected-windows", type=int, default=25)
     parser.add_argument("--limit", type=int, default=1000)
+    parser.add_argument("--recorded-dir", type=Path)
+    parser.add_argument("--recorded-day")
     args = parser.parse_args()
+    if (args.recorded_dir is None) != (args.recorded_day is None):
+        parser.error("--recorded-dir and --recorded-day must be supplied together")
     result = run_batch(
         breeze_db=args.breeze_db,
         eod_db=args.eod_db,
@@ -267,7 +318,39 @@ def main() -> None:
         expected_windows=args.expected_windows,
         limit=args.limit,
     )
-    print(json.dumps(result, sort_keys=True))
+    if args.recorded_dir is not None:
+        recorded = run_recorded_lane(
+            output_dir=args.output_dir,
+            recorded_dir=args.recorded_dir,
+            recorded_day=args.recorded_day,
+        )
+        # Never pool minute-component and captured-runtime P&L or promote them.
+        overview = {
+            "scope": "separate_historical_and_recorded_research_lanes",
+            "state": (
+                "completed"
+                if result["eligible_sessions"] > 0
+                and recorded["state"] == "completed"
+                and not recorded["missing_dates"]
+                else "partial"
+            ),
+            "historical": {
+                "scope": result["scope"],
+                "eligible_sessions": result["eligible_sessions"],
+                "newly_completed": result["newly_completed"],
+                "verified_resume_count": result["verified_resume_count"],
+                "report_file": "aggregate.json",
+            },
+            "recorded": recorded,
+            "live_promotion_eligible": False,
+            "live_equivalent": False,
+        }
+        _private_json(args.output_dir / "research-overview.json", overview)
+        print(json.dumps(overview, sort_keys=True))
+        if overview["state"] != "completed":
+            raise SystemExit(1)
+    else:
+        print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":
