@@ -9,8 +9,9 @@ uses the existing host defaults. It supports captured-config, paired exits,
 local-range and directional VOLATILE VWAP, adaptive continuation distance,
 local anchor,
 TCB and OFI recovery research
-on the host's existing tape and retains paired timeout scope;
-marks unverifiable epochs unavailable and can replay independently verified epochs.
+on the host's existing tape and retains paired timeout scope.
+Reserve one bounded comparison per selected range or distance epoch.
+It marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
 Original epoch identities survive gap exclusions in reports and deferred work.
@@ -229,6 +230,18 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _runtime_budget_seconds(request: dict[str, Any]) -> int:
+    """Reserve at most two independently bounded 25 bps comparisons."""
+    if (
+        request.get("mode") == "runtime"
+        and request.get("profile")
+        in {"paired_local_range", "paired_vwap_adaptive_distance"}
+        and len(request.get("epoch_indexes") or ()) == 2
+    ):
+        return 2 * _RUNTIME_REPLAY_BUDGET_SECONDS
+    return _RUNTIME_REPLAY_BUDGET_SECONDS
+
+
 def _worker_wait_timeout_seconds(request: dict[str, Any]) -> int:
     """Return a bounded parent wait budget aligned with requested research work."""
 
@@ -236,7 +249,7 @@ def _worker_wait_timeout_seconds(request: dict[str, Any]) -> int:
     if mode == "epoch_audit":
         return _COMPONENT_WORKER_BUDGET_SECONDS + _WORKER_WAIT_GRACE_SECONDS
     if mode == "runtime":
-        return _RUNTIME_REPLAY_BUDGET_SECONDS + _WORKER_WAIT_GRACE_SECONDS
+        return _runtime_budget_seconds(request) + _WORKER_WAIT_GRACE_SECONDS
     if mode == "components":
         return _COMPONENT_WORKER_BUDGET_SECONDS + _WORKER_WAIT_GRACE_SECONDS
     return (
@@ -1263,9 +1276,10 @@ def run_recorded_replays(
         report["requested_epoch_indexes"] = epoch_indexes
     cursor = date.fromisoformat(request["start"])
     end = date.fromisoformat(request["end"])
-    report["budget_seconds"] = _RUNTIME_REPLAY_BUDGET_SECONDS
+    budget = _runtime_budget_seconds(request)
+    report["budget_seconds"] = budget
     report["budget_exhausted"] = False
-    deadline = time.monotonic() + _RUNTIME_REPLAY_BUDGET_SECONDS
+    deadline = time.monotonic() + budget
     while cursor <= end:
         day = cursor.isoformat()
         remaining = deadline - time.monotonic()
@@ -1366,7 +1380,9 @@ def run_recorded_replays(
                         }
                     )
                     continue
-                remaining = deadline - time.monotonic()
+                remaining = min(
+                    _RUNTIME_REPLAY_BUDGET_SECONDS, deadline - time.monotonic()
+                )
                 if remaining <= _RUNTIME_REPLAY_REPORT_GRACE_SECONDS + 1:
                     report["budget_exhausted"] = True
                     report["deferred_from"] = day
