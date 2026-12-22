@@ -10,7 +10,7 @@ local-range and directional VOLATILE VWAP, adaptive continuation distance,
 local anchor,
 TCB and OFI recovery research
 on the host's existing tape and retains paired timeout scope.
-Reserve one bounded comparison per selected range or distance epoch.
+Reserve the full per-epoch ceiling for tape-sized range and distance runs.
 It marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
@@ -44,6 +44,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 _COMPONENT_WORKER_BUDGET_SECONDS = 3600
 _RUNTIME_REPLAY_BUDGET_SECONDS = 1500
+PAIRED_EPOCH_MAX_SECONDS = 7200
 _RUNTIME_REPLAY_REPORT_GRACE_SECONDS = 30
 _MAX_REPLAY_EPOCHS = 16
 _WORKER_WAIT_GRACE_SECONDS = 300
@@ -230,15 +231,16 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
-def _runtime_budget_seconds(request: dict[str, Any]) -> int:
-    """Reserve at most two independently bounded 25 bps comparisons."""
+def _runtime_budget_seconds(request: dict[str, Any], *, per_epoch: bool = False) -> int:
+    """Reserve the worst case before partitioning the selected tape."""
     if (
         request.get("mode") == "runtime"
         and request.get("profile")
         in {"paired_local_range", "paired_vwap_adaptive_distance"}
-        and len(request.get("epoch_indexes") or ()) == 2
+        and len(request.get("epoch_indexes") or ()) in {1, 2}
     ):
-        return 2 * _RUNTIME_REPLAY_BUDGET_SECONDS
+        count = 1 if per_epoch else len(request["epoch_indexes"])
+        return count * PAIRED_EPOCH_MAX_SECONDS
     return _RUNTIME_REPLAY_BUDGET_SECONDS
 
 
@@ -1381,7 +1383,8 @@ def run_recorded_replays(
                     )
                     continue
                 remaining = min(
-                    _RUNTIME_REPLAY_BUDGET_SECONDS, deadline - time.monotonic()
+                    _runtime_budget_seconds(request, per_epoch=True),
+                    deadline - time.monotonic(),
                 )
                 if remaining <= _RUNTIME_REPLAY_REPORT_GRACE_SECONDS + 1:
                     report["budget_exhausted"] = True
