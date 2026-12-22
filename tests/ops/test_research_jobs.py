@@ -2,6 +2,7 @@
 
 import json
 from datetime import date
+from pathlib import Path
 
 import pytest
 
@@ -1264,3 +1265,54 @@ def test_recorded_replay_exposes_sanitized_child_failure_in_status(
         "policy": "baseline",
         "slippage_bps": 10,
     }
+
+
+@pytest.mark.parametrize("portfolio_preserved", [False, True])
+def test_strict_recorded_baseline_requires_captured_portfolio(
+    tmp_path, monkeypatch, portfolio_preserved
+):
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.ops.research_jobs import _run_captured_baseline_stress
+
+    tape = tmp_path / "tape.jsonl"
+    tape.write_text("{}\n")
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_archive.archive_fingerprint",
+        lambda _: "a" * 64,
+    )
+    monkeypatch.setattr("nifty_scalper_bot.ops.research_jobs.time.monotonic", lambda: 0)
+
+    def replay(command, **kwargs):
+        assert "--preserve-captured-portfolio" in command
+        output = Path(command[command.index("--output") + 1])
+        (output / "report.json").write_text(
+            json.dumps(
+                {
+                    "archive_sha256": "a" * 64,
+                    "slippage_bps_per_side": 25,
+                    "captured_portfolio_preserved": portfolio_preserved,
+                    "runner_status": {
+                        "completed_strategy_evaluations_total": {"VWAPPro": 1}
+                    },
+                    "orders": [],
+                    "positions": [],
+                    "modeled_account": {},
+                }
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("nifty_scalper_bot.ops.research_jobs.subprocess.run", replay)
+    result = _run_captured_baseline_stress(
+        tmp_path,
+        tape,
+        tmp_path / "output",
+        {},
+        Path("python"),
+        100,
+        slippage_scenarios=(25,),
+        preserve_captured_portfolio=True,
+    )
+    assert result["state"] == ("completed" if portfolio_preserved else "failed")
+    assert bool(result["slippage_stress"]) is portfolio_preserved

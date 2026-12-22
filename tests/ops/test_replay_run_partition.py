@@ -386,8 +386,17 @@ def test_targeted_replay_counts_epochs_before_excluding_gaps(tmp_path, monkeypat
     observed = []
 
     def replay(
-        root, epoch_path, out, env, interpreter, deadline, *, slippage_scenarios
+        root,
+        epoch_path,
+        out,
+        env,
+        interpreter,
+        deadline,
+        *,
+        slippage_scenarios,
+        preserve_captured_portfolio,
     ):
+        assert preserve_captured_portfolio is False
         observed.append((epoch_path.parent.name, out.name, slippage_scenarios))
         assert env["ALLOW_NETWORK"] == "false"
         assert env["ALLOW_REAL_BROKER"] == "false"
