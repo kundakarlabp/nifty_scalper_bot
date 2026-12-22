@@ -1,4 +1,4 @@
-"""Regression for Range VWAP, full-depth WS markouts and session reporting."""
+"""Regression for Trend and Range VWAP, full-depth books and session reporting."""
 
 from __future__ import annotations
 
@@ -285,6 +285,84 @@ def test_traded_contract_mismatch_blocks_counterfactual_markouts() -> None:
     assert all(
         row["label_status"] == "contract_not_selected_at_decision" for row in outcomes
     )
+
+
+def test_trend_markout_matches_causal_lot_depth_and_phase(tmp_path) -> None:
+    tape, _ = _range_excursion_session(tmp_path, catalog_lot=50)
+    sample = {
+        "strategy": "VWAPPro",
+        "symbol": CONTRACT,
+        "reason": "futures_slope_not_aligned",
+        "decision_at": DECISION.isoformat(),
+        "evaluation_minute": DECISION.isoformat(),
+        "vwap_rebreak_evidence": {"status": "observed", "completed_rvol": 1.25},
+        "context": {
+            "selected_ce": CONTRACT,
+            "is_selected_option": True,
+            "tradable_quote": True,
+            "quote_depth_valid": True,
+            "bid": 99.99,
+            "ask": 100.49,
+        },
+    }
+    report = build_session_research_report(
+        session_date=date(2026, 11, 3),
+        journal=f"RESEARCH_STRATEGY_REJECTION {json.dumps(sample)}",
+        replay_path=tape,
+        trade_db=tmp_path / "missing.db",
+        output_path=tmp_path / "trend.json",
+    )
+    assert report["status"] == "analysed"
+    for row in report["sampled_observations"]:
+        assert row["vwap_rebreak_evidence"] == sample["vwap_rebreak_evidence"]
+        cost = row["cost_adjusted"]
+        assert cost["quantity_units_assumed"] == 50
+        assert cost["depth_quantity_verified"] is True
+        assert cost["adverse_slippage_bps_per_side"] == 25
+        assert cost["actual_stop_executed"] is None
+    assert len(report["sampled_observations"]) == 5
+    assert report["eligible_for_entry_filter_change"] is False
+
+
+def test_trend_rejects_thin_latest_book_and_stops_at_first_break() -> None:
+    at = DECISION.timestamp()
+    ticks = [(at + i, 100.0, 100.1) for i in range(-2, 301)]
+    path = [(*tick, 50, 50, "A") for tick in ticks]
+
+    def labels(books, **changes):
+        record = {
+            "strategy": "VWAPPro",
+            "symbol": CONTRACT,
+            "decision_at": DECISION.isoformat(),
+            "evaluation_minute": DECISION.isoformat(),
+            "context": {
+                "selected_ce": CONTRACT,
+                "is_selected_option": True,
+                "tradable_quote": True,
+                "quote_depth_valid": True,
+                "bid": 100.0,
+                "ask": 100.1,
+                **changes,
+            },
+        }
+        samples, _ = _sampled_markouts(
+            [record],
+            {CONTRACT: ticks},
+            books={CONTRACT: books},
+            scope_lots={("A", CONTRACT): 50},
+        )
+        return [item["cost_adjusted"] is not None for item in samples]
+
+    assert not any(labels(path, lot_size=65))
+    assert not any(labels(path, ask=100.2))
+    assert not any(labels(path, quote_depth_valid=False))
+    assert not any(labels([]))
+    path[100] = (*ticks[100], 50, 50, "B")
+    assert labels(path) == [True, False, False, False, False]
+    path[100] = (*ticks[100], 49, 50, "A")
+    assert labels(path) == [True, False, False, False, False]
+    path[2] = (*ticks[2], 50, 49, "A")
+    assert not any(labels(path))
 
 
 def test_spread_not_double_charged_for_ask_to_bid_quote_profit() -> None:
