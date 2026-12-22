@@ -1,11 +1,10 @@
 {
-  "id": "research-20261221-center-clock-20261222",
+  "id": "research-20261221-center-epoch3-scaled-20261222",
   "days": 1,
   "mode": "runtime",
   "session_date": "2026-12-21",
   "profile": "paired_local_range",
   "epoch_indexes": [
-    3,
-    4
+    3
   ]
 }
