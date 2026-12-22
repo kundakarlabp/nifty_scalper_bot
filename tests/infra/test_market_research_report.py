@@ -290,6 +290,7 @@ def test_traded_contract_mismatch_blocks_counterfactual_markouts() -> None:
 def test_trend_markout_matches_causal_lot_depth_and_phase(tmp_path) -> None:
     tape, _ = _range_excursion_session(tmp_path, catalog_lot=50)
     sample = {
+        "v": 1,
         "strategy": "VWAPPro",
         "symbol": CONTRACT,
         "reason": "futures_slope_not_aligned",
