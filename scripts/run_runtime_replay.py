@@ -16,6 +16,7 @@ The coordinated local-center range ablation requires the V2 classifier and
 Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
+Report which scenario or remaining job budget expired.
 Safety: Require completed strategy invocations in both arms. Reject unresolved
 orders and incomplete evidence; exit comparisons also
 reject divergent entries, while entry-policy comparisons label divergence;
@@ -755,6 +756,7 @@ def run_paired_replays(
                 command.append("--preserve-captured-portfolio")
                 if enabled:
                     command.append("--trend-compression")
+            timeout = min(600.0, remaining)
             try:
                 process = subprocess.run(
                     command,
@@ -762,11 +764,15 @@ def run_paired_replays(
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=min(600.0, remaining),
+                    timeout=timeout,
                     check=False,
                 )
             except subprocess.TimeoutExpired:
                 result["blocker"] = "paired_replay_worker_timeout"
+                result["timeout_seconds"] = round(timeout, 3)
+                result["timeout_scope"] = (
+                    "job_budget" if remaining <= 600 else "scenario_budget"
+                )
                 result["failed_scenario"] = {"policy": name, "slippage_bps": bps}
                 break
             except OSError:

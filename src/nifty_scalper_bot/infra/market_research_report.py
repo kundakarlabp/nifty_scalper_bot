@@ -6,7 +6,7 @@ full-lot option bid outcomes stressed at the same default slippage as live,
 with frozen local/session target touch and prior-session clock-matched ATR
 research, while preserving the existing structural decisions,
 regime and causal shadow-candidate-stratified minute-sampled rejections
-including RangeVWAPReclaim,
+including RangeVWAPReclaim, paired replay timeout policy and stress,
 date-scoped unique logged setup stages (independent of replay or ledger coverage),
 cost/MAE labels and option volume
 parity evidence. Range admission cohorts distinguish observed markouts from
@@ -1597,6 +1597,11 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
         row.update(
             fields(session, ("epoch_index",)) if "epoch_index" in session else {}
         )
+        scenario = session.get("failed_scenario")
+        if isinstance(scenario, Mapping):
+            failed = fields(scenario, ("policy", "slippage_bps"))
+            row["failed_policy"] = failed.get("policy")
+            row["failed_stress_bps"] = failed.get("slippage_bps")
         stress = session.get("stress")
         if isinstance(stress, list):
             row["stress"] = [

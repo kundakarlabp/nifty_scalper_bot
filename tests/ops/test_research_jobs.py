@@ -1,4 +1,4 @@
-"""Research requests must be bounded, single-flight and honest about evidence."""
+"""Test bounded single-flight research, failure evidence and timeout reporting."""
 
 import json
 from datetime import date
@@ -1183,12 +1183,16 @@ def test_paired_entry_request_reuses_verified_epoch_worker(
     assert "raw_quote" not in exported["stress"][0]
 
 
+@pytest.mark.parametrize("timeout", [False, True])
 def test_recorded_replay_exposes_sanitized_child_failure_in_status(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, timeout
 ):
     from pathlib import Path
     from types import SimpleNamespace
 
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
     from nifty_scalper_bot.ops.research_jobs import run_recorded_replays
 
     archive = tmp_path / "data/replay_archive"
@@ -1212,8 +1216,16 @@ def test_recorded_replay_exposes_sanitized_child_failure_in_status(
             json.dumps(
                 {
                     "state": "BLOCKED",
-                    "blocker": "paired_replay_worker_failed",
-                    "worker_error_code": "replay_session_incomplete",
+                    "blocker": (
+                        "paired_replay_worker_timeout"
+                        if timeout
+                        else "paired_replay_worker_failed"
+                    ),
+                    "timeout_scope": "scenario_budget" if timeout else None,
+                    "timeout_seconds": 600 if timeout else None,
+                    "worker_error_code": (
+                        None if timeout else "replay_session_incomplete"
+                    ),
                     "failed_scenario": {
                         "policy": "baseline",
                         "slippage_bps": 10,
@@ -1237,6 +1249,15 @@ def test_recorded_replay_exposes_sanitized_child_failure_in_status(
     assert report["completed_sessions"] == 0
     assert report["failed_sessions"] == 1
     failure = report["sessions"][0]
+    _, line = runtime_research_log_lines({**request, "runtime_replay": report})
+    exported = json.loads(line.split(" ", 1)[1])
+    assert exported["failed_policy"] == "baseline"
+    assert exported["failed_stress_bps"] == 10
+    if timeout:
+        assert exported["error_code"] == "paired_replay_worker_timeout"
+        assert exported["timeout_scope"] == "scenario_budget"
+        assert exported["timeout_seconds"] == 600
+        return
     assert failure["error_code"] == "paired_replay_worker_failed"
     assert failure["worker_error_code"] == "replay_session_incomplete"
     assert failure["failed_scenario"] == {

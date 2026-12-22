@@ -11,6 +11,62 @@ from nifty_scalper_bot.storage import replay_archive as archive
 worker = import_module("scripts.run_runtime_replay")
 
 
+def test_replay_uses_one_order_snapshot_for_cash_and_inventory():
+    from unittest.mock import Mock
+
+    from nifty_scalper_bot.backtesting.runtime_research import ArchivedBroker
+
+    broker = ArchivedBroker({"initial_balance": 1000})
+    broker.paper = Mock()
+    broker.paper.get_orders.return_value = [
+        {
+            "symbol": "CE",
+            "transaction_type": side,
+            "filled_quantity": quantity,
+            "average_price": price,
+            "fees": 1,
+        }
+        for side, quantity, price in (("BUY", 3, 20), ("SELL", 1, 22))
+    ]
+    broker.paper.hub.get_quote.return_value = {"bid": 21, "ltp": 25}
+    assert broker.account() == {
+        "cash": 960,
+        "net_equity_pnl": 2,
+        "fees": 2,
+        "open_position_value": 42,
+    }
+    broker.paper.get_orders.assert_called_once()
+
+
+@pytest.mark.parametrize("release", [1, 3, 503, None])
+def test_replay_drains_ready_callbacks_and_checks_last_wait(monkeypatch, release):
+    import asyncio
+    import threading
+
+    from nifty_scalper_bot.backtesting.runtime_research import _drain_evaluations
+
+    waits = []
+    runner = SimpleNamespace(
+        _eval_gate_lock=threading.Lock(),
+        _pending_entry_eval_symbols=set(),
+        _entry_eval_active=False,
+        _entry_eval_drain_scheduled=True,
+    )
+
+    async def step(delay):
+        waits.append(delay)
+        if len(waits) == release:
+            runner._entry_eval_drain_scheduled = False
+
+    monkeypatch.setattr(asyncio, "sleep", step)
+    if release is None:
+        with pytest.raises(RuntimeError, match="replay_evaluation_drain_timeout"):
+            asyncio.run(_drain_evaluations(runner))
+    else:
+        asyncio.run(_drain_evaluations(runner))
+    assert waits == ([0] * 3 + [0.001] * 500)[:release]
+
+
 def test_full_runtime_rejects_missing_identity_and_live_positions():
     with pytest.raises(ValueError, match="replay_instrument_catalog_missing"):
         validate_snapshot({"basket": {}, "initial_balance": 100000})
@@ -1181,7 +1237,8 @@ def test_paired_budget_includes_preflight(monkeypatch, tmp_path):
     assert report["failed_scenario"] == {"policy": "baseline", "slippage_bps": 10}
 
 
-def test_paired_timeout_identifies_policy_and_stress(monkeypatch, tmp_path):
+@pytest.mark.parametrize("budget", [1500, 30])
+def test_paired_timeout_identifies_policy_and_stress(monkeypatch, tmp_path, budget):
     session = tmp_path / "2026-10-21.jsonl"
     session.write_text("immutable archive")
     monkeypatch.setattr(archive, "archive_fingerprint", lambda _path: "verified_sha")
@@ -1193,8 +1250,14 @@ def test_paired_timeout_identifies_policy_and_stress(monkeypatch, tmp_path):
         raise worker.subprocess.TimeoutExpired(command, kwargs["timeout"])
 
     monkeypatch.setattr(worker.subprocess, "run", timeout_worker)
-    report = worker.run_paired_replays(session, tmp_path / "out", stress_bps=(25,))
+    report = worker.run_paired_replays(
+        session, tmp_path / "out", stress_bps=(25,), budget_seconds=budget
+    )
     assert report["state"] == "BLOCKED"
+    assert report["timeout_scope"] == (
+        "job_budget" if budget == 30 else "scenario_budget"
+    )
+    assert 0 < report["timeout_seconds"] <= min(600, budget)
     assert report["blocker"] == "paired_replay_worker_timeout"
     assert report["failed_scenario"] == {"policy": "baseline", "slippage_bps": 25}
 
