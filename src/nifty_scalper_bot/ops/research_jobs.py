@@ -7,7 +7,7 @@ strictly outside market hours.
 run_recorded_replays supports captured-config, paired exits, local-range and
 directional VOLATILE VWAP, adaptive continuation distance, local anchor,
 TCB and OFI recovery research
-on the host's existing tape;
+on the host's existing tape and retains paired timeout scope;
 marks unverifiable epochs unavailable and can replay independently verified epochs.
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
@@ -1486,6 +1486,8 @@ def run_recorded_replays(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                                         "worker_error_code"
                                     ),
                                     "failed_scenario": payload.get("failed_scenario"),
+                                    "timeout_scope": payload.get("timeout_scope"),
+                                    "timeout_seconds": payload.get("timeout_seconds"),
                                     "stress": payload.get("stress", []),
                                     "promotion_eligible": False,
                                 }
