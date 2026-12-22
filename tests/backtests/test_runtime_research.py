@@ -1248,6 +1248,39 @@ def test_paired_child_reuses_audit_only_on_original_tape(monkeypatch, tmp_path):
     assert failure["error_code"] == "replay_archive_changed_before_execution"
 
 
+@pytest.mark.parametrize(
+    ("events", "limit"), [(43993, 939.86), (100000, 2060), (400000, 3600)]
+)
+@pytest.mark.parametrize("option", ["local_range", "adaptive_continuation_distance"])
+def test_paired_timeout_scales_with_verified_events(
+    monkeypatch, tmp_path, events, limit, option
+):
+    session = tmp_path / "session.jsonl"
+    session.write_text("immutable")
+    monkeypatch.setattr(archive, "archive_fingerprint", lambda _: "verified_sha")
+    audit = {**_paired_fidelity(), "event_count": events}
+    monkeypatch.setattr(worker, "write_capture_preflight", lambda *_: audit)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: 1.0)
+
+    def timeout_worker(command, **kwargs):
+        assert kwargs["timeout"] == pytest.approx(limit)
+        raise worker.subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(worker.subprocess, "run", timeout_worker)
+    result = worker.run_paired_replays(
+        session,
+        tmp_path / "out",
+        stress_bps=(25,),
+        budget_seconds=7200,
+        regime_profile="captured",
+        **{option: True},
+    )
+    assert result["blocker"] == "paired_replay_worker_timeout"
+    assert result["timeout_seconds"] == pytest.approx(limit)
+    with pytest.raises(ValueError, match="paired_replay_invalid_budget"):
+        worker.run_paired_replays(session, tmp_path, budget_seconds=7200)
+
+
 def test_paired_budget_includes_preflight(monkeypatch, tmp_path):
     session = tmp_path / "2026-10-21.jsonl"
     session.write_text("immutable archive")
