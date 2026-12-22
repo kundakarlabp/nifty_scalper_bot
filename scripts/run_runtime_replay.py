@@ -16,8 +16,8 @@ The coordinated local-center range ablation requires the V2 classifier and
 Range VWAP trial.
 Ownership: One existing offline worker; never a second live strategy or exit owner.
 Paired replay shares its caller's bounded compute budget, including preflight.
-Reuse one verified tape audit per pair. Split the available time between
-the two 25 bps range or distance arms and report the exhausted budget.
+Reuse one verified tape audit per pair. Scale the two 25 bps range or distance arm
+limits by verified event count within the parent deadline.
 Safety: Require completed strategy invocations in both arms. Reject unresolved
 orders and incomplete evidence; exit comparisons also
 reject divergent entries, while entry-policy comparisons label divergence;
@@ -561,6 +561,7 @@ def run_paired_replays(
     ofi_recovery: bool = False,
 ) -> dict[str, object]:
     """Run isolated production-composition arms per slippage scenario."""
+    from nifty_scalper_bot.ops.research_jobs import PAIRED_EPOCH_MAX_SECONDS
     from nifty_scalper_bot.storage.replay_archive import archive_fingerprint
 
     if (
@@ -569,7 +570,11 @@ def run_paired_replays(
         or any(not math.isfinite(v) or not 0 <= v <= 100 for v in stress_bps)
     ):
         raise ValueError("paired_replay_invalid_stress")
-    if not math.isfinite(budget_seconds) or not 1 <= budget_seconds <= 1500:
+    split_budget = stress_bps == (25,) and (
+        local_range or adaptive_continuation_distance
+    )
+    ceiling = PAIRED_EPOCH_MAX_SECONDS if split_budget else 1500
+    if not math.isfinite(budget_seconds) or not 1 <= budget_seconds <= ceiling:
         raise ValueError("paired_replay_invalid_budget")
     if regime_profile not in {"baseline", "structural_v2", "captured"}:
         raise ValueError("paired_replay_invalid_regime_profile")
@@ -688,9 +693,6 @@ def run_paired_replays(
         arms = [("baseline", False), (other, True)]
         if ofi_recovery:
             arms.insert(1, ("ofi-adaptive", False))
-        split_budget = stress_bps == (25,) and (
-            local_range or adaptive_continuation_distance
-        )
         for name, enabled in arms:
             destination = output / f"{name}-{bps:g}bps"
             destination.mkdir(parents=True, exist_ok=True)
@@ -770,7 +772,13 @@ def run_paired_replays(
                 break
             limit = 600.0
             if split_budget:
-                limit = remaining / 2 if name == "baseline" else 750.0
+                # Allow 20 ms per recorded event plus startup, with a floor
+                # for short epochs. Reserve equal time for the second arm.
+                events = fidelity.get("event_count")
+                seconds = 60 + events * 0.020 if type(events) is int else 750.0
+                limit = min(ceiling / 2, max(750.0, seconds))
+                if name == "baseline":
+                    limit = min(limit, remaining / 2)
             timeout = min(limit, remaining)
             try:
                 process = subprocess.run(
