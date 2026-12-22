@@ -5,10 +5,12 @@ candles, runs component research and attempts recorded-feed replay; **Replay
 recorded sessions** runs only the captured production feed, without broker login.
 Requests cover 1–90 prior calendar days. Jobs share a single-flight lock. Replay
 sessions normally have a ten-minute timeout and a total 25-minute replay budget.
-Pinned local range and adaptive VWAP distance pairs at 25 bps reserve 25 minutes
-per original epoch (maximum two). The control gets half the remaining comparison
-time after preflight. The candidate gets at most 750 seconds within that same
-deadline. Both children verify the shared audit digest and still validate epoch
+Pinned local range and adaptive VWAP distance pairs at 25 bps reserve up to
+two hours per selected epoch (maximum two). Each arm gets 60 seconds plus
+20 ms per recorded event, bounded between 750 and 3600 seconds and by the
+remaining deadline. The baseline may use at most half the time left after
+preflight. These are compute ceilings, independent of the simulated clock.
+Both children verify the shared audit digest and still validate epoch
 integrity before execution. The off-market gate reserves the full job and grace
 periods. Remaining sessions are reported as deferred. No replay worker receives operator credentials.
 
