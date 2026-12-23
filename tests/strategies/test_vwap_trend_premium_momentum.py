@@ -2072,3 +2072,51 @@ def test_recovered_touch_does_not_bypass_executable_rebreak(
     assert strategy.last_no_vote_reason == reason
     scope = ("NFO:NIFTY2691523400CE", "2026-09-10")
     assert strategy._thesis_anchor_by_scope[scope] == "2026-09-10 04:29:00+00:00"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_guarded_unknown_vwap_only_accepts_executable_retest(monkeypatch, side):
+    for key, value in _ISOLATED_REPLAY_FLAGS.items():
+        monkeypatch.setenv(key, value)
+    for key in ("PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE"):
+        monkeypatch.setenv(key, "false")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    kwargs = {
+        "side": side,
+        "enabled": False,
+        "execution_mode": "LIVE_SIMULATION",
+        "regime": "UNKNOWN",
+        "regime_gate_allowed": True,
+        "regime_guarded_vwap_retest_only": True,
+        "context_fresh": True,
+        "direction_transition": False,
+        "direction_resolution_reason": "spot_futures_agree",
+        "tradable_quote": True,
+        "quote_depth_valid": True,
+        "low": 100.0,
+        "prior_high": 102.0,
+        "bid": 102.9,
+        "ask": 103.1,
+    }
+    _, signal = _evaluate(monkeypatch, **kwargs)
+    assert signal is not None
+    assert signal.metadata["vwap_guarded_unknown_retest"] is True
+    assert signal.metadata["vwap_continuation_proof"] == "retest_rebreak"
+    assert signal.metadata["vwap_entry_reference_source"] == "verified_ask"
+
+    for changes in (
+        {"regime_guarded_vwap_retest_only": False},
+        {"regime_gate_allowed": False},
+        {"context_fresh": False},
+        {"direction_transition": True},
+        {"direction_resolution_reason": "fresh_spot_futures_disagreement"},
+        {"prior_low": 100.5, "prior_open": 101.0},
+        {"bid": 102.0, "ask": 102.1},
+        {"data_age_seconds": 30.0},
+        {"quote_depth_valid": False},
+        {"tradable_quote": False},
+        {"is_complete": False},
+        {"execution_mode": "LIVE"},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**kwargs, **changes})
+        assert rejected is None
