@@ -234,6 +234,23 @@ def test_low_quality_underlying_context_rejected(monkeypatch, updates):
     )
 
 
+@pytest.mark.parametrize("confidence", [0.0, None, True, float("inf"), 1.1])
+def test_invalid_canonical_confidence_cannot_inherit_component_confidence(
+    monkeypatch, confidence
+):
+    strategy, signal = _evaluate(
+        monkeypatch,
+        underlying_direction_confidence=confidence,
+        spot_context={"underlying_direction_confidence": 0.95},
+        futures_context={"underlying_direction_confidence": 0.95},
+    )
+
+    assert signal is None
+    assert (
+        strategy.last_no_vote_reason == "trend_momentum_underlying_quality_unconfirmed"
+    )
+
+
 def test_upper_wick_reversal_not_mistaken_for_confirmed_entry(monkeypatch):
     strategy, signal = _evaluate(monkeypatch, high=118.0, history_high=118.0)
 
