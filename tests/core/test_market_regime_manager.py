@@ -345,3 +345,37 @@ def test_guarded_unknown_vwap_requires_isolated_adjacent_structural_evidence(
     assert not manager.can_trade(context=context)
     manager.ingest_snapshot(observation(now - 65, risk=1.0))
     assert not manager.can_trade(context=context)
+
+    def check_futures(**updates):
+        gate = MarketRegimeManager(
+            MarketRegimeDetector(),
+            regime_settings={"require_completed_evidence": True},
+            transition_confirmations=2,
+        )
+        for age in (125, 65):
+            sample = observation(now - age, reason="futures_range_evidence_unverified")
+            sample.adjustments.update(
+                structural_selection_policy="futures_led",
+                futures_structure_status="structure_ambiguous",
+                futures_trend_failures=("efficiency",),
+                future_verified_completed_bars=95,
+                future_local_30bar_displacement_atr=2.4,
+                shadow_continuation_side=None,
+                shadow_continuation_status="directional_structure_ambiguous",
+            )
+            sample.adjustments.update(updates)
+            gate.ingest_snapshot(sample)
+            if age == 125:
+                assert not gate.can_trade(context=context)
+        assert not gate.can_trade()
+        return gate.can_trade(context=context)
+
+    assert check_futures()
+    assert not check_futures(future_local_30bar_displacement_atr=-2.4)
+    assert not check_futures(future_verified_completed_bars=None)
+    assert not check_futures(futures_structure_status="range_volume_below_floor")
+    assert not check_futures(futures_trend_failures=("efficiency", "displacement"))
+    assert not check_futures(futures_trend_failures=("efficiency", "ema_direction"))
+    assert not check_futures(volatility_risk_confidence=0.1)
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    assert not check_futures()

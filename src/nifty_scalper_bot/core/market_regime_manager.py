@@ -23,7 +23,8 @@ The same accepted directional bar can wake a waiting candidate for reevaluation.
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Broker-free replay
 may request a scoped VWAP retest evaluation of confirmed structural ambiguity;
-missing evidence and all independent safety gates remain binding. Raw EVENT and
+only efficiency may fail for a futures-led continuation candidate.
+Missing evidence and all independent safety gates remain binding. Raw EVENT and
 VOLATILE thresholds are checked at the latest observation; execution routing
 uses current safety regimes and confirmed TREND/RANGE transitions. A fresh
 cached spot move beyond the existing event threshold vetoes new entries.
@@ -552,6 +553,42 @@ class MarketRegimeManager:
 
             # Confirm the experimental observation from existing history only.
             # Do not feed it into the authoritative pending-regime state.
+            evidence = snapshot.adjustments
+            if (
+                strict
+                and valid_evidence
+                and incoming is MarketRegime.UNKNOWN
+                and snapshot.reason in {
+                    "futures_range_evidence_unverified",
+                    "futures_structure_unconfirmed",
+                }
+                and _isolated_broker_replay()
+            ):
+                # Use the classifier's exact failed predicates. Only a noisy
+                # path with intact displacement, EMA and VWAP direction qualifies.
+                move = evidence.get("future_local_30bar_displacement_atr")
+                bars = evidence.get("future_verified_completed_bars")
+                risk = evidence.get("volatility_risk_confidence")
+                candidate = (
+                    evidence.get("structural_selection_policy") == "futures_led"
+                    and evidence.get("futures_structure_status") == "structure_ambiguous"
+                    and evidence.get("futures_trend_failures") == ("efficiency",)
+                    and isinstance(bars, (int, float))
+                    and math.isfinite(bars)
+                    and bars >= 30
+                    and isinstance(move, (int, float))
+                    and math.isfinite(move)
+                    and abs(move) >= 2.0
+                    and not isinstance(risk, bool)
+                    and risk == 0.0
+                )
+                evidence["shadow_continuation_status"] = (
+                    "futures_efficiency_only" if candidate else "directional_structure_ambiguous"
+                )
+                evidence["shadow_continuation_side"] = (
+                    ("CE" if move > 0 else "PE")
+                    if candidate and isinstance(move, (int, float)) else None
+                )
             shadow_side = snapshot.adjustments.get("shadow_continuation_side")
             if shadow_side in ("CE", "PE"):
                 count = 1
@@ -572,6 +609,8 @@ class MarketRegimeManager:
                             continue
                         if (
                             observed_at != expected_at
+                            or observed.adjustments.get("shadow_continuation_status")
+                            != evidence.get("shadow_continuation_status")
                             or observed.adjustments.get("shadow_continuation_side")
                             != shadow_side
                         ):
@@ -1456,9 +1495,14 @@ class MarketRegimeManager:
                     and _isolated_broker_replay()
                     and (context or {}).get("vwap_retest_probe") is True
                     and raw_regime is MarketRegime.UNKNOWN
-                    and raw_snapshot.reason == "range_evidence_unverified"
-                    and raw_snapshot.adjustments.get("shadow_continuation_status")
-                    == "structural_continuation_candidate"
+                    and (
+                        (raw_snapshot.reason, raw_snapshot.adjustments.get("shadow_continuation_status"))
+                        in (
+                            ("range_evidence_unverified", "structural_continuation_candidate"),
+                            ("futures_range_evidence_unverified", "futures_efficiency_only"),
+                            ("futures_structure_unconfirmed", "futures_efficiency_only"),
+                        )
+                    )
                     and raw_snapshot.adjustments.get("shadow_continuation_confirmed")
                     is True
                     and side in {"CE", "PE"}
