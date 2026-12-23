@@ -1448,7 +1448,9 @@ class MarketRegimeManager:
                 # Only the existing adjacent-bar shadow proof may support this
                 # broker-free, option-side-specific continuation experiment.
                 side = str((context or {}).get("symbol") or "").upper()[-2:]
-                volatility_risk = raw_snapshot.adjustments.get("volatility_risk_confidence")
+                volatility_risk = raw_snapshot.adjustments.get(
+                    "volatility_risk_confidence"
+                )
                 guarded_vwap = (
                     strict
                     and _isolated_broker_replay()
@@ -1457,14 +1459,19 @@ class MarketRegimeManager:
                     and raw_snapshot.reason == "range_evidence_unverified"
                     and raw_snapshot.adjustments.get("shadow_continuation_status")
                     == "structural_continuation_candidate"
-                    and raw_snapshot.adjustments.get("shadow_continuation_confirmed") is True
+                    and raw_snapshot.adjustments.get("shadow_continuation_confirmed")
+                    is True
                     and side in {"CE", "PE"}
                     and raw_snapshot.adjustments.get("shadow_continuation_side") == side
                     and isinstance(volatility_risk, (int, float))
                     and not isinstance(volatility_risk, bool)
                     and volatility_risk == 0.0
                     and normalize_regime(getattr(stable_snapshot, "regime", None))
-                    not in {MarketRegime.EVENT, MarketRegime.VOLATILE, MarketRegime.LOW_ACTIVITY}
+                    not in {
+                        MarketRegime.EVENT,
+                        MarketRegime.VOLATILE,
+                        MarketRegime.LOW_ACTIVITY,
+                    }
                 )
                 if guarded_vwap:
                     reasons.append("regime_guarded_vwap_retest_only")
@@ -1508,7 +1515,10 @@ class MarketRegimeManager:
                         allowed = False
                         reasons.append("regime_evidence_changed_before_entry")
                 if expected_regime is not None and (
-                    (normalize_regime(expected_regime) is MarketRegime.UNKNOWN and not guarded_vwap)
+                    (
+                        normalize_regime(expected_regime) is MarketRegime.UNKNOWN
+                        and not guarded_vwap
+                    )
                     or normalize_regime(expected_regime) is not raw_regime
                     or normalize_regime(getattr(snapshot, "regime", None))
                     is not raw_regime

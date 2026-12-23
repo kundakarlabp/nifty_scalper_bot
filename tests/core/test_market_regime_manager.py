@@ -282,8 +282,14 @@ def test_guarded_unknown_vwap_requires_isolated_adjacent_structural_evidence(
     for key in ("REPLAY_ISOLATED_PROCESS", "BROKER_SIMULATION"):
         monkeypatch.setenv(key, "true")
     for key in (
-        "ALLOW_REAL_BROKER", "ALLOW_NETWORK", "ENABLE_LIVE", "ENABLE_LIVE_TRADING",
-        "ORDERS__ENABLE_LIVE", "PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE",
+        "ALLOW_REAL_BROKER",
+        "ALLOW_NETWORK",
+        "ENABLE_LIVE",
+        "ENABLE_LIVE_TRADING",
+        "ORDERS__ENABLE_LIVE",
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
     ):
         monkeypatch.setenv(key, "false")
     monkeypatch.setenv("EXECUTION_MODE", "LIVE_SIMULATION")
@@ -333,7 +339,9 @@ def test_guarded_unknown_vwap_requires_isolated_adjacent_structural_evidence(
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     assert not manager.can_trade(context=context)
     monkeypatch.setenv("ALLOW_REAL_BROKER", "false")
-    manager.ingest_snapshot(observation(now - 65, reason="insufficient_regime_features"))
+    manager.ingest_snapshot(
+        observation(now - 65, reason="insufficient_regime_features")
+    )
     assert not manager.can_trade(context=context)
     manager.ingest_snapshot(observation(now - 65, risk=1.0))
     assert not manager.can_trade(context=context)
