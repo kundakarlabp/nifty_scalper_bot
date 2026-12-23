@@ -6,6 +6,7 @@
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
 One normalized regime and executable quote serve all continuation checks.
+Explicit canonical direction confidence cannot be replaced by component values.
 Chronological thesis resets cannot rewind a newer same-session anchor.
 An expired cached LIVE TREND thesis can recover a missed adjacent completed
 session-VWAP crossing using its verified as-of reference, not an above-VWAP
@@ -598,14 +599,20 @@ class VWAPProStrategy(EliteStrategy):
                 or ""
             ).upper()
             context_age_seconds = resolve_context_age_seconds(indicators)
+            # An explicit canonical zero or invalid value must not be
+            # replaced by a stronger, potentially older component observation.
+            raw_confidence = indicators.get(
+                "underlying_direction_confidence",
+                spot_ctx.get(
+                    "underlying_direction_confidence",
+                    fut_ctx.get("underlying_direction_confidence", 0.0),
+                ),
+            )
             try:
-                underlying_direction_confidence = float(
-                    indicators.get("underlying_direction_confidence")
-                    or spot_ctx.get("underlying_direction_confidence")
-                    or fut_ctx.get("underlying_direction_confidence")
-                    or 0.0
-                )
-            except (TypeError, ValueError):
+                underlying_direction_confidence = float(raw_confidence)
+                if isinstance(raw_confidence, bool) or not 0.0 <= underlying_direction_confidence <= 1.0:
+                    underlying_direction_confidence = 0.0
+            except (TypeError, ValueError, OverflowError):
                 underlying_direction_confidence = 0.0
 
             def _optional_float(value: Any) -> float | None:
