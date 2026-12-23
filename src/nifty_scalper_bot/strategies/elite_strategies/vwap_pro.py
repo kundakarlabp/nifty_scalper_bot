@@ -5,6 +5,8 @@
 
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
+In isolated guarded replay a completed hold may defer body-size proof to
+the mandatory prior VWAP retest and executable rebreak.
 One normalized regime and executable quote serve all continuation checks.
 Strict continuation reuses the momentum profile’s completed direction checks.
 Explicit canonical direction confidence cannot be replaced by component values.
@@ -1320,7 +1322,12 @@ class VWAPProStrategy(EliteStrategy):
 
             trend_retest_extension_confirmed = False
             if premium_momentum_required:
-                if not momentum_continuation_confirmed:
+                # Defer only the body-size floor. The guarded path below
+                # cannot emit without a completed retest and executable rebreak.
+                if not momentum_continuation_confirmed and not (
+                    guarded_unknown and continuation_hold_confirmed
+                    and slope_support and not retest_extension_candidate
+                ):
                     self._no_vote("trend_momentum_premium_not_confirmed")
                     return None
                 trend_momentum_close_location = (

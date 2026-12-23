@@ -2120,3 +2120,19 @@ def test_guarded_unknown_vwap_only_accepts_executable_retest(monkeypatch, side):
     ):
         _, rejected = _evaluate(monkeypatch, **{**kwargs, **changes})
         assert rejected is None
+
+    # A 0.28 ATR bullish body still clears the completed prior high.
+    small = {**kwargs, "enabled": True, "open": 101.6}
+    _, held = _evaluate(monkeypatch, **small)
+    assert held is not None
+    assert held.metadata["momentum_continuation_confirmed"] is False
+    assert held.metadata["vwap_continuation_proof"] == "retest_rebreak"
+    for changes in (
+        {"prior_low": 100.5, "prior_open": 101.0},
+        {"bid": 102.0, "ask": 102.1},
+        {"volume": 950.0},
+        {"is_complete": False},
+        {"regime": "TREND", "regime_guarded_vwap_retest_only": False},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**small, **changes})
+        assert rejected is None
