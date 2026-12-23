@@ -6,6 +6,7 @@
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
 One normalized regime and executable quote serve all continuation checks.
+Strict continuation reuses the momentum profile’s completed direction checks.
 Explicit canonical direction confidence cannot be replaced by component values.
 Chronological thesis resets cannot rewind a newer same-session anchor.
 An expired cached LIVE TREND thesis can recover a missed adjacent completed
@@ -1528,12 +1529,14 @@ class VWAPProStrategy(EliteStrategy):
             missed_touch_recovered = False
             local_anchor_admitted = False
             if self._strict_continuation_enabled and setup_type == "vwap_continuation":
-                if not trend_regime_eligible:
-                    self._no_vote("vwap_quality_regime_not_trend")
-                    return None
-                if not strong_fresh_trend_context:
-                    self._no_vote("vwap_quality_underlying_unconfirmed")
-                    return None
+                # The momentum profile already checked both immutable inputs.
+                if not premium_momentum_required:
+                    if not trend_regime_eligible:
+                        self._no_vote("vwap_quality_regime_not_trend")
+                        return None
+                    if not strong_fresh_trend_context:
+                        self._no_vote("vwap_quality_underlying_unconfirmed")
+                        return None
                 try:
                     current_ts = datetime.fromisoformat(
                         _normalize_thesis_anchor(confirmed_bar["timestamp"])
