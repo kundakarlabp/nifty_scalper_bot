@@ -17,7 +17,8 @@ Runtime role:
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
   decisions for trace-matched runner attribution without changing admission.
-  Preserve per-strategy rejection evidence through the combiner and sample
+  Supply SMC with the live decision time before it emits a trigger vote.
+Preserve per-strategy rejection evidence through the combiner and sample
   pre-invocation regime/direction denials through the same bounded no-vote path.
 - get_regime_hard_block_count exposes the existing cumulative option-evaluation
   safety vetoes for accurate, read-only runner interval summaries.
@@ -4230,6 +4231,8 @@ class StrategyManager(_BaseStrategyManager):
                         if isinstance(model, t.Mapping) and model:
                             indicators.update(model)
                 if strategy_name == "SMC":
+                    if self._is_live_mode():
+                        indicators["smc_evaluation_epoch"] = time.time()
                     now = time.monotonic()
                     last_diag_map = getattr(self, "_smc_history_diag_last_emitted", {})
                     if not isinstance(last_diag_map, dict):

@@ -5,6 +5,7 @@ options and emit candidates only when directional, temporal and local
 confirmation conditions hold. Safety boundary: manager enrichment must
 timestamp every live local indicator used to corroborate the sweep;
 StrategyManager and the live-safety guard independently own final admission.
+Live sweep age includes elapsed decision time even without a quote timestamp.
 A trend sweep needs distinct volume, timed structure, or retest/reclaim proof;
 price displacement alone is not sufficient.
 """
@@ -1044,6 +1045,15 @@ class SMCStrategy(EliteStrategy):
                     (observation_ts - event["sweep_ts"]).total_seconds() / 60.0,
                 )
 
+                if is_live and "smc_evaluation_epoch" in indicators:
+                    # Never let a missing tick or a lagging bar revive an old sweep.
+                    epoch = _safe_float(indicators["smc_evaluation_epoch"])
+                    if epoch is None or epoch <= 0:
+                        self._no_vote("live_smc_clock_unavailable")
+                        return None
+                    age_minutes = max(
+                        age_minutes, (epoch - event["sweep_ts"].timestamp()) / 60.0
+                    )
                 if age_minutes > max_age_minutes:
                     self._events.pop(event_key, None)
                     self._no_vote("smc_sweep_expired")
