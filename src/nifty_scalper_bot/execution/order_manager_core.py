@@ -52,6 +52,11 @@ Safe-edit notes:
   completed portfolio entry.
 - Restored broker SL/SL-M order types retain stop semantics; unknown persisted
   types are rejected rather than silently replaced with LIMIT or MARKET.
+- cancel_order unregisters a virtual bracket or marks CANCELLED only after
+  broker-confirmed terminal zero-fill status; filled, partial, pending, or
+  unknown states preserve protection and return False. _verify_restored_orders
+  uses non-cached orderbooks in LIVE and never cancels restored non-final
+  orders solely because they are absent from the broker orderbook.
 """
 
 from __future__ import annotations
@@ -8774,46 +8779,158 @@ class OrderManager:
         order = self._refresh_order(order_id)
         return order.status
 
+    def _fetch_broker_orders_strict(self) -> list[Mapping[str, Any]] | None:
+        """Fetch and validate broker orders, disabling cache fallback in LIVE."""
+        get_orders = getattr(self._broker, "get_orders", None)
+        orders_attr = getattr(self._broker, "orders", None)
+        live = self.is_live_mode()
+        try:
+            if callable(get_orders):
+                if live:
+                    raw = self._call_broker(get_orders, allow_cache_fallback=False)
+                else:
+                    raw = self._call_broker(get_orders)
+            elif not live and callable(orders_attr):
+                raw = self._call_broker(orders_attr)
+            else:
+                self._logger.warning(
+                    "BROKER_ORDERBOOK_STRICT_FETCH_UNAVAILABLE live=%s", live
+                )
+                return None
+        except Exception as exc:  # noqa: BLE001 - fail closed on fetch error
+            self._logger.warning(
+                "BROKER_ORDERBOOK_STRICT_FETCH_FAILED live=%s error=%s",
+                live,
+                self._sanitize_broker_error(exc),
+            )
+            return None
+        if not isinstance(raw, list) or any(
+            not isinstance(row, Mapping) for row in raw
+        ):
+            self._logger.warning(
+                "BROKER_ORDERBOOK_INVALID_PAYLOAD payload_type=%s",
+                type(raw).__name__,
+            )
+            return None
+        return raw
+
     def cancel_order(self, order_id: str) -> bool:
-        """Cancel an order. Intercepts Virtual Brackets for clean shutdown."""
+        """Cancel an order without dropping protection before broker proof."""
 
         self._validate_execution_adapter()
-        # 1. Intercept Virtual Bracket Cancellation
-        if self._bracket_manager:
-            # If strategy tries to cancel the Entry ID, it implies "Abort Trade"
-            # We verify if this ID is tracked as a bracket
-            bracket = self._bracket_manager.get_bracket(order_id)
-            if bracket:
-                self._logger.info(f"🗑️ Cancelling Virtual Bracket {order_id}")
-                self._bracket_manager.unregister_bracket(order_id)
-                # We continue to cancel the physical order just in case it's still OPEN at broker
-        # ✅ OPTIMIZATION: Don't cancel if already finished
         with self._lock:
             order = self._orders.get(order_id)
-            if order and order.status in [
-                OrderStatus.FILLED,
-                OrderStatus.CANCELLED,
-                OrderStatus.REJECTED,
-            ]:
-                self._logger.info(
-                    f"⏭️ Skipping cancel for {order_id}: Already {order.status.name}"
-                )
-                return True
+            if order is not None:
+                if order.status == OrderStatus.FILLED or (
+                    int(getattr(order, "filled_quantity", 0) or 0) > 0
+                ):
+                    self._logger.info(
+                        "Skipping cancel for %s: filled_quantity=%s status=%s",
+                        order_id,
+                        order.filled_quantity,
+                        order.status.name,
+                    )
+                    return False
+                if order.status in {
+                    OrderStatus.CANCELLED,
+                    OrderStatus.REJECTED,
+                    OrderStatus.EXPIRED,
+                }:
+                    self._logger.info(
+                        "Skipping cancel for %s: already %s with zero fill",
+                        order_id,
+                        order.status.name,
+                    )
+                    return True
 
-        # 2. Standard Broker Cancel
         cancel = getattr(self._broker, "cancel_order", None)
         if cancel is None:
             raise NotImplementedError("Broker does not support order cancellation")
 
         try:
             response = self._call_broker(cancel, order_id)
-            success = bool(response)
-            if success:
-                self._update_local_status(order_id, OrderStatus.CANCELLED)
-            return success
-        except Exception as e:
-            self._logger.warning(f"Cancel failed for {order_id}: {e}")
+        except Exception as exc:  # noqa: BLE001 - preserve protection on error
+            self._logger.warning("Cancel failed for %s: %s", order_id, exc)
             return False
+
+        if not bool(response):
+            return False
+
+        broker_orders = self._fetch_broker_orders_strict()
+        matched_row: Mapping[str, Any] | None = None
+        if broker_orders is not None:
+            target = str(order_id)
+            for row in broker_orders:
+                if str(row.get("order_id") or "") == target:
+                    matched_row = row
+                    break
+
+        if matched_row is None:
+            self._logger.warning(
+                "CANCEL_UNCONFIRMED_PENDING_RECONCILIATION order_id=%s reason=%s",
+                order_id,
+                (
+                    "orderbook_unavailable"
+                    if broker_orders is None
+                    else "order_missing_from_orderbook"
+                ),
+            )
+            return False
+
+        self.apply_broker_order_update(str(order_id), dict(matched_row))
+
+        raw_filled = matched_row.get("filled_quantity")
+        broker_filled_zero = False
+        if raw_filled is not None and raw_filled != "":
+            try:
+                filled_num = float(raw_filled)
+                broker_filled_zero = (
+                    math.isfinite(filled_num)
+                    and filled_num.is_integer()
+                    and int(filled_num) == 0
+                )
+            except (TypeError, ValueError, OverflowError):
+                broker_filled_zero = False
+
+        terminal_zero_statuses = {
+            OrderStatus.CANCELLED,
+            OrderStatus.REJECTED,
+            OrderStatus.EXPIRED,
+        }
+        with self._lock:
+            updated = self._orders.get(order_id)
+            final_status = (
+                updated.status
+                if updated is not None
+                else self._parse_status(matched_row.get("status"))
+            )
+            local_filled = (
+                int(getattr(updated, "filled_quantity", 0) or 0)
+                if updated is not None
+                else 0
+            )
+
+        if (
+            final_status in terminal_zero_statuses
+            and local_filled == 0
+            and broker_filled_zero
+        ):
+            if (
+                self._bracket_manager is not None
+                and self._bracket_manager.get_bracket(order_id) is not None
+            ):
+                self._bracket_manager.unregister_bracket(order_id)
+            return True
+
+        self._logger.warning(
+            "CANCEL_NOT_TERMINAL_ZERO_FILL order_id=%s status=%s local_filled=%s "
+            "broker_filled_zero=%s",
+            order_id,
+            final_status.name,
+            local_filled,
+            broker_filled_zero,
+        )
+        return False
 
     def cancel_pending_orders(self) -> list[str]:
         """Cancel all known pending orders and return cancelled IDs."""
@@ -9915,10 +10032,10 @@ class OrderManager:
 
     def _verify_restored_orders(self) -> None:
         """
-        Startup Hygiene: Verify all 'PENDING' restored orders against Broker.
-        Uses BULK FETCH to avoid API rate limits and clean up 'Phantom' orders.
+        Startup Hygiene: Verify all non-final restored orders against broker.
+        Uses strict non-cached bulk fetch in LIVE and never cancels orders
+        solely because they are absent from the broker orderbook.
         """
-        # 1. Identify what needs verification (Non-Final states)
         with self._lock:
             to_verify = [
                 oid
@@ -9936,55 +10053,61 @@ class OrderManager:
             return
 
         self._logger.info(
-            f"🔍 Verifying {len(to_verify)} restored orders with broker..."
+            "Verifying %d restored orders with broker...",
+            len(to_verify),
         )
 
         try:
-            # 2. BULK FETCH (One API Call) - Safe & Fast
-            all_remote = []
-            if hasattr(self._broker, "orders"):
-                all_remote = self._broker.orders()
-            elif hasattr(self._broker, "get_orders"):
-                all_remote = self._broker.get_orders()
-            else:
-                self._logger.warning("Broker does not support bulk verify. Skipping.")
+            all_remote = self._fetch_broker_orders_strict()
+            if all_remote is None:
+                self._logger.warning(
+                    "RESTORED_ORDERS_VERIFY_SKIPPED_INVALID_ORDERBOOK count=%d",
+                    len(to_verify),
+                )
                 return
 
-            if not all_remote:
-                # If broker returns empty list, ALL pending orders are ghosts.
-                # But we must be careful. Let's assume connection is good.
-                pass
+            remote_map = {
+                str(o.get("order_id")): o for o in all_remote if o.get("order_id")
+            }
 
-            # Map remote orders for O(1) lookup
-            remote_map = {str(o.get("order_id")): o for o in all_remote}
-
-            # 3. Reconcile
             verified_count = 0
-            stale_count = 0
+            unverified_count = 0
 
             for oid in to_verify:
                 if oid in remote_map:
-                    # Order exists on broker -> Update local state
-                    self.on_order_update(remote_map[oid])
+                    self.on_order_update(dict(remote_map[oid]))
                     verified_count += 1
                 else:
-                    # Order MISSING on broker -> It is a Phantom/Ghost. Kill it.
-                    with self._lock:
-                        if oid in self._orders:
-                            self._orders[oid].status = OrderStatus.CANCELLED
-                            self._orders[oid].rejection_reason = (
-                                "Stale/Phantom Order cleaned on startup"
-                            )
-                    stale_count += 1
+                    unverified_count += 1
+                    reason = (
+                        "empty_broker_orderbook"
+                        if not all_remote
+                        else "missing_from_broker_orderbook"
+                    )
+                    self._logger.warning(
+                        "RESTORED_ORDER_UNVERIFIED_MISSING_ON_BROKER "
+                        "order_id=%s remote_order_count=%d reason=%s",
+                        oid,
+                        len(all_remote),
+                        reason,
+                        extra={
+                            "event": "RESTORED_ORDER_UNVERIFIED_MISSING_ON_BROKER",
+                            "order_id": oid,
+                            "remote_order_count": len(all_remote),
+                            "reason": reason,
+                        },
+                    )
 
             self._logger.info(
-                f"✅ Verification Complete: {verified_count} synced, {stale_count} phantoms cleaned."
+                "Verification Complete: %d synced, %d unverified kept open.",
+                verified_count,
+                unverified_count,
             )
-            # Save the cleaned state immediately
-            self.save_orders()
+            if verified_count > 0:
+                self.save_orders()
 
         except Exception as e:
-            self._logger.error(f"❌ Failed to verify restored orders: {e}")
+            self._logger.error("Failed to verify restored orders: %s", e)
 
     def _monitor_orders(self) -> None:
         """
