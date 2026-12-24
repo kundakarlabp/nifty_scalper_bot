@@ -849,11 +849,18 @@ def test_smc_manager_option_retest_and_reclaim_do_not_use_pre_sweep_bars(
 
 
 @pytest.mark.parametrize(
-    ("quote_age_seconds", "should_vote"),
-    [(290, True), (315, False)],
+    ("quote_age_seconds", "decision_age", "should_vote"),
+    [
+        (290, None, True),
+        (315, None, False),
+        (None, 300.0, True),
+        (None, 340.092, False),
+        (290, 300.1, False),
+        (315, 290.0, False),
+    ],
 )
 def test_smc_live_sweep_expires_by_quote_time_not_stale_bar_clock(
-    monkeypatch, quote_age_seconds: int, should_vote: bool
+    monkeypatch, quote_age_seconds, decision_age, should_vote: bool
 ) -> None:
     """Do not extend five-minute setups using a lagging completed candle."""
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
@@ -866,13 +873,17 @@ def test_smc_live_sweep_expires_by_quote_time_not_stale_bar_clock(
     assert strategy.generate_signal(CE, indicators, 102.0) is None
     rows.append(_bar(31, open_=23984, high=23999, low=23982, close=23997, volume=2100))
     indicators["latest_bar_ts"] = rows[-1]["timestamp"]
-    quote_time = sweep["timestamp"] + timedelta(seconds=quote_age_seconds)
-    indicators["last_tick_ts_ms"] = int(quote_time.timestamp() * 1000)
+    if quote_age_seconds is not None:
+        quote_time = sweep["timestamp"] + timedelta(seconds=quote_age_seconds)
+        indicators["last_tick_ts_ms"] = int(quote_time.timestamp() * 1000)
+    if decision_age is not None:
+        sweep_epoch = sweep["timestamp"].timestamp()
+        indicators["smc_evaluation_epoch"] = sweep_epoch + decision_age
     signal = strategy.generate_signal(CE, indicators, 103.0)
     if should_vote:
         assert signal is not None
         assert signal.metadata["sweep_age_minutes"] == pytest.approx(
-            quote_age_seconds / 60.0, abs=0.0001
+            max(quote_age_seconds or 0, decision_age or 0) / 60.0, abs=0.0001
         )
     else:
         assert signal is None
