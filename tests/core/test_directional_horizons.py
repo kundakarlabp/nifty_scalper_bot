@@ -170,7 +170,7 @@ def test_research_candidate_can_evaluate_reliable_horizon_disagreement(
     assert "session_bias_ce" in reasons
 
 
-def test_missing_ema_structure_remains_hard_blocked_despite_session_bias(
+def test_missing_ema_structure_does_not_become_a_new_hard_blocker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _enable_isolated_horizon_research(monkeypatch)
@@ -185,10 +185,24 @@ def test_missing_ema_structure_remains_hard_blocked_despite_session_bias(
         },
         role="futures_context",
     )
-    assert direction is None
-    assert confidence == 0.0
+    assert direction == "PE"
+    assert confidence >= 0.80
+    assert "current_structure_unavailable" in reasons
+    assert "session_bias_trend_fallback" in reasons
     assert "horizon_disagreement" not in reasons
-    assert "direction_requires_location_and_trend" in reasons
+
+    blocked, blocked_confidence, blocked_reasons = manager._derive_context_direction(
+        {
+            "close": 99.0,
+            "vwap": 100.0,
+            "ema_50": 100.0,
+            "atr": 2.0,
+        },
+        role="futures_context",
+    )
+    assert blocked is None
+    assert blocked_confidence == 0.0
+    assert "direction_requires_location_and_trend" in blocked_reasons
 
 
 def test_nonfinite_session_slope_is_unreliable_not_horizon_disagreement() -> None:

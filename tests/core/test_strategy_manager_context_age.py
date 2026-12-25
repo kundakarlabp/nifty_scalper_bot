@@ -417,12 +417,11 @@ def test_atr_noise_does_not_create_a_false_ema_trend_conflict() -> None:
         },
         role="futures_context",
     )
-    # Session slope cannot replace inconclusive EMA9/21 structure.
-    assert direction is None
-    assert confidence == 0.0
+    # Noise-floor EMA is inconclusive structure, not an opposing trend vote.
+    assert direction == "CE"
+    assert confidence > 0
     assert "ema_fast_above_slow" not in reasons
     assert "direction_price_inside_atr_noise_floor" in reasons
-    assert "direction_requires_location_and_trend" in reasons
     assert "horizon_disagreement" not in reasons
 
 

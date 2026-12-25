@@ -31,7 +31,8 @@ Preserve per-strategy rejection evidence through the combiner and sample
   records cumulative session VWAP slope as session_bias, separate from
   EMA9/21 current_structure. Reliable horizon disagreement is not missing
   data and is not an automatic TRANSITION; LIVE stays fail-closed unless an
-  isolated replay research candidate is explicitly enabled.
+  isolated replay research candidate is explicitly enabled. Unavailable EMA
+  structure is not a new hard blocker when location and session bias agree.
 - Context snapshots retain actual same-contract market time and quote VWAP.
   Log the source evidence and unresolved reasons on direction state changes.
 
@@ -2893,6 +2894,17 @@ class StrategyManager(_BaseStrategyManager):
 
         location_side = _family_side(location_votes, "price_location")
         trend_side = _family_side(trend_votes, "trend_structure")
+        # EMA9/21 owns current_structure when it is conclusive. Session slope
+        # stays background bias then, and is not mixed into the trend bucket.
+        # If EMA structure is not yet available, keep the prior warmup path:
+        # a conclusive session bias may corroborate location rather than
+        # becoming a new hard blocker.
+        if trend_side is None and horizon_state["current_structure"] is None:
+            session_bias = horizon_state["session_bias"]
+            if session_bias in {"CE", "PE"}:
+                trend_side = session_bias
+                reasons.append("current_structure_unavailable")
+                reasons.append("session_bias_trend_fallback")
         if location_side is None or trend_side is None:
             return None, 0.0, [*reasons, "direction_requires_location_and_trend"]
         if location_side != trend_side:
