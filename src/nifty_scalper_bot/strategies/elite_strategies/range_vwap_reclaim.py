@@ -28,8 +28,9 @@ de-duplication; the manager, runner and broker own execution and protection.
 Entry lifecycle: notify_entry_accepted and notify_entry_rejected use existing
 StrategyManager callbacks; exact setup/consumption state is restored and
 write-verified through PositionManager's same-day risk circuit before LIVE
-emission; only a proven manager non-forward or pre-broker capacity rejection
-releases a reservation.
+emission (failed emit persistence rolls back the in-memory reservation); only
+a proven manager non-forward or pre-broker capacity rejection releases a
+reservation.
 assess_option_cost_risk models the bid-price stop trigger separately from
 an adverse stop liquidation fill and preserves decay in the stalled-exit diagnostic.
 Safety: LIVE requires an explicit pilot opt-in, attested reversal and quote
@@ -2069,6 +2070,9 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             self._consumed_excursions.add(excursion_key)
             self._pending_excursions[setup_id] = excursion_key
             if not self._persist_guard():
+                self._seen.discard(setup_id)
+                self._consumed_excursions.discard(excursion_key)
+                self._pending_excursions.pop(setup_id, None)
                 self._no_vote("range_durable_setup_reservation_failed")
                 return None
         active_opportunity = self._active_opportunity
