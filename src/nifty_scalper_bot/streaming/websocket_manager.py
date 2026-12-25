@@ -6,6 +6,8 @@ Runtime role:
 - Preserve KiteTicker host-local naive event time as an aware instant at ingress.
 - Consumes clean token sets from MDM; ignores data callbacks from retired sessions.
 - Detects silent or stale subscribed streams; pong alone cannot restore readiness.
+- Best-effort ticker close failures during connect/reconnect never abort retry
+  scheduling; empty batches or failed MDM dispatch cannot restore healthy state.
 - set_order_update_callback delivers Kite account order postbacks serially to
   the canonical order owner off the market tick thread.
 - Must not contain futures/options business logic."""
@@ -696,9 +698,12 @@ class WebSocketManager:
             if ticker is not None:
                 try:
                     await asyncio.to_thread(ticker.close)
-                except Exception as e:
-                    self._logger.exception("Unhandled exception", exc_info=True)
-                    raise  # Best effort cleanup
+                except Exception as exc:  # noqa: BLE001
+                    self._logger.warning(
+                        "Best-effort ticker close failed during _connect_once: %s",
+                        exc,
+                        extra={"event": "ws_connect_cleanup_failed"},
+                    )
             self._ticker = None
             self._schedule_reconnect("connect_failure")
 
@@ -751,9 +756,12 @@ class WebSocketManager:
                     self._make_ticker_close_safe(self._ticker)
                     try:
                         await asyncio.to_thread(self._ticker.close)
-                    except Exception as e:
-                        self._logger.exception("Unhandled exception", exc_info=True)
-                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        self._logger.warning(
+                            "Ticker close failed in _reconnect_loop: %s",
+                            exc,
+                            extra={"event": "ws_reconnect_cleanup_failed"},
+                        )
                     self._ticker = None
                 await self._connect_once(reason="reconnect")
                 if self._connected.is_set():
@@ -1000,15 +1008,19 @@ class WebSocketManager:
         market_data_manager = getattr(self, "_market_data_manager", None)
         process_ticks = getattr(market_data_manager, "process_ticks", None)
         dispatched_to_mdm = False
+        process_failed = False
         if callable(process_ticks):
             try:
                 process_ticks(ticks)
                 dispatched_to_mdm = True
             except Exception as exc:
+                process_failed = True
                 self._logger.error("Failure in _on_ticks.process_ticks: %s", exc)
 
         # MDM dispatch can outlive a concurrent disconnect or ticker swap.
         if self._shutdown or self._manual_disconnect or ws is not self._ticker:
+            return
+        if not ticks or process_failed:
             return
 
         now = time.monotonic()
