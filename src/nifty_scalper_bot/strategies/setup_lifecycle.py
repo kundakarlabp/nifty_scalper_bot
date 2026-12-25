@@ -4,6 +4,8 @@ Strategies own setup semantics; StrategyManager owns arbitration; Runner owns
 structural execution validation; execution owners remain unchanged. This module
 owns only the shared, bounded lifecycle record keyed by structural setup identity.
 Snapshot terminal reasons count retained unique setups, not evaluation attempts.
+Rotation expiry uses the active subscribed option universe, not the ATM pointer
+alone, so an armed contract that remains subscribed is not closed as rotated.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import time
 from collections import Counter, OrderedDict
 from dataclasses import asdict, dataclass
 from enum import StrEnum
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from nifty_scalper_bot.utils.logging import get_logger
 
@@ -171,14 +173,19 @@ class SetupLifecycleRegistry:
         return record
 
     def expire_unselected_option_setups(
-        self, selected_ce: str, selected_pe: str
+        self,
+        selected_ce: str,
+        selected_pe: str,
+        active_option_symbols: Iterable[object] | None = None,
     ) -> int:
-        """Close observability records for option contracts no longer selected.
+        """Close observability records for option contracts dropped from the basket.
 
         This registry is observational only: expiration must never cancel orders,
         invalidate strategy-native state or change any execution admission gate.
         An incomplete/invalid contract selection is not sufficient proof that an
-        earlier setup has expired.
+        earlier setup has expired. A routine ATM pointer shift is also not proof:
+        expiration requires the armed contract to be absent from the active
+        subscribed option universe.
         """
         ce = str(selected_ce or "").strip()
         pe = str(selected_pe or "").strip()
@@ -189,7 +196,15 @@ class SetupLifecycleRegistry:
             or not pe.endswith("PE")
         ):
             return 0
+        if active_option_symbols is None:
+            return 0
         selected = {ce, pe}
+        for raw in active_option_symbols:
+            symbol = str(raw or "").strip()
+            if symbol.startswith("NFO:") and symbol.endswith(("CE", "PE")):
+                selected.add(symbol)
+        if not selected:
+            return 0
         expired = 0
         with self._lock:
             old_setups = [
