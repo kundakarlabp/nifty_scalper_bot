@@ -274,3 +274,108 @@ def test_regime_log_throttle_keys_ignore_context_but_preserve_real_reasons(
         "ctx_c",
     ]
     assert calls[2][2]["interval_sec"] == 60.0
+
+
+def test_guarded_unknown_vwap_requires_isolated_adjacent_structural_evidence(
+    monkeypatch,
+) -> None:
+    for key in ("REPLAY_ISOLATED_PROCESS", "BROKER_SIMULATION"):
+        monkeypatch.setenv(key, "true")
+    for key in (
+        "ALLOW_REAL_BROKER",
+        "ALLOW_NETWORK",
+        "ENABLE_LIVE",
+        "ENABLE_LIVE_TRADING",
+        "ORDERS__ENABLE_LIVE",
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+    ):
+        monkeypatch.setenv(key, "false")
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE_SIMULATION")
+    now = 1_800_000_125.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    manager = MarketRegimeManager(
+        MarketRegimeDetector(),
+        regime_settings={"require_completed_evidence": True},
+        transition_confirmations=2,
+    )
+    context = {"symbol": "NFO:NIFTY2691523400CE", "vwap_retest_probe": True}
+
+    def observation(stamp, *, reason="range_evidence_unverified", risk=0.0):
+        return RegimeSnapshot(
+            symbol="NIFTY",
+            regime="unknown",
+            confidence=0.0,
+            reason=reason,
+            updated_at=stamp + 60,
+            adjustments={
+                "completed_bar_timestamp": stamp,
+                "shadow_continuation_status": "structural_continuation_candidate",
+                "shadow_continuation_side": "CE",
+                "volatility_risk_confidence": risk,
+            },
+        )
+
+    manager.ingest_snapshot(observation(now - 125))
+    assert not manager.evaluate_trade(context=context).allowed
+    manager.ingest_snapshot(observation(now - 65))
+    decision = manager.evaluate_trade(context=context)
+    assert decision.allowed
+    assert decision.regime == "unknown"
+    assert "regime_guarded_vwap_retest_only" in decision.reasons
+    assert not manager.can_trade()
+    assert not manager.can_trade(context={**context, "symbol": "NFO:NIFTY2691523400PE"})
+    assert manager.can_trade(
+        context=context,
+        expected_regime="UNKNOWN",
+        expected_completed_bar_timestamp=now - 65,
+    )
+    assert not manager.can_trade(
+        context=context,
+        expected_regime="UNKNOWN",
+        expected_completed_bar_timestamp=now - 125,
+    )
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    assert not manager.can_trade(context=context)
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "false")
+    manager.ingest_snapshot(
+        observation(now - 65, reason="insufficient_regime_features")
+    )
+    assert not manager.can_trade(context=context)
+    manager.ingest_snapshot(observation(now - 65, risk=1.0))
+    assert not manager.can_trade(context=context)
+
+    def check_futures(**updates):
+        gate = MarketRegimeManager(
+            MarketRegimeDetector(),
+            regime_settings={"require_completed_evidence": True},
+            transition_confirmations=2,
+        )
+        for age in (125, 65):
+            sample = observation(now - age, reason="futures_range_evidence_unverified")
+            sample.adjustments.update(
+                structural_selection_policy="futures_led",
+                futures_structure_status="structure_ambiguous",
+                futures_trend_failures=("efficiency",),
+                future_verified_completed_bars=95,
+                future_local_30bar_displacement_atr=2.4,
+                shadow_continuation_side=None,
+                shadow_continuation_status="directional_structure_ambiguous",
+            )
+            sample.adjustments.update(updates)
+            gate.ingest_snapshot(sample)
+            if age == 125:
+                assert not gate.can_trade(context=context)
+        assert not gate.can_trade()
+        return gate.can_trade(context=context)
+
+    assert check_futures()
+    assert not check_futures(future_local_30bar_displacement_atr=-2.4)
+    assert not check_futures(future_verified_completed_bars=None)
+    assert not check_futures(futures_structure_status="range_volume_below_floor")
+    assert not check_futures(futures_trend_failures=("efficiency", "displacement"))
+    assert not check_futures(futures_trend_failures=("efficiency", "ema_direction"))
+    assert not check_futures(volatility_risk_confidence=0.1)
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    assert not check_futures()

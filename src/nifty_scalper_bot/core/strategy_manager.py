@@ -11,6 +11,8 @@ Runtime role:
   adaptive weighting is applied only after the canonical regime gate passes.
   Preserve one gate decision's raw/stable evidence through final admission.
   Pass that context to the guarded directional VOLATILE VWAP route.
+  Broker-free guarded UNKNOWN evaluation is scoped to VWAPPro retest proof;
+  context votes, canonical raw labels and the final execution recheck survive.
   Age joint direction evidence by the older participating quote.
   Preserve the runner book for denied research without a quote pull.
   Share shadow metadata extraction across allowed and denied contexts.
@@ -3322,7 +3324,7 @@ class StrategyManager(_BaseStrategyManager):
             gate_context = {"component": "strategy_manager", "symbol": symbol}
             try:
                 if isinstance(regime_manager, MarketRegimeManager):
-                    gate_decision = regime_manager.evaluate_trade(context=gate_context)
+                    gate_decision = regime_manager.evaluate_trade(context={**gate_context, "vwap_retest_probe": True})
                     allowed = gate_decision.allowed
                     reasons = gate_decision.reasons
                     regime_snapshot = gate_decision.execution_snapshot
@@ -3461,6 +3463,8 @@ class StrategyManager(_BaseStrategyManager):
         indicators["regime_stable"] = stable_regime_name
         indicators["regime_raw"] = raw_regime_name
         indicators["regime_transition_pending"] = regime_transition_pending
+        guarded_vwap = bool(regime_allowed and "regime_guarded_vwap_retest_only" in regime_reasons)
+        indicators["regime_guarded_vwap_retest_only"] = guarded_vwap
         indicators["regime_gate_allowed"] = regime_allowed
         indicators["regime_confirmed_completed_bars"] = (
             gate_decision.confirmed_completed_bars if gate_decision is not None else 0
@@ -4200,6 +4204,10 @@ class StrategyManager(_BaseStrategyManager):
                 )
                 for regime in eligibility_regimes
             )
+            if guarded_vwap:
+                # The canonical manager granted only a VWAP evaluation. Keep
+                # context votes (including opposing flow), never other triggers.
+                regime_blocked = strategy_name != "VWAPPro" and canonical_strategy_role(strategy_name) != "context"
             direction_blocked = bool(
                 symbol_is_option
                 and indicators.get("underlying_direction_state")
@@ -4535,6 +4543,13 @@ class StrategyManager(_BaseStrategyManager):
                             },
                         )
                 continue
+            if guarded_vwap and strategy_name == "VWAPPro" and (
+                (base_signal.metadata or {}).get("vwap_continuation_proof") != "retest_rebreak"
+                or (base_signal.metadata or {}).get("vwap_guarded_unknown_retest") is not True
+            ):
+                strategy_reasons[strategy_name] = "guarded_vwap_retest_unproven"
+                no_vote_reason_counts["guarded_vwap_retest_unproven"] = no_vote_reason_counts.get("guarded_vwap_retest_unproven", 0) + 1
+                continue
             if strategy_name == "RangeVWAPReclaim":
                 emitted = base_signal.metadata or {}
                 side = emitted.get("side")
@@ -4806,6 +4821,7 @@ class StrategyManager(_BaseStrategyManager):
                 combined.metadata.setdefault("regime_stable", stable_regime_name)
                 combined.metadata.setdefault("regime_effective", regime_name)
                 combined.metadata.setdefault("regime_raw", raw_regime_name)
+                combined.metadata["regime_guarded_vwap_retest_only"] = guarded_vwap
                 combined.metadata.setdefault("regime_gate_allowed", regime_allowed)
                 combined.metadata.setdefault(
                     "regime_completed_bar_timestamp", adjustments.get("completed_bar_timestamp")
