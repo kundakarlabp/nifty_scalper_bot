@@ -30,6 +30,11 @@ Runtime role:
   research only. Preserve far-tick FIFO bursts within existing drain headroom;
   overload still coalesces low-priority work. Replay snapshots include explicit
   token-bound lifecycle generations; discarded requeues release reservations.
+- Basket commits and subscription reconciliation union entry tokens with the
+  full protected universe (open positions, active brackets, pending orders,
+  and quarantined broker exposures) fetched outside MDM's lock, preserve
+  protected symbol-token mappings, and initialize or repair token-bound
+  subscription generations without resetting healthy active feeds.
 
 Position in the pipeline:
     core/app.py → THIS FILE (market_data_manager.py)
@@ -2711,28 +2716,16 @@ class MarketDataManager:
             None — all errors caught internally.
         """
         desired = {int(t) for t in desired_tokens if t and int(t) > 0}
+        external_protected = self._external_protected_symbols()
 
         with self._lock:
             # An ATM basket is NOT the full protected subscription universe.
-            # A newly selected strike must never unsubscribe an open option
-            # or its bracket's resting protective stop. Position/bracket
-            # ownership is maintained by the canonical execution layer.
-            protected_symbols = set(self._active_bracket_symbols)
-            protected_symbols.update(self._open_position_symbols)
-            protected_tokens: set[int] = set()
-            unresolved_protected: list[str] = []
-            for symbol in protected_symbols:
-                token = self._token_by_symbol.get(symbol) or self._symbol_to_token.get(
-                    symbol
-                )
-                try:
-                    token_num = int(token) if token is not None else 0
-                except (TypeError, ValueError):
-                    token_num = 0
-                if token_num > 0:
-                    protected_tokens.add(token_num)
-                else:
-                    unresolved_protected.append(symbol)
+            # A newly selected strike must never unsubscribe an open option,
+            # active bracket, pending order, or unresolved broker exposure.
+            protected_symbols = self._protected_live_symbols_locked(external_protected)
+            protected_tokens, unresolved_protected = self._protected_tokens_locked(
+                protected_symbols
+            )
             preserved = len(protected_tokens - desired)
             desired.update(protected_tokens)
             ws = self._ws
@@ -2755,7 +2748,7 @@ class MarketDataManager:
             # Update canonical desired-token set
             self._desired_tokens = set(desired)
 
-            # Remove stale tokens from all internal maps
+            # Remove stale tokens from all internal maps (never protected symbols)
             for token in to_remove:
                 self._desired_tokens.discard(token)
                 self._pending_subscription_tokens.discard(token)
@@ -2767,20 +2760,35 @@ class MarketDataManager:
                     token
                 ) or self._token_to_symbol.get(token)
                 if mapped_sym:
-                    self._cleanup_noncritical_live_symbol(str(mapped_sym))
-                    token_for_sym = self._token_by_symbol.get(
-                        str(mapped_sym)
-                    ) or self._symbol_to_token.get(str(mapped_sym))
+                    canonical_mapped = self._canonical_symbol(str(mapped_sym))
+                    if canonical_mapped in protected_symbols:
+                        continue
+                    self._cleanup_noncritical_live_symbol(canonical_mapped)
+                    token_for_sym = self._current_symbol_token_locked(canonical_mapped)
                     # Only remove mapping if this token is the canonical one
                     if token_for_sym == token:
                         self._symbol_by_token.pop(token, None)
                         self._token_to_symbol.pop(token, None)
 
+            for token in sorted(desired):
+                mapped_sym = self._symbol_by_token.get(
+                    token
+                ) or self._token_to_symbol.get(token)
+                if not mapped_sym:
+                    continue
+                self._ensure_symbol_subscription_generation_locked(
+                    str(mapped_sym),
+                    token,
+                    was_active=(token in current_ws),
+                    reason="reconcile_active_subscriptions",
+                )
+
         # Apply to WebSocket transport (outside lock)
         try:
             if ws is not None and hasattr(ws, "set_tokens"):
                 ws.set_tokens(sorted(desired))
-                self._dispatched_subscriptions.update(desired)
+                with self._lock:
+                    self._dispatched_subscriptions.update(desired)
         except Exception as exc:  # noqa: BLE001
             self._logger.warning(
                 "reconcile_active_subscriptions ws.set_tokens failed: %s", exc
@@ -3128,26 +3136,135 @@ class MarketDataManager:
         with self._lock:
             self._active_contract_basket = basket
             self._invalidate_priority_context_cache()
+            previous_tokens: dict[str, int | None] = {}
             for sym, tok in token_map.items():
                 canonical = self._safe_canonical_for_basket(sym)
                 if canonical:
+                    previous_tokens[canonical] = self._current_symbol_token_locked(
+                        canonical
+                    )
                     self._set_symbol_token_mapping(
                         canonical, int(tok), source="active_contract_basket"
                     )
         self._replace_desired_tokens_from_basket(
-            tokens, reason="active_contract_basket"
+            tokens,
+            reason="active_contract_basket",
+            previous_tokens=previous_tokens,
         )
 
     def _persistent_context_tokens(self) -> set[int]:
         """Return tokens that should persist outside active option rotations."""
         return set()
 
+    def _external_protected_symbols(self) -> set[str]:
+        """Read open, pending, and quarantined symbols from PositionManager unlocked."""
+        symbols: set[str] = set()
+        manager = getattr(self, "_position_manager", None)
+        if manager is None:
+            return symbols
+
+        def _add_symbol(raw_symbol: Any) -> None:
+            if raw_symbol:
+                text = str(raw_symbol).strip()
+                if text:
+                    symbols.add(self._canonical_symbol(text))
+
+        def _read_rows(method_name: str) -> Any:
+            getter = getattr(manager, method_name, None)
+            if not callable(getter):
+                return ()
+            try:
+                return getter() or ()
+            except Exception as exc:  # noqa: BLE001 - never block ticks/rotations
+                log_throttled(
+                    self._logger,
+                    f"mdm_protected_lookup_failed:{method_name}",
+                    f"MDM_PROTECTED_SYMBOLS_LOOKUP_FAILED source={method_name} "
+                    f"error={exc}",
+                    interval_sec=60.0,
+                    level=logging.WARNING,
+                )
+                return ()
+
+        for pos in _read_rows("get_open_positions"):
+            raw = getattr(pos, "symbol", None)
+            if raw is None and isinstance(pos, Mapping):
+                raw = pos.get("symbol")
+            _add_symbol(raw)
+
+        for order in _read_rows("get_pending_orders"):
+            raw = getattr(order, "symbol", None)
+            if raw is None and isinstance(order, Mapping):
+                raw = order.get("symbol")
+            _add_symbol(raw)
+
+        quarantined = _read_rows("get_quarantined_broker_exposures")
+        if isinstance(quarantined, Mapping):
+            for key, row in quarantined.items():
+                _add_symbol(key)
+                if isinstance(row, Mapping):
+                    _add_symbol(row.get("symbol"))
+        elif isinstance(quarantined, Iterable) and not isinstance(
+            quarantined, (str, bytes, bytearray)
+        ):
+            for row in quarantined:
+                if isinstance(row, Mapping):
+                    _add_symbol(row.get("symbol"))
+                else:
+                    _add_symbol(row)
+
+        return symbols
+
+    def _protected_live_symbols_locked(
+        self, external_symbols: Iterable[str] = ()
+    ) -> set[str]:
+        """Union MDM-owned and externally fetched protected canonical symbols."""
+        protected: set[str] = set()
+        for source in (
+            getattr(self, "_active_bracket_symbols", set()) or set(),
+            getattr(self, "_open_position_symbols", set()) or set(),
+            external_symbols,
+        ):
+            for symbol in source:
+                text = str(symbol or "").strip()
+                if text:
+                    protected.add(self._canonical_symbol(text))
+        return protected
+
+    def _protected_tokens_locked(
+        self, protected_symbols: Iterable[str]
+    ) -> tuple[set[int], list[str]]:
+        """Resolve canonical tokens for protected symbols under self._lock."""
+        protected_tokens: set[int] = set()
+        unresolved: list[str] = []
+        for symbol in sorted(set(protected_symbols)):
+            token_num = self._current_symbol_token_locked(symbol) or 0
+            if token_num > 0:
+                protected_tokens.add(token_num)
+            else:
+                unresolved.append(symbol)
+        return protected_tokens, unresolved
+
     def _replace_desired_tokens_from_basket(
-        self, tokens: Iterable[int], *, reason: str
+        self,
+        tokens: Iterable[int],
+        *,
+        reason: str,
+        previous_tokens: Mapping[str, int | None] | None = None,
     ) -> None:
         new_tokens = {int(t) for t in tokens if t and int(t) > 0}
         new_tokens |= self._persistent_context_tokens()
+        external_protected = self._external_protected_symbols()
+        preserved = 0
+        unresolved_protected: list[str] = []
+        protected_symbols: set[str] = set()
         with self._lock:
+            protected_symbols = self._protected_live_symbols_locked(external_protected)
+            protected_tokens, unresolved_protected = self._protected_tokens_locked(
+                protected_symbols
+            )
+            preserved = len(protected_tokens - new_tokens)
+            new_tokens.update(protected_tokens)
             old_tokens = set(self._desired_tokens)
             removed = old_tokens - new_tokens
             added = new_tokens - old_tokens
@@ -3157,8 +3274,39 @@ class MarketDataManager:
                 self._pending_subscriptions.discard(token)
                 self._dispatched_subscriptions.discard(token)
                 self._confirmed_subscriptions.discard(token)
-                self._remove_symbol_token_mapping(token=token, reason=reason)
+                self._remove_symbol_token_mapping(
+                    token=token,
+                    reason=reason,
+                    protected_symbols=protected_symbols,
+                )
+            for token in sorted(new_tokens):
+                mapped_sym = self._symbol_by_token.get(
+                    token
+                ) or self._token_to_symbol.get(token)
+                if not mapped_sym:
+                    continue
+                canonical = self._canonical_symbol(str(mapped_sym))
+                prev_tok = (
+                    previous_tokens.get(canonical)
+                    if isinstance(previous_tokens, Mapping)
+                    else None
+                )
+                self._ensure_symbol_subscription_generation_locked(
+                    canonical,
+                    token,
+                    previous_token=prev_tok,
+                    was_active=(token in old_tokens),
+                    reason=reason,
+                )
         self._reconcile_ws_subscriptions()
+        if preserved or unresolved_protected:
+            self._logger.warning(
+                "PROTECTED_SUBSCRIPTIONS_RETAINED retained=%s "
+                "unresolved_count=%s held_symbols=%s",
+                preserved,
+                len(unresolved_protected),
+                sorted(protected_symbols)[:8],
+            )
         self._logger.info(
             "MDM_DESIRED_TOKENS_REPLACED added_count=%d removed_count=%d total_count=%d",
             len(added),
@@ -3169,6 +3317,8 @@ class MarketDataManager:
                 "added_count": len(added),
                 "removed_count": len(removed),
                 "total_count": len(new_tokens),
+                "protected_tokens_retained": preserved,
+                "protected_symbols_unresolved": len(unresolved_protected),
                 "reason": reason,
             },
         )
@@ -4016,6 +4166,42 @@ class MarketDataManager:
             },
         )
         return generation
+
+    def _ensure_symbol_subscription_generation_locked(
+        self,
+        symbol: str,
+        token: int,
+        *,
+        previous_token: int | None = None,
+        was_active: bool = True,
+        reason: str,
+    ) -> int | None:
+        """Ensure *symbol* has a verified token-bound generation under self._lock."""
+        canonical = self._canonical_symbol(symbol)
+        token_int = int(token)
+        if self._current_symbol_token_locked(canonical) != token_int:
+            return None
+        sub_gen = self._symbol_subscription_generation.get(canonical)
+        token_gen = self._symbol_token_generation.get(canonical)
+        if (
+            (not was_active)
+            or previous_token not in (None, token_int)
+            or sub_gen is None
+            or token_gen != (token_int, sub_gen)
+        ):
+            gen_reason = (
+                "token_changed"
+                if previous_token not in (None, token_int)
+                else (
+                    "generation_token_mismatch"
+                    if sub_gen is not None and token_gen != (token_int, sub_gen)
+                    else reason
+                )
+            )
+            return self._begin_subscription_generation_locked(
+                canonical, token_int, reason=gen_reason
+            )
+        return int(sub_gen)
 
     def _current_symbol_token_locked(self, symbol: str) -> int | None:
         canonical = self._canonical_symbol(symbol)
@@ -9887,7 +10073,12 @@ class MarketDataManager:
         self._token_to_symbol[token_int] = normalized
 
     def _remove_symbol_token_mapping(
-        self, *, symbol: str | None = None, token: int | None = None, reason: str
+        self,
+        *,
+        symbol: str | None = None,
+        token: int | None = None,
+        reason: str,
+        protected_symbols: Iterable[str] | None = None,
     ) -> None:
         normalized = self._canonical_symbol(symbol) if symbol else None
         token_int = int(token) if token is not None else None
@@ -9899,6 +10090,34 @@ class MarketDataManager:
             normalized = self._symbol_by_token.get(
                 token_int
             ) or self._token_to_symbol.get(token_int)
+        if normalized is not None:
+            normalized = self._canonical_symbol(normalized)
+        external = (
+            self._external_protected_symbols()
+            if protected_symbols is None
+            else protected_symbols
+        )
+        protected = self._protected_live_symbols_locked(external)
+        if normalized is not None and normalized in protected:
+            canonical_token = self._current_symbol_token_locked(normalized)
+            if token_int is None or canonical_token in (None, token_int):
+                self._logger.warning(
+                    "PROTECTED_TOKEN_MAPPING_PRESERVED symbol=%s token=%s reason=%s",
+                    normalized,
+                    token_int,
+                    reason,
+                    extra={
+                        "event": "PROTECTED_TOKEN_MAPPING_PRESERVED",
+                        "symbol": normalized,
+                        "token": token_int,
+                        "reason": reason,
+                    },
+                )
+                return
+            # Allow removing a stale non-canonical reverse token only.
+            self._symbol_by_token.pop(token_int, None)
+            self._token_to_symbol.pop(token_int, None)
+            return
         if normalized is not None and normalized not in self._required_live_symbols():
             self._active_subscribed_symbols.discard(normalized)
             self._tracked_symbols.discard(normalized)
