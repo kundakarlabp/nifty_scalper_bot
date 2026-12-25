@@ -14,6 +14,8 @@ Runtime role:
 - Computes the canonical readiness/arming decision (history + quote freshness)
   and pushes it to the runner, synchronizing DataHub and regime indicator
   readiness as genuine selected-option history becomes sufficient or regresses.
+  The global indicator flag uses the canonical option evaluation floor; each
+  strategy still owns its own setup-specific warmup and evidence checks.
 - Requires both selected sides for evaluation, but recognizes independently
   verified, affordable near-ATM basket candidates for execution readiness;
   publishes observed one-lot capacity to the runner for independent routing.
@@ -4398,13 +4400,24 @@ def _data_ready(mdm: MarketDataManager | None) -> bool:
     return True
 
 
+def _option_evaluation_min_bars() -> int:
+    """Reuse the existing canonical evaluation history floor."""
+    return int(
+        os.getenv(
+            "READINESS_OPTION_EVAL_MIN_BARS",
+            os.getenv("OPTION_EVAL_MIN_LIVE_BARS", "5"),
+        )
+        or 5
+    )
+
+
 def _compute_indicator_readiness(ctx: BotContext) -> bool:
-    """Compute indicator readiness from runner/indicator histories."""
+    """Compute dashboard/evaluation readiness, not all-strategy warmup."""
     runner = getattr(ctx, "strategy_runner", None)
     indicator_engine = getattr(ctx, "indicator_engine", None)
     if runner is None or indicator_engine is None:
         return False
-    required = int(getattr(runner, "_required_candles", 20) or 20)
+    required = _option_evaluation_min_bars()
     active_symbols = list(getattr(runner, "_active_symbols", set()) or [])
     tradeable_symbols = [
         symbol
@@ -10358,13 +10371,7 @@ async def _recompute_and_push_runtime_readiness(
         return min(mdm_bars, runner_bars), mdm_bars, runner_bars
 
     spot_symbol = str(basket.get("spot_symbol") or "NSE:NIFTY")
-    option_eval_min_live_bars = int(
-        os.getenv(
-            "READINESS_OPTION_EVAL_MIN_BARS",
-            os.getenv("OPTION_EVAL_MIN_LIVE_BARS", "5"),
-        )
-        or 5
-    )
+    option_eval_min_live_bars = _option_evaluation_min_bars()
     option_execution_min_bars = int(
         os.getenv(
             "READINESS_OPTION_EXEC_MIN_BARS",

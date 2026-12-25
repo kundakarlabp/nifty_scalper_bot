@@ -60,7 +60,10 @@ def _indicator_sync_ctx(bars: list[int]) -> SimpleNamespace:
     )
 
 
-def test_live_indicator_sync_rearms_only_after_real_history_and_hard_readiness():
+def test_live_indicator_sync_rearms_only_after_real_history_and_hard_readiness(
+    monkeypatch,
+):
+    monkeypatch.setenv("READINESS_OPTION_EVAL_MIN_BARS", "30")
     bars = [25]
     ctx = _indicator_sync_ctx(bars)
     assert app._sync_indicator_readiness(ctx, data_hard_ready=True) is False
@@ -89,3 +92,16 @@ def test_live_indicator_sync_fails_closed_when_runner_missing():
     )
     assert app._sync_indicator_readiness(ctx, data_hard_ready=True) is False
     assert ctx.data_hub.indicators_ready is False
+
+
+def test_option_eval_warmup_does_not_wait_for_unrelated_strategy_minimum(monkeypatch):
+    monkeypatch.setenv("READINESS_OPTION_EVAL_MIN_BARS", "5")
+    bars = [4]
+    ctx = _indicator_sync_ctx(bars)
+    assert ctx.strategy_runner._required_candles == 30
+    assert app._sync_indicator_readiness(ctx, data_hard_ready=True) is False
+    bars[0] = 5
+    assert app._sync_indicator_readiness(ctx, data_hard_ready=True) is True
+    # Global context/basket hard readiness still owns arming.
+    assert ctx.live_orders_armed is False
+    assert app._sync_indicator_readiness(ctx, data_hard_ready=False) is False
