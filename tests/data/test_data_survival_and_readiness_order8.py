@@ -9,7 +9,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from nifty_scalper_bot.data.data_hub import DataHub
 from nifty_scalper_bot.data.market_data_manager import MarketDataManager
 from nifty_scalper_bot.streaming.websocket_manager import (
     ConnectionState,
@@ -102,52 +101,6 @@ def test_base_has_fresh_ws_ltp_fails_closed_without_valid_timestamp() -> None:
     }
     assert (
         MarketDataManager.has_fresh_ws_ltp(mdm, [SYMBOL], max_age_seconds=5.0) is False
-    )
-
-
-def test_data_hub_option_model_snapshot_supports_0dte_before_close() -> None:
-    ist = timezone(timedelta(hours=5, minutes=30))
-    now_ist = datetime(2026, 12, 29, 11, 0, 0, tzinfo=ist)
-    expiry_date = now_ist.date()
-
-    class _FakeMDM:
-        def resolve_symbol_token(self, symbol: str) -> int | None:
-            return 12345
-
-    class _FakeResolver:
-        def get_instrument_metadata(self, symbol: str) -> dict[str, object]:
-            return {
-                "name": "NIFTY",
-                "expiry": expiry_date.isoformat(),
-                "strike": 25000.0,
-                "instrument_type": "CE",
-                "lot_size": 65,
-            }
-
-        def lookup(self, symbol: str) -> dict[str, object]:
-            return self.get_instrument_metadata(symbol)
-
-    hub = DataHub(_FakeMDM(), _FakeResolver(), clock=lambda: now_ist.timestamp())
-    snap = hub.get_option_model_snapshot(
-        SYMBOL,
-        spot_price=25000.0,
-        bid=100.0,
-        ask=102.0,
-    )
-    assert snap, "0DTE option with 4.5h until expiry close must produce model Greeks"
-    assert snap["days_to_expiry"] == 0
-    assert snap["lot_size"] == 65
-    assert 0.0 < snap["delta"] < 1.0
-
-    after_close = datetime(2026, 12, 29, 15, 31, 0, tzinfo=ist)
-    expired_hub = DataHub(
-        _FakeMDM(), _FakeResolver(), clock=lambda: after_close.timestamp()
-    )
-    assert (
-        expired_hub.get_option_model_snapshot(
-            SYMBOL, spot_price=25000.0, bid=100.0, ask=102.0
-        )
-        == {}
     )
 
 

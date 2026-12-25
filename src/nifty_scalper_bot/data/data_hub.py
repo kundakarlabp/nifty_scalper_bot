@@ -16,9 +16,8 @@ Owns / does NOT own:
   a thin store for non-history state.
 - get_option_contract_metadata reads the broker-dump option row without pulls.
 - get_option_model_snapshot: return same-quote NIFTY option expiry, lot and
-  spot-referenced model Greeks (including 0DTE contracts while time to expiry
-  remains positive) using the broker instrument resolver and the existing
-  options_math Black-Scholes/IV functions; fail closed on absent/expired data.
+  spot-referenced model Greeks using the broker instrument resolver and the
+  existing options_math Black-Scholes/IV functions; fail closed on absent data.
 - _price_option_model: shared internal pricing helper for lazy cached Greeks
   and the VWAP live snapshot; correct canonical pricing keyword conventions.
 - Does NOT own: price history (MDM is the sole owner — DataHub stores none), and
@@ -2509,7 +2508,7 @@ class DataHub:
             remaining_days = (
                 expiry.date() - datetime.fromtimestamp(now_ts, tz=ist).date()
             ).days
-            if remaining_days < 0 or ttm <= 0:
+            if remaining_days <= 0 or ttm <= 0:
                 return {}
             iv, model = self._price_option_model(
                 spot=spot,
