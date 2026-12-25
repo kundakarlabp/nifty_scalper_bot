@@ -70,7 +70,8 @@ Safe-edit notes:
   classified as broker authentication failures. Explicit
   OrderSubmissionRejected responses release entry in-flight reservations.
   LIVE _pre_trade_decision fails closed on zero/negative available balance
-  instead of inventing a fallback balance.
+  instead of inventing a fallback balance. PAPER zero-balance fallback sizes
+  from the canonical long-option BUY cash helper.
 """
 
 from __future__ import annotations
@@ -137,6 +138,7 @@ from nifty_scalper_bot.execution.margin_engine import (
     MarginEngine,
     MarginInputs,
     SizingResult,
+    estimate_fallback_cash_required,
 )
 from nifty_scalper_bot.execution.options_policy import OptionsExecutionPolicy
 from nifty_scalper_bot.execution.position_snapshot import decode_position_snapshot
@@ -11447,7 +11449,13 @@ class OrderManager:
                     },
                 )
                 return decision, context
-            estimated = planning_price * max(quantity, 1) * margin_factor
+            estimated = estimate_fallback_cash_required(
+                symbol=symbol,
+                side=side,
+                price=planning_price,
+                quantity=max(quantity, 1),
+                margin_factor=margin_factor,
+            )
             if estimated <= 0:
                 estimated = float(max(quantity, 1))
             adjusted = estimated / margin_buffer if margin_buffer > 0 else estimated
