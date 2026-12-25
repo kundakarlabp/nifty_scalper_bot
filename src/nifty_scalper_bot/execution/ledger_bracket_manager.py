@@ -18,6 +18,7 @@ Responsibilities:
 
 Boundaries: BoundBracket/core remain authoritative for protective broker actions.
 Safety: Ledger failure cannot suppress SL/TP exits; uncertain fills block new entries.
+All _ledger_blocked state reads, writes, and snapshots are guarded by self._lock.
 """
 
 from __future__ import annotations
@@ -171,8 +172,8 @@ class LedgerBracketManager(CanonicalBracketManager):
         payload: Mapping[str, Any] | None = None,
     ) -> None:
         details = {"reason": str(reason), "payload": dict(payload or {})}
-        self._ledger_blocked[str(bracket.bracket_id)] = details
         with self._lock:
+            self._ledger_blocked[str(bracket.bracket_id)] = details
             bracket.last_exit_error = f"{self._LEDGER_ERROR_PREFIX}:{reason}"
             bracket.updated_at = time.time()
         if self._release_store is not None:
@@ -207,13 +208,13 @@ class LedgerBracketManager(CanonicalBracketManager):
             )
 
     def _clear_ledger_release(self, bracket: Any) -> None:
-        self._ledger_blocked.pop(str(bracket.bracket_id), None)
+        with self._lock:
+            self._ledger_blocked.pop(str(bracket.bracket_id), None)
+            if str(bracket.last_exit_error or "").startswith(self._LEDGER_ERROR_PREFIX):
+                bracket.last_exit_error = None
         if self._release_store is not None:
             with suppress(Exception):
                 self._release_store.clear(str(bracket.bracket_id))
-        with self._lock:
-            if str(bracket.last_exit_error or "").startswith(self._LEDGER_ERROR_PREFIX):
-                bracket.last_exit_error = None
 
     def _record_fill(self, leg: FillLeg) -> bool:
         if self._fill_ledger is None:
@@ -1466,19 +1467,24 @@ class LedgerBracketManager(CanonicalBracketManager):
             return False
 
     def _retry_blocked_releases(self) -> None:
-        for bracket_id in list(self._ledger_blocked):
+        with self._lock:
+            bracket_ids = list(self._ledger_blocked)
+        for bracket_id in bracket_ids:
             bracket = self._find_bracket_by_id(bracket_id)
             if bracket is not None:
                 self._retry_ledger_block(bracket)
 
     def has_unresolved_exit(self) -> bool:
         self._retry_blocked_releases()
-        return bool(self._ledger_blocked) or super().has_unresolved_exit()
+        with self._lock:
+            blocked = bool(self._ledger_blocked)
+        return blocked or super().has_unresolved_exit()
 
     def get_first_unresolved_exit_bracket_id(self) -> str | None:
         self._retry_blocked_releases()
-        if self._ledger_blocked:
-            return next(iter(self._ledger_blocked))
+        with self._lock:
+            if self._ledger_blocked:
+                return next(iter(self._ledger_blocked))
         return super().get_first_unresolved_exit_bracket_id()
 
 

@@ -67,7 +67,8 @@ Safe-edit notes:
   never fabricates fill_price from order.price; _new_order_details preserves
   trigger_price; exit-tag checks match delimiter-split tokens; "insufficient
   margin" fails fast without retrying and instrument-token errors are not
-  classified as broker authentication failures.
+  classified as broker authentication failures. Explicit
+  OrderSubmissionRejected responses release entry in-flight reservations.
 """
 
 from __future__ import annotations
@@ -4572,6 +4573,10 @@ class OrderManager:
                             self._uncertain_exit_ledger.delete(normalized_symbol)
                         except OSError:
                             self._logger.critical("EXIT_SUBMISSION_HOLD_CLEAR_FAILED")
+                    else:
+                        with self._lock:
+                            self._entries_in_flight.pop(normalized_symbol, None)
+                            self._entry_inflight_owners.pop(normalized_symbol, None)
                     if pending_signal_marked:
                         self._clear_pending_signal(signal_id)
                     _log_order_decision(
