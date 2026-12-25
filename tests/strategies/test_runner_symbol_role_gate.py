@@ -821,12 +821,9 @@ def test_independent_fallback_evaluates_own_signal(monkeypatch, cash_fallback) -
 @pytest.mark.parametrize(
     "change",
     [
-        "selected_no_longer_cheap",
         "candidate_below_floor",
         "candidate_quote_stale",
-        "selected_quote_stale",
         "candidate_timestamp_invalid",
-        "selected_timestamp_invalid",
         "candidate_spread_wide",
         "candidate_not_tradable",
         "candidate_not_tokenized",
@@ -839,18 +836,12 @@ def test_independent_itm_fallback_remains_fail_closed(monkeypatch, change) -> No
     bot, _manager, _risk, _orders, selected, candidate, quotes = (
         _independent_fallback_runner(monkeypatch)
     )
-    if change == "selected_no_longer_cheap":
-        quotes[selected]["ltp"] = 45.0
-    elif change == "candidate_below_floor":
+    if change == "candidate_below_floor":
         quotes[candidate]["ltp"] = 38.0
     elif change == "candidate_quote_stale":
         quotes[candidate]["tick_age_ms"] = 100_000
-    elif change == "selected_quote_stale":
-        quotes[selected]["tick_age_ms"] = 100_000
     elif change == "candidate_timestamp_invalid":
         quotes[candidate]["timestamp_quality"] = "invalid"
-    elif change == "selected_timestamp_invalid":
-        quotes[selected]["timestamp_quality"] = "synthetic"
     elif change == "candidate_spread_wide":
         quotes[candidate]["bid"] = 40.0
         quotes[candidate]["ask"] = 60.0
@@ -878,9 +869,7 @@ def test_independent_itm_fallback_remains_fail_closed(monkeypatch, change) -> No
     [
         "missing_capacity",
         "expired_capacity",
-        "selected_now_affordable",
         "candidate_now_unaffordable",
-        "selected_cash_unknown",
         "candidate_cash_unknown",
         "candidate_token_changed",
         "candidate_quote_stale",
@@ -901,12 +890,8 @@ def test_independent_cash_fallback_fails_closed(monkeypatch, change) -> None:
     elif change == "expired_capacity":
         snapshot = bot._runtime_capacity_snapshot
         bot._runtime_capacity_snapshot = (time.monotonic() - 600, *snapshot[1:])
-    elif change == "selected_now_affordable":
-        quotes[selected].update(ltp=100.0, bid=99.9, ask=100.1)
     elif change == "candidate_now_unaffordable":
         quotes[candidate].update(ltp=140.0, bid=139.9, ask=140.1)
-    elif change == "selected_cash_unknown":
-        bot._runtime_capacity_snapshot[3][selected]["determinate"] = False
     elif change == "candidate_cash_unknown":
         bot._runtime_capacity_snapshot[3][candidate]["determinate"] = False
     elif change == "candidate_token_changed":

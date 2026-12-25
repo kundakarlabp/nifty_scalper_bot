@@ -45,10 +45,14 @@ Runtime role:
   the candidate-capacity estimate at the protected entry.
 - Checks independent original/replacement expiry, strike, side, premium,
   and basket eligibility before affordability and again before final order routing.
-- Routes independently qualified nearby options when the selected premium is
-  too low or one lot is cash-unaffordable. Reuses the app's bounded capacity
-  evidence, canonical quotes, execution spread cap and existing contract/strike guards; never
-  transplants a selected option's thesis or authorizes an order from readiness.
+- When the selected ATM contract fails a binding eligibility check, evaluates
+  independently qualified same-side near-ATM options on their own quotes,
+  history, spread, cash and risk proof. Default LIVE keeps ATM when it is
+  already eligible; broader alternative ranking while ATM is eligible is
+  opt-in and default OFF. Reuses the app's bounded capacity evidence,
+  canonical quotes, execution spread cap and existing contract/strike guards;
+  never transplants a selected option's thesis or authorizes an order from
+  readiness.
 - Rejects changed-contract premium plans whose materialized stop widens beyond
   the selected candidate or lacks finite, same-contract entry/exit geometry.
 - Pins each live candidate decision to one active basket generation and reports
@@ -5017,7 +5021,12 @@ class StrategyRunner:
         preferred_stop_loss: float | None = None,
         preferred_stop_is_absolute: bool = False,
     ) -> tuple[Any | None, dict[str, dict[str, object]]]:
-        """Prefer the signal contract; use ranked alternatives only as fallback."""
+        """Evaluate each ranked same-side candidate independently, then select.
+
+        Default LIVE keeps an eligible preferred/ATM contract. Alternatives are
+        ranked only after that preferred contract fails, unless the opt-in
+        universe-ranking switch is enabled.
+        """
         snapshots_by_symbol = {
             normalize_symbol(str(snapshot.get("symbol") or "")): snapshot
             for snapshot in candidate_snapshots
@@ -5033,6 +5042,21 @@ class StrategyRunner:
             ordered_candidates.sort(
                 key=lambda ranked: normalize_symbol(str(ranked.symbol)) != preferred
             )
+        # Default LIVE does not rank alternatives while the preferred/ATM
+        # contract is still independently eligible. Fallback ranking starts
+        # only after that preferred contract fails a binding check, unless
+        # the operator explicitly enables universe ranking.
+        if (
+            is_live_mode
+            and preferred
+            and not _env_flag("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", False)
+            and self._selected_atm_binding_eligible(preferred)
+        ):
+            ordered_candidates = [
+                ranked
+                for ranked in ordered_candidates
+                if normalize_symbol(str(ranked.symbol)) == preferred
+            ]
 
         # Refresh realised P&L once for the entire materialised candidate batch.
         # Reusing this RiskManager snapshot prevents both stale prefilters and
@@ -14003,8 +14027,75 @@ class StrategyRunner:
             return "tradable_option"
         return "unknown"
 
+    def _selected_atm_binding_eligible(self, symbol: str) -> bool:
+        """Return True only when the selected ATM contract passes binding checks."""
+        selected = normalize_symbol(str(symbol or ""))
+        if not selected:
+            return False
+        try:
+            policy = resolve_entry_policy()
+            if self._history_count_for_symbol(selected) < self._required_bars_for_symbol(
+                selected
+            ):
+                return False
+            last_bar = (getattr(self, "_last_bar_ts", {}) or {}).get(selected)
+            if not isinstance(last_bar, datetime) or last_bar.tzinfo is None:
+                return False
+            bar_age_s = (datetime.now(timezone.utc) - last_bar).total_seconds()
+            if not 0.0 <= bar_age_s <= 120.0:
+                return False
+            quote_reader = getattr(self, "_get_cached_quote_for_live_entry", None)
+            if not callable(quote_reader):
+                return False
+            quote = quote_reader(selected)
+            if not isinstance(quote, Mapping):
+                return False
+            max_age_ms = float(app_settings.ORDER_MAX_QUOTE_AGE_MS)
+            max_spread_pct = min(
+                float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5"),
+                policy.execution_max_spread_pct,
+            )
+            quote_proof = evaluate_execution_quote(
+                selected,
+                quote,
+                live_mode=True,
+                max_tick_age_ms=max_age_ms,
+                max_spread_pct=max_spread_pct,
+                require_depth=False,
+                min_real_ticks_last_60s=0,
+            )
+            if not quote_proof.allowed:
+                return False
+            ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
+            if not math.isfinite(ltp) or ltp <= 0:
+                return False
+            if not (policy.execution_min_premium <= ltp <= policy.max_premium):
+                return False
+            snapshot = getattr(self, "_runtime_capacity_snapshot", None)
+            if snapshot is not None:
+                _observed_mono, _pair, _tokens, capacity_decisions = snapshot
+                selected_capacity = (capacity_decisions or {}).get(selected, {})
+                if selected_capacity:
+                    if selected_capacity.get("determinate") is not True:
+                        return False
+                    if selected_capacity.get("affordable") is False:
+                        return False
+                    if selected_capacity.get("cash_affordable") is False:
+                        return False
+                    if selected_capacity.get("plan_risk_affordable") is False:
+                        return False
+            return True
+        except Exception:
+            return False
+
     def _independent_premium_fallback_eligible(self, symbol: str) -> bool:
-        """Route a fresh independent ITM premium or cash-affordable OTM alternative."""
+        """Admit a same-side near-ATM alternative on its own contract proof.
+
+        Default LIVE evaluates alternatives only after the selected ATM
+        contract fails a binding eligibility check. Broader ranking while ATM
+        remains eligible is opt-in and default OFF. ATM quote quality cannot
+        contaminate an independently valid alternative once fallback is open.
+        """
         policy = resolve_entry_policy()
         if (
             not policy.is_live
@@ -14055,11 +14146,17 @@ class StrategyRunner:
         )
         if blocker is not None:
             return False
+        if (
+            self._selected_atm_binding_eligible(selected)
+            and not _env_flag("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", False)
+        ):
+            return False
         capacity_decisions = {}
         if cash_fallback:
             # The app already checks near-ATM identity, delivery and cash
             # capacity. Missing, expired, rotated or indeterminate proof must
-            # not expand the evaluation universe.
+            # not expand the evaluation universe. ATM cash state is not a
+            # veto: the candidate must still prove its own affordability.
             snapshot = getattr(self, "_runtime_capacity_snapshot", None)
             if snapshot is None:
                 return False
@@ -14071,12 +14168,9 @@ class StrategyRunner:
                 return False
             if any(observed_tokens.get(sym) != tokens.get(sym) for sym in (selected, candidate)):
                 return False
-            selected_capacity = capacity_decisions.get(selected, {})
             candidate_capacity = capacity_decisions.get(candidate, {})
             if not (
-                selected_capacity.get("determinate") is True
-                and selected_capacity.get("cash_affordable") is False
-                and candidate_capacity.get("determinate") is True
+                candidate_capacity.get("determinate") is True
                 and candidate_capacity.get("affordable") is True
                 and self._live_entry_candidate_eligibility(candidate)[0]
             ):
@@ -14121,46 +14215,38 @@ class StrategyRunner:
         ceiling = policy.max_premium
         max_age_ms = float(app_settings.ORDER_MAX_QUOTE_AGE_MS)
         max_spread_pct = float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5")
-        # The selected leg is reference evidence, not an order candidate.
-        # An alternative, however, must satisfy the binding execution spread
-        # cap before it can suppress a farther eligible leg. Preserve any
-        # tighter pre-existing reference/route limit.
+        # The alternative must satisfy the binding execution spread cap on
+        # its own quote. Selected ATM quote quality is not consulted here.
         candidate_spread_pct = min(max_spread_pct, policy.execution_max_spread_pct)
-        for quote_symbol in (selected, candidate):
-            quote = self._get_cached_quote_for_live_entry(quote_symbol)
-            if not isinstance(quote, Mapping):
-                return False
-            # Reuse the execution quote authority: Zerodha FULL depth may have
-            # top-of-book prices without top-level bid/ask fields. Invalid time,
-            # crossed quotes, non-tradability and excessive spread fail closed.
-            quote_proof = evaluate_execution_quote(
-                quote_symbol,
-                quote,
-                live_mode=True,
-                max_tick_age_ms=max_age_ms,
-                max_spread_pct=(
-                    candidate_spread_pct if quote_symbol == candidate else max_spread_pct
-                ),
-                require_depth=False,
-                min_real_ticks_last_60s=0,
-            )
-            if not quote_proof.allowed:
-                return False
-            try:
-                ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
-            except (TypeError, ValueError):
-                return False
-            if not math.isfinite(ltp) or ltp <= 0:
-                return False
-            if quote_symbol == candidate and not (floor <= ltp <= ceiling):
-                return False
-            if not cash_fallback:
-                if quote_symbol == selected and ltp >= floor:
-                    return False
-                continue
+        quote = self._get_cached_quote_for_live_entry(candidate)
+        if not isinstance(quote, Mapping):
+            return False
+        # Reuse the execution quote authority: Zerodha FULL depth may have
+        # top-of-book prices without top-level bid/ask fields. Invalid time,
+        # crossed quotes, non-tradability and excessive spread fail closed.
+        quote_proof = evaluate_execution_quote(
+            candidate,
+            quote,
+            live_mode=True,
+            max_tick_age_ms=max_age_ms,
+            max_spread_pct=candidate_spread_pct,
+            require_depth=False,
+            min_real_ticks_last_60s=0,
+        )
+        if not quote_proof.allowed:
+            return False
+        try:
+            ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(ltp) or ltp <= 0:
+            return False
+        if not (floor <= ltp <= ceiling):
+            return False
+        if cash_fallback:
             # Reprice the existing cash proof at the current executable ask
             # using the same margin estimator, without polling the broker.
-            capacity = capacity_decisions.get(quote_symbol, {})
+            capacity = capacity_decisions.get(candidate, {})
             try:
                 lot_size = int(capacity["lot_size"])
                 cash_limit = float(capacity["executable_capacity"])
@@ -14178,16 +14264,13 @@ class StrategyRunner:
             ):
                 return False
             required = estimate_fallback_cash_required(
-                symbol=quote_symbol,
+                symbol=candidate,
                 side="BUY",
                 price=ask,
                 quantity=lot_size,
                 margin_factor=margin_factor,
             )
-            if quote_symbol == selected:
-                if ltp < floor or required <= cash_limit:
-                    return False
-            elif required > cash_limit:
+            if required > cash_limit:
                 return False
         return True
 
@@ -19584,6 +19667,11 @@ class StrategyRunner:
                         bool(lone.get("is_selected_option"))
                         or lone_symbol == selected_symbol
                     )
+                    lone_near_atm = bool(
+                        self._live_entry_candidate_eligibility(
+                            lone_symbol, direction_bias=option_side
+                        )[0]
+                    )
                     tick_age_ms = resolve_tick_age_ms(lone)
                     tick_age_s = None if tick_age_ms is None else tick_age_ms / 1000.0
                     max_quote_age_s = app_settings.ORDER_MAX_QUOTE_AGE_MS / 1000.0
@@ -19663,7 +19751,7 @@ class StrategyRunner:
                         or premium_dynamic_override
                     )
                     if not (
-                        is_selected
+                        (is_selected or lone_near_atm)
                         and is_fresh
                         and tradable
                         and premium_ok
@@ -19680,6 +19768,7 @@ class StrategyRunner:
                             "basket_source": basket_source,
                             "lone_symbol": lone_symbol,
                             "is_selected": is_selected,
+                            "lone_near_atm": lone_near_atm,
                             "is_fresh": is_fresh,
                             "tradable": tradable,
                             "premium_ok": premium_ok,
