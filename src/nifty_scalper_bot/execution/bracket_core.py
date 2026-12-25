@@ -26,6 +26,10 @@ Runtime role:
 - reconcile_symbol_flat has an opt-in broker-filled-stop settlement mode for
   ghost cleanup: journal a proven protective exit before removing the bracket;
   defer on missing fill or unresolved ledger accounting.
+- Exit escalation reserves atomically under _lock (_reserve_exit_escalation_locked)
+  and runs cancel/status/position/MARKET I/O outside _lock
+  (_dispatch_reserved_exit_escalation), scoping residuals by product, allowing
+  retry after unconfirmed cancels, and always recording broker order IDs.
 
 Position in the pipeline:
     execution/order_manager.py -> THIS FILE (bracket_manager.py)
@@ -439,6 +443,8 @@ class BracketState:
     # True once the forced MARKET exit on escalation has been fired, so it happens
     # exactly once per bracket (not every reconcile cycle).
     _market_escalation_fired: bool = False
+    _market_escalation_in_flight: bool = False
+    _escalation_generation: int = 0
     _atr_warning_logged: bool = False
     ledger_realized_pnl: dict[str, Any] | None = None
     _ledger_pending_entry_price: float | None = None
@@ -2063,25 +2069,28 @@ class BracketManager:
                     "target_price": float(bracket.tp_trigger_price or 0.0),
                 },
             )
-            self._notify_open_position_priority("open", bracket.symbol)
-            self._sync_active_bracket_symbols_to_mdm()
+            bracket_symbol = bracket.symbol
 
-            # Persist state
-            try:
-                self.save_state()
-            except Exception as exc:
-                LOGGER.critical(
-                    "BRACKET_ACTIVATION_PERSIST_FAILED order_id=%s symbol=%s error=%s",
-                    order_id,
-                    bracket.symbol,
-                    exc,
-                    extra={
-                        "event": "BRACKET_ACTIVATION_PERSIST_FAILED",
-                        "order_id": order_id,
-                        "symbol": bracket.symbol,
-                        "error_type": type(exc).__name__,
-                    },
-                )
+        # Perform cross-component notifications and disk fsync outside _lock
+        # (save_state takes _lock solely to snapshot the JSON payload).
+        self._notify_open_position_priority("open", bracket_symbol)
+        self._sync_active_bracket_symbols_to_mdm()
+
+        try:
+            self.save_state()
+        except Exception as exc:
+            LOGGER.critical(
+                "BRACKET_ACTIVATION_PERSIST_FAILED order_id=%s symbol=%s error=%s",
+                order_id,
+                bracket_symbol,
+                exc,
+                extra={
+                    "event": "BRACKET_ACTIVATION_PERSIST_FAILED",
+                    "order_id": order_id,
+                    "symbol": bracket_symbol,
+                    "error_type": type(exc).__name__,
+                },
+            )
 
         self._ensure_exchange_protective_stop(bracket)
 
@@ -3185,6 +3194,8 @@ class BracketManager:
         if self._reconcile_exit_state(bracket, requested_by="pre_submit"):
             return
 
+        escalation_plan: dict[str, Any] | None = None
+        escalated_return = False
         with self._lock:
             if bracket.exit_in_progress:
                 self._log_exit_pending_summary_locked(bracket, now)
@@ -3205,27 +3216,34 @@ class BracketManager:
                 self._log_exit_pending_summary_locked(bracket, now)
                 return
             if bracket.exit_attempt_count >= self._exit_max_retry_attempts:
-                self._escalate_exit_locked(bracket, "max_attempts_exceeded")
-                return
+                escalation_plan = self._reserve_exit_escalation_locked(
+                    bracket, "max_attempts_exceeded"
+                )
+                escalated_return = True
+            else:
+                next_attempt = bracket.exit_attempt_count + 1
+                correlation_id = _build_exit_correlation_id(
+                    bracket_id=bracket.bracket_id,
+                    attempt=next_attempt,
+                )
+                exit_side = "SELL" if bracket.side == "BUY" else "BUY"
+                bracket.exit_in_progress = True
+                bracket.exit_submission_inflight = True
+                bracket.exit_intent = "EXIT"
+                bracket.expected_exit_side = exit_side
+                bracket.expected_exit_qty = qty
+                bracket.exit_correlation_id = correlation_id
+                bracket.exit_state = BracketExitLifecycle.EXIT_ORDER_PENDING.value
+                bracket.entry_status = BracketExitLifecycle.EXIT_ORDER_PENDING.value
+                bracket.exit_attempt_count = next_attempt
+                bracket.last_exit_attempt_at = now
+                attempt = bracket.exit_attempt_count
+                self._exit_cooldowns[bracket.entry_order_id] = now
 
-            next_attempt = bracket.exit_attempt_count + 1
-            correlation_id = _build_exit_correlation_id(
-                bracket_id=bracket.bracket_id,
-                attempt=next_attempt,
-            )
-            exit_side = "SELL" if bracket.side == "BUY" else "BUY"
-            bracket.exit_in_progress = True
-            bracket.exit_submission_inflight = True
-            bracket.exit_intent = "EXIT"
-            bracket.expected_exit_side = exit_side
-            bracket.expected_exit_qty = qty
-            bracket.exit_correlation_id = correlation_id
-            bracket.exit_state = BracketExitLifecycle.EXIT_ORDER_PENDING.value
-            bracket.entry_status = BracketExitLifecycle.EXIT_ORDER_PENDING.value
-            bracket.exit_attempt_count = next_attempt
-            bracket.last_exit_attempt_at = now
-            attempt = bracket.exit_attempt_count
-            self._exit_cooldowns[bracket.entry_order_id] = now
+        if escalated_return:
+            if escalation_plan is not None:
+                self._dispatch_reserved_exit_escalation(escalation_plan)
+            return
 
         positions = getattr(self.order_manager, "_positions", None)
         registrar = getattr(positions, "add_pending_order", None)
@@ -3489,7 +3507,12 @@ class BracketManager:
                         submit.error_type,
                         submit.error_message,
                     )
-                    self._escalate_exit_locked(bracket, "fatal_or_retry_exhausted")
+                    escalation_plan = self._reserve_exit_escalation_locked(
+                        bracket, "fatal_or_retry_exhausted"
+                    )
+
+        if escalation_plan is not None:
+            self._dispatch_reserved_exit_escalation(escalation_plan)
 
         # The old exchange stop was retired before this alternative exit.
         # Only a proven *pre-broker* rejection permits restoring protection:
@@ -3590,59 +3613,83 @@ class BracketManager:
             display_state,
         )
 
-    def _escalate_exit_locked(self, bracket: BracketState, reason: str) -> None:
-        if bracket.exit_state == BracketExitLifecycle.EXIT_FAILED_ESCALATED.value:
-            return
+    def _reserve_exit_escalation_locked(
+        self, bracket: BracketState, reason: str
+    ) -> dict[str, Any] | None:
+        """Atomically mark escalation and reserve one market-flatten attempt."""
+        if getattr(bracket, "_market_escalation_fired", False):
+            return None
+        if getattr(bracket, "_market_escalation_in_flight", False):
+            return None
+        first_escalation = (
+            bracket.exit_state != BracketExitLifecycle.EXIT_FAILED_ESCALATED.value
+        )
         bracket.exit_pending = True
         bracket.exit_state = BracketExitLifecycle.EXIT_FAILED_ESCALATED.value
         bracket.entry_status = BracketExitLifecycle.EXIT_FAILED_ESCALATED.value
-        bracket.escalated_at = time.time()
-        LOGGER.critical(
-            "EXIT_ESCALATED bracket_id=%s symbol=%s remaining_qty=%s attempts=%s last_error=%s reason=%s",
-            bracket.bracket_id,
-            bracket.symbol,
-            bracket.remaining_quantity,
-            bracket.exit_attempt_count,
-            bracket.last_exit_error,
-            reason,
-        )
-        self._notify_event(
-            "EXIT_ESCALATED",
-            {
-                "symbol": bracket.symbol,
-                "bracket_id": bracket.bracket_id,
-                "remaining_qty": bracket.remaining_quantity,
-                "attempts": bracket.exit_attempt_count,
-                "last_error": bracket.last_exit_error,
-                "message": "⚠️ Exit unresolved. Forcing MARKET exit.",
-            },
-        )
-        # Escalation must actually FLATTEN the position, not just freeze. A stuck
-        # LIMIT exit (OPEN PENDING, never filling) previously left the position
-        # exposed for minutes while this method only logged. Cancel the dead
-        # pending order and fire ONE forced MARKET exit. Done outside the lock to
-        # avoid re-entrancy (place_order / cancel acquire their own locks).
+        if first_escalation or bracket.escalated_at is None:
+            bracket.escalated_at = time.time()
+            LOGGER.critical(
+                "EXIT_ESCALATED bracket_id=%s symbol=%s remaining_qty=%s attempts=%s last_error=%s reason=%s",
+                bracket.bracket_id,
+                bracket.symbol,
+                bracket.remaining_quantity,
+                bracket.exit_attempt_count,
+                bracket.last_exit_error,
+                reason,
+            )
+            self._notify_event(
+                "EXIT_ESCALATED",
+                {
+                    "symbol": bracket.symbol,
+                    "bracket_id": bracket.bracket_id,
+                    "remaining_qty": bracket.remaining_quantity,
+                    "attempts": bracket.exit_attempt_count,
+                    "last_error": bracket.last_exit_error,
+                    "message": "⚠️ Exit unresolved. Forcing MARKET exit.",
+                },
+            )
         if not self._exit_force_market_on_escalation:
-            return
-        if getattr(bracket, "_market_escalation_fired", False):
-            return
-        bracket._market_escalation_fired = True
-        stuck_order_id = bracket.exit_order_id or bracket.pending_exit_order_id
-        symbol = normalize_symbol(bracket.symbol)
-        qty = int(bracket.remaining_quantity or 0)
-        side = "SELL" if bracket.side == "BUY" else "BUY"
+            return None
+        escalation_gen = int(getattr(bracket, "_escalation_generation", 0) or 0) + 1
+        bracket._escalation_generation = escalation_gen
+        bracket._market_escalation_in_flight = True
+        return {
+            "bracket": bracket,
+            "bracket_id": bracket.bracket_id,
+            "entry_order_id": bracket.entry_order_id,
+            "trade_lifecycle_id": bracket.trade_lifecycle_id or bracket.entry_order_id,
+            "symbol": normalize_symbol(bracket.symbol),
+            "side": "SELL" if bracket.side == "BUY" else "BUY",
+            "bracket_side": bracket.side,
+            "product": str(getattr(bracket, "product", "MIS") or "MIS").strip().upper(),
+            "qty": int(bracket.remaining_quantity or 0),
+            "stuck_order_id": bracket.exit_order_id or bracket.pending_exit_order_id,
+            "escalation_gen": escalation_gen,
+        }
 
-        def _force_market_flatten() -> None:
-            # No true exchange OCO exists: cancellation must be terminal
-            # before placing a competing market SELL, including on broker
-            # timeout or a delayed exchange-stop fill.
+    def _dispatch_reserved_exit_escalation(self, plan: Mapping[str, Any]) -> None:
+        """Execute reserved cancel/verify/flatten sequence strictly outside _lock."""
+        bracket: BracketState = plan["bracket"]
+        bracket_id = str(plan["bracket_id"])
+        symbol = str(plan["symbol"])
+        side = str(plan["side"])
+        bracket_side = str(plan["bracket_side"])
+        product = str(plan["product"])
+        qty = int(plan["qty"])
+        stuck_order_id = plan["stuck_order_id"]
+        escalation_gen = int(plan["escalation_gen"])
+        submitted_order_id: str | None = None
+        mark_fired = False
+
+        try:
             if stuck_order_id:
                 try:
                     self.order_manager.cancel_order(str(stuck_order_id))
                 except Exception as exc:  # noqa: BLE001 - retain existing stop identity
                     LOGGER.error(
                         "EXIT_ESCALATION_CANCEL_FAILED bracket_id=%s order_id=%s error=%s",
-                        bracket.bracket_id,
+                        bracket_id,
                         stuck_order_id,
                         exc,
                     )
@@ -3652,7 +3699,7 @@ class BracketManager:
                 except Exception as exc:  # noqa: BLE001 - unknown is not cancellation
                     LOGGER.error(
                         "EXIT_ESCALATION_CANCEL_STATUS_UNKNOWN bracket_id=%s order_id=%s error=%s",
-                        bracket.bracket_id,
+                        bracket_id,
                         stuck_order_id,
                         exc,
                     )
@@ -3660,46 +3707,55 @@ class BracketManager:
                 if status_text not in _CANCELLED_STATUSES:
                     LOGGER.critical(
                         "EXIT_ESCALATION_REPLACEMENT_BLOCKED bracket_id=%s order_id=%s status=%s reason=cancel_unconfirmed",
-                        bracket.bracket_id,
+                        bracket_id,
                         stuck_order_id,
                         status_text or "UNKNOWN",
                     )
                     return
                 LOGGER.warning(
                     "EXIT_ESCALATION_CANCELLED_STUCK_ORDER bracket_id=%s order_id=%s",
-                    bracket.bracket_id,
+                    bracket_id,
                     stuck_order_id,
                 )
-            # A partially filled cancelled exit can leave fewer contracts
-            # than the bracket's last recorded quantity. A second SELL for
-            # the old size could open an unintended short position.
+
             try:
+                snapshot = self._authoritative_position_snapshot()
+                target_rows = [row for row in snapshot.rows if row.symbol == symbol]
+                has_product_labels = bool(target_rows) and all(
+                    str(row.raw.get("product") or "").strip() for row in target_rows
+                )
+                snapshot_product = (
+                    product
+                    if (self._is_live_execution() or has_product_labels)
+                    else None
+                )
                 signed_qty = int(
-                    self._authoritative_position_snapshot().quantity_for(symbol)
+                    snapshot.quantity_for(symbol, product=snapshot_product)
                 )
             except Exception as exc:  # noqa: BLE001 - unknown is not a quantity
                 LOGGER.critical(
                     "EXIT_ESCALATION_RESIDUAL_UNVERIFIED bracket_id=%s symbol=%s "
                     "reason=broker_positions_unavailable error_type=%s",
-                    bracket.bracket_id,
+                    bracket_id,
                     symbol,
                     type(exc).__name__,
                 )
                 return
             if signed_qty == 0:
+                mark_fired = True
                 self._reconcile_exit_state(
                     bracket, requested_by="escalation_cancelled_flat"
                 )
                 return
             direction_matches = (
-                signed_qty > 0 if bracket.side == "BUY" else signed_qty < 0
+                signed_qty > 0 if bracket_side == "BUY" else signed_qty < 0
             )
             residual_qty = abs(signed_qty)
             if not direction_matches or residual_qty > qty:
                 LOGGER.critical(
                     "EXIT_ESCALATION_RESIDUAL_MISMATCH bracket_id=%s symbol=%s "
                     "broker_signed_qty=%s bracket_qty=%s expected_side=%s",
-                    bracket.bracket_id,
+                    bracket_id,
                     symbol,
                     signed_qty,
                     qty,
@@ -3707,6 +3763,21 @@ class BracketManager:
                 )
                 return
             with self._lock:
+                current_gen = int(getattr(bracket, "_escalation_generation", 0) or 0)
+                if current_gen != escalation_gen:
+                    current_exit_id = (
+                        bracket.exit_order_id or bracket.pending_exit_order_id
+                    )
+                    if current_exit_id and current_exit_id != stuck_order_id:
+                        LOGGER.warning(
+                            "EXIT_ESCALATION_SUPERSEDED_BEFORE_SUBMIT bracket_id=%s "
+                            "reserved_gen=%s current_gen=%s active_exit=%s",
+                            bracket_id,
+                            escalation_gen,
+                            current_gen,
+                            current_exit_id,
+                        )
+                        return
                 bracket.remaining_quantity = residual_qty
                 bracket.exit_order_id = None
                 bracket.pending_exit_order_id = None
@@ -3718,50 +3789,65 @@ class BracketManager:
                     side=side,
                     quantity=residual_qty,
                     order_type="MARKET",
-                    tag=f"EXIT_MKT_{bracket.bracket_id[:8]}",
+                    tag=f"EXIT_MKT_{bracket_id[:8]}",
                     check_risk=False,
-                    product=bracket.product,
+                    product=product,
                     intent="EXIT",
-                    linked_entry_order_id=bracket.entry_order_id,
-                    trade_lifecycle_id=(
-                        bracket.trade_lifecycle_id or bracket.entry_order_id
-                    ),
-                    bracket_id=bracket.bracket_id,
+                    linked_entry_order_id=plan["entry_order_id"],
+                    trade_lifecycle_id=plan["trade_lifecycle_id"],
+                    bracket_id=bracket_id,
                 )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.critical(
                     "EXIT_ESCALATION_MARKET_EXIT_FAILED bracket_id=%s symbol=%s error=%s",
-                    bracket.bracket_id,
+                    bracket_id,
                     symbol,
                     exc,
                 )
                 return
             if order_id:
-                with self._lock:
-                    bracket.exit_order_id = str(order_id)
-                    bracket.pending_exit_order_id = str(order_id)
+                submitted_order_id = str(order_id)
+                mark_fired = True
                 LOGGER.critical(
                     "EXIT_ESCALATION_MARKET_EXIT_SENT bracket_id=%s symbol=%s order_id=%s qty=%s",
-                    bracket.bracket_id,
+                    bracket_id,
                     symbol,
-                    order_id,
+                    submitted_order_id,
                     residual_qty,
                 )
             else:
                 LOGGER.critical(
                     "EXIT_ESCALATION_MARKET_EXIT_NO_ORDER_ID bracket_id=%s symbol=%s",
-                    bracket.bracket_id,
+                    bracket_id,
                     symbol,
                 )
-
-        try:
-            _force_market_flatten()
         except Exception as exc:  # noqa: BLE001 - never let escalation raise
             LOGGER.error(
                 "EXIT_ESCALATION_DISPATCH_FAILED bracket_id=%s error=%s",
-                bracket.bracket_id,
+                bracket_id,
                 exc,
             )
+        finally:
+            with self._lock:
+                # Always persist broker-acknowledged execution ID even if the
+                # local generation moved while broker I/O was in flight.
+                if submitted_order_id:
+                    bracket.exit_order_id = submitted_order_id
+                    bracket.pending_exit_order_id = submitted_order_id
+                if mark_fired:
+                    bracket._market_escalation_fired = True
+                if (
+                    int(getattr(bracket, "_escalation_generation", 0) or 0)
+                    == escalation_gen
+                    or submitted_order_id
+                ):
+                    bracket._market_escalation_in_flight = False
+
+    def _escalate_exit_locked(self, bracket: BracketState, reason: str) -> None:
+        with self._lock:
+            plan = self._reserve_exit_escalation_locked(bracket, reason)
+        if plan is not None:
+            self._dispatch_reserved_exit_escalation(plan)
 
     def on_tick_event(self, tick: dict[str, Any]) -> None:
         """Args: tick; Returns: none; Raises: none."""
@@ -5060,6 +5146,7 @@ class BracketManager:
                         except TypeError:
                             filled = bool(waiter(str(order_id)))
                 elif order_status in _CANCELLED_STATUSES:
+                    escalation_plan = None
                     with self._lock:
                         bracket.last_exit_error = f"exit_order_{order_status.lower()}"
                         bracket.exit_order_id = None
@@ -5079,14 +5166,17 @@ class BracketManager:
                                 )
                             )
                         else:
-                            self._escalate_exit_locked(
+                            escalation_plan = self._reserve_exit_escalation_locked(
                                 bracket, "broker_order_rejected_or_cancelled"
                             )
+                    if escalation_plan is not None:
+                        self._dispatch_reserved_exit_escalation(escalation_plan)
             flat = self._position_flat_for_symbol(
                 bracket.symbol,
                 product=bracket.product if self._is_live_execution() else None,
             )
         except Exception as exc:  # noqa: BLE001 - broker reconciliation boundary
+            escalation_plan = None
             with self._lock:
                 bracket.last_exit_error = f"reconcile_failed:{type(exc).__name__}:{exc}"
                 age_basis = float(
@@ -5094,7 +5184,11 @@ class BracketManager:
                 )
                 age = now - age_basis
                 if age >= self._exit_unresolved_escalation_seconds:
-                    self._escalate_exit_locked(bracket, "reconcile_failed_timeout")
+                    escalation_plan = self._reserve_exit_escalation_locked(
+                        bracket, "reconcile_failed_timeout"
+                    )
+            if escalation_plan is not None:
+                self._dispatch_reserved_exit_escalation(escalation_plan)
             LOGGER.error(
                 "EXIT_RECONCILE_RESULT bracket_id=%s symbol=%s flat=False error_type=%s error_message=%s",
                 bracket.bracket_id,
@@ -5200,15 +5294,20 @@ class BracketManager:
             )
             return True
 
+        escalation_plan = None
         with self._lock:
             age_basis = float(
                 bracket.last_exit_attempt_at or bracket.exit_triggered_at or now
             )
             age = now - age_basis
             if age >= self._exit_unresolved_escalation_seconds:
-                self._escalate_exit_locked(bracket, "unresolved_timeout")
+                escalation_plan = self._reserve_exit_escalation_locked(
+                    bracket, "unresolved_timeout"
+                )
             else:
                 self._log_exit_pending_summary_locked(bracket, now)
+        if escalation_plan is not None:
+            self._dispatch_reserved_exit_escalation(escalation_plan)
         return False
 
     def _get_broker_order_status(self, order_id: str) -> Mapping[str, Any]:

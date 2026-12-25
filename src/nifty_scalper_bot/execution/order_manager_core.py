@@ -57,6 +57,9 @@ Safe-edit notes:
   unknown states preserve protection and return False. _verify_restored_orders
   uses non-cached orderbooks in LIVE and never cancels restored non-final
   orders solely because they are absent from the broker orderbook.
+- OrderManager._lock is never held across PositionManager, BracketManager,
+  broker orderbook I/O, or save_orders() persistence in order update/stream
+  and dedup paths; cumulative fills reserve in-flight quantities atomically.
 """
 
 from __future__ import annotations
@@ -1098,6 +1101,7 @@ class OrderManager:
         self._bracket_manager: BracketManager | None = None
         self.entry_order_failed_callback: Callable[..., None] | None = None
         self._lock = RLock()
+        self._order_fill_inflight: dict[str, int] = {}
         self._stop_event = Event()
         self._monitor_thread: Thread | None = None
         self._market_data: MarketDataManager | None = None
@@ -3350,69 +3354,74 @@ class OrderManager:
             pending_ids = {
                 str(getattr(order, "order_id", "") or "") for order in pending_orders
             }
-            broker_has_live_pending = False
-            if pending_orders or (is_system_exit and self.is_live_mode()):
-                broker_orders_fetch = getattr(self._broker, "get_orders", None)
-                if callable(broker_orders_fetch):
-                    try:
-                        broker_orders = broker_orders_fetch()
-                        if not isinstance(broker_orders, list) or any(
-                            not isinstance(row, Mapping) for row in broker_orders
-                        ):
-                            raise ValueError("broker_orderbook_unavailable")
-                        broker_has_live_pending = any(
-                            isinstance(order, Mapping)
-                            and (
-                                str(order.get("status") or "").upper()
-                                in {
-                                    "OPEN",
-                                    "OPEN PENDING",
-                                    "TRIGGER PENDING",
-                                    "PENDING",
-                                    "VALIDATION PENDING",
-                                    "PUT ORDER REQ RECEIVED",
-                                    "MODIFY PENDING",
-                                    "MODIFY VALIDATION PENDING",
-                                    "CANCEL PENDING",
-                                    "PARTIALLY FILLED",
-                                    "",
-                                    "UNKNOWN",
-                                }
-                                or (
-                                    is_system_exit
-                                    and str(order.get("status") or "").upper()
-                                    in {"COMPLETE", "FILLED"}
-                                    and str(order.get("order_id") or "") in pending_ids
-                                )
-                            )
-                            and (
-                                str(order.get("tradingsymbol") or "").upper()
-                                == normalized_symbol.split(":", 1)[-1]
-                                or str(order.get("symbol") or "").upper()
-                                == normalized_symbol
-                            )
-                            and (
-                                not is_system_exit
-                                or (
-                                    str(
-                                        order.get("transaction_type")
-                                        or order.get("side")
-                                        or ""
-                                    ).upper()
-                                    == normalized_side
-                                    and str(order.get("product") or "").upper()
-                                    in {"", str(product or "").upper()}
-                                )
-                            )
-                            for order in broker_orders
-                        )
-                    except Exception:
-                        broker_has_live_pending = True
-                elif is_system_exit and self.is_live_mode():
-                    # No complete broker book means no proof that an independent
-                    # reducing order is absent.  Do not send a second exit.
-                    broker_has_live_pending = True
+            need_broker_pending_check = bool(
+                pending_orders or (is_system_exit and self.is_live_mode())
+            )
+            broker_orders_fetch = getattr(self._broker, "get_orders", None)
 
+        broker_has_live_pending = False
+        if need_broker_pending_check:
+            if callable(broker_orders_fetch):
+                try:
+                    broker_orders = broker_orders_fetch()
+                    if not isinstance(broker_orders, list) or any(
+                        not isinstance(row, Mapping) for row in broker_orders
+                    ):
+                        raise ValueError("broker_orderbook_unavailable")
+                    broker_has_live_pending = any(
+                        isinstance(order, Mapping)
+                        and (
+                            str(order.get("status") or "").upper()
+                            in {
+                                "OPEN",
+                                "OPEN PENDING",
+                                "TRIGGER PENDING",
+                                "PENDING",
+                                "VALIDATION PENDING",
+                                "PUT ORDER REQ RECEIVED",
+                                "MODIFY PENDING",
+                                "MODIFY VALIDATION PENDING",
+                                "CANCEL PENDING",
+                                "PARTIALLY FILLED",
+                                "",
+                                "UNKNOWN",
+                            }
+                            or (
+                                is_system_exit
+                                and str(order.get("status") or "").upper()
+                                in {"COMPLETE", "FILLED"}
+                                and str(order.get("order_id") or "") in pending_ids
+                            )
+                        )
+                        and (
+                            str(order.get("tradingsymbol") or "").upper()
+                            == normalized_symbol.split(":", 1)[-1]
+                            or str(order.get("symbol") or "").upper()
+                            == normalized_symbol
+                        )
+                        and (
+                            not is_system_exit
+                            or (
+                                str(
+                                    order.get("transaction_type")
+                                    or order.get("side")
+                                    or ""
+                                ).upper()
+                                == normalized_side
+                                and str(order.get("product") or "").upper()
+                                in {"", str(product or "").upper()}
+                            )
+                        )
+                        for order in broker_orders
+                    )
+                except Exception:
+                    broker_has_live_pending = True
+            elif is_system_exit and self.is_live_mode():
+                # No complete broker book means no proof that an independent
+                # reducing order is absent.  Do not send a second exit.
+                broker_has_live_pending = True
+
+        with self._lock:
             if pending_orders and broker_has_live_pending and not is_system_exit:
                 self._logger.warning(
                     f"🚫 BLOCKED: Fresh pending order exists for {normalized_symbol}. Ignored to prevent duplicate.",
@@ -8250,7 +8259,7 @@ class OrderManager:
         with self._lock:
             if order_id not in self._orders:
                 return
-            self.apply_broker_order_update(order_id, order_update)
+        self.apply_broker_order_update(order_id, order_update)
 
     def _is_stale_broker_order_update(
         self, order: OrderDetails, payload: Mapping[str, Any]
@@ -8344,35 +8353,35 @@ class OrderManager:
         status_raw = str(order_update.get("status", "")).upper()
         adopted = False
 
+        adopted_snapshot: OrderDetails | None = None
+        order_snapshot: OrderDetails | None = None
+        old_status = OrderStatus.PENDING
+        new_status = OrderStatus.PENDING
+        is_fill_update = False
+        is_cancelled_exit = False
+        broker_filled_quantity = 0
+        reserved_fill_qty: int | None = None
+        should_notify_terminal = False
+        notify_order_id = str(order_id)
+
         with self._lock:
-            # 1. Try to retrieve the existing order
             order = self._orders.get(order_id)
 
-            # -----------------------------------------------------
-            # 🛡️ UNKNOWN ORDER HANDLING (Ghost Orders)
-            # -----------------------------------------------------
             if not order:
-                # A. STOP THE SPAM: Ignore Dead Orders
-                # If a manual/ghost order is already finished (Rejected/Cancelled),
-                # we don't need to track it. Just return silently.
                 if status_raw in ["REJECTED", "CANCELLED", "CANCELED"]:
                     return None
-
-                # B. ADOPT ACTIVE ORDERS (Manual Trades you are holding)
                 try:
-                    # [FIX] Robust Quantity Resolution
                     qty = int(float(order_update.get("quantity", 0)))
                     if qty == 0:
                         qty = int(float(order_update.get("filled_quantity", 0)))
 
-                    # Create the order object so we track it from now on
                     order = OrderDetails(
                         order_id=order_id,
                         symbol=order_update.get("tradingsymbol")
                         or order_update.get("symbol", "UNKNOWN"),
                         side=order_update.get("transaction_type", "BUY"),
-                        quantity=max(qty, 1),  # Ensure we never adopt a 0-qty order
-                        order_type=OrderType.MARKET,  # Assume Market for manual entries
+                        quantity=max(qty, 1),
+                        order_type=OrderType.MARKET,
                         price=float(order_update.get("price", 0.0) or 0.0),
                         trigger_price=float(
                             order_update.get("trigger_price", 0.0) or 0.0
@@ -8389,49 +8398,13 @@ class OrderManager:
                         product=str(order_update.get("product") or "MIS"),
                         intent="UNKNOWN",
                     )
-
-                    # 1. Save to Memory (Stop "Unknown Order" warnings for future updates)
                     self._orders[order_id] = order
                     adopted = True
-
-                    # [FIX] CRITICAL: Sync with PositionManager immediately
-                    # This ensures the PositionManager knows this ID exists before we try to update it
-                    if hasattr(self._positions, "add_pending_order"):
-                        self._positions.add_pending_order(
-                            order_id=order.order_id,
-                            symbol=order.symbol,
-                            side=order.side,
-                            qty=order.quantity,
-                            price=order.price,
-                            order_type=order.order_type,
-                            intent="UNKNOWN",
-                        )
-
-                    self._logger.info(
-                        f"🆕 ADOPTED UNKNOWN ORDER: {order_id} [{order.symbol}]"
-                    )
-                    self._notify_bracket_event(
-                        "ORDER_ADOPTED",
-                        {
-                            "symbol": order.symbol,
-                            "order_id": order_id,
-                            "status": status_raw,
-                            "source": "manual_adoption",
-                        },
-                    )
-
-                    # 2. Persist to Disk Immediately (Survive Restarts)
-                    if hasattr(self, "save_orders"):
-                        self.save_orders()
-
+                    adopted_snapshot = replace(order)
                 except Exception as e:
-                    # Log as DEBUG so it doesn't spam your console if adoption fails
                     self._logger.debug(f"⚠️ Failed to adopt order {order_id}: {e}")
                     return None
 
-            # -----------------------------------------------------
-            # 🔄 STATE SYNCHRONIZATION
-            # -----------------------------------------------------
             if self._is_stale_broker_order_update(order, order_update):
                 self._logger.debug(
                     "BROKER_STALE_ORDER_UPDATE_IGNORED order_id=%s status=%s",
@@ -8439,11 +8412,9 @@ class OrderManager:
                     status_raw,
                 )
                 return None
+
             old_status = order.status
             new_status = self._parse_status(status_raw)
-            # A later cumulative fill does not make a cancelled/rejected
-            # order open again. Preserve the terminal order status while
-            # processing the extra execution through the existing owners.
             if old_status in self.FINAL_STATUSES:
                 new_status = old_status
             elif old_status == OrderStatus.PARTIALLY_FILLED:
@@ -8458,11 +8429,16 @@ class OrderManager:
             applied_filled_quantity = max(
                 0, int(getattr(order, "applied_filled_quantity", 0) or 0)
             )
+            inflight_map = getattr(self, "_order_fill_inflight", None)
+            if not isinstance(inflight_map, dict):
+                inflight_map = {}
+                self._order_fill_inflight = inflight_map
+            inflight_filled_quantity = max(
+                0, int(inflight_map.get(str(order_id), 0) or 0)
+            )
             broker_filled_quantity = max(
                 previous_broker_filled, incoming_filled_quantity
             )
-            # OPEN may carry an executed partial fill before the broker emits
-            # PARTIALLY_FILLED. Protect the exposure without inventing COMPLETE.
             if (
                 old_status not in self.FINAL_STATUSES
                 and new_status in {OrderStatus.PENDING, OrderStatus.SUBMITTED}
@@ -8472,107 +8448,174 @@ class OrderManager:
             order.status = new_status
             order.filled_quantity = broker_filled_quantity
 
-            # Update Price: Prefer actual fill price ('average_price')
             avg_px = order_update.get("average_price")
             if avg_px and float(avg_px) > 0:
                 order.fill_price = float(avg_px)
             elif not order.fill_price:
                 order.fill_price = float(order_update.get("price", 0.0) or 0.0)
 
-            # -----------------------------------------------------
-            # ✅ FILL PROCESSING (Trigger Stop Loss / Target)
-            # -----------------------------------------------------
-            fill_delta = max(0, broker_filled_quantity - applied_filled_quantity)
-            is_fill_update = fill_delta > 0 and (
-                new_status in self.FINAL_STATUSES
-                or new_status == OrderStatus.PARTIALLY_FILLED
-            )
-
-            if is_fill_update or (adopted and order.filled_quantity > 0):
-                self._logger.info(
-                    f"✅ FILL DETECTED: {order.symbol} ({order_id}) @ {order.fill_price}"
+            high_water_applied = max(applied_filled_quantity, inflight_filled_quantity)
+            fill_delta = max(0, broker_filled_quantity - high_water_applied)
+            is_fill_update = (
+                fill_delta > 0
+                and (
+                    new_status in self.FINAL_STATUSES
+                    or new_status == OrderStatus.PARTIALLY_FILLED
                 )
+            ) or (adopted and order.filled_quantity > 0)
+            if is_fill_update:
+                reserved_fill_qty = max(
+                    inflight_filled_quantity, broker_filled_quantity
+                )
+                self._order_fill_inflight[str(order_id)] = reserved_fill_qty
 
-                # Broker-confirmed fill must reach PositionManager before the
-                # bracket attempts an exchange-resident reduce-only stop.
-                # Preserve the software watchdog if position sync raises.
+            is_cancelled = status_raw in (
+                "CANCELLED",
+                "CANCELED",
+            ) and old_status not in (OrderStatus.CANCELLED, OrderStatus.FILLED)
+            tag_str = (order.tag or "").lower()
+            is_cancelled_exit = (
+                is_cancelled
+                and self._bracket_manager is not None
+                and any(
+                    x in tag_str for x in ["exit", "stop", "target", "square", "guard"]
+                )
+            )
+            should_notify_terminal = True
+            order_snapshot = replace(order)
+
+        # Phase 2: All cross-manager callbacks, broker I/O, and disk persistence
+        # execute strictly outside OrderManager._lock to prevent AB-BA deadlocks
+        # with BracketManager._lock and prolonged tick-thread stalls.
+        try:
+            if adopted_snapshot is not None:
+                try:
+                    if hasattr(self._positions, "add_pending_order"):
+                        self._positions.add_pending_order(
+                            order_id=adopted_snapshot.order_id,
+                            symbol=adopted_snapshot.symbol,
+                            side=adopted_snapshot.side,
+                            qty=adopted_snapshot.quantity,
+                            price=adopted_snapshot.price,
+                            order_type=adopted_snapshot.order_type,
+                            intent="UNKNOWN",
+                        )
+                    self._logger.info(
+                        "ADOPTED UNKNOWN ORDER: %s [%s]",
+                        adopted_snapshot.order_id,
+                        adopted_snapshot.symbol,
+                    )
+                    self._notify_bracket_event(
+                        "ORDER_ADOPTED",
+                        {
+                            "symbol": adopted_snapshot.symbol,
+                            "order_id": adopted_snapshot.order_id,
+                            "status": status_raw,
+                            "source": "manual_adoption",
+                        },
+                    )
+                except Exception as exc:
+                    self._logger.debug(
+                        "Failed to sync adopted order %s: %s",
+                        adopted_snapshot.order_id,
+                        exc,
+                    )
+
+            if is_fill_update and order_snapshot is not None:
+                self._logger.info(
+                    "FILL DETECTED: %s (%s) @ %s",
+                    order_snapshot.symbol,
+                    notify_order_id,
+                    order_snapshot.fill_price,
+                )
                 position_sync_error: Exception | None = None
                 try:
                     if hasattr(self._positions, "apply_broker_order_update"):
                         self._positions.apply_broker_order_update(
-                            order.order_id,
+                            order_snapshot.order_id,
                             {
                                 **order_update,
-                                "status": order.status.name,
-                                "average_price": order.fill_price,
-                                "filled_quantity": order.filled_quantity,
+                                "status": order_snapshot.status.name,
+                                "average_price": order_snapshot.fill_price,
+                                "filled_quantity": order_snapshot.filled_quantity,
                             },
                         )
                     elif hasattr(self._positions, "update_from_order"):
-                        self._positions.update_from_order(order)
+                        self._positions.update_from_order(order_snapshot)
                 except Exception as exc:
                     self._logger.exception("Broker fill position sync failed")
                     position_sync_error = exc
 
                 self._register_virtual_bracket_for_fill(
-                    order, source="manual_adoption" if adopted else "order_update"
+                    order_snapshot,
+                    source="manual_adoption" if adopted else "order_update",
                 )
                 if position_sync_error is not None:
                     raise position_sync_error
 
-                self._confirm_position_protection_for_fill(order)
-                order.applied_filled_quantity = broker_filled_quantity
+                self._confirm_position_protection_for_fill(order_snapshot)
+                with self._lock:
+                    live_order = self._orders.get(order_id)
+                    if live_order is not None:
+                        current_applied = max(
+                            0,
+                            int(getattr(live_order, "applied_filled_quantity", 0) or 0),
+                        )
+                        live_order.applied_filled_quantity = max(
+                            current_applied, broker_filled_quantity
+                        )
 
-            self._notify_failed_entry_terminal(order, old_status, status_raw)
-
-            # ── FIX (BUG 3): CANCELLED exit orders — reactivate bracket.
-            # _check_zombie_orders cancels stuck PENDING orders after 45s via
-            # cancel_order(). If that order was an exit, on_order_update(CANCELLED)
-            # is the only place to catch it and recover the bracket.
-            # Without this, the position stays open with no SL protection.
-            is_cancelled = status_raw in (
-                "CANCELLED",
-                "CANCELED",
-            ) and old_status not in (OrderStatus.CANCELLED, OrderStatus.FILLED)
-            if is_cancelled and self._bracket_manager is not None:
-                tag_str = (order.tag or "").lower()
-                is_exit_tag = any(
-                    x in tag_str for x in ["exit", "stop", "target", "square", "guard"]
+            if should_notify_terminal and order_snapshot is not None:
+                self._notify_failed_entry_terminal(
+                    order_snapshot, old_status, status_raw
                 )
-                if is_exit_tag:
-                    try:
-                        recovered = self._bracket_manager.reactivate_bracket_after_rejected_exit(
-                            symbol=order.symbol,
-                            rejected_order_id=order_id,
+
+            if (
+                is_cancelled_exit
+                and order_snapshot is not None
+                and self._bracket_manager is not None
+            ):
+                try:
+                    recovered = (
+                        self._bracket_manager.reactivate_bracket_after_rejected_exit(
+                            symbol=order_snapshot.symbol,
+                            rejected_order_id=notify_order_id,
                             reason="CANCELLED",
                         )
-                        if recovered:
-                            self._logger.critical(
-                                "🔁 CANCELLED EXIT recovered for %s (order=%s) — bracket reactivated.",
-                                order.symbol,
-                                order_id,
-                                extra={
-                                    "event": "cancelled_exit_bracket_reactivated",
-                                    "symbol": order.symbol,
-                                    "order_id": order_id,
-                                },
-                            )
-                    except Exception as _can_exc:
-                        self._logger.error(
-                            "Bracket reactivation failed after cancelled exit for %s: %s",
-                            order.symbol,
-                            _can_exc,
+                    )
+                    if recovered:
+                        self._logger.critical(
+                            "CANCELLED EXIT recovered for %s (order=%s) "
+                            "— bracket reactivated.",
+                            order_snapshot.symbol,
+                            notify_order_id,
+                            extra={
+                                "event": "cancelled_exit_bracket_reactivated",
+                                "symbol": order_snapshot.symbol,
+                                "order_id": notify_order_id,
+                            },
                         )
+                except Exception as _can_exc:
+                    self._logger.error(
+                        "Bracket reactivation failed after cancelled exit for %s: %s",
+                        order_snapshot.symbol,
+                        _can_exc,
+                    )
 
-            # Final Persistence
             if hasattr(self, "save_orders"):
                 try:
                     self.save_orders()
                 except Exception:
                     self._logger.exception("Unhandled exception", exc_info=True)
                     raise
+        finally:
+            if reserved_fill_qty is not None:
+                with self._lock:
+                    current_inflight = self._order_fill_inflight.get(str(order_id), 0)
+                    if current_inflight <= reserved_fill_qty:
+                        self._order_fill_inflight.pop(str(order_id), None)
 
-            return order
+        return order
 
     def screen_linked_portfolio_entry(
         self,
@@ -14655,7 +14698,9 @@ class OrderManager:
                     if oid:
                         broker_map[oid] = item
 
-            # 4. Reconciliation Loop
+            callbacks_to_run: list[
+                tuple[OrderDetails, OrderStatus, Mapping[str, Any], str]
+            ] = []
             with self._lock:
                 for order_id in pending_ids:
                     local_order = self._orders.get(order_id)
@@ -14663,15 +14708,14 @@ class OrderManager:
                         continue
 
                     remote = broker_map.get(order_id)
-                    # If remote missing, order might be closed/archived.
-                    # We can't assume anything yet unless we trust the broker returns ALL orders.
                     if not remote:
                         continue
 
-                    # Capture old status to detect transitions
+                    if self._is_stale_broker_order_update(local_order, remote):
+                        continue
+
                     old_status = local_order.status
 
-                    # Update Local State safely
                     raw_status = str(remote.get("status", "")).upper()
                     local_order.status = self._parse_status(raw_status)
 
@@ -14685,39 +14729,37 @@ class OrderManager:
                     avg_price = self._coerce_float(avg_price_raw)
                     if avg_price is not None:
                         local_order.average_price = avg_price
-                        # ✅ FIX: Sync fill_price so Position Manager sees the price
                         local_order.fill_price = avg_price
 
                     msg = remote.get("status_message") or remote.get("message")
                     if msg:
                         local_order.message = str(msg)
 
-                    # 5. TRIGGER LOGIC (The Brain)
-                    # If order JUST finished, trigger the Bracket Handler
-                    if local_order.status in {
-                        OrderStatus.FILLED,
-                        OrderStatus.PARTIALLY_FILLED,
-                    }:
-                        # Log significant state changes
-                        if old_status != local_order.status:
-                            self._logger.info(
-                                f"✅ Order {order_id} update: {local_order.status.name} "
-                                f"({local_order.filled_quantity} qty @ {local_order.average_price})"
-                            )
-
-                        # CRITICAL: This call triggers the auto-SL/TP placement
-                        # We pass the 'remote' payload so the handler has full context
-                        self._handle_bracket_update(local_order, old_status, remote)
-
-                    # If Rejected, handle it
-                    if (
-                        local_order.status == OrderStatus.REJECTED
-                        and old_status != OrderStatus.REJECTED
-                    ):
-                        self._handle_order_rejected(local_order)
-                    self._notify_failed_entry_terminal(
-                        local_order, old_status, raw_status
+                    callbacks_to_run.append(
+                        (replace(local_order), old_status, remote, raw_status)
                     )
+
+            for order_snap, old_status, remote, raw_status in callbacks_to_run:
+                if order_snap.status in {
+                    OrderStatus.FILLED,
+                    OrderStatus.PARTIALLY_FILLED,
+                }:
+                    if old_status != order_snap.status:
+                        self._logger.info(
+                            "Order %s update: %s (%s qty @ %s)",
+                            order_snap.order_id,
+                            order_snap.status.name,
+                            order_snap.filled_quantity,
+                            order_snap.average_price,
+                        )
+                    self._handle_bracket_update(order_snap, old_status, remote)
+
+                if (
+                    order_snap.status == OrderStatus.REJECTED
+                    and old_status != OrderStatus.REJECTED
+                ):
+                    self._handle_order_rejected(order_snap)
+                self._notify_failed_entry_terminal(order_snap, old_status, raw_status)
 
         except Exception as e:
             self._logger.error(f"Reconcile failed: {e}", exc_info=True)

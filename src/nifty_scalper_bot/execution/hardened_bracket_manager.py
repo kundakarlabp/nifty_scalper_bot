@@ -10,6 +10,7 @@ Ownership: Core owns entry/stop geometry; hardened subclass enforces recovery.
 Safety: A late broker callback must not reset high/low watermarks or exit
 state. A filled exit is not flatness proof; every rescue replacement requires
 terminal cancellation and a direction-matched broker residual quantity.
+Escalation reserves inside _lock and dispatches broker I/O outside _lock.
 """
 
 from __future__ import annotations
@@ -393,15 +394,21 @@ class HardenedBracketManager(_CoreBracketManager):
         qty: int,
         status: str,
     ) -> None:
+        escalation_plan: dict[str, Any] | None = None
         with self._lock:
             if bracket.exit_in_progress:
                 return
             attempts = self._exit_rescue_attempts.get(bracket.bracket_id, 0)
             if attempts >= self._exit_rescue_max_attempts:
-                self._escalate_exit_locked(bracket, "rescue_attempts_exhausted")
-                return
-            bracket.exit_in_progress = True
-            self._exit_rescue_attempts[bracket.bracket_id] = attempts + 1
+                escalation_plan = self._reserve_exit_escalation_locked(
+                    bracket, "rescue_attempts_exhausted"
+                )
+            else:
+                bracket.exit_in_progress = True
+                self._exit_rescue_attempts[bracket.bracket_id] = attempts + 1
+        if escalation_plan is not None:
+            self._dispatch_reserved_exit_escalation(escalation_plan)
+            return
 
         _core.LOGGER.critical(
             "EXIT_STALE_ORDER_RESCUE bracket_id=%s "
@@ -449,7 +456,11 @@ class HardenedBracketManager(_CoreBracketManager):
             with self._lock:
                 bracket.exit_in_progress = False
                 bracket.last_exit_error = "stale_exit_cancel_unconfirmed"
-                self._escalate_exit_locked(bracket, "stale_exit_cancel_unconfirmed")
+                escalation_plan = self._reserve_exit_escalation_locked(
+                    bracket, "stale_exit_cancel_unconfirmed"
+                )
+            if escalation_plan is not None:
+                self._dispatch_reserved_exit_escalation(escalation_plan)
             return
 
         with self._lock:
@@ -551,6 +562,7 @@ class HardenedBracketManager(_CoreBracketManager):
             preferred_order_type="MARKET",
         )
 
+        escalation_plan: dict[str, Any] | None = None
         with self._lock:
             bracket.exit_in_progress = False
             if result.accepted and result.order_id:
@@ -601,7 +613,11 @@ class HardenedBracketManager(_CoreBracketManager):
                     time.time() + self._retry_delay_for_attempt(max(attempt, 1))
                 )
             else:
-                self._escalate_exit_locked(bracket, "rescue_submit_failed")
+                escalation_plan = self._reserve_exit_escalation_locked(
+                    bracket, "rescue_submit_failed"
+                )
+        if escalation_plan is not None:
+            self._dispatch_reserved_exit_escalation(escalation_plan)
 
     def _cancel_exit_order(self, order_id: str) -> bool:
         targets = (
@@ -671,7 +687,9 @@ class HardenedBracketManager(_CoreBracketManager):
             )
             return False
 
-    def _escalate_exit_locked(self, bracket: Any, reason: str) -> None:
+    def _reserve_exit_escalation_locked(
+        self, bracket: Any, reason: str
+    ) -> dict[str, Any] | None:
         order_key = str(
             bracket.exit_order_id or bracket.pending_exit_order_id or "none"
         )
@@ -684,9 +702,18 @@ class HardenedBracketManager(_CoreBracketManager):
             bracket.exit_state = _core.BracketExitLifecycle.EXIT_FAILED_ESCALATED.value
             bracket.entry_status = bracket.exit_state
             self._exit_escalation_notifications.add(key)
-            return
-        _CoreBracketManager._escalate_exit_locked(self, bracket, reason)
+            return None
+        plan = _CoreBracketManager._reserve_exit_escalation_locked(
+            self, bracket, reason
+        )
         self._exit_escalation_notifications.add(key)
+        return dict(plan) if isinstance(plan, Mapping) else None
+
+    def _escalate_exit_locked(self, bracket: Any, reason: str) -> None:
+        with self._lock:
+            plan = self._reserve_exit_escalation_locked(bracket, reason)
+        if plan is not None:
+            self._dispatch_reserved_exit_escalation(plan)
 
 
 __all__ = ["HardenedBracketManager"]

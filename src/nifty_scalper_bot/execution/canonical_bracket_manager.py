@@ -19,7 +19,8 @@ than being reported as protected. LIVE reconciliation is product-qualified.
 
 The compatibility inheritance is temporary. Later stages will fold these
 invariants into the single explicit bracket implementation and remove runtime
-class replacement.
+class replacement. Escalation reserves inside _lock and dispatches broker
+I/O outside _lock.
 """
 
 from __future__ import annotations
@@ -773,15 +774,21 @@ class CanonicalBracketManager(HardenedBracketManager):
                     },
                 )
                 return
+        escalation_plan: dict[str, Any] | None = None
         with self._lock:
             if bracket.exit_in_progress:
                 return
             attempts = self._exit_rescue_attempts.get(bracket.bracket_id, 0)
             if attempts >= self._exit_rescue_max_attempts:
-                self._escalate_exit_locked(bracket, "rescue_attempts_exhausted")
-                return
-            bracket.exit_in_progress = True
-            self._exit_rescue_attempts[bracket.bracket_id] = attempts + 1
+                escalation_plan = self._reserve_exit_escalation_locked(
+                    bracket, "rescue_attempts_exhausted"
+                )
+            else:
+                bracket.exit_in_progress = True
+                self._exit_rescue_attempts[bracket.bracket_id] = attempts + 1
+        if escalation_plan is not None:
+            self._dispatch_reserved_exit_escalation(escalation_plan)
+            return
 
         _core.LOGGER.critical(
             "EXIT_STALE_ORDER_RESCUE bracket_id=%s "
@@ -844,10 +851,12 @@ class CanonicalBracketManager(HardenedBracketManager):
             with self._lock:
                 bracket.exit_in_progress = False
                 bracket.last_exit_error = "stale_exit_cancel_unconfirmed"
-                self._escalate_exit_locked(
+                escalation_plan = self._reserve_exit_escalation_locked(
                     bracket,
                     "stale_exit_cancel_unconfirmed",
                 )
+            if escalation_plan is not None:
+                self._dispatch_reserved_exit_escalation(escalation_plan)
             return
 
         with self._lock:
