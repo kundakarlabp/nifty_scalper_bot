@@ -378,3 +378,126 @@ def test_cancel_order_missing_filled_quantity_fails_closed(
     assert result is False
     assert brackets.get_bracket("ORD-1") is not None
     assert brackets.unregistered == []
+
+
+def test_fetch_broker_orders_strict_distinguishes_empty_from_unavailable_or_malformed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    empty_broker = _ControlledBroker(orders_after_cancel=[])
+    empty_mgr, _ = _build_manager(monkeypatch, tmp_path, empty_broker)
+    assert empty_mgr._fetch_broker_orders_strict() == []
+
+    err_broker = _ControlledBroker(orders_exc=RuntimeError("network down"))
+    err_mgr, _ = _build_manager(monkeypatch, tmp_path, err_broker)
+    assert err_mgr._fetch_broker_orders_strict() is None
+
+    bad_broker = _ControlledBroker(orders_after_cancel={"not": "a list"})
+    bad_mgr, _ = _build_manager(monkeypatch, tmp_path, bad_broker)
+    assert bad_mgr._fetch_broker_orders_strict() is None
+
+
+def test_cancel_order_stale_zero_fill_broker_row_does_not_drop_filled_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    broker = _ControlledBroker(
+        cancel_result={"order_id": "ORD-1", "status": "accepted"},
+        orders_after_cancel=[
+            {
+                "order_id": "ORD-1",
+                "tradingsymbol": SYMBOL.split(":", 1)[1],
+                "exchange": "NFO",
+                "status": "CANCELLED",
+                "quantity": 65,
+                "filled_quantity": 0,
+            }
+        ],
+    )
+    manager, brackets = _build_manager(
+        monkeypatch,
+        tmp_path,
+        broker,
+        status=OrderStatus.PARTIALLY_FILLED,
+        quantity=65,
+        filled_quantity=65,
+    )
+
+    assert manager.cancel_order("ORD-1") is False
+    assert broker.cancel_calls == []
+    assert manager._orders["ORD-1"].filled_quantity == 65
+    assert brackets.get_bracket("ORD-1") is not None
+
+
+def test_cancel_order_ambiguous_ack_with_open_book_retains_bracket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    broker = _ControlledBroker(
+        cancel_result={"status": "accepted"},
+        orders_after_cancel=[
+            {
+                "order_id": "ORD-1",
+                "tradingsymbol": SYMBOL.split(":", 1)[1],
+                "exchange": "NFO",
+                "status": "OPEN",
+                "quantity": 65,
+                "filled_quantity": 0,
+            }
+        ],
+    )
+    manager, brackets = _build_manager(
+        monkeypatch, tmp_path, broker, status=OrderStatus.SUBMITTED, quantity=65
+    )
+
+    assert manager.cancel_order("ORD-1") is False
+    assert brackets.get_bracket("ORD-1") is not None
+    assert brackets.unregistered == []
+
+
+def test_cancel_order_positive_pending_quantity_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    broker = _ControlledBroker(
+        orders_after_cancel=[
+            {
+                "order_id": "ORD-1",
+                "tradingsymbol": SYMBOL.split(":", 1)[1],
+                "exchange": "NFO",
+                "status": "CANCELLED",
+                "quantity": 65,
+                "filled_quantity": 0,
+                "pending_quantity": 65,
+            }
+        ]
+    )
+    manager, brackets = _build_manager(
+        monkeypatch, tmp_path, broker, status=OrderStatus.PENDING, quantity=65
+    )
+
+    assert manager.cancel_order("ORD-1") is False
+    assert brackets.get_bracket("ORD-1") is not None
+    assert brackets.unregistered == []
+
+
+def test_cancel_order_concurrent_bracket_fill_retains_bracket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    broker = _ControlledBroker(
+        orders_after_cancel=[
+            {
+                "order_id": "ORD-1",
+                "tradingsymbol": SYMBOL.split(":", 1)[1],
+                "exchange": "NFO",
+                "status": "CANCELLED",
+                "quantity": 65,
+                "filled_quantity": 0,
+                "pending_quantity": 0,
+            }
+        ]
+    )
+    manager, brackets = _build_manager(
+        monkeypatch, tmp_path, broker, status=OrderStatus.PENDING, quantity=65
+    )
+    brackets._brackets["ORD-1"]["filled_quantity"] = 65
+
+    assert manager.cancel_order("ORD-1") is False
+    assert brackets.get_bracket("ORD-1") is not None
+    assert brackets.unregistered == []

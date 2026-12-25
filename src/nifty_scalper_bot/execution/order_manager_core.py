@@ -8881,7 +8881,11 @@ class OrderManager:
 
         raw_filled = matched_row.get("filled_quantity")
         broker_filled_zero = False
-        if raw_filled is not None and raw_filled != "":
+        if (
+            raw_filled is not None
+            and raw_filled != ""
+            and not isinstance(raw_filled, bool)
+        ):
             try:
                 filled_num = float(raw_filled)
                 broker_filled_zero = (
@@ -8891,6 +8895,22 @@ class OrderManager:
                 )
             except (TypeError, ValueError, OverflowError):
                 broker_filled_zero = False
+
+        raw_pending = matched_row.get("pending_quantity")
+        broker_pending_clear = True
+        if raw_pending is not None and raw_pending != "":
+            if isinstance(raw_pending, bool):
+                broker_pending_clear = False
+            else:
+                try:
+                    pending_num = float(raw_pending)
+                    broker_pending_clear = (
+                        math.isfinite(pending_num)
+                        and pending_num.is_integer()
+                        and int(pending_num) == 0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    broker_pending_clear = False
 
         terminal_zero_statuses = {
             OrderStatus.CANCELLED,
@@ -8914,12 +8934,23 @@ class OrderManager:
             final_status in terminal_zero_statuses
             and local_filled == 0
             and broker_filled_zero
+            and broker_pending_clear
         ):
-            if (
-                self._bracket_manager is not None
-                and self._bracket_manager.get_bracket(order_id) is not None
-            ):
-                self._bracket_manager.unregister_bracket(order_id)
+            if self._bracket_manager is not None:
+                bracket = self._bracket_manager.get_bracket(order_id)
+                if bracket is not None:
+                    bracket_filled = int(getattr(bracket, "filled_quantity", 0) or 0)
+                    if isinstance(bracket, Mapping):
+                        bracket_filled = int(bracket.get("filled_quantity") or 0)
+                    if bracket_filled > 0:
+                        self._logger.warning(
+                            "CANCEL_BRACKET_RETAINED_POSITIVE_FILL order_id=%s "
+                            "bracket_filled=%s",
+                            order_id,
+                            bracket_filled,
+                        )
+                        return False
+                    self._bracket_manager.unregister_bracket(order_id)
             return True
 
         self._logger.warning(
