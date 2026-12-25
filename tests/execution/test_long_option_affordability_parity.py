@@ -335,17 +335,23 @@ def test_paper_zero_balance_fifteen_thousand_ceiling_matches_live(
         assert canonical_needed <= CAPITAL
 
 
-def test_live_zero_balance_still_fails_closed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def _mode_manager(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    mode: str,
+    balance: float | None,
+) -> OrderManager:
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EXECUTION_MODE", "LIVE_SIMULATION")
-    monkeypatch.setenv("ENABLE_LIVE", "false")
-    monkeypatch.setenv("ENABLE_LIVE_TRADING", "false")
-    monkeypatch.setenv("SHADOW_MODE", "false")
-    monkeypatch.setenv("PAPER_MODE", "false")
-    monkeypatch.setenv("PAPER__ENABLED", "false")
+    monkeypatch.setenv("EXECUTION_MODE", mode)
+    monkeypatch.setenv("ENABLE_LIVE", "true" if mode == "LIVE" else "false")
+    monkeypatch.setenv("ENABLE_LIVE_TRADING", "true" if mode == "LIVE" else "false")
+    monkeypatch.setenv("SHADOW_MODE", "true" if mode == "SHADOW" else "false")
+    monkeypatch.setenv("PAPER_MODE", "true" if mode == "PAPER" else "false")
+    monkeypatch.setenv("PAPER__ENABLED", "true" if mode == "PAPER" else "false")
     monkeypatch.setenv("BRACKET_AUTO_RESTORE", "false")
+    monkeypatch.setenv("EXEC__MARGIN_FACTOR", str(FACTOR))
+    monkeypatch.setenv("EXEC__MARGIN_BUFFER", str(BUFFER))
 
     pm = PositionManager(state_file=str(tmp_path / "positions.json"))
     om = OrderManager(
@@ -353,15 +359,35 @@ def test_live_zero_balance_still_fails_closed(
         position_manager=pm,
         rate_limiter=RateLimiter(),
     )
-    om._resolve_available_margin = lambda **_k: (0.0, "broker")  # type: ignore[method-assign]
+    resolved = 0.0 if balance is None else float(balance)
+    om._resolve_available_margin = (  # type: ignore[method-assign]
+        lambda **_k: (
+            (None, "broker_unavailable") if balance is None else (resolved, "broker")
+        )
+    )
     om._get_latest_quote_safe = lambda _s: {  # type: ignore[method-assign]
         "ltp": 200.0,
         "bid": 199.5,
         "ask": 200.0,
     }
     om.set_instrument_resolver(SimpleNamespace(get_lot_size=lambda _s: 65))
+    om._risk_manager = SimpleNamespace(
+        current_balance=0.0 if balance is None else float(balance),
+        settings=SimpleNamespace(
+            per_trade_risk_pct=100.0,
+            per_trade_cap_pct=100.0,
+            min_lots_per_trade=1,
+            max_lots_per_trade=1,
+            atr_stop_multiple=1.0,
+            contract_lot_size=65,
+        ),
+        balance_source_label=lambda: "test",
+    )
+    return om
 
-    decision, _ctx = om._pre_trade_decision(
+
+def _plan_zero_or_balance(om: OrderManager) -> Any:
+    decision, context = om._pre_trade_decision(
         symbol=SYMBOL_CE,
         side="BUY",
         quantity=65,
@@ -369,6 +395,79 @@ def test_live_zero_balance_still_fails_closed(
         price=200.0,
         stop_loss=190.0,
     )
+    return decision, context
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "LIVE_SIMULATION"])
+@pytest.mark.parametrize("balance", [0.0, -1.0, None])
+def test_live_unavailable_broker_funds_never_replaced_with_synthetic_capital(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    balance: float | None,
+) -> None:
+    om = _mode_manager(monkeypatch, tmp_path, mode=mode, balance=balance)
+    assert om.is_live_mode() is True
+    decision, context = _plan_zero_or_balance(om)
+
+    assert decision.ok is False
+    assert decision.quantity == 0
+    assert decision.available == 0.0
+    assert decision.available != pytest.approx(1_000_000.0)
+    assert "unavailable_balance" in str(decision.reason)
+    assert context.get("skip_reason") == "margin_unavailable"
+    assert context.get("available_source") != "fallback"
+
+
+@pytest.mark.parametrize("mode", ["SHADOW", "SIMULATION"])
+def test_non_paper_zero_balance_does_not_invent_synthetic_capital(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    om = _mode_manager(monkeypatch, tmp_path, mode=mode, balance=0.0)
+    assert om.is_live_mode() is False
+    decision, context = _plan_zero_or_balance(om)
+
+    assert decision.ok is False
+    assert decision.quantity == 0
+    assert decision.available == 0.0
+    assert decision.available != pytest.approx(1_000_000.0)
+    assert context.get("available_source") != "fallback"
+
+
+def test_paper_zero_balance_fallback_remains_paper_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    om = _mode_manager(monkeypatch, tmp_path, mode="PAPER", balance=0.0)
+    assert om.is_live_mode() is False
+    decision, context = _plan_zero_or_balance(om)
+
+    assert decision.ok is True
+    assert decision.quantity == 65
+    assert decision.available == pytest.approx(1_000_000.0)
+    assert context.get("available_source") == "fallback"
+
+
+def test_live_fifteen_thousand_still_applies_canonical_cash_reserve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    om = _mode_manager(monkeypatch, tmp_path, mode="LIVE", balance=CAPITAL)
+    decision, context = _plan_zero_or_balance(om)
+
+    required = _canonical_required(lot=65, price=200.0)
+    assert required == pytest.approx(13_000.0)
+    assert CAPITAL * BUFFER >= required
+    assert decision.ok is True
+    assert decision.quantity == 65
+    assert decision.est_required == pytest.approx(required)
+    assert decision.available == pytest.approx(CAPITAL)
+    assert context.get("available_source") != "fallback"
+
+
+def test_live_zero_balance_still_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    om = _mode_manager(monkeypatch, tmp_path, mode="LIVE_SIMULATION", balance=0.0)
+    decision, _ctx = _plan_zero_or_balance(om)
     assert decision.ok is False
     assert decision.available == 0.0
     assert "unavailable_balance" in str(decision.reason)
