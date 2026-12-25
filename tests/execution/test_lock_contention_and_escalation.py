@@ -576,6 +576,7 @@ def test_confirm_entry_fill_persists_outside_lock_for_restart_recovery(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BRACKET_AUTO_RESTORE", "true")
     broker = _ControlledConcurrencyBroker()
 
     class _OM:
