@@ -4,7 +4,8 @@ Responsibilities:
 - evaluate_minimum_lot_affordability combines cash, lot, margin and stop risk;
   materialized plans reserve the protected BUY limit, not just the ask;
   verified absolute stops remain fixed when the protected entry changes.
-- MinimumLotAffordability reports determinate/blocked state and reasons.
+- MinimumLotAffordability reports determinate/blocked state and reasons,
+  distinguishing the configured margin factor from the effective cash factor.
 - Reuse shared cost and margin estimators, not duplicate heuristics.
 
 Boundaries: Does not select strikes, approve signals or place orders.
@@ -61,7 +62,17 @@ class MinimumLotAffordability:
     plan_risk_shortfall: float | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        payload = asdict(self)
+        # Keep margin_factor for compatibility (configured factor). Expose
+        # the applied factor using the very same cash estimator as readiness.
+        payload["effective_margin_factor"] = estimate_fallback_cash_required(
+            symbol=self.symbol,
+            side="BUY",
+            price=1.0,
+            quantity=1,
+            margin_factor=self.margin_factor,
+        )
+        return payload
 
 
 def _field(source: Mapping[str, Any] | object | None, *names: str) -> Any:
