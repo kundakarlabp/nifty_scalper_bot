@@ -21,6 +21,8 @@ A read-only recovery plan uses broker truth, recommends wing-first ordering
 and short-first exits but never submits/cancels orders itself. Each proposed
 broker child is write-ahead held before dispatch; an ambiguous attempt cannot
 be retried or forgotten on restart without broker reconciliation.
+Managed broker FILLED/COMPLETE updates without positive broker-reported
+filled_quantity are held unresolved rather than booking requested quantity.
 """
 
 from __future__ import annotations
@@ -3401,9 +3403,11 @@ class PositionManager:
                     or broker_payload.get("fill_price")
                     or broker_payload.get("price")
                 )
-                filled_qty = broker_payload.get(
-                    "filled_quantity"
-                ) or broker_payload.get("filled")
+                filled_qty = (
+                    broker_payload.get("filled_quantity")
+                    if broker_payload.get("filled_quantity") is not None
+                    else broker_payload.get("filled")
+                )
                 if order is not None and filled_qty is not None:
                     with suppress(Exception):
                         order.filled_quantity = max(
@@ -3414,7 +3418,6 @@ class PositionManager:
                     with suppress(Exception):
                         fill_price = float(fill_price_raw)
                 self.update_order_status(order_key, str(status or ""), fill_price)
-
 
     def apply_broker_order_update(
         self, order_id: str, broker_payload: Mapping[str, Any]
@@ -3464,6 +3467,13 @@ class PositionManager:
             previous = self._broker_order_ledger.get(oid)
 
         if managed:
+            status_upper = str(payload.get("status") or "").strip().upper()
+            reported_fill_qty = _broker_order_int(payload.get("filled_quantity"))
+            missing_fill_qty = status_upper in {
+                "FILLED",
+                "COMPLETE",
+                "COMPLETED",
+            } and (not raw_fill_reported or reported_fill_qty <= 0)
             with self._lock:
                 local = self._orders.get(oid)
                 exact_identity = bool(
@@ -3478,13 +3488,33 @@ class PositionManager:
                     classification="managed_order",
                     broker_position_state=None,
                     broker_position_qty=None,
-                    reason=None,
+                    reason=(
+                        "missing_confirmed_fill_quantity" if missing_fill_qty else None
+                    ),
                     managed=True,
                 )
                 row["broker_fill_evidence"] = bool(
-                    exact_identity and raw_fill_reported
+                    exact_identity and raw_fill_reported and not missing_fill_qty
                 )
                 self._broker_order_ledger[oid] = row
+            if missing_fill_qty:
+                self._logger.warning(
+                    "BROKER_FILL_MISSING_CONFIRMED_QUANTITY order_id=%s symbol=%s "
+                    "status=%s raw_fill_reported=%s reported_fill_qty=%s",
+                    oid,
+                    payload.get("symbol"),
+                    status_upper,
+                    raw_fill_reported,
+                    reported_fill_qty,
+                    extra={
+                        "event": "BROKER_FILL_MISSING_CONFIRMED_QUANTITY",
+                        "order_id": oid,
+                        "status": status_upper,
+                        "reason": "missing_confirmed_fill_quantity",
+                    },
+                )
+                self.save_state()
+                return
             self._apply_managed_broker_order_update(oid, payload)
             self.save_state()
             return
