@@ -44,6 +44,8 @@ def test_long_option_cash_reserve_is_not_stacked_with_margin_factor() -> None:
     assert result.required == 153.2 * 65
     assert result.executable_capacity == 11_355.70 * 0.9
     assert result.margin_factor == 1.1
+    assert result.to_dict()["margin_factor"] == 1.1
+    assert result.to_dict()["effective_margin_factor"] == 1.0
     assert result.margin_buffer == 0.9
 
 

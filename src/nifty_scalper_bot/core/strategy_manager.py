@@ -54,8 +54,8 @@ Direction-authority invariant:
 - The final option combiner gate independently revalidates direction alignment.
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
   trigger on the same underlying side; opposing context still fails closed.
-- Trend VWAP may stand on its own primary confirmation when fresh OrderFlow
-  is present and non-opposing. Missing, stale, unready, or held OrderFlow
+- Trend VWAP may stand on its verified completed retest/rebreak and executable
+  ask proof only when fresh OrderFlow explicitly confirms non-opposition. Missing, stale, unready, or held OrderFlow
   remains fail-closed, and fresh opposing flow still vetoes. SMC and ORB
   keep their independent-confirmation contracts. reclaim_structure taxonomy
   is unchanged.
@@ -5360,12 +5360,20 @@ class StrategyManager(_BaseStrategyManager):
         # OrderFlow that is valid and simply non-opposing is not missing data
         # and must not be treated as a redundant independent-confirmation miss.
         # Unavailable, stale, unready, or post-adverse holdoff flow stays closed.
-        _trend_vwap_unavailable_or_held_flow = {
-            "context_quality_unready",
-            "ofi_evidence_invalid",
-            "ofi_reversal_holdoff",
-            "ofi_3s_insufficient_coverage",
-        }
+        def _vwap_primary_retest_proven(signal: Signal, evidence: StrategyEvidence) -> bool:
+            if normalize_strategy_name(evidence.strategy) != "vwap_pro":
+                return False
+            proof = signal.metadata or {}
+            bar = proof.get("vwap_signal_bar_evidence")
+            return bool(
+                proof.get("vwap_continuation_proof") == "retest_rebreak"
+                and proof.get("vwap_entry_reference_source") == "verified_ask"
+                and proof.get("required_data_present") is True
+                and proof.get("stale_data_used") is False
+                and isinstance(bar, t.Mapping)
+                and bar.get("timestamp")
+            )
+
         fresh_orderflow = [
             evidence
             for evidence in eligible_context
@@ -5374,12 +5382,13 @@ class StrategyManager(_BaseStrategyManager):
         fresh_non_opposing_orderflow = bool(
             fresh_orderflow
             and all(
-                not bool((evidence.metadata or {}).get("effective_context_conflict"))
-                and str(
-                    (evidence.metadata or {}).get("context_alignment_block_reason")
-                    or ""
+                str(evidence.side or "").upper() == side
+                and (evidence.metadata or {}).get("effective_context_conflict") is False
+                and (
+                    (evidence.metadata or {}).get("effective_context_alignment") is True
+                    or (evidence.metadata or {}).get("context_alignment_block_reason")
+                    == "no_independent_flow_confirmation"
                 )
-                not in _trend_vwap_unavailable_or_held_flow
                 for evidence in fresh_orderflow
             )
         )
@@ -5454,8 +5463,8 @@ class StrategyManager(_BaseStrategyManager):
         trend_vwap_with_smc = bool(
             smc_trigger_present
             and any(
-                normalize_strategy_name(evidence.strategy) == "vwap_pro"
-                for _signal, evidence in trigger_votes
+                _vwap_primary_retest_proven(signal, evidence)
+                for signal, evidence in trigger_votes
             )
         )
         smc_orderflow_only = bool(
@@ -5517,8 +5526,8 @@ class StrategyManager(_BaseStrategyManager):
                 },
             )
         trend_vwap_only = bool(trigger_votes) and all(
-            normalize_strategy_name(evidence.strategy) == "vwap_pro"
-            for _signal, evidence in trigger_votes
+            _vwap_primary_retest_proven(signal, evidence)
+            for signal, evidence in trigger_votes
         )
         trend_vwap_neutral_orderflow = bool(
             trend_vwap_only

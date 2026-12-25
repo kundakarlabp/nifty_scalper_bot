@@ -42,6 +42,8 @@ Accepted ordinary LIVE TREND continuations emit that verified ask and its
 entry-band metrics, preserving the existing structural target and risk distance.
 A strict TREND continuation can correct an outlying LTP distance veto using
 an in-band executable ask, without widening either distance limit.
+The existing distance-rejection branch attributes a known thesis reset or
+fresh opposing underlying direction without changing admission or state.
 Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ATR ceiling and requires an executable breakout.
@@ -1012,7 +1014,42 @@ class VWAPProStrategy(EliteStrategy):
                 max(allowed_distance, effective_quality_max_distance_atr * atr_safe / vwap)
                 if fraction_extension_candidate else allowed_distance
             )
+            # Explicit underlying direction owns alignment; generic bias is a
+            # fallback only when no usable underlying direction is available.
+            bias = (
+                underlying_direction
+                if underlying_direction in {"CE", "PE"}
+                else direction
+            )
+            is_live = self._uses_live_entry_policy
+            require_alignment_live = str(
+                os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_LIVE", "true")
+            ).lower() in {"1", "true", "yes", "on"}
+            require_alignment_shadow = str(
+                os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_SHADOW", "false")
+            ).lower() in {"1", "true", "yes", "on"}
+            context_fresh = (
+                indicators.get("context_fresh") is not False
+                and context_age_seconds
+                <= float(os.getenv("VWAP_CONTEXT_MAX_AGE_SECONDS", "120") or "120")
+            )
             if overextended and not (retest_extension_candidate or fraction_extension_candidate):
+                # This branch already returns None. Attribute only a proven
+                # structural conflict; keep the same hard distance limits,
+                # anchor updates and extension-candidate behavior.
+                if close < vwap:
+                    self._no_vote("vwap_thesis_reset")
+                    return None
+                if (
+                    ((is_live and require_alignment_live)
+                     or (not is_live and require_alignment_shadow))
+                    and preliminary_side in {"CE", "PE"}
+                    and bias in {"CE", "PE"}
+                    and bias != preliminary_side
+                    and context_fresh
+                ):
+                    self._no_vote("underlying_direction_conflict")
+                    return None
                 # Preserve the strict entry veto, but make repeated live
                 # rejections quantitatively auditable without logging every
                 # quote update. A 60-second per-contract sample distinguishes
@@ -1172,13 +1209,6 @@ class VWAPProStrategy(EliteStrategy):
                     "volume_confirmation_eligible": fut_vol_support,
                 },
             )
-            # Explicit underlying direction owns alignment; generic bias is a
-            # fallback only when no usable underlying direction is available.
-            bias = (
-                underlying_direction
-                if underlying_direction in {"CE", "PE"}
-                else direction
-            )
             if bias in {"CE", "PE"}:
                 trend_alignment = bias == contract_side
                 if not trend_alignment:
@@ -1211,18 +1241,6 @@ class VWAPProStrategy(EliteStrategy):
                 slope_support = True
                 reasons.append("horizon_disagreement_research_candidate")
 
-            is_live = self._uses_live_entry_policy
-            require_alignment_live = str(
-                os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_LIVE", "true")
-            ).lower() in {"1", "true", "yes", "on"}
-            require_alignment_shadow = str(
-                os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_SHADOW", "false")
-            ).lower() in {"1", "true", "yes", "on"}
-            context_fresh = (
-                indicators.get("context_fresh") is not False
-                and context_age_seconds
-                <= float(os.getenv("VWAP_CONTEXT_MAX_AGE_SECONDS", "120") or "120")
-            )
             hard_conflict = bool(
                 (
                     (is_live and require_alignment_live)

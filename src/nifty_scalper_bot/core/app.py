@@ -20,6 +20,9 @@ Runtime role:
 - Wires the canonical completed-spot structural v2 regime policy by default,
   with aligned futures volume and an explicit baseline rollback switch.
 - Commits broker-cache lot metadata with each current basket for research evidence.
+- Expires observational option setups only when the contract leaves the active
+  subscribed basket; an ATM pointer shift alone does not close a still-subscribed
+  armed setup.
 
 Position in the pipeline (authoritative runtime path):
     THIS FILE (app.py)
@@ -14623,17 +14626,21 @@ async def startup_sequence(ctx: BotContext) -> None:
                                         atm_strike=commit_atm_strike,
                                     )
                                 )
-                                if selection_changed and committed_ce and committed_pe:
-                                    # Telemetry-only: abandoned contracts must
-                                    # not leave stale approved setups. Execution
-                                    # ownership and admission remain unchanged.
+                                if committed_ce and committed_pe and latest_symbols:
+                                    # Telemetry-only: expire setups whose option
+                                    # left the active subscribed basket. An ATM
+                                    # pointer shift alone is not abandonment.
+                                    # Execution ownership and admission remain
+                                    # unchanged.
                                     from nifty_scalper_bot.strategies import (
                                         setup_lifecycle as lifecycle,
                                     )
 
                                     registry = lifecycle.SETUP_LIFECYCLE
                                     registry.expire_unselected_option_setups(
-                                        committed_ce, committed_pe
+                                        committed_ce,
+                                        committed_pe,
+                                        active_option_symbols=latest_symbols,
                                     )
                                 for _sym in dict.fromkeys(
                                     [*add_symbols, committed_ce, committed_pe]

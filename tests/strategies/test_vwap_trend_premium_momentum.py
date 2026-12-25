@@ -873,7 +873,7 @@ def test_opt_in_trend_retest_extension_requires_completed_pullback_rebreak(
             "trend_retest_ask_outside_band",
         ),
         ({"history_high": 101.0}, "trend_momentum_bar_unconfirmed"),
-        ({"underlying_direction_bias": "PE"}, "distance_outside_band"),
+        ({"underlying_direction_bias": "PE"}, "underlying_direction_conflict"),
         ({"context_age_seconds": 10.0}, "distance_outside_band"),
         ({"regime": "RANGE"}, "trend_momentum_regime_not_trend"),
         ({"futures_vwap_slope": -0.01}, "futures_slope_not_aligned"),

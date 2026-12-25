@@ -70,6 +70,55 @@ def test_readiness_for_candidate_symbol_returns_candidate_side(monkeypatch):
     assert pe.blockers == ("quote_missing",)
 
 
+def test_near_atm_readiness_rechecks_own_symbol_not_selected_pointer(monkeypatch):
+    runner = _runner()
+    candidate = "NFO:NIFTY26O1925350PE"
+    runner._current_active_contract_selection = lambda: SimpleNamespace(
+        option_symbols=(candidate, "NFO:CE", "NFO:PE")
+    )
+    seen = []
+
+    def snapshot(**kwargs):
+        seen.append(kwargs)
+        if not kwargs.get("pe_symbol"):
+            return _snap(True, True)
+        return {
+            "PE": OptionSideReadiness(
+                "PE",
+                candidate,
+                99,
+                True,
+                True,
+                True,
+                4,
+                5,
+                False,
+                False,
+                ("history_cold",),
+            )
+        }
+
+    runner._option_side_readiness_snapshot = snapshot
+    ready = runner._readiness_for_candidate_symbol(candidate)
+    assert ready is not None and ready.symbol == candidate
+    assert ready.executable is False
+    assert ready.blockers == ("history_cold",)
+    assert seen[-1]["pe_symbol"] == candidate
+
+
+def test_near_atm_missing_own_readiness_fails_closed(monkeypatch):
+    runner = _runner()
+    candidate = "NFO:NIFTY26O1925350PE"
+    runner._current_active_contract_selection = lambda: SimpleNamespace(
+        option_symbols=(candidate, "NFO:CE", "NFO:PE")
+    )
+    runner._option_side_readiness_snapshot = lambda **kwargs: _snap(True, True)
+    ready = runner._readiness_for_candidate_symbol(candidate)
+    assert ready is not None and ready.symbol == candidate
+    assert not ready.executable
+    assert ready.blockers == ("candidate_readiness_unverified",)
+
+
 def test_independent_required_bars_are_preserved_in_snapshot(monkeypatch):
     runner = _runner()
     monkeypatch.setattr(

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from nifty_scalper_bot.config.strategy_taxonomy import canonical_signal_family
 from nifty_scalper_bot.core.strategy_manager import (
     Signal,
@@ -24,6 +26,7 @@ def _signal_evidence(
     quality_eligible: bool = True,
     vote_age_seconds: float = 0.0,
     block_reason: str | None = None,
+    primary_proof: bool = True,
 ) -> tuple[Signal, StrategyEvidence]:
     signal = Signal(
         action="BUY",
@@ -50,6 +53,12 @@ def _signal_evidence(
             "stale_data_used": False,
         },
     )
+    if strategy == "VWAPPro" and primary_proof:
+        signal = signal.with_metadata(
+            vwap_continuation_proof="retest_rebreak",
+            vwap_entry_reference_source="verified_ask",
+            vwap_signal_bar_evidence={"timestamp": "2026-07-07T10:00:00+05:30"},
+        )
     metadata = dict(signal.metadata)
     if role == "context":
         opposing = (not aligned_context) if conflict is None else conflict
@@ -300,3 +309,55 @@ def test_smc_neutral_orderflow_still_requires_independent_confirmation(
     decision = manager._last_no_signal_decision_by_symbol[_CE]
     assert decision.reason == "smc_independent_confirmation_missing"
     assert decision.blocked_at == "context_contract"
+
+
+@pytest.mark.parametrize(
+    "block_reason",
+    [
+        None,
+        "unknown_new_reason",
+        "ofi_3s_not_aligned",
+        "depth_persistence_unconfirmed",
+        "underlying_direction_mismatch",
+        "adverse_microstructure",
+    ],
+)
+def test_trend_vwap_neutral_exception_needs_positive_neutral_evidence(
+    monkeypatch,
+    block_reason,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    manager = _manager()
+    trigger = _signal_evidence("VWAPPro")
+    flow = _signal_evidence(
+        "OrderFlow",
+        role="context",
+        aligned_context=False,
+        conflict=False,
+        block_reason=block_reason,
+    )
+    assert (
+        manager._combine_strategy_votes(
+            symbol=_CE, signals=[trigger, flow], indicators=_trend_indicators("CE")
+        )
+        is None
+    )
+
+
+def test_unproven_vwap_thesis_cannot_use_neutral_exception(monkeypatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    manager = _manager()
+    trigger = _signal_evidence("VWAPPro", primary_proof=False)
+    neutral = _signal_evidence(
+        "OrderFlow",
+        role="context",
+        aligned_context=False,
+        conflict=False,
+        block_reason="no_independent_flow_confirmation",
+    )
+    assert (
+        manager._combine_strategy_votes(
+            symbol=_CE, signals=[trigger, neutral], indicators=_trend_indicators("CE")
+        )
+        is None
+    )

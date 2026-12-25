@@ -45,14 +45,25 @@ Runtime role:
   the candidate-capacity estimate at the protected entry.
 - Checks independent original/replacement expiry, strike, side, premium,
   and basket eligibility before affordability and again before final order routing.
-- Routes independently qualified nearby options when the selected premium is
-  too low or one lot is cash-unaffordable. Reuses the app's bounded capacity
-  evidence, canonical quotes, execution spread cap and existing contract/strike guards; never
-  transplants a selected option's thesis or authorizes an order from readiness.
+- When the selected ATM contract fails a binding eligibility check, evaluates
+  independently qualified same-side near-ATM options on their own quotes,
+  history, spread, cash and risk proof. Default LIVE keeps ATM when it is
+  already eligible; broader alternative ranking while ATM is eligible is
+  opt-in and default OFF. Reuses the app's bounded capacity evidence,
+  canonical quotes, execution spread cap and existing contract/strike guards;
+  never transplants a selected option's thesis or authorizes an order from
+  readiness.
 - Rejects changed-contract premium plans whose materialized stop widens beyond
   the selected candidate or lacks finite, same-contract entry/exit geometry.
 - Pins each live candidate decision to one active basket generation and reports
   the last terminal execution rejection without relaxing quote or risk checks.
+  A routine generation bump may continue only when the armed contract remains
+  in the new basket with the same canonical token and unchanged contract-bound
+  entry/stop/target geometry and fresh contract-specific readiness. The plan
+  carries the revalidated basket version to the final broker guard; its order
+  identity stays unchanged. Dropped or transferred contracts fail closed.
+- Final candidate readiness applies to the exact selected or near-ATM option,
+  not just current ATM pointers; an unverified alternative cannot skip it.
 - Rechecks the canonical regime gate immediately before live entry submission;
   the broker-free guarded VWAP probe must carry the completed retest proof.
 - Gap repair imports complete, valid observed cached bars only; never invents
@@ -5017,7 +5028,12 @@ class StrategyRunner:
         preferred_stop_loss: float | None = None,
         preferred_stop_is_absolute: bool = False,
     ) -> tuple[Any | None, dict[str, dict[str, object]]]:
-        """Prefer the signal contract; use ranked alternatives only as fallback."""
+        """Evaluate each ranked same-side candidate independently, then select.
+
+        Default LIVE keeps an eligible preferred/ATM contract. Alternatives are
+        ranked only after that preferred contract fails, unless the opt-in
+        universe-ranking switch is enabled.
+        """
         snapshots_by_symbol = {
             normalize_symbol(str(snapshot.get("symbol") or "")): snapshot
             for snapshot in candidate_snapshots
@@ -5033,6 +5049,21 @@ class StrategyRunner:
             ordered_candidates.sort(
                 key=lambda ranked: normalize_symbol(str(ranked.symbol)) != preferred
             )
+        # Default LIVE does not rank alternatives while the preferred/ATM
+        # contract is still independently eligible. Fallback ranking starts
+        # only after that preferred contract fails a binding check, unless
+        # the operator explicitly enables universe ranking.
+        if (
+            is_live_mode
+            and preferred
+            and not _env_flag("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", False)
+            and self._selected_atm_binding_eligible(preferred)
+        ):
+            ordered_candidates = [
+                ranked
+                for ranked in ordered_candidates
+                if normalize_symbol(str(ranked.symbol)) == preferred
+            ]
 
         # Refresh realised P&L once for the entire materialised candidate batch.
         # Reusing this RiskManager snapshot prevents both stale prefilters and
@@ -11093,6 +11124,185 @@ class StrategyRunner:
         for readiness in snap.values():
             if readiness.symbol and normalize_symbol(str(readiness.symbol)) == norm:
                 return readiness
+        if not is_nifty_option_symbol(norm):
+            return None
+        selection = self._current_active_contract_selection()
+        active = {
+            normalize_symbol(str(symbol))
+            for symbol in selection.option_symbols
+        }
+        side: Literal["CE", "PE"] = "CE" if norm.endswith("CE") else "PE"
+        # Independently selected alternatives must pass their own final
+        # readiness, not inherit the ATM leg's snapshot or skip this gate.
+        if norm in active:
+            refreshed = self._option_side_readiness_snapshot(
+                ce_symbol=norm if side == "CE" else None,
+                pe_symbol=norm if side == "PE" else None,
+            ).get(side)
+            if (
+                refreshed is not None
+                and normalize_symbol(str(refreshed.symbol or "")) == norm
+                and refreshed.token is not None
+                and refreshed.token > 0
+            ):
+                return refreshed
+        return OptionSideReadiness(
+            side=side,
+            symbol=norm,
+            token=None,
+            subscribed=False,
+            quote_fresh=False,
+            depth_ready=False,
+            history_count=0,
+            required_bars=HistoryReadinessPolicy.from_env().option_entry_min_bars,
+            history_ready=False,
+            executable=False,
+            blockers=("candidate_readiness_unverified",),
+        )
+
+    def _armed_contract_generation_change_details(
+        self,
+        *,
+        order_symbol: str | None,
+        armed_symbol: str | None,
+        candidate_generation: ActiveContractSelection,
+        current_generation: ActiveContractSelection,
+        armed_stop_loss: object,
+        armed_take_profit: object,
+        current_stop_loss: object,
+        current_take_profit: object,
+        armed_order_flow_symbol: object = None,
+        current_order_flow_symbol: object = None,
+        allow_target_adjustment: bool = False,
+    ) -> dict[str, Any] | None:
+        """Reject a generation bump unless the exact armed contract survived."""
+
+        def _norm(value: object) -> str:
+            return normalize_symbol(str(value or ""))
+
+        def _token(
+            selection: ActiveContractSelection, symbol: str
+        ) -> int:
+            token_map = {
+                _norm(key): raw
+                for key, raw in (getattr(selection, "token_by_symbol", None) or {}).items()
+            }
+            raw = token_map.get(symbol)
+            if raw is None and symbol == _norm(getattr(selection, "selected_ce", None)):
+                raw = getattr(selection, "selected_ce_token", None)
+            if raw is None and symbol == _norm(getattr(selection, "selected_pe", None)):
+                raw = getattr(selection, "selected_pe_token", None)
+            try:
+                token = int(raw)
+            except (TypeError, ValueError):
+                return 0
+            return token if token > 0 else 0
+
+        def _price(value: object) -> float | None:
+            try:
+                parsed = float(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return None
+            return parsed if math.isfinite(parsed) else None
+
+        order_norm = _norm(order_symbol)
+        armed_norm = _norm(armed_symbol)
+        candidate_symbols = {
+            _norm(symbol)
+            for symbol in (getattr(candidate_generation, "option_symbols", ()) or ())
+            if symbol
+        }
+        current_symbols = {
+            _norm(symbol)
+            for symbol in (getattr(current_generation, "option_symbols", ()) or ())
+            if symbol
+        }
+        candidate_token = _token(candidate_generation, order_norm)
+        current_token = _token(current_generation, order_norm)
+        observed_token = self._candidate_token_for_symbol(order_symbol)
+        details: dict[str, Any] = {
+            "candidate_basket_version": getattr(
+                candidate_generation, "basket_version", None
+            ),
+            "current_basket_version": getattr(
+                current_generation, "basket_version", None
+            ),
+            "candidate_selected_ce": getattr(
+                candidate_generation, "selected_ce", None
+            ),
+            "candidate_selected_pe": getattr(
+                candidate_generation, "selected_pe", None
+            ),
+            "current_selected_ce": getattr(current_generation, "selected_ce", None),
+            "current_selected_pe": getattr(current_generation, "selected_pe", None),
+            "order_symbol": order_symbol,
+            "armed_symbol": armed_symbol,
+            "candidate_token": candidate_token or None,
+            "current_token": current_token or None,
+        }
+        if not order_norm or order_norm not in current_symbols:
+            details["reason"] = "armed_contract_dropped_from_active_basket"
+            return details
+        if order_norm not in candidate_symbols:
+            details["reason"] = "armed_contract_not_in_original_basket"
+            return details
+        if (
+            candidate_token <= 0
+            or current_token <= 0
+            or candidate_token != current_token
+            or observed_token != current_token
+        ):
+            details["reason"] = "armed_contract_token_mismatch"
+            return details
+        if not armed_norm or order_norm != armed_norm:
+            details["reason"] = "armed_contract_geometry_transferred"
+            return details
+        for flow_symbol in (armed_order_flow_symbol, current_order_flow_symbol):
+            flow_norm = _norm(flow_symbol)
+            if flow_norm and flow_norm != armed_norm:
+                details["reason"] = "armed_contract_geometry_transferred"
+                return details
+        armed_stop = _price(armed_stop_loss)
+        current_stop = _price(current_stop_loss)
+        armed_target = _price(armed_take_profit)
+        current_target = _price(current_take_profit)
+        if armed_stop is None or current_stop is None or abs(armed_stop - current_stop) > 1e-9:
+            details["reason"] = "armed_contract_geometry_mutated"
+            return details
+        if (
+            armed_target is None
+            or current_target is None
+            or (
+                not allow_target_adjustment
+                and abs(armed_target - current_target) > 1e-9
+            )
+        ):
+            details["reason"] = "armed_contract_geometry_mutated"
+            return details
+        if (
+            not current_generation.basket_version
+            or not candidate_generation.expiry
+            or current_generation.expiry != candidate_generation.expiry
+        ):
+            details["reason"] = "armed_contract_generation_unverified"
+            return details
+        # A retained near-ATM instrument is not necessarily the selected CE/PE.
+        # Reuse the existing canonical readiness snapshot for its own symbol.
+        side = "CE" if order_norm.endswith("CE") else "PE"
+        snapshot = self._option_side_readiness_snapshot(
+            ce_symbol=order_norm if side == "CE" else None,
+            pe_symbol=order_norm if side == "PE" else None,
+        )
+        readiness = snapshot.get(side)
+        if (
+            readiness is None
+            or _norm(readiness.symbol) != order_norm
+            or readiness.token != current_token
+            or not readiness.executable
+        ):
+            details["reason"] = "armed_contract_readiness_unverified"
+            details["candidate_blockers"] = list(readiness.blockers) if readiness else []
+            return details
         return None
 
     def _candidate_contract_mismatch_details(
@@ -14003,8 +14213,75 @@ class StrategyRunner:
             return "tradable_option"
         return "unknown"
 
+    def _selected_atm_binding_eligible(self, symbol: str) -> bool:
+        """Return True only when the selected ATM contract passes binding checks."""
+        selected = normalize_symbol(str(symbol or ""))
+        if not selected:
+            return False
+        try:
+            policy = resolve_entry_policy()
+            if self._history_count_for_symbol(selected) < self._required_bars_for_symbol(
+                selected
+            ):
+                return False
+            last_bar = (getattr(self, "_last_bar_ts", {}) or {}).get(selected)
+            if not isinstance(last_bar, datetime) or last_bar.tzinfo is None:
+                return False
+            bar_age_s = (datetime.now(timezone.utc) - last_bar).total_seconds()
+            if not 0.0 <= bar_age_s <= 120.0:
+                return False
+            quote_reader = getattr(self, "_get_cached_quote_for_live_entry", None)
+            if not callable(quote_reader):
+                return False
+            quote = quote_reader(selected)
+            if not isinstance(quote, Mapping):
+                return False
+            max_age_ms = float(app_settings.ORDER_MAX_QUOTE_AGE_MS)
+            max_spread_pct = min(
+                float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5"),
+                policy.execution_max_spread_pct,
+            )
+            quote_proof = evaluate_execution_quote(
+                selected,
+                quote,
+                live_mode=True,
+                max_tick_age_ms=max_age_ms,
+                max_spread_pct=max_spread_pct,
+                require_depth=False,
+                min_real_ticks_last_60s=0,
+            )
+            if not quote_proof.allowed:
+                return False
+            ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
+            if not math.isfinite(ltp) or ltp <= 0:
+                return False
+            if not (policy.execution_min_premium <= ltp <= policy.max_premium):
+                return False
+            snapshot = getattr(self, "_runtime_capacity_snapshot", None)
+            if snapshot is not None:
+                _observed_mono, _pair, _tokens, capacity_decisions = snapshot
+                selected_capacity = (capacity_decisions or {}).get(selected, {})
+                if selected_capacity:
+                    if selected_capacity.get("determinate") is not True:
+                        return False
+                    if selected_capacity.get("affordable") is False:
+                        return False
+                    if selected_capacity.get("cash_affordable") is False:
+                        return False
+                    if selected_capacity.get("plan_risk_affordable") is False:
+                        return False
+            return True
+        except Exception:
+            return False
+
     def _independent_premium_fallback_eligible(self, symbol: str) -> bool:
-        """Route a fresh independent ITM premium or cash-affordable OTM alternative."""
+        """Admit a same-side near-ATM alternative on its own contract proof.
+
+        Default LIVE evaluates alternatives only after the selected ATM
+        contract fails a binding eligibility check. Broader ranking while ATM
+        remains eligible is opt-in and default OFF. ATM quote quality cannot
+        contaminate an independently valid alternative once fallback is open.
+        """
         policy = resolve_entry_policy()
         if (
             not policy.is_live
@@ -14055,11 +14332,17 @@ class StrategyRunner:
         )
         if blocker is not None:
             return False
+        if (
+            self._selected_atm_binding_eligible(selected)
+            and not _env_flag("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", False)
+        ):
+            return False
         capacity_decisions = {}
         if cash_fallback:
             # The app already checks near-ATM identity, delivery and cash
             # capacity. Missing, expired, rotated or indeterminate proof must
-            # not expand the evaluation universe.
+            # not expand the evaluation universe. ATM cash state is not a
+            # veto: the candidate must still prove its own affordability.
             snapshot = getattr(self, "_runtime_capacity_snapshot", None)
             if snapshot is None:
                 return False
@@ -14071,12 +14354,9 @@ class StrategyRunner:
                 return False
             if any(observed_tokens.get(sym) != tokens.get(sym) for sym in (selected, candidate)):
                 return False
-            selected_capacity = capacity_decisions.get(selected, {})
             candidate_capacity = capacity_decisions.get(candidate, {})
             if not (
-                selected_capacity.get("determinate") is True
-                and selected_capacity.get("cash_affordable") is False
-                and candidate_capacity.get("determinate") is True
+                candidate_capacity.get("determinate") is True
                 and candidate_capacity.get("affordable") is True
                 and self._live_entry_candidate_eligibility(candidate)[0]
             ):
@@ -14121,46 +14401,38 @@ class StrategyRunner:
         ceiling = policy.max_premium
         max_age_ms = float(app_settings.ORDER_MAX_QUOTE_AGE_MS)
         max_spread_pct = float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5")
-        # The selected leg is reference evidence, not an order candidate.
-        # An alternative, however, must satisfy the binding execution spread
-        # cap before it can suppress a farther eligible leg. Preserve any
-        # tighter pre-existing reference/route limit.
+        # The alternative must satisfy the binding execution spread cap on
+        # its own quote. Selected ATM quote quality is not consulted here.
         candidate_spread_pct = min(max_spread_pct, policy.execution_max_spread_pct)
-        for quote_symbol in (selected, candidate):
-            quote = self._get_cached_quote_for_live_entry(quote_symbol)
-            if not isinstance(quote, Mapping):
-                return False
-            # Reuse the execution quote authority: Zerodha FULL depth may have
-            # top-of-book prices without top-level bid/ask fields. Invalid time,
-            # crossed quotes, non-tradability and excessive spread fail closed.
-            quote_proof = evaluate_execution_quote(
-                quote_symbol,
-                quote,
-                live_mode=True,
-                max_tick_age_ms=max_age_ms,
-                max_spread_pct=(
-                    candidate_spread_pct if quote_symbol == candidate else max_spread_pct
-                ),
-                require_depth=False,
-                min_real_ticks_last_60s=0,
-            )
-            if not quote_proof.allowed:
-                return False
-            try:
-                ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
-            except (TypeError, ValueError):
-                return False
-            if not math.isfinite(ltp) or ltp <= 0:
-                return False
-            if quote_symbol == candidate and not (floor <= ltp <= ceiling):
-                return False
-            if not cash_fallback:
-                if quote_symbol == selected and ltp >= floor:
-                    return False
-                continue
+        quote = self._get_cached_quote_for_live_entry(candidate)
+        if not isinstance(quote, Mapping):
+            return False
+        # Reuse the execution quote authority: Zerodha FULL depth may have
+        # top-of-book prices without top-level bid/ask fields. Invalid time,
+        # crossed quotes, non-tradability and excessive spread fail closed.
+        quote_proof = evaluate_execution_quote(
+            candidate,
+            quote,
+            live_mode=True,
+            max_tick_age_ms=max_age_ms,
+            max_spread_pct=candidate_spread_pct,
+            require_depth=False,
+            min_real_ticks_last_60s=0,
+        )
+        if not quote_proof.allowed:
+            return False
+        try:
+            ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(ltp) or ltp <= 0:
+            return False
+        if not (floor <= ltp <= ceiling):
+            return False
+        if cash_fallback:
             # Reprice the existing cash proof at the current executable ask
             # using the same margin estimator, without polling the broker.
-            capacity = capacity_decisions.get(quote_symbol, {})
+            capacity = capacity_decisions.get(candidate, {})
             try:
                 lot_size = int(capacity["lot_size"])
                 cash_limit = float(capacity["executable_capacity"])
@@ -14178,16 +14450,13 @@ class StrategyRunner:
             ):
                 return False
             required = estimate_fallback_cash_required(
-                symbol=quote_symbol,
+                symbol=candidate,
                 side="BUY",
                 price=ask,
                 quantity=lot_size,
                 margin_factor=margin_factor,
             )
-            if quote_symbol == selected:
-                if ltp < floor or required <= cash_limit:
-                    return False
-            elif required > cash_limit:
+            if required > cash_limit:
                 return False
         return True
 
@@ -19238,6 +19507,17 @@ class StrategyRunner:
                 if is_live_mode and is_directional_option
                 else None
             )
+            armed_contract_symbol = normalize_symbol(
+                str(trade_symbol or signal.symbol or base_symbol or "")
+            )
+            armed_stop_loss = signal.stop_loss
+            armed_take_profit = signal.take_profit
+            armed_confirmation = metadata.get("confirmation_contract")
+            armed_order_flow_symbol = (
+                armed_confirmation.get("order_flow_symbol")
+                if isinstance(armed_confirmation, Mapping)
+                else None
+            )
             if signal.action == "BUY" and is_directional_option:
                 expiry_blocked, expiry_reason = expiry_theta_block()
                 if expiry_blocked:
@@ -19584,6 +19864,11 @@ class StrategyRunner:
                         bool(lone.get("is_selected_option"))
                         or lone_symbol == selected_symbol
                     )
+                    lone_near_atm = bool(
+                        self._live_entry_candidate_eligibility(
+                            lone_symbol, direction_bias=option_side
+                        )[0]
+                    )
                     tick_age_ms = resolve_tick_age_ms(lone)
                     tick_age_s = None if tick_age_ms is None else tick_age_ms / 1000.0
                     max_quote_age_s = app_settings.ORDER_MAX_QUOTE_AGE_MS / 1000.0
@@ -19663,7 +19948,7 @@ class StrategyRunner:
                         or premium_dynamic_override
                     )
                     if not (
-                        is_selected
+                        (is_selected or lone_near_atm)
                         and is_fresh
                         and tradable
                         and premium_ok
@@ -19680,6 +19965,7 @@ class StrategyRunner:
                             "basket_source": basket_source,
                             "lone_symbol": lone_symbol,
                             "is_selected": is_selected,
+                            "lone_near_atm": lone_near_atm,
                             "is_fresh": is_fresh,
                             "tradable": tradable,
                             "premium_ok": premium_ok,
@@ -20836,17 +21122,32 @@ class StrategyRunner:
             if candidate_contract_generation is not None:
                 current_generation = self._current_active_contract_selection()
                 if current_generation != candidate_contract_generation:
-                    return _reject_after_dedup(
-                        reason="candidate_basket_generation_changed",
-                        details={
-                            "candidate_basket_version": candidate_contract_generation.basket_version,
-                            "current_basket_version": current_generation.basket_version,
-                            "candidate_selected_ce": candidate_contract_generation.selected_ce,
-                            "candidate_selected_pe": candidate_contract_generation.selected_pe,
-                            "current_selected_ce": current_generation.selected_ce,
-                            "current_selected_pe": current_generation.selected_pe,
-                        },
+                    current_confirmation = metadata.get("confirmation_contract")
+                    generation_block = self._armed_contract_generation_change_details(
+                        order_symbol=order_symbol,
+                        armed_symbol=armed_contract_symbol,
+                        candidate_generation=candidate_contract_generation,
+                        current_generation=current_generation,
+                        armed_stop_loss=armed_stop_loss,
+                        armed_take_profit=armed_take_profit,
+                        current_stop_loss=stop_loss,
+                        current_take_profit=take_profit,
+                        armed_order_flow_symbol=armed_order_flow_symbol,
+                        current_order_flow_symbol=(
+                            current_confirmation.get("order_flow_symbol")
+                            if isinstance(current_confirmation, Mapping)
+                            else None
+                        ),
+                        allow_target_adjustment=bool(
+                            metadata.get("premium_cost_target_adjusted")
+                            or metadata.get("premium_cost_adjusted_target")
+                        ),
                     )
+                    if generation_block is not None:
+                        return _reject_after_dedup(
+                            reason="candidate_basket_generation_changed",
+                            details=generation_block,
+                        )
             readiness_snapshot = self._option_side_readiness_snapshot()
             contract_mismatch = self._candidate_contract_mismatch_details(
                 order_symbol,
@@ -20883,11 +21184,20 @@ class StrategyRunner:
                     snapshot=readiness_snapshot,
                 )
                 if not candidate_readiness.executable:
-                    reject_reason = (
-                        "selected_ce_unready"
-                        if candidate_readiness.side == "CE"
-                        else "selected_pe_unready"
+                    selected_readiness = readiness_snapshot.get(candidate_readiness.side)
+                    selected_symbol = (
+                        selected_readiness.symbol if selected_readiness is not None else None
                     )
+                    if normalize_symbol(str(selected_symbol or "")) != normalize_symbol(
+                        str(candidate_readiness.symbol or "")
+                    ):
+                        reject_reason = "candidate_option_unready"
+                    else:
+                        reject_reason = (
+                            "selected_ce_unready"
+                            if candidate_readiness.side == "CE"
+                            else "selected_pe_unready"
+                        )
                     return _reject_after_dedup(
                         reason=reject_reason,
                         details={
@@ -21149,15 +21459,45 @@ class StrategyRunner:
             if candidate_contract_generation is not None:
                 before_submit_generation = self._current_active_contract_selection()
                 if before_submit_generation != candidate_contract_generation:
-                    return _reject_after_dedup(
-                        reason="candidate_basket_generation_changed",
-                        details={
-                            "stage": "before_submit",
-                            "candidate_basket_version": candidate_contract_generation.basket_version,
-                            "current_basket_version": before_submit_generation.basket_version,
-                            "order_symbol": order_symbol,
-                        },
+                    current_confirmation = metadata.get("confirmation_contract")
+                    generation_block = self._armed_contract_generation_change_details(
+                        order_symbol=order_symbol,
+                        armed_symbol=armed_contract_symbol,
+                        candidate_generation=candidate_contract_generation,
+                        current_generation=before_submit_generation,
+                        armed_stop_loss=armed_stop_loss,
+                        armed_take_profit=armed_take_profit,
+                        current_stop_loss=stop_loss,
+                        current_take_profit=take_profit,
+                        armed_order_flow_symbol=armed_order_flow_symbol,
+                        current_order_flow_symbol=(
+                            current_confirmation.get("order_flow_symbol")
+                            if isinstance(current_confirmation, Mapping)
+                            else None
+                        ),
+                        allow_target_adjustment=bool(
+                            metadata.get("premium_cost_target_adjusted")
+                            or metadata.get("premium_cost_adjusted_target")
+                        ),
                     )
+                    if generation_block is not None:
+                        generation_block["stage"] = "before_submit"
+                        return _reject_after_dedup(
+                            reason="candidate_basket_generation_changed",
+                            details=generation_block,
+                        )
+                    # The broker-facing plan must bind to the freshly verified
+                    # generation, or OrderManager correctly rejects it as stale.
+                    # Keep the original client/lifecycle identity and geometry.
+                    plan.basket_version = before_submit_generation.basket_version
+                    selected = {
+                        normalize_symbol(str(before_submit_generation.selected_ce or "")),
+                        normalize_symbol(str(before_submit_generation.selected_pe or "")),
+                    }
+                    if normalize_symbol(order_symbol) not in selected:
+                        plan.trade_provenance["runner_approved_replacement_symbol"] = (
+                            order_symbol
+                        )
             # A queued candidate may outlive its original market regime.
             # Reuse the same manager gate, not a second classifier or risk owner.
             regime_manager = getattr(
