@@ -22,7 +22,6 @@ def _direction_inputs(side: str | None) -> dict[str, float]:
             "ema_slow": 100.0,
             "ema_50": 100.0,
             "vwap_slope": -0.1,
-            "ema_slope": -0.1,
         }
     if side == "CE":
         return {
@@ -32,7 +31,6 @@ def _direction_inputs(side: str | None) -> dict[str, float]:
             "ema_slow": 100.0,
             "ema_50": 100.0,
             "vwap_slope": 0.1,
-            "ema_slope": 0.1,
         }
     return {
         "close": 100.0,
@@ -41,7 +39,6 @@ def _direction_inputs(side: str | None) -> dict[str, float]:
         "ema_slow": 100.0,
         "ema_50": 100.0,
         "vwap_slope": 0.0,
-        "ema_slope": 0.0,
     }
 
 
@@ -65,7 +62,6 @@ def test_futures_context_neutral_values_do_not_create_direction() -> None:
             "ema_slow": 25000.0,
             "ema_50": 25000.0,
             "vwap_slope": 0.0,
-            "ema_slope": 0.0,
         },
         role="futures_context",
     )
@@ -352,7 +348,6 @@ def test_direction_evidence_score_changes_with_independent_corroboration() -> No
         "previous_close": 99.0,
         "day_open": 99.5,
         "vwap_slope": 0.1,
-        "ema_slope": 0.1,
     }
     weak_side, weak_score, _ = manager._derive_context_direction(
         weak, role="futures_context"
@@ -422,10 +417,12 @@ def test_atr_noise_does_not_create_a_false_ema_trend_conflict() -> None:
         },
         role="futures_context",
     )
+    # Noise-floor EMA is inconclusive structure, not an opposing trend vote.
     assert direction == "CE"
     assert confidence > 0
     assert "ema_fast_above_slow" not in reasons
     assert "direction_price_inside_atr_noise_floor" in reasons
+    assert "horizon_disagreement" not in reasons
 
 
 def test_atr_normalized_vwap_slope_ignores_micro_conflict() -> None:
@@ -446,7 +443,10 @@ def test_atr_normalized_vwap_slope_ignores_micro_conflict() -> None:
     assert "vwap_slope_inside_atr_noise_floor" in reasons
 
 
-def test_material_atr_scaled_trend_conflict_remains_unresolved() -> None:
+def test_material_atr_scaled_horizon_disagreement_remains_unresolved_in_live(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     manager = _direction_manager()
     direction, confidence, reasons = manager._derive_context_direction(
         {
@@ -459,9 +459,12 @@ def test_material_atr_scaled_trend_conflict_remains_unresolved() -> None:
         },
         role="futures_context",
     )
+    # Location is CE while EMA structure is PE, so this remains a family
+    # conflict rather than a reliable same-side horizon disagreement.
     assert direction is None
     assert confidence == 0.0
-    assert "trend_structure_conflict" in reasons
+    assert "direction_family_conflict" in reasons
+    assert "trend_structure_conflict" not in reasons
 
 
 def test_verified_reversal_probe_requires_explicit_live_pilot(monkeypatch) -> None:

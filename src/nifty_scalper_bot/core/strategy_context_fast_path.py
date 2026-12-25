@@ -45,7 +45,6 @@ CONTEXT_REQUIRED_INDICATORS = frozenset(
         "ema21",
         "ema_50",
         "ema50",
-        "ema_slope",
         "vwap_slope",
         "adx",
         "atr",

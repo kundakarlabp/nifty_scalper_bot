@@ -28,7 +28,11 @@ Preserve per-strategy rejection evidence through the combiner and sample
 - Release a fresh Range VWAP reservation only when this evaluation proves
   it did not forward that setup to the runner.
 - _derive_context_direction applies an ATR-scaled floor to EMA spreads and
-  percentage-normalized VWAP slopes; material conflicts still fail closed.
+  records cumulative session VWAP slope as session_bias, separate from
+  EMA9/21 current_structure. Reliable horizon disagreement is not missing
+  data and is not an automatic TRANSITION; LIVE stays fail-closed unless an
+  isolated replay research candidate is explicitly enabled. Unavailable EMA
+  structure is not a new hard blocker when location and session bias agree.
 - Context snapshots retain actual same-contract market time and quote VWAP.
   Log the source evidence and unresolved reasons on direction state changes.
 
@@ -76,6 +80,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_signal_family,
     canonical_strategy_role,
     normalize_strategy_name,
+    horizon_disagreement_research_enabled,
     range_vwap_entry_enabled,
     strategy_regime_eligible,
 )
@@ -2365,7 +2370,6 @@ class StrategyManager(_BaseStrategyManager):
             futures_volume_ratio = current_volume / current_avg_volume
             futures_volume_ratio_source = "derived_volume_avg"
         vwap_slope = _num("vwap_slope")
-        ema_slope = _num("ema_slope")
         vwap_slope_source = "indicator" if vwap_slope is not None else "unavailable"
         ema_fast = _num("ema_fast", "ema_9", "ema9")
         ema_slow = _num("ema_slow", "ema_21", "ema21")
@@ -2423,7 +2427,6 @@ class StrategyManager(_BaseStrategyManager):
         direction_inputs.update(
             futures_volume_ratio=futures_volume_ratio,
             vwap_slope=vwap_slope,
-            ema_slope=ema_slope,
             ema_fast=ema_fast,
             ema_slow=ema_slow,
             ema_50=ema_50,
@@ -2432,6 +2435,7 @@ class StrategyManager(_BaseStrategyManager):
             direction_inputs,
             role=role,
         )
+        horizon_state = self._classify_directional_horizons(direction_inputs)
         if require_market_time and (market_epoch is None or market_now - market_epoch > self._live_context_max_age_seconds()):
             derived_direction, derived_confidence, derived_reasons = None, 0.0, ["underlying_market_time_unavailable_or_stale"]
         stabilised = self._stabilize_context_direction(
@@ -2468,7 +2472,11 @@ class StrategyManager(_BaseStrategyManager):
             "ema_50_source": ema_50_source,
             "adx": _num("adx"), "atr": _num("atr"), "volume": _num("volume"),
             "avg_volume": _num("avg_volume"), "futures_volume_ratio": futures_volume_ratio,
-            "vwap_slope": vwap_slope, "ema_slope": ema_slope,
+            "vwap_slope": vwap_slope,
+            "session_bias": horizon_state["session_bias"],
+            "current_structure": horizon_state["current_structure"],
+            "horizon_disagreement": horizon_state["horizon_disagreement"],
+            "horizon_data_reliable": horizon_state["horizon_data_reliable"],
             "direction_bias": derived_direction,
             "underlying_direction_bias": derived_direction,
             "underlying_direction_confidence": derived_confidence,
@@ -2495,7 +2503,10 @@ class StrategyManager(_BaseStrategyManager):
                 f"available={direction_available} direction={derived_direction} "
                 f"reasons={','.join(derived_reasons)} close={snapshot['close']} "
                 f"vwap={snapshot['vwap']} ema_fast={ema_fast} ema_slow={ema_slow} "
-                f"ema_50={ema_50} vwap_slope={vwap_slope} atr={snapshot['atr']}"
+                f"ema_50={ema_50} vwap_slope={vwap_slope} "
+                f"session_bias={horizon_state['session_bias']} "
+                f"current_structure={horizon_state['current_structure']} "
+                f"atr={snapshot['atr']}"
             ),
             extra={
                 "event": "CONTEXT_DIRECTION_STATE",
@@ -2653,6 +2664,86 @@ class StrategyManager(_BaseStrategyManager):
             for strategy in (getattr(self, "_strategies", ()) or ())
         )
 
+    @staticmethod
+    def _classify_directional_horizons(
+        indicators: t.Mapping[str, t.Any],
+    ) -> dict[str, t.Any]:
+        """Separate cumulative session VWAP bias from EMA9/21 structure."""
+
+        def _f(key: str) -> float | None:
+            value = indicators.get(key)
+            if value is None:
+                return None
+            try:
+                parsed = float(value)
+                return parsed if isfinite(parsed) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        close = _f("close") or _f("ltp") or _f("price")
+        ema_fast = _f("ema_fast") or _f("ema_9") or _f("ema9")
+        ema_slow = _f("ema_slow") or _f("ema_21") or _f("ema21")
+        underlying_atr = _f("atr")
+        noise_setting = parse_float_env(
+            os.getenv("STRATEGY_CONTEXT_PRICE_NOISE_FLOOR_ATR"), 0.05
+        )
+        noise_floor_atr = (
+            min(0.20, max(0.0, noise_setting)) if isfinite(noise_setting) else 0.05
+        )
+        noise_points = (
+            noise_floor_atr * underlying_atr
+            if underlying_atr is not None and underlying_atr > 0.0
+            else 0.0
+        )
+        current_structure = None
+        if ema_fast is not None and ema_slow is not None:
+            if abs(ema_fast - ema_slow) > noise_points:
+                current_structure = "CE" if ema_fast > ema_slow else "PE"
+
+        raw_slope = indicators.get("vwap_slope")
+        session_bias = None
+        session_bias_reliable = raw_slope is None
+        slope_unreliable = False
+        if raw_slope is not None:
+            vwap_slope = _f("vwap_slope")
+            if vwap_slope is None:
+                slope_unreliable = True
+                session_bias_reliable = False
+            else:
+                vwap_slope_noise_pct = (
+                    100.0 * noise_points / abs(close)
+                    if close is not None and close > 0 and noise_points > 0
+                    else 0.0
+                )
+                if vwap_slope_noise_pct > 0 and abs(vwap_slope) <= vwap_slope_noise_pct:
+                    session_bias_reliable = True
+                elif vwap_slope > 0:
+                    session_bias = "CE"
+                    session_bias_reliable = True
+                elif vwap_slope < 0:
+                    session_bias = "PE"
+                    session_bias_reliable = True
+                else:
+                    session_bias_reliable = True
+
+        horizon_disagreement = bool(
+            session_bias in {"CE", "PE"}
+            and current_structure in {"CE", "PE"}
+            and session_bias != current_structure
+        )
+        horizon_data_reliable = bool(
+            current_structure in {"CE", "PE"}
+            and session_bias_reliable
+            and not slope_unreliable
+        )
+        return {
+            "session_bias": session_bias,
+            "current_structure": current_structure,
+            "horizon_disagreement": horizon_disagreement,
+            "horizon_data_reliable": horizon_data_reliable,
+            "session_bias_unreliable": slope_unreliable,
+        }
+
     def _derive_context_direction(
         self, indicators: t.Mapping[str, t.Any], *, role: str
     ) -> tuple[str | None, float, list[str]]:
@@ -2678,8 +2769,8 @@ class StrategyManager(_BaseStrategyManager):
         ema_slow = _f("ema_slow") or _f("ema_21") or _f("ema21")
         ema_50 = _f("ema_50") or _f("ema50")
         vwap_slope = _f("vwap_slope")
-        ema_slope = _f("ema_slope")
         futures_volume_ratio = _f("futures_volume_ratio")
+        horizon_state = StrategyManager._classify_directional_horizons(indicators)
         underlying_atr = _f("atr")
         # Normalise price-space comparisons only; VWAP/EMA slope input units
         # are not interchangeable with underlying price units.
@@ -2749,6 +2840,7 @@ class StrategyManager(_BaseStrategyManager):
         )
         # EMA crossovers within the same ATR-scaled noise floor are neutral,
         # not reliable opposing votes against a larger price displacement.
+        # current_structure is EMA9/21 only; session VWAP slope is session_bias.
         _vote_from_pair(
             ema_fast,
             ema_slow,
@@ -2756,6 +2848,10 @@ class StrategyManager(_BaseStrategyManager):
             down_reason="ema_fast_below_slow",
             bucket=trend_votes,
         )
+        if horizon_state["current_structure"] == "CE":
+            reasons.append("current_structure_ce")
+        elif horizon_state["current_structure"] == "PE":
+            reasons.append("current_structure_pe")
         # get_session_vwap_slope returns percentage points, not index points.
         # Convert the ATR noise floor into percentage space before comparing.
         vwap_slope_noise_pct = (
@@ -2763,22 +2859,17 @@ class StrategyManager(_BaseStrategyManager):
             if close is not None and close > 0 and noise_points > 0
             else 0.0
         )
-        if vwap_slope is not None:
+        if horizon_state["session_bias_unreliable"]:
+            reasons.append("session_bias_unreliable")
+        elif vwap_slope is not None:
             if vwap_slope_noise_pct > 0 and abs(vwap_slope) <= vwap_slope_noise_pct:
                 reasons.append("vwap_slope_inside_atr_noise_floor")
             elif vwap_slope > 0:
-                trend_votes.append("CE")
                 reasons.append("vwap_slope_positive")
+                reasons.append("session_bias_ce")
             elif vwap_slope < 0:
-                trend_votes.append("PE")
                 reasons.append("vwap_slope_negative")
-        if ema_slope is not None:
-            if ema_slope > 0:
-                trend_votes.append("CE")
-                reasons.append("ema_slope_positive")
-            elif ema_slope < 0:
-                trend_votes.append("PE")
-                reasons.append("ema_slope_negative")
+                reasons.append("session_bias_pe")
         if role == "futures_context" and futures_volume_ratio is not None and futures_volume_ratio >= 1.0:
             reasons.append("futures_volume_active")
 
@@ -2803,10 +2894,32 @@ class StrategyManager(_BaseStrategyManager):
 
         location_side = _family_side(location_votes, "price_location")
         trend_side = _family_side(trend_votes, "trend_structure")
+        # EMA9/21 owns current_structure when it is conclusive. Session slope
+        # stays background bias then, and is not mixed into the trend bucket.
+        # If EMA structure is not yet available, keep the prior warmup path:
+        # a conclusive session bias may corroborate location rather than
+        # becoming a new hard blocker.
+        if trend_side is None and horizon_state["current_structure"] is None:
+            session_bias = horizon_state["session_bias"]
+            if session_bias in {"CE", "PE"}:
+                trend_side = session_bias
+                reasons.append("current_structure_unavailable")
+                reasons.append("session_bias_trend_fallback")
         if location_side is None or trend_side is None:
             return None, 0.0, [*reasons, "direction_requires_location_and_trend"]
         if location_side != trend_side:
             return None, 0.0, [*reasons, "direction_family_conflict"]
+        if horizon_state["horizon_disagreement"]:
+            reasons.append("horizon_disagreement")
+            # Reliable disagreement is not missing data and is not TRANSITION.
+            # LIVE remains fail-closed until an isolated research candidate is
+            # explicitly authorized.
+            if not (
+                horizon_state["horizon_data_reliable"]
+                and horizon_disagreement_research_enabled()
+            ):
+                return None, 0.0, reasons
+            reasons.append("horizon_disagreement_research_candidate")
 
         side = trend_side
         # An ordinal corroboration score, not a calibrated win probability.
@@ -2839,7 +2952,7 @@ class StrategyManager(_BaseStrategyManager):
                 required.update(str(name) for name in names if name)
         except Exception as exc:
             log.warning("STRATEGY_REQUIRED_INDICATOR_UNION_FAILED error=%s", exc, extra={"event": "STRATEGY_REQUIRED_INDICATOR_UNION_FAILED"})
-        required.update({"symbol","ltp","price","close","open","high","low","vwap","exchange_vwap","atr","volume","avg_volume","direction_bias","underlying_direction_bias","underlying_direction_confidence","context_age_seconds","futures_volume_ratio","futures_vwap","futures_vwap_slope","ema_fast","ema_slow","ema_50","ema_slope","vwap_slope","bos_confirmed","choch_confirmed","retest_confirmed","premium_reclaim","bullish_reversal","liquidity_sweep_confirmed","liquidity_sweep_confirmed_bear","prior_swing_low","prior_swing_high","spread_pct","bid","ask","selected_ce","selected_pe","is_selected_option","strike_distance_from_atm","data_age_seconds","stale_data_used"})
+        required.update({"symbol","ltp","price","close","open","high","low","vwap","exchange_vwap","atr","volume","avg_volume","direction_bias","underlying_direction_bias","underlying_direction_confidence","context_age_seconds","futures_volume_ratio","futures_vwap","futures_vwap_slope","ema_fast","ema_slow","ema_50","vwap_slope","bos_confirmed","choch_confirmed","retest_confirmed","premium_reclaim","bullish_reversal","liquidity_sweep_confirmed","liquidity_sweep_confirmed_bear","prior_swing_low","prior_swing_high","spread_pct","bid","ask","selected_ce","selected_pe","is_selected_option","strike_distance_from_atm","data_age_seconds","stale_data_used"})
         return required
 
     @staticmethod
@@ -3638,7 +3751,7 @@ class StrategyManager(_BaseStrategyManager):
                     "OPTION_CONTEXT_FRESH_BUT_DIRECTIONLESS symbol=%s spot_fresh=%s spot_direction_bias=%s spot_underlying_direction_bias=%s spot_confidence=%s spot_direction_reasons=%s spot_ctx_keys=%s",
                     symbol, spot_fresh, spot_ctx.get("direction_bias"), spot_ctx.get("underlying_direction_bias"), spot_ctx.get("underlying_direction_confidence"), spot_direction_reasons, sorted(list(spot_ctx.keys())),
                     interval_sec=30.0, level=logging.INFO,
-                    extra={"event": "OPTION_CONTEXT_FRESH_BUT_DIRECTIONLESS", "symbol": symbol, "spot_fresh": spot_fresh, "spot_direction_valid": spot_direction_valid, "spot_ctx_keys": sorted(list(spot_ctx.keys())), "spot_direction_bias": spot_ctx.get("direction_bias"), "spot_underlying_direction_bias": spot_ctx.get("underlying_direction_bias"), "spot_confidence": spot_ctx.get("underlying_direction_confidence"), "spot_direction_reasons": spot_direction_reasons, "spot_ltp": spot_ctx.get("ltp"), "spot_close": spot_ctx.get("close"), "spot_vwap": spot_ctx.get("vwap"), "spot_ema_fast": spot_ctx.get("ema_fast"), "spot_ema_slow": spot_ctx.get("ema_slow"), "spot_ema_50": spot_ctx.get("ema_50"), "spot_vwap_slope": spot_ctx.get("vwap_slope"), "spot_ema_slope": spot_ctx.get("ema_slope"), "fut_fresh": fut_fresh, "fut_direction_valid": fut_direction_valid, "fut_direction_bias": fut_ctx.get("direction_bias"), "fut_underlying_direction_bias": fut_ctx.get("underlying_direction_bias"), "fut_confidence": fut_ctx.get("underlying_direction_confidence"), "fut_direction_reasons": fut_ctx.get("direction_context_reasons"), "fut_ctx_keys": sorted(list(fut_ctx.keys())), "fut_ltp": fut_ctx.get("ltp"), "fut_close": fut_ctx.get("close"), "fut_vwap": fut_ctx.get("vwap"), "fut_ema_fast": fut_ctx.get("ema_fast"), "fut_ema_slow": fut_ctx.get("ema_slow"), "fut_ema_50": fut_ctx.get("ema_50"), "fut_vwap_slope": fut_ctx.get("vwap_slope"), "fut_ema_slope": fut_ctx.get("ema_slope")},
+                    extra={"event": "OPTION_CONTEXT_FRESH_BUT_DIRECTIONLESS", "symbol": symbol, "spot_fresh": spot_fresh, "spot_direction_valid": spot_direction_valid, "spot_ctx_keys": sorted(list(spot_ctx.keys())), "spot_direction_bias": spot_ctx.get("direction_bias"), "spot_underlying_direction_bias": spot_ctx.get("underlying_direction_bias"), "spot_confidence": spot_ctx.get("underlying_direction_confidence"), "spot_direction_reasons": spot_direction_reasons, "spot_ltp": spot_ctx.get("ltp"), "spot_close": spot_ctx.get("close"), "spot_vwap": spot_ctx.get("vwap"), "spot_ema_fast": spot_ctx.get("ema_fast"), "spot_ema_slow": spot_ctx.get("ema_slow"), "spot_ema_50": spot_ctx.get("ema_50"), "spot_vwap_slope": spot_ctx.get("vwap_slope"), "spot_session_bias": spot_ctx.get("session_bias"), "spot_current_structure": spot_ctx.get("current_structure"), "fut_fresh": fut_fresh, "fut_direction_valid": fut_direction_valid, "fut_direction_bias": fut_ctx.get("direction_bias"), "fut_underlying_direction_bias": fut_ctx.get("underlying_direction_bias"), "fut_confidence": fut_ctx.get("underlying_direction_confidence"), "fut_direction_reasons": fut_ctx.get("direction_context_reasons"), "fut_ctx_keys": sorted(list(fut_ctx.keys())), "fut_ltp": fut_ctx.get("ltp"), "fut_close": fut_ctx.get("close"), "fut_vwap": fut_ctx.get("vwap"), "fut_ema_fast": fut_ctx.get("ema_fast"), "fut_ema_slow": fut_ctx.get("ema_slow"), "fut_ema_50": fut_ctx.get("ema_50"), "fut_vwap_slope": fut_ctx.get("vwap_slope"), "fut_session_bias": fut_ctx.get("session_bias"), "fut_current_structure": fut_ctx.get("current_structure")},
                 )
             if spot_usable:
                 indicators.setdefault("spot_context", spot_ctx)
@@ -3985,6 +4098,16 @@ class StrategyManager(_BaseStrategyManager):
                 indicators["futures_volume_ratio"] = fut_ctx.get("futures_volume_ratio")
             if fut_fresh and fut_ctx.get("vwap_slope") is not None:
                 indicators["futures_vwap_slope"] = fut_ctx.get("vwap_slope")
+            horizon_source = fut_ctx if fut_fresh else spot_ctx if spot_fresh else {}
+            if isinstance(horizon_source, dict) and horizon_source:
+                indicators["session_bias"] = horizon_source.get("session_bias")
+                indicators["current_structure"] = horizon_source.get("current_structure")
+                indicators["horizon_disagreement"] = bool(
+                    horizon_source.get("horizon_disagreement")
+                )
+                indicators["horizon_data_reliable"] = bool(
+                    horizon_source.get("horizon_data_reliable")
+                )
 
         if symbol_role == "tradable_option":
             indicators = _enrich_option_candidate_metadata(symbol, indicators)

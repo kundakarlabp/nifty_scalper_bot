@@ -12,6 +12,8 @@ Isolated broker-free replay follows the same ORB RANGE rollback policy and
 may explicitly replay the guarded LIVE directional VOLATILE VWAP route.
 Both routes require manager approval, stable regime and fresh spot/futures agreement.
 Trend compression is a TREND-only, isolated broker-free replay trigger.
+Reliable session-bias versus EMA-structure disagreement may be evaluated only
+as an isolated replay research candidate; LIVE stays fail-closed by default.
 The futures-led regime policy has a live rollback and isolated replay parity.
 The live structural V3 policy supports one rollback and captured replay parity.
 The opening-only 25-bar ablation remains available in broker-free replay.
@@ -145,6 +147,14 @@ def opening_adx_warmup_replay_enabled() -> bool:
     return (
         _isolated_broker_replay()
         and os.getenv("REGIME_OPENING_ADX_WARMUP_REPLAY") == "true"
+    )
+
+
+def horizon_disagreement_research_enabled() -> bool:
+    """Allow reliable horizon-disagreement evaluation only in isolated replay."""
+    return (
+        _isolated_broker_replay()
+        and os.getenv("STRATEGY_RESEARCH_HORIZON_DISAGREEMENT") == "true"
     )
 
 
@@ -313,6 +323,7 @@ __all__ = [
     "range_vwap_live_enabled",
     "range_vwap_local_replay_enabled",
     "range_vwap_local_trend_enabled",
+    "horizon_disagreement_research_enabled",
     "strategy_taxon",
     "trend_compression_replay_enabled",
     "strategy_regime_eligible",
