@@ -1671,6 +1671,8 @@ class MarketRegimeDetector:
         range_failures = tuple(name for name, passed in range_checks if not passed)
         diagnostics["futures_trend_failures"] = trend_failures
         diagnostics["futures_range_failures"] = range_failures
+        # Confirmed TREND wins first. Historical centre crossings cannot keep
+        # RANGE after a directional breakout or the price-hazard veto above.
         if not trend_failures:
             diagnostics["futures_structure_status"] = "trend"
             return "trend", "CE" if displacement > 0 else "PE"
