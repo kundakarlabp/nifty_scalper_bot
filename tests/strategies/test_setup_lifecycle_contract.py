@@ -100,7 +100,10 @@ def test_native_strategy_sources_cover_direct_and_terminal_lifecycle_paths() -> 
     momentum = orb[momentum_idx - 700 : momentum_end]
     assert "SetupStage.ARMED" in momentum
     assert "SetupStage.CONFIRMING" in momentum
-    assert "SetupStage.CONTRACT_REJECTED" in momentum
+    assert "_reject_unemitted_signal" in momentum
+    assert "SetupStage.INVALIDATED" in orb
+    assert "orb_structural_evidence_rejected" in orb
+    assert "SetupStage.CONTRACT_REJECTED" in orb
 
     # A confirmed VWAP event must arm before confirmation and every failed
     # structural prerequisite must terminate the lifecycle explicitly.

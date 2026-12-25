@@ -467,7 +467,9 @@ def test_fixed_cohort_slippage_uses_identical_trades_without_reselection() -> No
 
 
 def test_orb_15minute_range_scaling_research_only() -> None:
-    """Expose an ATR horizon mismatch, preserving every other structural gate."""
+    """Compare raw 1-minute width with the production window-scaled ATR."""
+    import math
+
     config = ORBProStrategyConfig(orb_minutes=15)
     engine = _HistoryEngine(_momentum_bars())
     live_reference = ORBProStrategy(config, engine)
@@ -477,10 +479,12 @@ def test_orb_15minute_range_scaling_research_only() -> None:
         "direction": "CE",
         "penetration_atr": 0.3,
         "volume_ratio": 1.5,
-        "opening_range_atr": 3.5,
+        "opening_range_atr": 3.5 / math.sqrt(15),
         "indicators": {"futures_vwap_slope": 0.05},
     }
-    assert live_reference._structural_evidence(**evidence)[0] is False
+    raw_evidence = {**evidence, "opening_range_atr": 3.5}
+    assert live_reference._structural_evidence(**raw_evidence)[0] is False
+    assert live_reference._structural_evidence(**evidence)[0] is True
     passed, reasons, balanced, _, _ = research._structural_evidence(**evidence)
     assert passed is True
     assert balanced is True
@@ -493,12 +497,14 @@ def test_orb_15minute_range_scaling_research_only() -> None:
     assert blocked is False
     assert research.research_gate_counts["failed_underlying_volume_confirmation"] == 1
     assert research.name == "ORBPro"
-    assert live_reference._structural_evidence(**evidence)[0] is False
+    assert live_reference._structural_evidence(**raw_evidence)[0] is False
 
 
 def test_orb_causal_gate_profiles_change_only_predeclared_structural_vetoes(
     monkeypatch,
 ) -> None:
+    import math
+
     from nifty_scalper_bot.backtesting.directional_hypotheses import (
         ORB_CAUSAL_GATE_PROFILES,
         ORBCausalGateResearch,
@@ -510,9 +516,10 @@ def test_orb_causal_gate_profiles_change_only_predeclared_structural_vetoes(
         "direction": "CE",
         "penetration_atr": 0.3,
         "volume_ratio": 1.5,
-        "opening_range_atr": 3.5,
+        "opening_range_atr": 3.5 / math.sqrt(15),
         "indicators": {"futures_vwap_slope": 0.05},
     }
+    raw_inputs = {**inputs, "opening_range_atr": 3.5}
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     with pytest.raises(ValueError, match="orb_gate_ablation_requires_shadow_process"):
         ORBCausalGateResearch(
@@ -525,14 +532,16 @@ def test_orb_causal_gate_profiles_change_only_predeclared_structural_vetoes(
         candidate = ORBCausalGateResearch(
             config, _HistoryEngine(_momentum_bars()), profile=profile
         )
-        outcomes[profile] = candidate._structural_evidence(**inputs)[0]
+        profile_inputs = raw_inputs if profile == "production_reference" else inputs
+        outcomes[profile] = candidate._structural_evidence(**profile_inputs)[0]
         # Causal ablations must not permit absent volume or slope confirmations.
         assert (
-            candidate._structural_evidence(**{**inputs, "volume_ratio": 0.4})[0]
+            candidate._structural_evidence(**{**profile_inputs, "volume_ratio": 0.4})[0]
             is False
         )
         assert (
-            candidate._structural_evidence(**{**inputs, "indicators": {}})[0] is False
+            candidate._structural_evidence(**{**profile_inputs, "indicators": {}})[0]
+            is False
         )
 
     assert outcomes["production_reference"] is False
