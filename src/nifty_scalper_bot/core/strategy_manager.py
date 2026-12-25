@@ -54,6 +54,11 @@ Direction-authority invariant:
 - The final option combiner gate independently revalidates direction alignment.
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
   trigger on the same underlying side; opposing context still fails closed.
+- Trend VWAP may stand on its own primary confirmation when fresh OrderFlow
+  is present and non-opposing. Missing, stale, unready, or held OrderFlow
+  remains fail-closed, and fresh opposing flow still vetoes. SMC and ORB
+  keep their independent-confirmation contracts. reclaim_structure taxonomy
+  is unchanged.
 - A verified range reversal may stand alone when other same-side triggers
   cannot satisfy the underlying direction contract.
 - Bounded research parity and sampled no-vote telemetry never authorize entry.
@@ -5351,6 +5356,33 @@ class StrategyManager(_BaseStrategyManager):
             if str(evidence.side or "").upper() == side
             and bool((evidence.metadata or {}).get("effective_context_alignment"))
         ]
+        # Trend VWAP already owns a completed structural confirmation. Fresh
+        # OrderFlow that is valid and simply non-opposing is not missing data
+        # and must not be treated as a redundant independent-confirmation miss.
+        # Unavailable, stale, unready, or post-adverse holdoff flow stays closed.
+        _trend_vwap_unavailable_or_held_flow = {
+            "context_quality_unready",
+            "ofi_evidence_invalid",
+            "ofi_reversal_holdoff",
+            "ofi_3s_insufficient_coverage",
+        }
+        fresh_orderflow = [
+            evidence
+            for evidence in eligible_context
+            if normalize_strategy_name(evidence.strategy) == "order_flow"
+        ]
+        fresh_non_opposing_orderflow = bool(
+            fresh_orderflow
+            and all(
+                not bool((evidence.metadata or {}).get("effective_context_conflict"))
+                and str(
+                    (evidence.metadata or {}).get("context_alignment_block_reason")
+                    or ""
+                )
+                not in _trend_vwap_unavailable_or_held_flow
+                for evidence in fresh_orderflow
+            )
+        )
 
         independent_trigger_confirmation, confirming_trigger_strategies = (
             independent_same_side_confirmation(trigger_votes)
@@ -5417,15 +5449,33 @@ class StrategyManager(_BaseStrategyManager):
         # SMC's stricter independent-confirmation contract belongs to SMC,
         # not to unrelated valid triggers sharing the same option candidate.
         # In particular, an unconfirmed SMC sweep must never veto a VWAPPro
-        # trigger that independently qualifies on fresh same-side OrderFlow.
+        # trigger that independently qualifies on fresh same-side OrderFlow
+        # or on Trend VWAP's own confirmation plus fresh non-opposing flow.
+        trend_vwap_with_smc = bool(
+            smc_trigger_present
+            and any(
+                normalize_strategy_name(evidence.strategy) == "vwap_pro"
+                for _signal, evidence in trigger_votes
+            )
+        )
         smc_orderflow_only = bool(
             smc_trigger_present
             and not independent_trigger_confirmation
-            and same_side_context
             and not smc_sustained_flow_confirmed
-            and all(
-                str(evidence.strategy or "").strip().upper() == "ORDERFLOW"
-                for evidence in same_side_context
+            and (
+                (
+                    same_side_context
+                    and all(
+                        str(evidence.strategy or "").strip().upper() == "ORDERFLOW"
+                        for evidence in same_side_context
+                    )
+                )
+                or (
+                    trend_vwap_with_smc
+                    and fresh_non_opposing_orderflow
+                    and normalize_regime(indicator_map.get("regime"))
+                    is MarketRegime.TREND
+                )
             )
         )
         smc_confirmation_block_reason = (
@@ -5466,11 +5516,21 @@ class StrategyManager(_BaseStrategyManager):
                     "reason": smc_confirmation_block_reason,
                 },
             )
+        trend_vwap_only = bool(trigger_votes) and all(
+            normalize_strategy_name(evidence.strategy) == "vwap_pro"
+            for _signal, evidence in trigger_votes
+        )
+        trend_vwap_neutral_orderflow = bool(
+            trend_vwap_only
+            and fresh_non_opposing_orderflow
+            and normalize_regime(indicator_map.get("regime")) is MarketRegime.TREND
+        )
         if (
             not independent_trigger_confirmation
             and not same_side_context
             and not smc_sustained_flow_confirmed
             and not range_reversal_verified
+            and not trend_vwap_neutral_orderflow
         ):
             context_diagnostics = [
                 {
@@ -5640,7 +5700,11 @@ class StrategyManager(_BaseStrategyManager):
                 else (
                     "smc_sustained_orderflow_confirmed"
                     if smc_sustained_flow_confirmed
-                    else "single_trigger_context_confirmed"
+                    else (
+                        "trend_vwap_neutral_orderflow"
+                        if trend_vwap_neutral_orderflow and not same_side_context
+                        else "single_trigger_context_confirmed"
+                    )
                 )
             )
         )
@@ -5679,6 +5743,7 @@ class StrategyManager(_BaseStrategyManager):
                     "trigger_consensus": independent_trigger_confirmation,
                     "smc_sustained_flow_confirmed": smc_sustained_flow_confirmed,
                     "range_option_flow_verified": range_reversal_verified,
+                    "trend_vwap_neutral_orderflow": trend_vwap_neutral_orderflow,
                     "confirming_trigger_strategies": confirming_trigger_strategies,
                     "context_strategies": context_strategies,
                 },
