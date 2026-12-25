@@ -600,7 +600,9 @@ def test_live_runtime_expiry_day_after_cutoff_clock_remains_blocked(monkeypatch)
 
 @pytest.mark.live_runtime_e2e
 @freeze_time(
-    _FIXED_RUNTIME_NOW_IST.replace(hour=10, minute=0, second=0, microsecond=0),
+    # Keep tick=True startup away from the minute-roll publication race;
+    # the production latest-closed-bar gate must remain enforced.
+    _FIXED_RUNTIME_NOW_IST.replace(hour=10, minute=0, second=10, microsecond=0),
     tick=True,
     real_asyncio=True,
 )

@@ -62,6 +62,8 @@ Runtime role:
   entry/stop/target geometry and fresh contract-specific readiness. The plan
   carries the revalidated basket version to the final broker guard; its order
   identity stays unchanged. Dropped or transferred contracts fail closed.
+- Final candidate readiness applies to the exact selected or near-ATM option,
+  not just current ATM pointers; an unverified alternative cannot skip it.
 - Rechecks the canonical regime gate immediately before live entry submission;
   the broker-free guarded VWAP probe must carry the completed retest proof.
 - Gap repair imports complete, valid observed cached bars only; never invents
@@ -11122,7 +11124,41 @@ class StrategyRunner:
         for readiness in snap.values():
             if readiness.symbol and normalize_symbol(str(readiness.symbol)) == norm:
                 return readiness
-        return None
+        if not is_nifty_option_symbol(norm):
+            return None
+        selection = self._current_active_contract_selection()
+        active = {
+            normalize_symbol(str(symbol))
+            for symbol in selection.option_symbols
+        }
+        side: Literal["CE", "PE"] = "CE" if norm.endswith("CE") else "PE"
+        # Independently selected alternatives must pass their own final
+        # readiness, not inherit the ATM leg's snapshot or skip this gate.
+        if norm in active:
+            refreshed = self._option_side_readiness_snapshot(
+                ce_symbol=norm if side == "CE" else None,
+                pe_symbol=norm if side == "PE" else None,
+            ).get(side)
+            if (
+                refreshed is not None
+                and normalize_symbol(str(refreshed.symbol or "")) == norm
+                and refreshed.token is not None
+                and refreshed.token > 0
+            ):
+                return refreshed
+        return OptionSideReadiness(
+            side=side,
+            symbol=norm,
+            token=None,
+            subscribed=False,
+            quote_fresh=False,
+            depth_ready=False,
+            history_count=0,
+            required_bars=HistoryReadinessPolicy.from_env().option_entry_min_bars,
+            history_ready=False,
+            executable=False,
+            blockers=("candidate_readiness_unverified",),
+        )
 
     def _armed_contract_generation_change_details(
         self,
@@ -21148,11 +21184,20 @@ class StrategyRunner:
                     snapshot=readiness_snapshot,
                 )
                 if not candidate_readiness.executable:
-                    reject_reason = (
-                        "selected_ce_unready"
-                        if candidate_readiness.side == "CE"
-                        else "selected_pe_unready"
+                    selected_readiness = readiness_snapshot.get(candidate_readiness.side)
+                    selected_symbol = (
+                        selected_readiness.symbol if selected_readiness is not None else None
                     )
+                    if normalize_symbol(str(selected_symbol or "")) != normalize_symbol(
+                        str(candidate_readiness.symbol or "")
+                    ):
+                        reject_reason = "candidate_option_unready"
+                    else:
+                        reject_reason = (
+                            "selected_ce_unready"
+                            if candidate_readiness.side == "CE"
+                            else "selected_pe_unready"
+                        )
                     return _reject_after_dedup(
                         reason=reject_reason,
                         details={
