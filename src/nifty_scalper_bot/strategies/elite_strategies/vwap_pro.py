@@ -47,6 +47,9 @@ Its v2 fraction extension challenges only the outer percentage veto for a
 completed pullback/rebreak within that ceiling; live and other setups are unchanged.
 An isolated local-anchor trial can replace only an expired TREND thesis after
 independent completed pullback, causal volume and executable rebreak proof.
+LIVE still requires session VWAP slope alignment. Isolated replay may evaluate
+a reliable session-bias versus current-structure disagreement without treating
+that lag as missing slope data.
 """
 from __future__ import annotations
 
@@ -56,7 +59,10 @@ import os
 from typing import Any, Mapping
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
-from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    horizon_disagreement_research_enabled,
+    strategy_regime_eligible,
+)
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteSignal, EliteStrategy
 from nifty_scalper_bot.strategies.elite_strategies.config_models import VWAPProStrategyConfig
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
@@ -277,6 +283,10 @@ class VWAPProStrategy(EliteStrategy):
             isolated_replay
             and str(os.getenv("VWAP_LOCAL_ANCHOR_REPLAY", "false"))
             .strip().lower() in {"1", "true", "yes", "on"}
+        )
+        # Capture before evaluate-time settings import can normalize replay mode.
+        self._horizon_disagreement_research_enabled = (
+            horizon_disagreement_research_enabled()
         )
 
         # get_session_vwap_slope() returns percentage change over finalized
@@ -1159,6 +1169,19 @@ class VWAPProStrategy(EliteStrategy):
                 )
                 if not slope_support:
                     reasons.append("futures_slope_conflict")
+            horizon_research_candidate = bool(
+                self._horizon_disagreement_research_enabled
+                and indicators.get("horizon_disagreement") is True
+                and indicators.get("horizon_data_reliable") is True
+                and futures_slope_bps is not None
+                and not slope_support
+                and "futures_slope_conflict" in reasons
+            )
+            if horizon_research_candidate:
+                # Session slope lag is background bias, not missing data.
+                # Pullback/rebreak, quote, volume and opposing-flow gates stay.
+                slope_support = True
+                reasons.append("horizon_disagreement_research_candidate")
 
             is_live = self._uses_live_entry_policy
             require_alignment_live = str(
@@ -2127,6 +2150,9 @@ class VWAPProStrategy(EliteStrategy):
                 "futures_vwap_slope": futures_vwap_slope,
                 "futures_vwap_slope_bps": futures_slope_bps,
                 "futures_vwap_slope_min_bps": self._futures_slope_min_bps,
+                "horizon_disagreement_research_candidate": (
+                    "horizon_disagreement_research_candidate" in reasons
+                ),
                 "vwap_domain": "option_premium",
                 "underlying_alignment": trend_alignment,
                 "futures_alignment": slope_support,
