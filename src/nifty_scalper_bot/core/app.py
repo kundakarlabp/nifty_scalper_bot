@@ -31,6 +31,10 @@ Position in the pipeline (authoritative runtime path):
 Owns / does NOT own:
 - Owns: subsystem wiring, startup ordering, the readiness/arming SSOT
   (compute_history_readiness / compute_selected_option_history_readiness).
+- Owns: risk-breaker flatten coordination through OrderManager.emergency_stop,
+  reporting a symbol flattened only after a submitted reduce order id.
+- Owns: elite strategy capital-fraction registration from configured
+  position_size_pct, without silently raising that fraction.
 - Does NOT own: contract selection (InstrumentManager), history storage (MDM),
   or order placement (OrderManager). app.py coordinates; it does not re-implement.
 
@@ -74,7 +78,6 @@ from typing import (
     Callable,
     Coroutine,
     Iterable,
-    Literal,
     Sequence,
     Mapping,
     TypedDict,
@@ -5249,6 +5252,134 @@ def apply_broker_auth_failure_to_context(
     ctx.execution_block_reason = "broker_auth_invalid"
 
 
+def configured_elite_capital_fraction(position_size_pct: float) -> float:
+    """Return the orchestrator capital fraction from configured elite sizing.
+
+    Honors ``settings.elite.position_size_pct`` / ``ELITE_POSITION_SIZE_PCT``.
+    Non-positive values fall back to 1% so strategy registration stays valid.
+    """
+
+    try:
+        raw_pct = float(position_size_pct)
+    except (TypeError, ValueError):
+        raw_pct = 0.0
+    if raw_pct <= 0.0:
+        LOGGER.warning(
+            "Elite position size pct not positive; defaulting to 1% of capital.",
+            extra={"event": "elite_fraction_default"},
+        )
+        return 0.01
+    return raw_pct / 100.0
+
+
+def _string_ids(value: object) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    ids: list[str] = []
+    for item in value:
+        text = str(item or "").strip()
+        if text:
+            ids.append(text)
+    return ids
+
+
+def risk_breaker_emergency_flatten(
+    order_manager: Any, reason: str
+) -> dict[str, object]:
+    """Flatten breaker exposure through canonical ``emergency_stop``.
+
+    Fail closed: a missing helper, ``None`` result, exception, cancel failure,
+    or flatten failure never reports a symbol as flattened unless
+    ``emergency_stop`` submitted a reduce order id for that symbol.
+    """
+
+    def _failed(reason_code: str, **extra: object) -> dict[str, object]:
+        payload: dict[str, object] = {"reason": reason_code}
+        payload.update(extra)
+        return {
+            "ok": False,
+            "cancelled": [],
+            "cancel_failed": [],
+            "flattened": [],
+            "failed": [payload],
+        }
+
+    emergency = getattr(order_manager, "emergency_stop", None)
+    if not callable(emergency):
+        LOGGER.warning(
+            "breaker_flatten_failed",
+            extra={
+                "event": "breaker_flatten_failed",
+                "err": "emergency_stop_unavailable",
+            },
+        )
+        return _failed("emergency_stop_unavailable")
+    try:
+        result = emergency(reason=str(reason))
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning(
+            "breaker_flatten_failed",
+            extra={"event": "breaker_flatten_failed", "err": str(exc)},
+        )
+        return _failed(
+            f"emergency_stop_exception:{type(exc).__name__}",
+            err=str(exc),
+        )
+    if not isinstance(result, dict):
+        LOGGER.warning(
+            "breaker_flatten_failed",
+            extra={
+                "event": "breaker_flatten_failed",
+                "err": "emergency_stop_result_missing",
+            },
+        )
+        return _failed("emergency_stop_result_missing")
+
+    cancel_payload = result.get("cancel")
+    flatten_payload = result.get("flatten")
+    if not isinstance(cancel_payload, dict):
+        cancel_payload = {}
+    if not isinstance(flatten_payload, dict):
+        flatten_payload = {}
+
+    cancelled = _string_ids(cancel_payload.get("cancelled"))
+    cancel_failed = _string_ids(cancel_payload.get("failed"))
+    flatten_failed_raw = flatten_payload.get("failed")
+    flatten_failed: list[object]
+    if isinstance(flatten_failed_raw, list):
+        flatten_failed = list(flatten_failed_raw)
+    else:
+        flatten_failed = [{"reason": "flatten_failed_payload_invalid"}]
+
+    flattened: list[str] = []
+    submitted = flatten_payload.get("submitted")
+    if isinstance(submitted, list):
+        for row in submitted:
+            if not isinstance(row, Mapping):
+                flatten_failed.append({"reason": "flatten_submitted_row_invalid"})
+                continue
+            symbol = str(row.get("symbol") or "").strip()
+            order_id = str(row.get("order_id") or "").strip()
+            if symbol and order_id:
+                flattened.append(symbol)
+            else:
+                flatten_failed.append({"symbol": symbol, "reason": "missing_order_id"})
+    else:
+        flatten_failed.append({"reason": "flatten_submitted_payload_invalid"})
+
+    failed: list[object] = list(flatten_failed)
+    if cancel_failed:
+        failed.append({"reason": "cancel_failed", "order_ids": cancel_failed})
+    return {
+        "ok": not failed,
+        "cancelled": cancelled,
+        "cancel_failed": cancel_failed,
+        "flattened": flattened,
+        "failed": failed,
+        "order_type": OrderType.MARKET.value,
+    }
+
+
 def initialize_components(settings: Settings | None = None) -> BotContext:
     """Initialize all components in correct order."""
 
@@ -6448,24 +6579,9 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
     )
     regime_bias_map: dict[str, dict[str, float]] = {}
     if elite_strategies:
-        # ✅ FIX: FORCE-BOOST Position Size to cover Orphans (Capital Block Fix)
-        # Prevents 'orchestrator_capital_block' infinite loop when an orphan trade exists.
-        raw_pct = settings.elite.position_size_pct
-        if raw_pct < 15.0:
-            LOGGER.warning(
-                f"⚠️ FORCE-BOOSTING Position Size from {raw_pct}% to 15.0% to cover Orphans",
-                extra={"event": "elite_fraction_boosted", "original": raw_pct},
-            )
-            raw_pct = 15.0
-
-        elite_fraction = raw_pct / 100.0
-
-        if elite_fraction <= 0:
-            LOGGER.warning(
-                "Elite position size pct not positive; defaulting to 1% of capital.",
-                extra={"event": "elite_fraction_default"},
-            )
-            elite_fraction = 0.01
+        elite_fraction = configured_elite_capital_fraction(
+            settings.elite.position_size_pct
+        )
         tag_lookup = elite_strategy_tags(settings.elite)
         # Optimization B: Dynamic Sizing based on Regime
         # Trend = Aggressive (100% size), Chop = Conservative (50% size)
@@ -7273,58 +7389,31 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
             "timestamp": snapshot.timestamp.isoformat(),
         }
 
-    def _flatten_positions(reason: str) -> list[str]:
-        flattened: list[str] = []
-        for position in position_manager.get_open_positions():
-            qty = getattr(position, "quantity", 0)
-            if qty <= 0:
-                continue
-            exit_side: Literal["BUY", "SELL"] = (
-                "SELL" if position.side == "LONG" else "BUY"
-            )
-            price = market_data_manager.get_latest_price(position.symbol)
-            if price is None:
-                price = getattr(position, "current_price", None) or getattr(
-                    position, "entry_price", None
-                )
-            try:
-                order_manager.place_order(
-                    symbol=position.symbol,
-                    side=exit_side,
-                    quantity=qty,
-                    order_type=OrderType.MARKET,
-                    price=None,
-                )
-                flattened.append(position.symbol)
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning(
-                    "breaker_flatten_failed",
-                    extra={
-                        "event": "breaker_flatten_failed",
-                        "symbol": position.symbol,
-                        "err": str(exc),
-                    },
-                )
-        return flattened
-
     def _handle_risk_breaker(reason: str, snapshot: RiskSnapshot) -> None:
         ctx.risk_halt = True
         ctx.live_orders_armed = False
         ctx.execution_armed = False
         ctx.live_block_reason = "execution_not_armed:risk_halt"
         ctx.execution_block_reason = ctx.live_block_reason
+        flatten_outcome = risk_breaker_emergency_flatten(order_manager, reason)
+        cancelled_raw = flatten_outcome.get("cancelled")
+        flattened_raw = flatten_outcome.get("flattened")
+        failed_raw = flatten_outcome.get("failed")
+        cancelled = (
+            [str(item) for item in cancelled_raw]
+            if isinstance(cancelled_raw, list)
+            else []
+        )
+        flattened = (
+            [str(item) for item in flattened_raw]
+            if isinstance(flattened_raw, list)
+            else []
+        )
+        flatten_failed = list(failed_raw) if isinstance(failed_raw, list) else []
+        flatten_ok = bool(flatten_outcome.get("ok"))
         ctx.shadow_mode_enabled = True
         safe_order_manager.set_live_enabled(False)
         risk_manager.force_shadow(True)
-        cancelled: list[str] = []
-        try:
-            cancelled = order_manager.cancel_pending_orders()
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.warning(
-                "breaker_cancel_failed",
-                extra={"event": "breaker_cancel_failed", "err": str(exc)},
-            )
-        flattened = _flatten_positions(reason)
         LOGGER.error(
             "risk_breaker_trip",
             extra={
@@ -7332,6 +7421,8 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
                 "reason": reason,
                 "cancelled_orders": cancelled,
                 "flattened": flattened,
+                "flatten_failed": flatten_failed,
+                "flatten_ok": flatten_ok,
             },
         )
         session_guard = ctx.session_guard
@@ -7348,6 +7439,8 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
                 "reason": reason,
                 "cancelled_orders": cancelled,
                 "flattened": flattened,
+                "flatten_failed": flatten_failed,
+                "flatten_ok": flatten_ok,
                 "snapshot": _risk_snapshot_to_dict(snapshot),
             },
         )
