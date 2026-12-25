@@ -1,8 +1,19 @@
-"""Native final-entry identity and gross-geometry validation."""
+"""Native final-entry identity and gross-geometry validation.
+
+Responsibilities: Checks entry intent tags using delimiter-tokenized matching
+so exit-only orders cannot enter through an entry path without rejecting benign
+strategy tags such as ``nifty_guarded_entry``, and validates stop/target
+geometry before order submission.
+Boundaries: Pure validation helper called by OrderManager; does not place or
+cancel orders or fetch market data.
+Safety: Fails closed when an entry lacks a positive stop-loss or carries an
+explicit exit-intent tag token.
+"""
 
 from __future__ import annotations
 
 import os
+import re
 from contextlib import suppress
 from typing import Any, Mapping
 
@@ -28,7 +39,8 @@ def entry_identity_block_reason(
     if normalized_intent not in ENTRY_INTENTS:
         return None
     normalized_tag = str(tag or "").strip().lower()
-    matched = next((token for token in _EXIT_TAG_TOKENS if token in normalized_tag), None)
+    tag_tokens = {tok for tok in re.split(r"[^a-z0-9]+", normalized_tag) if tok}
+    matched = next((token for token in _EXIT_TAG_TOKENS if token in tag_tokens), None)
     if matched is None:
         return None
     return {

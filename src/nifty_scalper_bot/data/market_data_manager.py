@@ -35,6 +35,10 @@ Runtime role:
   and quarantined broker exposures) fetched outside MDM's lock, preserve
   protected symbol-token mappings, and initialize or repair token-bound
   subscription generations without resetting healthy active feeds.
+- Health-monitor RuntimeErrors and scout REST 401/403 errors degrade quote
+  API availability with interruptible backoff instead of calling os._exit(1),
+  keeping WebSocket feeds and active position protection alive.
+- Base has_fresh_ws_ltp fails closed without valid broker timestamp quality.
 
 Position in the pipeline:
     core/app.py → THIS FILE (market_data_manager.py)
@@ -6395,32 +6399,24 @@ class MarketDataManager:
                 source = str(
                     tick.get("source") or self._last_tick_source.get(symbol) or ""
                 ).lower()
-                if source not in allowed_sources:
+                if (
+                    source not in allowed_sources
+                    or not quote_timestamp_quality_allows_hard_readiness(tick)
+                ):
                     continue
                 price = tick.get("ltp", tick.get("last_price", tick.get("price", 0)))
                 try:
                     ltp = float(price)
                 except (TypeError, ValueError):
                     continue
-                if ltp <= 0:
+                if not math.isfinite(ltp) or ltp <= 0:
                     continue
-                tick_ts = tick.get("exchange_timestamp") or tick.get("timestamp")
-                age_seconds: float | None = None
-                if isinstance(tick_ts, datetime):
-                    ts = (
-                        tick_ts
-                        if tick_ts.tzinfo is not None
-                        else tick_ts.replace(tzinfo=timezone.utc)
-                    )
-                    age_seconds = max(
-                        (datetime.now(timezone.utc) - ts).total_seconds(), 0.0
-                    )
-                elif tick_ts is not None:
-                    try:
-                        age_seconds = max(now - float(tick_ts), 0.0)
-                    except (TypeError, ValueError):
-                        age_seconds = None
-                if age_seconds is None or age_seconds <= max_age:
+                stamp = self._parse_wallclock(
+                    tick.get("exchange_timestamp")
+                    or tick.get("timestamp")
+                    or tick.get("timestamp_ms")
+                )
+                if stamp is not None and 0.0 <= now - stamp <= max_age:
                     return True
         return False
 
@@ -11624,12 +11620,13 @@ class MarketDataManager:
                 self._check_zombie_ticks()
             except RuntimeError as exc:
                 self._logger.critical(
-                    "Failure in _health_monitor_loop: %s",
+                    "Failure in _health_monitor_loop (degraded, process preserved): %s",
                     exc,
                     extra={"event": "mdm_health_monitor_circuit_break"},
                     exc_info=exc,
                 )
-                os._exit(1)
+                if self._health_monitor_stop.wait(5.0):
+                    break
             except Exception as exc:  # noqa: BLE001
                 self._logger.error(
                     "Failure in _health_monitor_loop: %s",
@@ -12403,7 +12400,8 @@ class MarketDataManager:
             last_ws_healthy = ws_healthy
             last_poll_active = poll_active
             if not poll_active:
-                time.sleep(1)
+                if self._rest_poll_stop.wait(1.0):
+                    break
                 continue
 
             try:
@@ -12442,8 +12440,10 @@ class MarketDataManager:
                             data["_local_timestamp"] = arrival_time
                             self.ingest_rest_quote(symbol, data)
 
-                        # Success - Reset error counters
+                        # Success: reset error counters and recover quote API.
                         consecutive_errors = 0
+                        if not self._quote_api_available:
+                            self._mark_quote_api_status(available=True, error=None)
 
                     except Exception as exc:
                         # [FIX] Handle Batch-Level Failures
@@ -12457,22 +12457,29 @@ class MarketDataManager:
                 error_msg = str(exc).lower()
                 consecutive_errors += 1
 
-                # [FIX 1] DETECT FATAL SESSION ERRORS (Cure for Zombie Mode)
-                # If broker says "Forbidden", "Unauthorized", or "Access Denied", our session is dead.
-                # We must kill the process so Docker/Railway restarts it with a fresh session.
+                # Degrade REST quote polling on auth/session errors without killing
+                # the process so WebSocket feeds and active position protection live.
                 if (
                     "403" in error_msg
                     or "401" in error_msg
                     or "unauthorized" in error_msg
                     or "access denied" in error_msg
                 ):
+                    backoff = min(60.0, 5.0 * max(1, consecutive_errors))
+                    self._mark_quote_api_status(available=False, error=str(exc))
                     self._logger.critical(
-                        "🚨 FATAL: Broker Session Expired. Killing process to force auto-restart.",
-                        extra={"event": "scout_session_expired", "error": str(exc)},
+                        "Scout REST auth degraded (retry in %.1fs): %s",
+                        backoff,
+                        exc,
+                        extra={
+                            "event": "scout_session_auth_degraded",
+                            "error": str(exc),
+                            "backoff": backoff,
+                        },
                     )
-                    import os
-
-                    os._exit(1)  # Hard exit to ensure restart
+                    if self._rest_poll_stop.wait(backoff):
+                        break
+                    continue
 
                 # [FIX 2] Handle Rate Limits Gracefully
                 elif "rate limit" in error_msg or "429" in error_msg:
@@ -12480,10 +12487,12 @@ class MarketDataManager:
                         "⚠️ Rate Limit Hit! Cooling down Scout Poller...",
                         extra={"event": "scout_rate_limit"},
                     )
-                    time.sleep(5.0)  # Hard wait
                     target_interval = min(
                         5.0, target_interval + 0.5
                     )  # Permanently slow down
+                    if self._rest_poll_stop.wait(5.0):
+                        break
+                    continue
 
                 # [FIX 3] Exponential Backoff for Network Blips
                 else:
@@ -12493,7 +12502,9 @@ class MarketDataManager:
                         exc_info=True,
                         extra={"event": "scout_critical_error", "backoff": backoff},
                     )
-                    time.sleep(backoff)
+                    if self._rest_poll_stop.wait(backoff):
+                        break
+                    continue
 
             # 4. Smart Sleep (Maintain Rhythm)
             elapsed = time.time() - loop_start
