@@ -26,13 +26,18 @@ class _Broker:
         quantity: int = 65,
         order_status: str = "OPEN",
         filled_quantity: int = 0,
+        stop_status: str = "CANCELLED",
     ) -> None:
         self.quantity = quantity
         self.order_status = order_status
         self.filled_quantity = filled_quantity
+        self.stop_status = stop_status
         self.positions_unavailable = False
+        self.position_reads = 0
+        self.order_reads = 0
 
     def get_positions(self):
+        self.position_reads += 1
         if self.positions_unavailable:
             return None
         return {
@@ -46,14 +51,22 @@ class _Broker:
         }
 
     def get_orders(self):
+        self.order_reads += 1
         return [
+            {
+                "order_id": "stop-1",
+                "tradingsymbol": SYMBOL,
+                "status": self.stop_status,
+                "quantity": 65,
+                "filled_quantity": 0,
+            },
             {
                 "order_id": "flat-1",
                 "tradingsymbol": SYMBOL,
                 "status": self.order_status,
                 "quantity": 65,
                 "filled_quantity": self.filled_quantity,
-            }
+            },
         ]
 
 
@@ -68,11 +81,13 @@ class _EmergencyManager:
         self.result = result
         self.retry_result = retry_result
         self.calls: list[str] = []
+        self.quantities_at_call: list[int] = []
         self.place_order_calls: list[dict[str, object]] = []
         self._broker = broker if broker is not None else _Broker()
 
     def emergency_stop(self, reason: str = "telegram_emergency") -> object:
         self.calls.append(reason)
+        self.quantities_at_call.append(int(self._broker.quantity))
         payload = self.result
         if len(self.calls) > 1 and self.retry_result is not None:
             payload = self.retry_result
@@ -111,12 +126,13 @@ def test_submitted_reduce_order_is_not_broker_confirmed_flat() -> None:
 
     outcome = risk_breaker_emergency_flatten(manager, "daily_loss_limit")
 
-    assert manager.calls == ["daily_loss_limit", "daily_loss_limit"]
+    assert manager.calls == ["daily_loss_limit"]
     assert manager.place_order_calls == []
     assert outcome["flatten_requested"] is True
     assert outcome["reduce_order_submitted"] is True
     assert outcome["broker_confirmed_flat"] is False
     assert outcome["unresolved_exposure_escalation"] is True
+    assert outcome["watchdog_supervision"] is True
     assert outcome["flattened"] == []
     assert SYMBOL in outcome["reduce_submitted"]
     assert outcome["ok"] is False
@@ -223,20 +239,26 @@ def test_risk_breaker_flatten_fails_closed_when_cancel_unconfirmed() -> None:
     assert outcome["flattened"] == []
     assert "stop-1" in outcome["cancel_failed"]
     assert outcome["unresolved_exposure_escalation"] is True
-    assert manager.calls == ["daily_loss_limit", "daily_loss_limit"]
+    assert outcome["watchdog_supervision"] is True
+    assert manager.calls == ["daily_loss_limit"]
 
 
 def test_emergency_retry_can_confirm_flat_after_first_submit_failure() -> None:
-    broker = _Broker(quantity=65, order_status="OPEN", filled_quantity=0)
+    broker = _Broker(
+        quantity=65,
+        order_status="REJECTED",
+        filled_quantity=0,
+        stop_status="CANCELLED",
+    )
     manager = _EmergencyManager(
         {
             "kill_switch": True,
             "reason": "daily_loss_limit",
-            "cancel": {"cancelled": [], "failed": ["stop-1"]},
+            "cancel": {"cancelled": ["stop-1"], "failed": []},
             "flatten": {
-                "cancel": {"cancelled": [], "failed": ["stop-1"]},
+                "cancel": {"cancelled": ["stop-1"], "failed": []},
                 "submitted": [],
-                "failed": [{"symbol": SYMBOL, "reason": "cancel_unconfirmed"}],
+                "failed": [{"symbol": SYMBOL, "error": "missing_order_id"}],
             },
         },
         broker=broker,
@@ -245,6 +267,7 @@ def test_emergency_retry_can_confirm_flat_after_first_submit_failure() -> None:
 
     def _confirm_flat_on_retry(reason: str = "telegram_emergency") -> object:
         manager.calls.append(reason)
+        manager.quantities_at_call.append(int(broker.quantity))
         if len(manager.calls) == 1:
             return manager.result
         broker.quantity = 0
@@ -262,10 +285,170 @@ def test_emergency_retry_can_confirm_flat_after_first_submit_failure() -> None:
     assert outcome["flattened"] == [SYMBOL]
 
 
+def test_retry_reconciles_broker_state_before_second_submit() -> None:
+    broker = _Broker(
+        quantity=65,
+        order_status="REJECTED",
+        filled_quantity=0,
+        stop_status="CANCELLED",
+    )
+    manager = _EmergencyManager(
+        {
+            "kill_switch": True,
+            "reason": "daily_loss_limit",
+            "cancel": {"cancelled": ["stop-1"], "failed": []},
+            "flatten": {
+                "cancel": {"cancelled": ["stop-1"], "failed": []},
+                "submitted": [],
+                "failed": [{"symbol": SYMBOL, "error": "missing_order_id"}],
+            },
+        },
+        broker=broker,
+        retry_result=_submitted_result(),
+    )
+    reads_before_retry: list[tuple[int, int]] = []
+
+    def _track_retry(reason: str = "telegram_emergency") -> object:
+        if manager.calls:
+            reads_before_retry.append((broker.position_reads, broker.order_reads))
+        manager.calls.append(reason)
+        manager.quantities_at_call.append(int(broker.quantity))
+        if len(manager.calls) == 1:
+            return manager.result
+        broker.quantity = 0
+        broker.order_status = "COMPLETE"
+        broker.filled_quantity = 65
+        return manager.retry_result
+
+    manager.emergency_stop = _track_retry  # type: ignore[method-assign]
+
+    outcome = risk_breaker_emergency_flatten(manager, "daily_loss_limit")
+
+    assert reads_before_retry
+    assert reads_before_retry[0][0] >= 1
+    assert reads_before_retry[0][1] >= 1
+    assert outcome["retry_reconciled"] is True
+
+
+def test_retry_uses_remaining_broker_quantity_not_original() -> None:
+    broker = _Broker(
+        quantity=65,
+        order_status="REJECTED",
+        filled_quantity=0,
+        stop_status="CANCELLED",
+    )
+    manager = _EmergencyManager(
+        {
+            "kill_switch": True,
+            "reason": "daily_loss_limit",
+            "cancel": {"cancelled": ["stop-1"], "failed": []},
+            "flatten": {
+                "cancel": {"cancelled": ["stop-1"], "failed": []},
+                "submitted": [
+                    {
+                        "symbol": SYMBOL,
+                        "qty": 65,
+                        "side": "SELL",
+                        "order_id": "flat-1",
+                    }
+                ],
+                "failed": [],
+            },
+        },
+        broker=broker,
+        retry_result=_submitted_result(),
+    )
+
+    def _partial_then_retry(reason: str = "telegram_emergency") -> object:
+        manager.calls.append(reason)
+        manager.quantities_at_call.append(int(broker.quantity))
+        if len(manager.calls) == 1:
+            broker.quantity = 30
+            broker.order_status = "CANCELLED"
+            broker.filled_quantity = 35
+            return manager.result
+        broker.quantity = 0
+        broker.order_status = "COMPLETE"
+        broker.filled_quantity = 30
+        return manager.retry_result
+
+    manager.emergency_stop = _partial_then_retry  # type: ignore[method-assign]
+
+    outcome = risk_breaker_emergency_flatten(manager, "daily_loss_limit")
+
+    assert manager.quantities_at_call == [65, 30]
+    assert outcome["retry_remaining_quantity"] == 30
+    assert outcome["broker_confirmed_flat"] is True
+
+
+def test_retry_does_not_submit_while_protective_stop_or_reduce_is_open() -> None:
+    broker = _Broker(
+        quantity=65,
+        order_status="OPEN",
+        filled_quantity=0,
+        stop_status="TRIGGER PENDING",
+    )
+    manager = _EmergencyManager(_submitted_result(), broker=broker)
+
+    outcome = risk_breaker_emergency_flatten(manager, "daily_loss_limit")
+
+    assert manager.calls == ["daily_loss_limit"]
+    assert outcome["retry_blocked_open_order"] is True
+    assert outcome["watchdog_supervision"] is True
+    assert outcome["broker_confirmed_flat"] is False
+
+
+def test_unresolved_exposure_stays_under_watchdog_after_retry_exhausted() -> None:
+    broker = _Broker(
+        quantity=65,
+        order_status="REJECTED",
+        filled_quantity=0,
+        stop_status="CANCELLED",
+    )
+    manager = _EmergencyManager(
+        {
+            "kill_switch": True,
+            "reason": "daily_loss_limit",
+            "cancel": {"cancelled": ["stop-1"], "failed": []},
+            "flatten": {
+                "cancel": {"cancelled": ["stop-1"], "failed": []},
+                "submitted": [],
+                "failed": [{"symbol": SYMBOL, "error": "missing_order_id"}],
+            },
+        },
+        broker=broker,
+        retry_result={
+            "kill_switch": True,
+            "reason": "daily_loss_limit",
+            "cancel": {"cancelled": ["stop-1"], "failed": []},
+            "flatten": {
+                "cancel": {"cancelled": ["stop-1"], "failed": []},
+                "submitted": [],
+                "failed": [{"symbol": SYMBOL, "error": "missing_order_id"}],
+            },
+        },
+    )
+
+    outcome = risk_breaker_emergency_flatten(manager, "daily_loss_limit")
+
+    assert manager.calls == ["daily_loss_limit", "daily_loss_limit"]
+    assert outcome["unresolved_exposure_escalation"] is True
+    assert outcome["watchdog_supervision"] is True
+    source = inspect.getsource(initialize_components)
+    handler_idx = source.find("def _handle_risk_breaker")
+    callback_idx = source.find("risk_manager.alert_callback = _handle_risk_breaker")
+    handler_src = source[handler_idx:callback_idx]
+    assert "watchdog_supervision" in handler_src
+    assert "bracket_manager.stop" not in handler_src
+
+
 def test_elite_capital_fraction_honors_configured_pct() -> None:
     assert configured_elite_capital_fraction(1.5) == 0.015
     assert configured_elite_capital_fraction(2.0) == 0.02
     assert configured_elite_capital_fraction(15.0) == 0.15
+    source = inspect.getsource(configured_elite_capital_fraction)
+    assert "existing-exposure admission threshold" in source
+    assert "tracked_exposure < balance * capital_fraction" in source
 
 
 def test_live_invalid_elite_position_size_pct_fails_closed() -> None:

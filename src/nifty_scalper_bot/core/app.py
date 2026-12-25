@@ -34,8 +34,9 @@ Owns / does NOT own:
 - Owns: risk-breaker flatten coordination through OrderManager.emergency_stop,
   reporting broker-confirmed flat separately from a submitted reduce order.
 - Owns: elite strategy capital-fraction registration from configured
-  position_size_pct, without silently raising that fraction or substituting
-  a fallback percent when LIVE sizing config is invalid.
+  position_size_pct as an existing-exposure admission threshold, without
+  silently raising that fraction or substituting a fallback percent when
+  LIVE sizing config is invalid.
 - Does NOT own: contract selection (InstrumentManager), history storage (MDM),
   or order placement (OrderManager). app.py coordinates; it does not re-implement.
 
@@ -5259,8 +5260,16 @@ def configured_elite_capital_fraction(
     """Return the orchestrator capital fraction from configured elite sizing.
 
     Honors ``settings.elite.position_size_pct`` / ``ELITE_POSITION_SIZE_PCT``.
-    Non-positive or non-finite values fail closed in LIVE and non-LIVE modes;
-    they are never rewritten to a silent 1% fallback.
+    This value becomes orchestrator ``capital_fraction`` and is an
+    existing-exposure admission threshold
+    (``tracked_exposure < balance * capital_fraction``), not a prospective
+    premium allocation cap. On ₹15,000 at 1.5% the threshold is ₹225, but the
+    first 1-lot trade of ₹9,750 is still admitted because existing tracked
+    exposure is 0. Under the default single-position policy
+    (``RISK_MAX_OPEN_POSITIONS=1``) a second concurrent entry is already
+    blocked, so this threshold is redundant for that default. Non-positive or
+    non-finite values fail closed in LIVE and non-LIVE modes; they are never
+    rewritten to a silent 1% fallback.
     """
 
     try:
@@ -5402,6 +5411,10 @@ def _flatten_state_payload(
         "flattened": confirmed_flat_symbols,
         "failed": failed,
         "order_type": OrderType.MARKET.value,
+        "watchdog_supervision": unresolved,
+        "retry_reconciled": False,
+        "retry_remaining_quantity": 0,
+        "retry_blocked_open_order": False,
     }
 
 
@@ -5446,15 +5459,72 @@ def _parse_emergency_stop_result(
     return cancelled, cancel_failed, reduce_submitted, submitted_ids, failed
 
 
+_TERMINAL_ORDER_STATUSES = {
+    "COMPLETE",
+    "FILLED",
+    "CANCELLED",
+    "CANCELED",
+    "REJECTED",
+}
+
+
+def _open_nifty_option_orders(order_manager: Any) -> tuple[str, list[str]]:
+    """Return open owned NIFTY-option order ids, or unknown if unreadable."""
+
+    broker = _order_manager_broker(order_manager)
+    fetcher = getattr(broker, "get_orders", None)
+    if not callable(fetcher):
+        return "unknown", []
+    try:
+        rows = fetcher()
+    except Exception:  # noqa: BLE001
+        return "unknown", []
+    if not isinstance(rows, list):
+        return "unknown", []
+    open_ids: list[str] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return "unknown", []
+        symbol = str(row.get("tradingsymbol") or row.get("symbol") or "")
+        if not _nifty_option_symbol(symbol):
+            continue
+        status = str(row.get("status") or "").strip().upper()
+        order_id = str(row.get("order_id") or "").strip()
+        if status not in _TERMINAL_ORDER_STATUSES and order_id:
+            open_ids.append(order_id)
+    return "ok", open_ids
+
+
+def _reconcile_flatten_attempt(
+    order_manager: Any, submitted_ids: list[str]
+) -> dict[str, object]:
+    exposure_state, exposure = _broker_nifty_option_exposure(order_manager)
+    order_state, open_ids = _open_nifty_option_orders(order_manager)
+    partial_from_orders, filled_from_orders = _reduce_fill_state(
+        order_manager, submitted_ids
+    )
+    remaining_qty = sum(abs(qty) for qty in exposure.values())
+    return {
+        "exposure_state": exposure_state,
+        "remaining_quantity": remaining_qty,
+        "open_order_ids": open_ids,
+        "orders_known": order_state == "ok",
+        "partially_filled": partial_from_orders
+        or (filled_from_orders and remaining_qty > 0),
+        "broker_confirmed_flat": exposure_state == "flat" and remaining_qty == 0,
+    }
+
+
 def risk_breaker_emergency_flatten(
     order_manager: Any, reason: str
 ) -> dict[str, object]:
     """Flatten breaker exposure through canonical ``emergency_stop``.
 
     A submitted reduce order is never treated as broker-confirmed flat.
-    Cancel failure, submit failure, partial fill, or unconfirmed broker
-    exposure escalates as unresolved. One bounded retry is attempted while
-    exposure remains unresolved.
+    Retry happens only after broker position/order reconciliation, uses the
+    remaining broker quantity, and is blocked while a protective stop or
+    reduce order is still open. Unresolved exposure stays under watchdog
+    supervision after the bounded retry is exhausted.
     """
 
     emergency = getattr(order_manager, "emergency_stop", None)
@@ -5478,12 +5548,45 @@ def risk_breaker_emergency_flatten(
         )
         return last_payload
 
-    for _attempt in range(2):
-        failed: list[object] = []
-        cancelled: list[str] = []
-        cancel_failed: list[str] = []
-        reduce_submitted: list[str] = []
-        submitted_ids: list[str] = []
+    retry_reconciled = False
+    retry_remaining_quantity = 0
+    retry_blocked_open_order = False
+    submitted_ids: list[str] = []
+    for attempt in range(2):
+        if attempt == 1:
+            reconcile = _reconcile_flatten_attempt(order_manager, submitted_ids)
+            retry_reconciled = True
+            retry_remaining_quantity = int(reconcile["remaining_quantity"] or 0)
+            if reconcile["broker_confirmed_flat"]:
+                last_payload["broker_confirmed_flat"] = True
+                last_payload["unresolved_exposure_escalation"] = False
+                last_payload["watchdog_supervision"] = False
+                last_payload["ok"] = True
+                last_payload["retry_reconciled"] = True
+                last_payload["retry_remaining_quantity"] = 0
+                last_payload["flattened"] = list(
+                    last_payload.get("reduce_submitted") or []
+                )
+                return last_payload
+            if (
+                not reconcile["orders_known"]
+                or reconcile["exposure_state"] == "unknown"
+                or reconcile["open_order_ids"]
+            ):
+                retry_blocked_open_order = bool(reconcile["open_order_ids"])
+                last_payload["retry_reconciled"] = True
+                last_payload["retry_remaining_quantity"] = retry_remaining_quantity
+                last_payload["retry_blocked_open_order"] = retry_blocked_open_order
+                last_payload["watchdog_supervision"] = True
+                last_payload["unresolved_exposure_escalation"] = True
+                last_payload["ok"] = False
+                return last_payload
+
+        failed = []
+        cancelled = []
+        cancel_failed = []
+        reduce_submitted = []
+        submitted_ids = []
         try:
             result = emergency(reason=str(reason))
         except Exception as exc:  # noqa: BLE001
@@ -5516,16 +5619,9 @@ def risk_breaker_emergency_flatten(
                 },
             )
 
-        exposure_state, exposure = _broker_nifty_option_exposure(order_manager)
-        broker_confirmed_flat = exposure_state == "flat"
-        partial_from_orders, filled_from_orders = _reduce_fill_state(
-            order_manager, submitted_ids
-        )
-        remaining_qty = sum(abs(qty) for qty in exposure.values())
-        partially_filled = partial_from_orders or (
-            filled_from_orders and remaining_qty > 0
-        )
-        if exposure_state == "unknown":
+        reconcile = _reconcile_flatten_attempt(order_manager, submitted_ids)
+        broker_confirmed_flat = bool(reconcile["broker_confirmed_flat"])
+        if reconcile["exposure_state"] == "unknown":
             failed = list(failed) + [{"reason": "broker_flat_unconfirmed"}]
             broker_confirmed_flat = False
         last_payload = _flatten_state_payload(
@@ -5535,11 +5631,18 @@ def risk_breaker_emergency_flatten(
             failed=failed,
             flatten_requested=True,
             reduce_order_submitted=bool(reduce_submitted),
-            partially_filled=partially_filled,
+            partially_filled=bool(reconcile["partially_filled"]),
             broker_confirmed_flat=broker_confirmed_flat,
         )
+        last_payload["retry_reconciled"] = retry_reconciled
+        last_payload["retry_remaining_quantity"] = retry_remaining_quantity
+        last_payload["retry_blocked_open_order"] = retry_blocked_open_order
         if last_payload["ok"]:
+            last_payload["watchdog_supervision"] = False
             return last_payload
+    last_payload["watchdog_supervision"] = True
+    last_payload["unresolved_exposure_escalation"] = True
+    last_payload["ok"] = False
     return last_payload
 
 
@@ -6742,6 +6845,10 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
     )
     regime_bias_map: dict[str, dict[str, float]] = {}
     if elite_strategies:
+        # ELITE_POSITION_SIZE_PCT is an existing-exposure admission threshold
+        # (tracked_exposure < balance * capital_fraction), not a prospective
+        # premium cap. Default single-position policy already blocks a second
+        # concurrent entry, so this threshold is redundant for that default.
         elite_fraction = configured_elite_capital_fraction(
             settings.elite.position_size_pct,
             live=_is_live_execution_mode(),
@@ -7588,6 +7695,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         unresolved_exposure_escalation = bool(
             flatten_outcome.get("unresolved_exposure_escalation")
         )
+        watchdog_supervision = bool(flatten_outcome.get("watchdog_supervision"))
         ctx.shadow_mode_enabled = True
         safe_order_manager.set_live_enabled(False)
         risk_manager.force_shadow(True)
@@ -7606,6 +7714,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
                 "partially_filled": partially_filled,
                 "broker_confirmed_flat": broker_confirmed_flat,
                 "unresolved_exposure_escalation": unresolved_exposure_escalation,
+                "watchdog_supervision": watchdog_supervision,
             },
         )
         session_guard = ctx.session_guard
@@ -7630,6 +7739,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
                 "partially_filled": partially_filled,
                 "broker_confirmed_flat": broker_confirmed_flat,
                 "unresolved_exposure_escalation": unresolved_exposure_escalation,
+                "watchdog_supervision": watchdog_supervision,
                 "snapshot": _risk_snapshot_to_dict(snapshot),
             },
         )
