@@ -643,9 +643,11 @@ def test_shadow_continuation_distinguishes_unknown_evidence(
 @pytest.mark.parametrize(
     ("slope", "expected_regime", "expected_status", "expected_failures"),
     [
-        (-0.35386673382786116, "unknown", "structure_ambiguous", ("vwap_slope",)),
-        (-0.30, "unknown", "structure_ambiguous", ("vwap_slope",)),
-        (0.30, "unknown", "structure_ambiguous", ("vwap_slope",)),
+        # 21 Dec 11:36 recorded a complete range path; rolling VWAP drift alone
+        # must not collapse that evidence to UNKNOWN / range_evidence_unverified.
+        (-0.35386673382786116, "range", "range", ()),
+        (-0.30, "range", "range", ()),
+        (0.30, "range", "range", ()),
         (-0.299, "range", "range", ()),
         (0.25, "range", "range", ()),
         (-0.2, "range", "range", ()),
@@ -703,8 +705,8 @@ def test_futures_structure_diagnostics_preserve_admission(
 
     if slope == 0.25:
         for override in (
-            {"future_local_30bar_displacement_atr": 2.0},
-            {"future_local_30bar_displacement_atr": -2.0},
+            {"future_local_30bar_displacement_atr": 3.1},
+            {"future_local_30bar_displacement_atr": -3.1},
             {"future_local_30bar_center_crossings": 2.0},
             {"future_local_30bar_directional_efficiency": 0.26},
             {"volume_ratio": 0.5},
@@ -713,7 +715,9 @@ def test_futures_structure_diagnostics_preserve_admission(
             assert blocked.regime == "unknown"
         with monkeypatch.context() as legacy:
             legacy.setattr(module, "futures_structure_v3_enabled", lambda: False)
-            assert detector.evaluate("NSE:NIFTY", features).regime == "unknown"
+            # Slope is corroboration, not a second range veto, once the
+            # completed path is inefficient, bounded and crossing.
+            assert detector.evaluate("NSE:NIFTY", features).regime == "range"
 
     # Missing spot or mismatched futures evidence must never inherit RANGE.
     missing_spot = detector.evaluate("NSE:NIFTY", {**features, "atr": None})
@@ -728,3 +732,56 @@ def test_futures_structure_diagnostics_preserve_admission(
     assert misaligned.adjustments["futures_structure_status"] == (
         "paired_evidence_unavailable"
     )
+
+
+def test_complete_futures_range_is_not_unknown_from_vwap_drift(monkeypatch) -> None:
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+    from nifty_scalper_bot.core import market_regime as module
+
+    stamp = 1797833100.0
+    monkeypatch.setattr(module.time, "time", lambda: stamp + 61)
+    monkeypatch.setattr(module, "futures_regime_enabled", lambda: True)
+    monkeypatch.setattr(module, "futures_structure_v3_enabled", lambda: True)
+    detector = MarketRegimeDetector()
+    features = {
+        "futures_regime_requested": 1.0,
+        "completed_bar_timestamp": stamp,
+        "verified_completed_bars": 141.0,
+        "price": 25600.0,
+        "price_series": [25600.0, 25600.0],
+        "atr": 11.0,
+        "adx": 18.8395,
+        "ema_fast": 25600.0,
+        "ema_slow": 25601.0,
+        "volume_ratio": 0.872865275142315,
+        "future_completed_bar_timestamp": stamp,
+        "future_verified_completed_bars": 141.0,
+        "future_price": 25640.0,
+        "future_price_series": [25640.0, 25640.0],
+        "future_atr": 11.426348150455786,
+        "future_adx": 16.881946995438515,
+        "future_ema_fast": 25639.65732676101,
+        "future_ema_slow": 25643.507594852093,
+        "future_local_30bar_directional_efficiency": 0.1101055806938225,
+        "future_local_30bar_displacement_atr": -1.916622853744211,
+        "future_local_30bar_center_crossings": 7.0,
+        "future_regime_vwap": 25641.57931464174,
+        "future_regime_vwap_slope_atr": -0.35386673382786116,
+    }
+    snapshot = detector.evaluate("NSE:NIFTY", features)
+    assert snapshot.regime == "range"
+    assert snapshot.reason == "futures_vwap_structure"
+    assert snapshot.adjustments["spot_baseline_regime"] == "unknown"
+    assert strategy_regime_eligible("RangeVWAPReclaim", snapshot.regime)
+    assert not strategy_regime_eligible("VWAPPro", snapshot.regime)
+
+    missing_slope = detector.evaluate(
+        "NSE:NIFTY", {**features, "future_regime_vwap_slope_atr": None}
+    )
+    assert missing_slope.regime == "unknown"
+    assert missing_slope.reason == "futures_range_evidence_unverified"
+
+    incomplete_crossings = detector.evaluate(
+        "NSE:NIFTY", {**features, "future_local_30bar_center_crossings": 2.0}
+    )
+    assert incomplete_crossings.regime == "unknown"
