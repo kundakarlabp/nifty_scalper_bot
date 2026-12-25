@@ -37,6 +37,8 @@ Runtime role:
   do not trigger immediate recovery outside the committed basket.
 - Binds worker-liveness and stall-disarming methods from runner_liveness.
 - Delegates position sizing and ATR-based trailing to execution owners.
+- Reduce-only exit acknowledgements do not overwrite entry-attempt cooldowns;
+  RiskManager retains authoritative loss/rejection cooldowns.
 - ENGINE_SUMMARY reports actual interval option-evaluation regime vetoes
   from StrategyManager, not an unwritten local counter.
 - Persists bounded, read-only candidate cash/risk and replacement-contract
@@ -22009,10 +22011,6 @@ class StrategyRunner:
                     base_symbol,
                 )
                 return
-            now_epoch = time.time()
-            underlying = self._extract_underlying(base_symbol) or base_symbol
-            reason_key = str(signal.reason or "unknown")
-
             # Determine exit side from action
             if signal.action == "CLOSE_LONG":
                 exit_side = "SELL"
@@ -22067,16 +22065,10 @@ class StrategyRunner:
                     exit_side,
                     qty,
                 )
-                self._underlying_last_signal_ts[underlying] = now_epoch
-                self._reason_last_signal_ts[
-                    self._reason_order_cooldown_key(
-                        underlying=underlying,
-                        option_side=infer_option_side(
-                            base_symbol, getattr(signal, "metadata", {}) or {}
-                        ),
-                        reason_key=reason_key,
-                    )
-                ] = now_epoch
+                # Entry-attempt clocks belong to accepted entry orders only.
+                # An exit acknowledgement is not an entry or a reconciled fill.
+                # Preserve the existing clocks, broker/pending-position
+                # guards, and RiskManager's loss/rejection cooldowns.
                 try:
                     self._record_trade(
                         base_symbol,
