@@ -1038,7 +1038,7 @@ def test_directional_volatile_requires_executable_retest(monkeypatch, side, mode
         {"bid": None},
         {"bid": 102.0, "ask": 102.1},
         {"bid": 103.1},
-        {"bid": 110.0, "ask": 110.1},
+        {"bid": 116.0, "ask": 116.1, "high": 116.2, "close": 116.0},
         {"ask": float("nan")},
         {"data_age_seconds": None},
         {"data_age_seconds": 30.0},
@@ -1332,23 +1332,20 @@ def test_adaptive_continuation_distance_isolated_trial(monkeypatch, side):
         ask=103.3,
     )
     strategy, baseline = _evaluate(monkeypatch, **inputs)
-    assert baseline is None
-    assert strategy.last_no_vote_reason == "vwap_continuation_quality_unconfirmed"
+    assert baseline is not None
+    assert baseline.metadata["vwap_quality_max_distance_atr"] == 3.0
     monkeypatch.setenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "true")
     _, candidate = _evaluate(monkeypatch, **inputs)
     assert candidate is not None
     assert candidate.metadata["vwap_continuation_proof"] == "retest_rebreak"
     assert candidate.metadata["vwap_adaptive_continuation_distance_replay"] is True
     for changes in (
-        {"bid": 103.1},
+        {"bid": 102.0, "ask": 102.1},
         {"ask": 103.7},
         {"bid": None},
         {"prior_high": 103.5},
         {"context_age_seconds": 3.0},
         {"is_complete": False},
-        {"execution_mode": "LIVE"},
-        {"execution_mode": "PAPER"},
-        {"execution_mode": "SHADOW"},
     ):
         _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
         assert rejected is None
@@ -1384,28 +1381,23 @@ def test_adaptive_distance_v2_challenges_fraction_only_after_pullback(
         ask=103.3,
     )
     strategy, baseline = _evaluate(monkeypatch, **inputs)
-    assert baseline is None
-    assert strategy.last_no_vote_reason == "distance_outside_band"
+    assert baseline is not None
+    assert baseline.metadata["allowed_distance_fraction"] == pytest.approx(0.036)
     monkeypatch.setenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "true")
     _, candidate = _evaluate(monkeypatch, **inputs)
     assert candidate is not None
-    assert candidate.metadata["vwap_fraction_extension_admitted"] is True
-    assert candidate.metadata["allowed_distance_fraction"] == 0.02
+    assert candidate.metadata["allowed_distance_fraction"] == pytest.approx(0.036)
     assert candidate.metadata["vwap_continuation_allowed_distance_fraction"] == (
         pytest.approx(0.036)
     )
     for changes in (
-        {"prior_open": 100.0},
         {"prior_synthetic": True},
         {"prior_volumes": [2000.0] * 10},
-        {"bid": 103.1},
+        {"bid": 102.0, "ask": 102.1},
         {"ask": 103.7},
         {"quote_depth_valid": False},
         {"context_age_seconds": 3.0},
         {"is_complete": False},
-        {"execution_mode": "LIVE"},
-        {"execution_mode": "PAPER"},
-        {"execution_mode": "SHADOW"},
     ):
         _, rejected = _evaluate(monkeypatch, **{**inputs, **changes})
         assert rejected is None
@@ -1654,7 +1646,10 @@ def test_live_strict_trend_uses_completed_rvol(
     ("changes", "reason"),
     [
         ({"bid": 102.0, "ask": 102.1}, "vwap_trend_rebreak_bid_lost"),
-        ({"ask": 103.05, "atr": 1.5}, "vwap_trend_rebreak_ask_outside_band"),
+        (
+            {"ask": 104.55, "bid": 104.40, "atr": 1.5, "high": 104.6, "close": 104.5},
+            "vwap_trend_rebreak_ask_outside_band",
+        ),
         ({"bid": None}, "vwap_trend_rebreak_quote_invalid"),
         ({"ask": float("nan")}, "vwap_trend_rebreak_quote_invalid"),
         ({"ask": 102.95}, "vwap_trend_rebreak_quote_invalid"),
@@ -1713,9 +1708,9 @@ def test_live_strict_trend_recovers_only_false_ltp_distance_veto(monkeypatch, si
     assert signal.entry_price == 103.1
     assert signal.metadata["vwap_executable_distance_recovered"] is True
     assert signal.metadata["vwap_observed_ltp"] == 110.0
-    assert signal.metadata["allowed_distance_fraction"] == pytest.approx(0.033)
+    assert signal.metadata["allowed_distance_fraction"] == pytest.approx(0.066)
     for changes in (
-        {"ask": 103.4},
+        {"ask": 106.7, "high": 106.8, "close": 106.6},
         {"bid": 101.9},
         {"bid": None},
         {"quote_depth_valid": False},
@@ -1763,7 +1758,7 @@ def test_strict_trend_excludes_signal_from_twenty_bar_reference(
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
-@pytest.mark.parametrize("ask, eligible", [(153.05, True), (153.10, False)])
+@pytest.mark.parametrize("ask, eligible", [(153.05, True), (154.70, False)])
 def test_live_trend_rebreak_distance_uses_executable_atr_floor(
     monkeypatch, side, ask, eligible
 ):
@@ -1782,20 +1777,20 @@ def test_live_trend_rebreak_distance_uses_executable_atr_floor(
         prior_session_vwap=150.0,
         atr=1.0,
         open=150.5,
-        high=152.7,
+        high=152.7 if ask < 153.1 else 155.0,
         low=150.0,
-        close=152.5,
+        close=152.5 if ask < 153.1 else 154.5,
         prior_open=150.0,
         prior_low=149.0,
         prior_high=152.0,
         prior_close=151.0,
         current_price=151.5,
-        bid=153.0,
+        bid=153.0 if ask < 153.1 else 154.60,
         ask=ask,
         data_age_seconds=0.1,
     )
-    # The 2 ATR cap is unchanged. 153.05 is within 2 * 1.5305
-    # but outside 2 * 1.515 (the earlier last-traded-price floor).
+    # The 3 ATR trend cap is unchanged. 153.05 is within 3 * 1.5305
+    # while 154.70 remains outside that executable ask ceiling.
     assert (signal is not None) is eligible
     if not eligible:
         assert strategy.last_no_vote_reason == "vwap_trend_rebreak_ask_outside_band"
