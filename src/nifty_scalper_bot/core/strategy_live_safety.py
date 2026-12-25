@@ -5,8 +5,9 @@ unreadiness, approved-signal filter bypass, and unsafe OrderFlow candidates.
 Deterministic signal identity is generated at the live-safety boundary so
 approved signals are idempotent without depending on every strategy to stamp it.
 The approved SMC freshness guard rejects stale or unproven original sweeps
-using the live wall clock; a separate opt-in VWAP continuation freshness guard
-uses that same decision-time safety boundary without a nondeterministic strategy.
+using the live wall clock and closes the matching SETUP_LIFECYCLE record; a
+separate opt-in VWAP continuation freshness guard uses that same decision-time
+safety boundary without a nondeterministic strategy.
 Installation belongs to the completed StrategyManager module, not package
 initialization, so a partial import cannot silently omit the guard.
 """
@@ -18,7 +19,7 @@ import os
 import time
 from contextlib import suppress
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 from nifty_scalper_bot.config.defaults import QUOTE_STALE_THRESHOLD_MS
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
@@ -638,6 +639,29 @@ def _approved_smc_freshness_block(
     return None
 
 
+def _close_live_smc_freshness_lifecycle(
+    signal: Signal, block: Mapping[str, Any] | None
+) -> None:
+    """Close SETUP_LIFECYCLE when live SMC freshness expires an approved sweep."""
+    if str((block or {}).get("reason") or "") != "live_smc_sweep_expired":
+        return
+    from nifty_scalper_bot.strategies.setup_lifecycle import (
+        SetupStage,
+        transition_setup,
+    )
+
+    metadata = dict(getattr(signal, "metadata", {}) or {})
+    transition_setup(
+        SetupStage.EXPIRED,
+        metadata,
+        strategy=metadata.get("strategy_name") or metadata.get("strategy") or "SMC",
+        setup_id=metadata.get("setup_id") or metadata.get("setup_structure_id"),
+        symbol=getattr(signal, "symbol", ""),
+        side=metadata.get("contract_side") or metadata.get("side"),
+        reason="live_smc_sweep_expired",
+    )
+
+
 def _approved_vwap_continuation_freshness_block(
     signal: Signal, *, now_epoch: float
 ) -> dict[str, Any] | None:
@@ -824,6 +848,7 @@ def apply_patches() -> None:
                 freshness_block["reason"],
                 freshness_block,
             )
+            _close_live_smc_freshness_lifecycle(signal, freshness_block)
             return None
         vwap_freshness_block = _approved_vwap_continuation_freshness_block(
             signal, now_epoch=decision_epoch

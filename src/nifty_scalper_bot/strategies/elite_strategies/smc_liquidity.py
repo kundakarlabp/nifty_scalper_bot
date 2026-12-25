@@ -8,6 +8,8 @@ StrategyManager and the live-safety guard independently own final admission.
 Live sweep age includes elapsed decision time even without a quote timestamp.
 A trend sweep needs distinct volume, timed structure, or retest/reclaim proof;
 price displacement alone is not sufficient.
+Expiry and invalidation close the shared SETUP_LIFECYCLE record immediately so
+a later basket rotation cannot relabel a dead setup as contract-rotated.
 """
 
 from __future__ import annotations
@@ -726,6 +728,29 @@ class SMCStrategy(EliteStrategy):
     def _setup_id(underlying_symbol: str, side: str, sweep_ts: datetime) -> str:
         return f"smcv2:{underlying_symbol}:{side}:{sweep_ts.isoformat()}"
 
+    def _terminalize_setup(
+        self,
+        event_key: tuple[str, str],
+        event: Mapping[str, Any],
+        *,
+        symbol: str,
+        stage: SetupStage,
+        reason: str,
+    ) -> None:
+        """Close SETUP_LIFECYCLE when a native SMC event is expired or invalidated."""
+        sweep_ts = event.get("sweep_ts")
+        if not isinstance(sweep_ts, datetime):
+            return
+        underlying_symbol, side = event_key
+        transition_setup(
+            stage,
+            strategy="SMC",
+            setup_id=self._setup_id(underlying_symbol, side, sweep_ts),
+            symbol=symbol,
+            side=side,
+            reason=reason,
+        )
+
     def notify_entry_accepted(self, side: str, *, setup_id: str | None = None) -> None:
         """Consume only the exact SMC setup whose entry reached broker acceptance."""
         resolved_side = str(side or "").strip().upper()
@@ -1055,6 +1080,13 @@ class SMCStrategy(EliteStrategy):
                         age_minutes, (epoch - event["sweep_ts"].timestamp()) / 60.0
                     )
                 if age_minutes > max_age_minutes:
+                    self._terminalize_setup(
+                        event_key,
+                        event,
+                        symbol=symbol,
+                        stage=SetupStage.EXPIRED,
+                        reason="smc_sweep_expired",
+                    )
                     self._events.pop(event_key, None)
                     self._no_vote("smc_sweep_expired")
                     return None
@@ -1078,6 +1110,13 @@ class SMCStrategy(EliteStrategy):
                     else 0.0
                 )
                 if max(confirmation_age, runtime_age) > retry_window_seconds:
+                    self._terminalize_setup(
+                        event_key,
+                        event,
+                        symbol=symbol,
+                        stage=SetupStage.EXPIRED,
+                        reason="smc_confirmed_vote_expired",
+                    )
                     self._events.pop(event_key, None)
                     self._last_emitted_bar[event_key] = current_ts
                     self._no_vote("smc_confirmed_vote_expired")
@@ -1096,6 +1135,13 @@ class SMCStrategy(EliteStrategy):
                 if is_live and first_vote is not None:
                     first_premium, first_risk = first_vote
                     if first_risk > 0 and current_price <= first_premium - first_risk:
+                        self._terminalize_setup(
+                            event_key,
+                            event,
+                            symbol=symbol,
+                            stage=SetupStage.INVALIDATED,
+                            reason="smc_pre_entry_premium_invalidated",
+                        )
                         self._events.pop(event_key, None)
                         self._last_emitted_bar[event_key] = current_ts
                         self._no_vote("smc_pre_entry_premium_invalidated")
@@ -1115,12 +1161,26 @@ class SMCStrategy(EliteStrategy):
                 if side == "CE" and float(current["close"]) <= float(
                     event["sweep_extreme"]
                 ):
+                    self._terminalize_setup(
+                        event_key,
+                        event,
+                        symbol=symbol,
+                        stage=SetupStage.INVALIDATED,
+                        reason="smc_sweep_invalidated",
+                    )
                     self._events.pop(event_key, None)
                     self._no_vote("smc_sweep_invalidated")
                     return None
                 if side == "PE" and float(current["close"]) >= float(
                     event["sweep_extreme"]
                 ):
+                    self._terminalize_setup(
+                        event_key,
+                        event,
+                        symbol=symbol,
+                        stage=SetupStage.INVALIDATED,
+                        reason="smc_sweep_invalidated",
+                    )
                     self._events.pop(event_key, None)
                     self._no_vote("smc_sweep_invalidated")
                     return None
@@ -1163,6 +1223,13 @@ class SMCStrategy(EliteStrategy):
                     effective_direction in {"CE", "PE"}
                     and effective_direction != contract_side
                 ):
+                    self._terminalize_setup(
+                        event_key,
+                        event,
+                        symbol=symbol,
+                        stage=SetupStage.INVALIDATED,
+                        reason="smc_direction_conflict",
+                    )
                     self._events.pop(event_key, None)
                     self._no_vote("smc_direction_conflict")
                     return None

@@ -143,8 +143,18 @@ def test_option_rotation_expires_only_abandoned_active_option_setups() -> None:
 
     assert registry.expire_unselected_option_setups(new_ce, "") == 0
     assert registry.snapshot()["active_count"] == 3
-    assert registry.expire_unselected_option_setups(new_ce, new_pe) == 1
-    assert registry.expire_unselected_option_setups(new_ce, new_pe) == 0
+    assert (
+        registry.expire_unselected_option_setups(
+            new_ce, new_pe, active_option_symbols=(new_ce, new_pe)
+        )
+        == 1
+    )
+    assert (
+        registry.expire_unselected_option_setups(
+            new_ce, new_pe, active_option_symbols=(new_ce, new_pe)
+        )
+        == 0
+    )
     status = registry.snapshot()
     assert status["active_count"] == 2
     assert {item["symbol"] for item in status["active"]} == {new_ce, new_pe}
@@ -174,7 +184,12 @@ def test_option_rotation_retains_context_and_selected_lifecycle() -> None:
     )
     assert (
         registry.expire_unselected_option_setups(
-            "NFO:NIFTY26O1923000CE", "NFO:NIFTY26O1923000PE"
+            "NFO:NIFTY26O1923000CE",
+            "NFO:NIFTY26O1923000PE",
+            active_option_symbols=(
+                "NFO:NIFTY26O1923000CE",
+                "NFO:NIFTY26O1923000PE",
+            ),
         )
         == 0
     )
@@ -188,8 +203,8 @@ def test_option_rotation_is_wired_only_after_committed_contract_change() -> None
     committed = source.index("committed_ce, committed_pe =")
     expired = source.index("expire_unselected_option_setups(", committed)
     assert source.index("_commit_active_dynamic_basket(", committed) < expired
-    rotation = source[committed : expired + 150]
-    fields = ("selection_changed", "committed_ce", "committed_pe")
+    rotation = source[committed : expired + 220]
+    fields = ("committed_ce", "committed_pe", "latest_symbols", "active_option_symbols")
     assert all(name in rotation for name in fields)
 
 
