@@ -45,12 +45,14 @@ Runtime role:
   the candidate-capacity estimate at the protected entry.
 - Checks independent original/replacement expiry, strike, side, premium,
   and basket eligibility before affordability and again before final order routing.
-- Evaluates independently qualified same-side near-ATM options on their own
-  quotes, history, spread, cash and risk proof. A stale, wide-spread or
-  unaffordable selected ATM contract cannot veto a valid alternative. Reuses
-  the app's bounded capacity evidence, canonical quotes, execution spread cap
-  and existing contract/strike guards; never transplants a selected option's
-  thesis or authorizes an order from readiness.
+- When the selected ATM contract fails a binding eligibility check, evaluates
+  independently qualified same-side near-ATM options on their own quotes,
+  history, spread, cash and risk proof. Default LIVE keeps ATM when it is
+  already eligible; broader alternative ranking while ATM is eligible is
+  opt-in and default OFF. Reuses the app's bounded capacity evidence,
+  canonical quotes, execution spread cap and existing contract/strike guards;
+  never transplants a selected option's thesis or authorizes an order from
+  readiness.
 - Rejects changed-contract premium plans whose materialized stop widens beyond
   the selected candidate or lacks finite, same-contract entry/exit geometry.
 - Pins each live candidate decision to one active basket generation and reports
@@ -5020,8 +5022,9 @@ class StrategyRunner:
     ) -> tuple[Any | None, dict[str, dict[str, object]]]:
         """Evaluate each ranked same-side candidate independently, then select.
 
-        Preferred/ATM quote freshness, spread or affordability cannot skip the
-        remaining independently valid near-ATM universe.
+        Default LIVE keeps an eligible preferred/ATM contract. Alternatives are
+        ranked only after that preferred contract fails, unless the opt-in
+        universe-ranking switch is enabled.
         """
         snapshots_by_symbol = {
             normalize_symbol(str(snapshot.get("symbol") or "")): snapshot
@@ -5038,6 +5041,21 @@ class StrategyRunner:
             ordered_candidates.sort(
                 key=lambda ranked: normalize_symbol(str(ranked.symbol)) != preferred
             )
+        # Default LIVE does not rank alternatives while the preferred/ATM
+        # contract is still independently eligible. Fallback ranking starts
+        # only after that preferred contract fails a binding check, unless
+        # the operator explicitly enables universe ranking.
+        if (
+            is_live_mode
+            and preferred
+            and not _env_flag("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", False)
+            and self._selected_atm_binding_eligible(preferred)
+        ):
+            ordered_candidates = [
+                ranked
+                for ranked in ordered_candidates
+                if normalize_symbol(str(ranked.symbol)) == preferred
+            ]
 
         # Refresh realised P&L once for the entire materialised candidate batch.
         # Reusing this RiskManager snapshot prevents both stale prefilters and
@@ -14008,11 +14026,74 @@ class StrategyRunner:
             return "tradable_option"
         return "unknown"
 
+    def _selected_atm_binding_eligible(self, symbol: str) -> bool:
+        """Return True only when the selected ATM contract passes binding checks."""
+        selected = normalize_symbol(str(symbol or ""))
+        if not selected:
+            return False
+        try:
+            policy = resolve_entry_policy()
+            if self._history_count_for_symbol(selected) < self._required_bars_for_symbol(
+                selected
+            ):
+                return False
+            last_bar = (getattr(self, "_last_bar_ts", {}) or {}).get(selected)
+            if not isinstance(last_bar, datetime) or last_bar.tzinfo is None:
+                return False
+            bar_age_s = (datetime.now(timezone.utc) - last_bar).total_seconds()
+            if not 0.0 <= bar_age_s <= 120.0:
+                return False
+            quote_reader = getattr(self, "_get_cached_quote_for_live_entry", None)
+            if not callable(quote_reader):
+                return False
+            quote = quote_reader(selected)
+            if not isinstance(quote, Mapping):
+                return False
+            max_age_ms = float(app_settings.ORDER_MAX_QUOTE_AGE_MS)
+            max_spread_pct = min(
+                float(os.getenv("SPREAD_MAX_PCT", "12.5") or "12.5"),
+                policy.execution_max_spread_pct,
+            )
+            quote_proof = evaluate_execution_quote(
+                selected,
+                quote,
+                live_mode=True,
+                max_tick_age_ms=max_age_ms,
+                max_spread_pct=max_spread_pct,
+                require_depth=False,
+                min_real_ticks_last_60s=0,
+            )
+            if not quote_proof.allowed:
+                return False
+            ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
+            if not math.isfinite(ltp) or ltp <= 0:
+                return False
+            if not (policy.execution_min_premium <= ltp <= policy.max_premium):
+                return False
+            snapshot = getattr(self, "_runtime_capacity_snapshot", None)
+            if snapshot is not None:
+                _observed_mono, _pair, _tokens, capacity_decisions = snapshot
+                selected_capacity = (capacity_decisions or {}).get(selected, {})
+                if selected_capacity:
+                    if selected_capacity.get("determinate") is not True:
+                        return False
+                    if selected_capacity.get("affordable") is False:
+                        return False
+                    if selected_capacity.get("cash_affordable") is False:
+                        return False
+                    if selected_capacity.get("plan_risk_affordable") is False:
+                        return False
+            return True
+        except Exception:
+            return False
+
     def _independent_premium_fallback_eligible(self, symbol: str) -> bool:
         """Admit a same-side near-ATM alternative on its own contract proof.
 
-        Selected ATM quote freshness, spread, premium or cash affordability
-        cannot veto an independently valid candidate.
+        Default LIVE evaluates alternatives only after the selected ATM
+        contract fails a binding eligibility check. Broader ranking while ATM
+        remains eligible is opt-in and default OFF. ATM quote quality cannot
+        contaminate an independently valid alternative once fallback is open.
         """
         policy = resolve_entry_policy()
         if (
@@ -14063,6 +14144,11 @@ class StrategyRunner:
             candidate_trade_price=0.0,
         )
         if blocker is not None:
+            return False
+        if (
+            self._selected_atm_binding_eligible(selected)
+            and not _env_flag("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", False)
+        ):
             return False
         capacity_decisions = {}
         if cash_fallback:

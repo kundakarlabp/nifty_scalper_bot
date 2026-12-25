@@ -81,6 +81,23 @@ def test_atm_defect_does_not_block_independently_valid_near_atm(
             # cannot fund one lot at the executable ask.
             orders.resolve_lot_size = lambda _symbol: 65
             bot._order_manager = orders
+            bot._runtime_capacity_snapshot = (
+                time.monotonic(),
+                (selected, bot._active_selected_pe),
+                dict(bot._active_basket_token_by_symbol),
+                {
+                    selected: {
+                        "determinate": True,
+                        "cash_affordable": False,
+                        "affordable": False,
+                    },
+                    candidate: {
+                        "determinate": True,
+                        "cash_affordable": True,
+                        "affordable": True,
+                    },
+                },
+            )
 
     assert bot._independent_premium_fallback_eligible(candidate) is True
     assert (
@@ -247,15 +264,11 @@ def test_selector_skips_unready_atm_and_keeps_ready_near_atm() -> None:
     assert decisions[alternative.symbol]["affordable"] is True
 
 
-@pytest.mark.parametrize("cash_fallback", [False, True])
-def test_recovered_atm_does_not_veto_independently_valid_near_atm(
-    monkeypatch, cash_fallback
-) -> None:
-    bot, _manager, _risk, _orders, selected, candidate, quotes = (
-        _independent_fallback_runner(monkeypatch, cash_fallback=cash_fallback)
-    )
+def _make_atm_binding_eligible(bot, selected, quotes, *, cash_fallback: bool) -> None:
+    quotes[selected].update(ltp=100.0, bid=99.9, ask=100.1, tick_age_ms=100)
+    bot._last_bar_ts[selected] = datetime.now(timezone.utc)
+    bot._history_ready_by_symbol[selected] = True
     if cash_fallback:
-        quotes[selected].update(ltp=100.0, bid=99.9, ask=100.1)
         snapshot = bot._runtime_capacity_snapshot
         bot._runtime_capacity_snapshot = (
             snapshot[0],
@@ -271,13 +284,67 @@ def test_recovered_atm_does_not_veto_independently_valid_near_atm(
                 },
             },
         )
-    else:
-        quotes[selected]["ltp"] = 45.0
+
+
+@pytest.mark.parametrize("cash_fallback", [False, True])
+def test_eligible_atm_keeps_default_live_from_ranking_alternatives(
+    monkeypatch, cash_fallback
+) -> None:
+    bot, _manager, _risk, _orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch, cash_fallback=cash_fallback)
+    )
+    monkeypatch.delenv("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", raising=False)
+    _make_atm_binding_eligible(bot, selected, quotes, cash_fallback=cash_fallback)
+
+    assert bot._selected_atm_binding_eligible(selected) is True
+    assert bot._independent_premium_fallback_eligible(candidate) is False
+    assert bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.CONTEXT_ONLY
+    assert (
+        bot._entry_evaluation_route(selected) == EntryEvaluationRoute.OPTION_CANDIDATE
+    )
+
+
+@pytest.mark.parametrize("cash_fallback", [False, True])
+def test_universe_ranking_while_atm_eligible_is_opt_in_default_off(
+    monkeypatch, cash_fallback
+) -> None:
+    bot, _manager, _risk, _orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch, cash_fallback=cash_fallback)
+    )
+    _make_atm_binding_eligible(bot, selected, quotes, cash_fallback=cash_fallback)
+    monkeypatch.setenv("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", "true")
 
     assert bot._independent_premium_fallback_eligible(candidate) is True
     assert (
         bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.OPTION_CANDIDATE
     )
+
+
+def test_selector_keeps_eligible_atm_and_does_not_rank_alternatives() -> None:
+    preferred = SimpleNamespace(
+        symbol="NFO:NIFTY26JUN24000CE", entry_price=80.0, stop_loss=74.0
+    )
+    alternative = SimpleNamespace(
+        symbol="NFO:NIFTY26JUN23950CE", entry_price=55.0, stop_loss=50.0
+    )
+    runner = _selector_runner()
+    runner._active_option_symbols = {preferred.symbol, alternative.symbol}
+    runner._selected_atm_binding_eligible = lambda symbol: symbol == preferred.symbol
+    selected, decisions = runner._select_capital_eligible_candidate(
+        ranked_candidates=[alternative, preferred],
+        candidate_snapshots=[
+            {"symbol": preferred.symbol, "bid": 79.9, "ask": 80.0},
+            {"symbol": alternative.symbol, "bid": 54.9, "ask": 55.0},
+        ],
+        is_live_mode=True,
+        trace_id="eligible-atm-keeps-atm",
+        preferred_symbol=preferred.symbol,
+        preferred_entry_price=80.0,
+        preferred_stop_loss=74.0,
+    )
+    assert selected is preferred
+    assert preferred.symbol in decisions
+    assert alternative.symbol not in decisions
 
 
 def test_lone_near_atm_snapshot_is_not_rejected_for_not_being_selected() -> None:
@@ -681,6 +748,7 @@ def test_live_admission_defaults_remain_on_existing_switches(monkeypatch) -> Non
     quotes[selected]["tick_age_ms"] = 100_000
     monkeypatch.delenv("INDEPENDENT_ITM_PREMIUM_FALLBACK_ENABLED", raising=False)
     monkeypatch.delenv("LIVE_ENTRY_SELECTED_ONLY", raising=False)
+    monkeypatch.delenv("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", raising=False)
     assert bot._independent_premium_fallback_eligible(candidate) is True
 
     monkeypatch.setenv("LIVE_ENTRY_SELECTED_ONLY", "true")
