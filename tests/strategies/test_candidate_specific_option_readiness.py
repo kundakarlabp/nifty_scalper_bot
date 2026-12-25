@@ -628,6 +628,8 @@ def test_entry_path_rejects_unmapped_nifty_option_before_order_manager(monkeypat
 def test_exit_path_does_not_apply_candidate_entry_gate(monkeypatch):
     runner, calls = _execution_runner(monkeypatch, ce_ok=False, pe_ok=False)
     submitted = []
+    runner._underlying_last_signal_ts = {"NIFTY": 123.0}
+    runner._reason_last_signal_ts = {"NIFTY:CE:test": 456.0}
     runner._order_manager.place_reduce_only_exit = (
         lambda intent: submitted.append(intent) or "EXIT-1"
     )
@@ -647,6 +649,8 @@ def test_exit_path_does_not_apply_candidate_entry_gate(monkeypatch):
     assert calls["gate"] == 0
     assert len(submitted) == 1
     assert submitted[0].symbol == "NFO:PE"
+    assert runner._underlying_last_signal_ts == {"NIFTY": 123.0}
+    assert runner._reason_last_signal_ts == {"NIFTY:CE:test": 456.0}
 
 
 def test_readiness_snapshot_handles_none_mdm_mappings_fail_closed():
