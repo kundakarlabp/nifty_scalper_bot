@@ -12,6 +12,9 @@ Safety: Real BUY-option entries require one valid net-RR evaluation for both
 admission and the cost-inclusive budget. Protective exits remain distinct;
 manual loss allowance rebases are at most once per IST trading day, durable,
 and never bypass live exposure, margin, loss streak or protective exits.
+_build_snapshot preserves the frozen max_day_loss ceiling instead of shrinking
+it from post-purchase free cash, and can_trade never lets soft_override bypass
+a tripped breaker or invert STALE handling.
 """
 
 from __future__ import annotations
@@ -1022,31 +1025,28 @@ class RiskManager:
 
     # [FIX] Enhanced can_trade with Override Support
     def can_trade(self, symbol: str) -> bool:
-        # 0. Check Override (The "God Mode" check) — use cached field, not getenv on every tick
-        if self._soft_override or os.getenv("RISK__SOFT_OVERRIDE", "false").lower() == "true":
-            # If override is ON, we force trade (unless data is stale)
-            # We still check risk_gate_should_trade() because trading on
-            # stale data is technically impossible/dangerous, not just risky.
-            stale_check, _ = self.risk_gate_should_trade()
-            return stale_check
-
-        # 1. Standard Checks
+        # Hard circuit breaker cannot be bypassed by soft_override.
         if self._breaker_tripped:
             return False
 
+        soft_override = bool(
+            self._soft_override
+            or os.getenv("RISK__SOFT_OVERRIDE", "false").lower() == "true"
+        )
         allowed, reasons = self.risk_gate_should_trade()
 
-        # [FIX] Do NOT hard-block on transient STALE alone
+        # [FIX] Do NOT hard-block on transient STALE alone (and never invert
+        # soft_override to be stricter than standard mode on STALE).
         if not allowed:
             if reasons == ("STALE",):
                 self._logger.warning(
                     "Soft STALE detected — allowing trade with caution",
                     extra={"symbol": symbol, "event": "soft_stale_override"},
                 )
-            else:
+            elif not soft_override:
                 return False
 
-        if self.cooldown_remaining() > 0:
+        if not soft_override and self.cooldown_remaining() > 0:
             return False
 
         return True
@@ -2061,15 +2061,13 @@ class RiskManager:
         switch_snap = self._switches.snapshot()
         cooldown = self.cooldown_remaining()
         self._set_cooldown_metric(cooldown)
-        pct_cap = max(self.account_balance, 0.0) * (
-            self._daily_loss_limit_pct() / 100.0
-        )
-        limit = max(pct_cap, 0.0)
         if switch_snap.max_day_loss > 0:
-            if limit > 0:
-                limit = min(limit, switch_snap.max_day_loss)
-            else:
-                limit = switch_snap.max_day_loss
+            limit = switch_snap.max_day_loss
+        else:
+            pct_cap = max(self.account_balance, 0.0) * (
+                self._daily_loss_limit_pct() / 100.0
+            )
+            limit = max(pct_cap, 0.0)
         return RiskSnapshot(
             daily_realized=self._last_pnl_snapshot,
             daily_loss_limit=limit,
@@ -2169,8 +2167,10 @@ class RiskState:
             METRICS.set_pnl_breakdown(
                 book="primary", realized=realized_pnl, unrealized=unrealized_pnl
             )
-        except Exception as e:
-            self._logger.exception("Unhandled exception in risk manager", exc_info=True)
+        except Exception:
+            get_logger(__name__).exception(
+                "Unhandled exception in risk state", exc_info=True
+            )
             raise
         equity = realized_pnl + unrealized_pnl
         if not self._initialized_equity:

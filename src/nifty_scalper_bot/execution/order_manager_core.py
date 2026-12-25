@@ -69,6 +69,8 @@ Safe-edit notes:
   margin" fails fast without retrying and instrument-token errors are not
   classified as broker authentication failures. Explicit
   OrderSubmissionRejected responses release entry in-flight reservations.
+  LIVE _pre_trade_decision fails closed on zero/negative available balance
+  instead of inventing a fallback balance.
 """
 
 from __future__ import annotations
@@ -11412,6 +11414,39 @@ class OrderManager:
         margin_buffer = self._margin_buffer if 0 < self._margin_buffer <= 1.0 else 1.0
 
         if available_balance <= 0:
+            if self.is_live_mode():
+                context = {
+                    "available_source": available_source,
+                    "reference_price": planning_price,
+                    "lot_size": lot_size,
+                    "reference_price_meta": {"source": "unavailable_balance"},
+                    "skip_reason": "margin_unavailable",
+                }
+                sizing = SizingResult(qty=0, reason="margin_unavailable")
+                decision = MarginDecision(
+                    ok=False,
+                    reason="MARGIN unavailable_balance",
+                    order_type=(product or "MIS") or "MIS",
+                    quantity=0,
+                    est_required=0.0,
+                    available=0.0,
+                    sizing=sizing,
+                )
+                self._logger.warning(
+                    "LIVE_MARGIN_UNAVAILABLE symbol=%s side=%s qty=%s source=%s",
+                    symbol,
+                    side,
+                    quantity,
+                    available_source,
+                    extra={
+                        "event": "LIVE_MARGIN_UNAVAILABLE",
+                        "symbol": symbol,
+                        "side": side,
+                        "quantity": quantity,
+                        "available_source": available_source,
+                    },
+                )
+                return decision, context
             estimated = planning_price * max(quantity, 1) * margin_factor
             if estimated <= 0:
                 estimated = float(max(quantity, 1))
