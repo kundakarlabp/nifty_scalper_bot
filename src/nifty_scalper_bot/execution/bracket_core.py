@@ -30,6 +30,11 @@ Runtime role:
   and runs cancel/status/position/MARKET I/O outside _lock
   (_dispatch_reserved_exit_escalation), scoping residuals by product, allowing
   retry after unconfirmed cancels, and always recording broker order IDs.
+- Post-fill stop geometry validates tick bounds, approved risk budget, and
+  monotonic protection (never loosening an acknowledged exchange or trailed
+  stop); TIME_STOP/RANGE_VWAP_MAX_HOLD exits price off executable bid/ask with
+  a bounded concession; restored-bracket subscriptions forward tick payloads
+  and exchange timestamps.
 
 Position in the pipeline:
     execution/order_manager.py -> THIS FILE (bracket_manager.py)
@@ -1952,22 +1957,30 @@ class BracketManager:
             # Update entry price with actual fill
             if fill_price and fill_price > 0:
                 old_price = bracket.entry_price
+                old_sl = float(bracket.sl_trigger_price or 0.0)
+                was_confirmed = bool(bracket.entry_confirmed)
+                existing_exchange_stop = (
+                    float(bracket.exchange_stop_trigger_price or 0.0)
+                    if bracket.exchange_stop_order_id
+                    and bracket.exchange_stop_trigger_price
+                    else 0.0
+                )
+                provenance = bracket.trade_provenance or {}
+                anchor_mode = str(
+                    provenance.get("bracket_anchor_mode") or "distance"
+                ).lower()
                 bracket.entry_price = fill_price
 
                 # Distance-anchored plans preserve their absolute risk/reward
                 # distances at the broker fill. Absolute technical levels do
                 # not move. This is the sole post-fill geometry transform.
+                raw_sl = old_sl
                 if old_price > 0 and old_price != fill_price:
-                    provenance = bracket.trade_provenance or {}
-                    anchor_mode = str(
-                        provenance.get("bracket_anchor_mode") or "distance"
-                    ).lower()
                     if anchor_mode == "distance":
                         delta = fill_price - old_price
                         if bracket.sl_trigger_price > 0:
-                            bracket.sl_trigger_price = _round_to_tick(
-                                bracket.sl_trigger_price + delta
-                            )
+                            raw_sl = _round_to_tick(bracket.sl_trigger_price + delta)
+                            bracket.sl_trigger_price = raw_sl
                         if bracket.tp_trigger_price > 0:
                             bracket.tp_trigger_price = _round_to_tick(
                                 bracket.tp_trigger_price + delta
@@ -1976,8 +1989,134 @@ class BracketManager:
                             if not level.executed and level.price > 0:
                                 level.price = _round_to_tick(level.price + delta)
 
+                # Post-fill stop geometry validation (T1-07a):
+                # validate tick bounds, explicit approved risk budget, side
+                # validity, and monotonic protection against loosening an
+                # existing acknowledged exchange stop or trailed stop.
+                tick_size = 0.05
+                is_buy = str(bracket.side or "BUY").upper() == "BUY"
+                qty_int = int(bracket.quantity or filled_qty or 0)
+                approved_budget = 0.0
+                for budget_key in (
+                    "approved_risk_budget",
+                    "max_loss_rupees",
+                    "risk_budget_rupees",
+                ):
+                    raw_budget = provenance.get(budget_key)
+                    if raw_budget is not None:
+                        try:
+                            parsed_budget = float(raw_budget)
+                        except (TypeError, ValueError):
+                            parsed_budget = 0.0
+                        if math.isfinite(parsed_budget) and parsed_budget > 0.0:
+                            approved_budget = parsed_budget
+                            break
+
+                candidate_sl = float(bracket.sl_trigger_price or 0.0)
+                clamp_reasons: list[str] = []
+                if old_sl > 0 or candidate_sl != 0.0:
+                    if not math.isfinite(candidate_sl) or candidate_sl < tick_size:
+                        candidate_sl = tick_size
+                        clamp_reasons.append("tick_floor")
+                    else:
+                        candidate_sl = _round_to_tick(candidate_sl, tick_size=tick_size)
+
+                    # Enforce approved risk budget without loosening protection.
+                    if approved_budget > 0.0 and qty_int > 0:
+                        max_unit_risk = approved_budget / float(qty_int)
+                        if is_buy:
+                            budget_sl = (
+                                math.ceil(
+                                    round((fill_price - max_unit_risk) / tick_size, 9)
+                                )
+                                * tick_size
+                            )
+                            budget_sl = round(budget_sl, 2)
+                            if budget_sl > candidate_sl and budget_sl < fill_price:
+                                candidate_sl = max(tick_size, budget_sl)
+                                clamp_reasons.append("approved_risk_budget")
+                        else:
+                            budget_sl = (
+                                math.floor(
+                                    round((fill_price + max_unit_risk) / tick_size, 9)
+                                )
+                                * tick_size
+                            )
+                            budget_sl = round(budget_sl, 2)
+                            if budget_sl < candidate_sl and budget_sl > fill_price:
+                                candidate_sl = budget_sl
+                                clamp_reasons.append("approved_risk_budget")
+
+                    # Never loosen an acknowledged exchange stop or trailed stop.
+                    if existing_exchange_stop > 0.0:
+                        if is_buy and candidate_sl < existing_exchange_stop:
+                            candidate_sl = existing_exchange_stop
+                            clamp_reasons.append("preserve_exchange_stop")
+                        elif not is_buy and candidate_sl > existing_exchange_stop:
+                            candidate_sl = existing_exchange_stop
+                            clamp_reasons.append("preserve_exchange_stop")
+                    if was_confirmed and old_sl > 0.0:
+                        if is_buy and candidate_sl < old_sl:
+                            candidate_sl = old_sl
+                            clamp_reasons.append("preserve_confirmed_stop")
+                        elif not is_buy and candidate_sl > old_sl:
+                            candidate_sl = old_sl
+                            clamp_reasons.append("preserve_confirmed_stop")
+
+                    bracket.sl_trigger_price = round(candidate_sl, 2)
+                    max_loss = (
+                        round(abs(fill_price - bracket.sl_trigger_price) * qty_int, 2)
+                        if qty_int > 0
+                        else 0.0
+                    )
+                    if (is_buy and bracket.sl_trigger_price >= fill_price) or (
+                        not is_buy and bracket.sl_trigger_price <= fill_price
+                    ):
+                        LOGGER.critical(
+                            "BRACKET_POST_FILL_STOP_BREACHED_AT_FILL symbol=%s side=%s "
+                            "fill=%.2f sl=%.2f raw_sl=%.2f qty=%d mode=%s",
+                            bracket.symbol,
+                            bracket.side,
+                            fill_price,
+                            bracket.sl_trigger_price,
+                            raw_sl,
+                            qty_int,
+                            anchor_mode,
+                        )
+                    elif clamp_reasons:
+                        LOGGER.critical(
+                            "BRACKET_POST_FILL_STOP_CLAMPED symbol=%s side=%s fill=%.2f "
+                            "raw_sl=%.2f final_sl=%.2f qty=%d max_loss=%.2f "
+                            "approved_budget=%.2f reasons=%s",
+                            bracket.symbol,
+                            bracket.side,
+                            fill_price,
+                            raw_sl,
+                            bracket.sl_trigger_price,
+                            qty_int,
+                            max_loss,
+                            approved_budget,
+                            ",".join(clamp_reasons),
+                        )
+
+                    if approved_budget > 0.0 and qty_int > 0 and (
+                        max_loss > approved_budget + 1e-6
+                    ):
+                        LOGGER.critical(
+                            "BRACKET_POST_FILL_STOP_BUDGET_BREACH symbol=%s fill=%.2f "
+                            "sl=%.2f qty=%d max_loss=%.2f approved_budget=%.2f",
+                            bracket.symbol,
+                            fill_price,
+                            bracket.sl_trigger_price,
+                            qty_int,
+                            max_loss,
+                            approved_budget,
+                        )
+
+                if not was_confirmed or bracket.initial_sl_trigger_price <= 0:
                     bracket.initial_sl_trigger_price = bracket.sl_trigger_price
 
+                if old_price > 0 and old_price != fill_price:
                     LOGGER.info(
                         "BRACKET_FILL_GEOMETRY_APPLIED symbol=%s mode=%s old_entry=%.2f fill=%.2f sl=%.2f tp=%.2f",
                         bracket.symbol,
@@ -4798,9 +4937,13 @@ class BracketManager:
             # ltp*0.98 = 224.35, cancelled, replacement filled at 222.30 => -₹104).
             # Price profit exits at the executable bid (SELL) / ask (BUY) with only a
             # small tick buffer; fall back to LTP minus a tick, never minus 2%.
+            reason_upper = str(reason or "").upper()
             is_profit_exit = any(
-                tok in str(reason or "").upper()
+                tok in reason_upper
                 for tok in ("TP", "TAKE_PROFIT", "TRAILING_PROFIT", "TARGET")
+            )
+            is_time_exit = any(
+                tok in reason_upper for tok in ("TIME_STOP", "RANGE_VWAP_MAX_HOLD")
             )
             if is_profit_exit:
                 bid, ask, ltp = self._extract_exit_quote(symbol)
@@ -4829,6 +4972,38 @@ class BracketManager:
                         },
                     )
                 # no usable quote -> fall through to MARKET (do not give 2% away)
+                mode = "MARKET"
+                fallback = True
+            elif is_time_exit:
+                bid, ask, ltp = self._extract_exit_quote(symbol)
+                tick_size = 0.05
+                reference = bid if side == "SELL" else ask
+                if reference is None or reference <= 0:
+                    reference = (
+                        ltp if (ltp and ltp > 0) else float(bracket.last_ltp or 0.0)
+                    )
+                if reference and reference > 0:
+                    tick_buffer = self._exit_marketable_limit_slippage_ticks * tick_size
+                    pct_buffer = reference * (
+                        self._exit_marketable_limit_max_slippage_pct / 100.0
+                    )
+                    buffer = min(
+                        max(tick_buffer, tick_size),
+                        pct_buffer if pct_buffer > 0 else tick_buffer,
+                    )
+                    raw = reference - buffer if side == "SELL" else reference + buffer
+                    return (
+                        "LIMIT",
+                        _round_to_tick(max(raw, tick_size), tick_size=tick_size),
+                        {
+                            "mode": "TIME_STOP_LIMIT",
+                            "bid": bid,
+                            "ask": ask,
+                            "ltp": ltp,
+                            "fallback": False,
+                        },
+                    )
+                # Mandatory time-stop must not stall indefinitely without a quote.
                 mode = "MARKET"
                 fallback = True
             else:
@@ -7658,7 +7833,10 @@ class BracketManager:
                             or tick_data.get("price")
                         )
                         if ltp and float(ltp) > 0:
-                            self.on_tick(_sym, float(ltp))
+                            exchange_ts = tick_exchange_epoch(tick_data)
+                            self.on_tick(
+                                _sym, float(ltp), exchange_ts, tick=tick_data
+                            )
                     except Exception as e:
                         LOGGER.exception("Unhandled exception", exc_info=True)
                         raise
