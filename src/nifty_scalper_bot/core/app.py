@@ -5592,7 +5592,7 @@ def risk_breaker_emergency_flatten(
         cancelled: list[str] = []
         cancel_failed: list[str] = []
         reduce_submitted: list[str] = []
-        submitted_ids: list[str] = []
+        submitted_ids.clear()
         try:
             result = emergency(reason=str(reason))
         except Exception as exc:  # noqa: BLE001
