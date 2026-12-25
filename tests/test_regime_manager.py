@@ -1279,3 +1279,62 @@ def test_futures_regime_vwap_uses_completed_traded_volume(monkeypatch) -> None:
     assert "regime_vwap" not in engine.get_completed_regime_inputs("NSE:NIFTY", now=now)
     rows[15]["volume"] = 0.0
     assert "regime_vwap" not in engine.get_completed_regime_inputs(future, now=now)
+
+
+def test_futures_structure_window_ignores_provisional_and_in_progress_bars(
+    monkeypatch,
+) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.strategies import indicators as indicator_module
+    from nifty_scalper_bot.utils.indicators import price_path_metrics
+
+    monkeypatch.setattr(indicator_module, "futures_regime_enabled", lambda: True)
+    monkeypatch.setattr(indicator_module, "futures_structure_v3_enabled", lambda: True)
+    start = datetime(2026, 12, 21, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+    completed = []
+    for i in range(30):
+        close = 25640.0 + (8.0 if i % 2 else -8.0)
+        completed.append(
+            {
+                "timestamp": start + timedelta(minutes=i),
+                "open": close,
+                "high": close + 2.0,
+                "low": close - 2.0,
+                "close": close,
+                "volume": 1000.0,
+                "is_complete": True,
+                "is_provisional": False,
+            }
+        )
+    provisional = {
+        "timestamp": start + timedelta(minutes=30),
+        "open": 25880.0,
+        "high": 25900.0,
+        "low": 25870.0,
+        "close": 25890.0,
+        "volume": 4000.0,
+        "is_complete": False,
+        "is_provisional": True,
+    }
+    engine = indicator_module.IndicatorEngine()
+    monkeypatch.setattr(
+        engine, "get_history", lambda *args, **kwargs: [*completed, provisional]
+    )
+    now = start + timedelta(minutes=30, seconds=30)
+    features = engine.get_completed_regime_inputs("NFO:NIFTY26DECFUT", now=now)
+    closes = [row["close"] for row in completed]
+    move, _, efficiency = price_path_metrics(closes)
+    atr = features["atr"]
+    assert features["verified_completed_bars"] == 30
+    assert features["completed_bar_timestamp"] == completed[-1]["timestamp"].timestamp()
+    assert features["price"] == completed[-1]["close"]
+    assert features["local_30bar_displacement_atr"] == pytest.approx(move / atr)
+    assert features["local_30bar_directional_efficiency"] == pytest.approx(efficiency)
+    leaked = engine.get_completed_regime_inputs(
+        "NFO:NIFTY26DECFUT",
+        now=start + timedelta(minutes=29, seconds=30),
+    )
+    assert leaked["verified_completed_bars"] == 29
+    assert "local_30bar_directional_efficiency" not in leaked

@@ -57,7 +57,8 @@ Runtime role:
   the selected candidate or lacks finite, same-contract entry/exit geometry.
 - Pins each live candidate decision to one active basket generation and reports
   the last terminal execution rejection without relaxing quote or risk checks.
-- Rechecks the canonical regime gate immediately before live entry submission.
+- Rechecks the canonical regime gate immediately before live entry submission;
+  the broker-free guarded VWAP probe must carry the completed retest proof.
 - Gap repair imports complete, valid observed cached bars only; never invents
   OHLCV fields. Canonical catch-up expands the bounded tail after interruptions.
 - Completed observed underlying closes request the manager's coalesced refresh
@@ -21257,7 +21258,14 @@ class StrategyRunner:
                 gate_reasons = ()
                 try:
                     regime_allowed = regime_manager is not None and regime_manager.can_trade(
-                        context={"component": "runner_before_submit", "symbol": order_symbol},
+                        context={
+                            "component": "runner_before_submit", "symbol": order_symbol,
+                            "vwap_retest_probe": (
+                                metadata.get("regime_guarded_vwap_retest_only") is True
+                                and metadata.get("vwap_guarded_unknown_retest") is True
+                                and metadata.get("vwap_continuation_proof") == "retest_rebreak"
+                            ),
+                        },
                         record_decision=False,
                         expected_regime=metadata.get("regime_effective") or "UNKNOWN",
                         expected_completed_bar_timestamp=metadata.get(

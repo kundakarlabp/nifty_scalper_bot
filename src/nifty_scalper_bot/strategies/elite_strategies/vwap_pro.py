@@ -5,6 +5,8 @@
 
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
+In isolated guarded replay a completed hold may defer body-size proof to
+the mandatory prior VWAP retest and executable rebreak.
 One normalized regime and executable quote serve all continuation checks.
 Strict continuation reuses the momentum profile’s completed direction checks.
 Explicit canonical direction confidence cannot be replaced by component values.
@@ -47,6 +49,11 @@ Its v2 fraction extension challenges only the outer percentage veto for a
 completed pullback/rebreak within that ceiling; live and other setups are unchanged.
 An isolated local-anchor trial can replace only an expired TREND thesis after
 independent completed pullback, causal volume and executable rebreak proof.
+LIVE still requires session VWAP slope alignment. Isolated replay may evaluate
+a reliable session-bias versus current-structure disagreement without treating
+that lag as missing slope data.
+The scoped broker-free ambiguity trial requires canonical permission, joint
+fresh direction, a genuine retest/rebreak and verified executable ask.
 """
 from __future__ import annotations
 
@@ -56,7 +63,11 @@ import os
 from typing import Any, Mapping
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
-from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    _isolated_broker_replay,
+    horizon_disagreement_research_enabled,
+    strategy_regime_eligible,
+)
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteSignal, EliteStrategy
 from nifty_scalper_bot.strategies.elite_strategies.config_models import VWAPProStrategyConfig
 from nifty_scalper_bot.strategies.setup_lifecycle import SetupStage, transition_setup
@@ -277,6 +288,10 @@ class VWAPProStrategy(EliteStrategy):
             isolated_replay
             and str(os.getenv("VWAP_LOCAL_ANCHOR_REPLAY", "false"))
             .strip().lower() in {"1", "true", "yes", "on"}
+        )
+        # Capture before evaluate-time settings import can normalize replay mode.
+        self._horizon_disagreement_research_enabled = (
+            horizon_disagreement_research_enabled()
         )
 
         # get_session_vwap_slope() returns percentage change over finalized
@@ -738,6 +753,29 @@ class VWAPProStrategy(EliteStrategy):
             trend_momentum_regime = normalize_regime(
                 indicators.get("regime") or indicators.get("market_regime")
             )
+            guarded_unknown = bool(
+                _isolated_broker_replay()
+                and trend_momentum_regime is MarketRegime.UNKNOWN
+                and indicators.get("regime_guarded_vwap_retest_only") is True
+                and indicators.get("regime_gate_allowed") is True
+                and self._strict_continuation_enabled
+                and not self._research_adaptive_continuation_distance
+                and not self._research_local_anchor
+                and indicators.get("context_fresh") is True
+                and indicators.get("direction_transition") is False
+                and indicators.get("direction_resolution_reason") == "spot_futures_agree"
+                and explicit_underlying_direction == preliminary_side
+                and strong_fresh_trend_context
+                and indicators.get("tradable_quote") is True
+                and indicators.get("quote_depth_valid") is True
+                and rebreak_quote_valid
+            )
+            if indicators.get("regime_guarded_vwap_retest_only") is True and not guarded_unknown:
+                self._no_vote("vwap_guarded_unknown_evidence_unconfirmed")
+                return None
+            if guarded_unknown:
+                # Local strategy proof only; canonical raw regime remains UNKNOWN.
+                trend_momentum_regime = MarketRegime.TREND
             executable_distance_recovered = False
             atr_safe = max(atr, observed_ltp * 0.01, 1.0)
             distance_atr_reference = atr_safe
@@ -1159,6 +1197,19 @@ class VWAPProStrategy(EliteStrategy):
                 )
                 if not slope_support:
                     reasons.append("futures_slope_conflict")
+            horizon_research_candidate = bool(
+                self._horizon_disagreement_research_enabled
+                and indicators.get("horizon_disagreement") is True
+                and indicators.get("horizon_data_reliable") is True
+                and futures_slope_bps is not None
+                and not slope_support
+                and "futures_slope_conflict" in reasons
+            )
+            if horizon_research_candidate:
+                # Session slope lag is background bias, not missing data.
+                # Pullback/rebreak, quote, volume and opposing-flow gates stay.
+                slope_support = True
+                reasons.append("horizon_disagreement_research_candidate")
 
             is_live = self._uses_live_entry_policy
             require_alignment_live = str(
@@ -1271,7 +1322,12 @@ class VWAPProStrategy(EliteStrategy):
 
             trend_retest_extension_confirmed = False
             if premium_momentum_required:
-                if not momentum_continuation_confirmed:
+                # Defer only the body-size floor. The guarded path below
+                # cannot emit without a completed retest and executable rebreak.
+                if not momentum_continuation_confirmed and not (
+                    guarded_unknown and continuation_hold_confirmed
+                    and slope_support and not retest_extension_candidate
+                ):
                     self._no_vote("trend_momentum_premium_not_confirmed")
                     return None
                 trend_momentum_close_location = (
@@ -1839,6 +1895,14 @@ class VWAPProStrategy(EliteStrategy):
                     self._no_vote("vwap_continuation_quality_unconfirmed")
                     return None
 
+            if guarded_unknown and (
+                setup_type != "vwap_continuation"
+                or continuation_proof != "retest_rebreak"
+                or verified_continuation_ask is None
+            ):
+                self._no_vote("vwap_guarded_unknown_retest_required")
+                return None
+
             # Compare the existing retest/rebreak proof with the unchanged
             # either-proof baseline. Never relabel momentum as a retest; absent
             # or disabled strict proof fails closed in this SHADOW-only arm.
@@ -2050,6 +2114,7 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_fraction_extension_admitted": fraction_extension_candidate,
                 "vwap_continuation_allowed_distance_fraction": continuation_allowed_distance,
                 "vwap_continuation_proof": continuation_proof,
+                "vwap_guarded_unknown_retest": guarded_unknown,
                 "vwap_local_anchor_replay": self._research_local_anchor,
                 "vwap_local_anchor_admitted": local_anchor_admitted,
                 "vwap_original_thesis_anchor": original_thesis_anchor,
@@ -2127,6 +2192,9 @@ class VWAPProStrategy(EliteStrategy):
                 "futures_vwap_slope": futures_vwap_slope,
                 "futures_vwap_slope_bps": futures_slope_bps,
                 "futures_vwap_slope_min_bps": self._futures_slope_min_bps,
+                "horizon_disagreement_research_candidate": (
+                    "horizon_disagreement_research_candidate" in reasons
+                ),
                 "vwap_domain": "option_premium",
                 "underlying_alignment": trend_alignment,
                 "futures_alignment": slope_support,

@@ -21,7 +21,10 @@ Gate decisions retain the exact raw, stable and effective evidence they evaluate
 The same accepted directional bar can wake a waiting candidate for reevaluation.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
-cannot inherit trade permission from an older stable regime. Raw EVENT and
+cannot inherit trade permission from an older stable regime. Broker-free replay
+may request a scoped VWAP retest evaluation of confirmed structural ambiguity;
+only efficiency may fail for a futures-led continuation candidate.
+Missing evidence and all independent safety gates remain binding. Raw EVENT and
 VOLATILE thresholds are checked at the latest observation; execution routing
 uses current safety regimes and confirmed TREND/RANGE transitions. A fresh
 cached spot move beyond the existing event threshold vetoes new entries.
@@ -43,7 +46,10 @@ from typing import Any, Deque, Mapping, MutableMapping
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
-from nifty_scalper_bot.config.strategy_taxonomy import futures_regime_enabled
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    _isolated_broker_replay,
+    futures_regime_enabled,
+)
 from nifty_scalper_bot.core.market_regime import (
     MarketRegimeDetector,
     RegimeSnapshot,
@@ -547,6 +553,47 @@ class MarketRegimeManager:
 
             # Confirm the experimental observation from existing history only.
             # Do not feed it into the authoritative pending-regime state.
+            evidence = snapshot.adjustments
+            if (
+                strict
+                and valid_evidence
+                and incoming is MarketRegime.UNKNOWN
+                and snapshot.reason
+                in {
+                    "futures_range_evidence_unverified",
+                    "futures_structure_unconfirmed",
+                }
+                and _isolated_broker_replay()
+            ):
+                # Use the classifier's exact failed predicates. Only a noisy
+                # path with intact displacement, EMA and VWAP direction qualifies.
+                move = evidence.get("future_local_30bar_displacement_atr")
+                bars = evidence.get("future_verified_completed_bars")
+                risk = evidence.get("volatility_risk_confidence")
+                candidate = (
+                    evidence.get("structural_selection_policy") == "futures_led"
+                    and evidence.get("futures_structure_status")
+                    == "structure_ambiguous"
+                    and evidence.get("futures_trend_failures") == ("efficiency",)
+                    and isinstance(bars, (int, float))
+                    and math.isfinite(bars)
+                    and bars >= 30
+                    and isinstance(move, (int, float))
+                    and math.isfinite(move)
+                    and abs(move) >= 2.0
+                    and not isinstance(risk, bool)
+                    and risk == 0.0
+                )
+                evidence["shadow_continuation_status"] = (
+                    "futures_efficiency_only"
+                    if candidate
+                    else "directional_structure_ambiguous"
+                )
+                evidence["shadow_continuation_side"] = (
+                    ("CE" if move > 0 else "PE")
+                    if candidate and isinstance(move, (int, float))
+                    else None
+                )
             shadow_side = snapshot.adjustments.get("shadow_continuation_side")
             if shadow_side in ("CE", "PE"):
                 count = 1
@@ -567,6 +614,8 @@ class MarketRegimeManager:
                             continue
                         if (
                             observed_at != expected_at
+                            or observed.adjustments.get("shadow_continuation_status")
+                            != evidence.get("shadow_continuation_status")
                             or observed.adjustments.get("shadow_continuation_side")
                             != shadow_side
                         ):
@@ -1440,16 +1489,62 @@ class MarketRegimeManager:
                         allowed = False
                         reasons.append("regime_stale")
                 raw_regime = normalize_regime(raw_snapshot.regime)
-                # UNKNOWN has no calibrated regime score. Attribute the
-                # classification failure first, preserving confidence checks.
-                if raw_regime is MarketRegime.UNKNOWN:
+                # Only the existing adjacent-bar shadow proof may support this
+                # broker-free, option-side-specific continuation experiment.
+                side = str((context or {}).get("symbol") or "").upper()[-2:]
+                volatility_risk = raw_snapshot.adjustments.get(
+                    "volatility_risk_confidence"
+                )
+                guarded_vwap = (
+                    strict
+                    and _isolated_broker_replay()
+                    and (context or {}).get("vwap_retest_probe") is True
+                    and raw_regime is MarketRegime.UNKNOWN
+                    and (
+                        (
+                            raw_snapshot.reason,
+                            raw_snapshot.adjustments.get("shadow_continuation_status"),
+                        )
+                        in (
+                            (
+                                "range_evidence_unverified",
+                                "structural_continuation_candidate",
+                            ),
+                            (
+                                "futures_range_evidence_unverified",
+                                "futures_efficiency_only",
+                            ),
+                            (
+                                "futures_structure_unconfirmed",
+                                "futures_efficiency_only",
+                            ),
+                        )
+                    )
+                    and raw_snapshot.adjustments.get("shadow_continuation_confirmed")
+                    is True
+                    and side in {"CE", "PE"}
+                    and raw_snapshot.adjustments.get("shadow_continuation_side") == side
+                    and isinstance(volatility_risk, (int, float))
+                    and not isinstance(volatility_risk, bool)
+                    and volatility_risk == 0.0
+                    and normalize_regime(getattr(stable_snapshot, "regime", None))
+                    not in {
+                        MarketRegime.EVENT,
+                        MarketRegime.VOLATILE,
+                        MarketRegime.LOW_ACTIVITY,
+                    }
+                )
+                if guarded_vwap:
+                    reasons.append("regime_guarded_vwap_retest_only")
+                # UNKNOWN still fails closed outside this scoped hypothesis.
+                if raw_regime is MarketRegime.UNKNOWN and not guarded_vwap:
                     allowed = False
                     reasons.append("regime_unknown")
                 confidence = float(raw_snapshot.confidence)
                 if not math.isfinite(confidence) or not 0 <= confidence <= 1:
                     allowed = False
                     reasons.append("confidence_invalid")
-                elif confidence < self.min_confidence:
+                elif confidence < self.min_confidence and not guarded_vwap:
                     allowed = False
                     reasons.append("confidence_below_floor")
                 if strict:
@@ -1481,7 +1576,10 @@ class MarketRegimeManager:
                         allowed = False
                         reasons.append("regime_evidence_changed_before_entry")
                 if expected_regime is not None and (
-                    normalize_regime(expected_regime) is MarketRegime.UNKNOWN
+                    (
+                        normalize_regime(expected_regime) is MarketRegime.UNKNOWN
+                        and not guarded_vwap
+                    )
                     or normalize_regime(expected_regime) is not raw_regime
                     or normalize_regime(getattr(snapshot, "regime", None))
                     is not raw_regime
@@ -1497,9 +1595,6 @@ class MarketRegimeManager:
                 if threshold and raw_snapshot.confidence >= threshold:
                     allowed = False
                     reasons.append(f"regime_block_{raw_snapshot.regime}")
-                volatility_risk = raw_snapshot.adjustments.get(
-                    "volatility_risk_confidence"
-                )
                 volatility_threshold = self._block_threshold_for(MarketRegime.VOLATILE)
                 if (
                     volatility_threshold

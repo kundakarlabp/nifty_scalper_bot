@@ -15,10 +15,10 @@ without selecting a regime or authorizing an entry. Futures structure diagnostic
 record missing evidence and failed predicates from the actual classification path.
 Live futures-led classification
 uses aligned rolling VWAP and structure; structural V3 allows earlier
-25-bar trends and a bounded displacement/efficiency trade-off. For an
-unconfirmed futures range with sub-trend displacement, V3 permits a
-five-minute rolling VWAP change below 0.30 ATR with full range evidence;
-spot retains independent event, volatility and low-activity protection.
+25-bar trends and a bounded displacement/efficiency trade-off. A completed
+inefficient, bounded, centre-crossing futures path is RANGE even when the
+five-minute rolling VWAP drifts; missing VWAP or slope still fails closed.
+Spot retains independent event, volatility and low-activity protection.
 In futures-led mode a below-threshold volatility score cannot preempt
 aligned structure. Preserve its sizing ceiling and independent veto, and
 require positive structural evidence before directional or range admission.
@@ -1566,9 +1566,6 @@ class MarketRegimeDetector:
             params,
             evidence_at,
             diagnostics,
-            unconfirmed_range=(
-                reason == "range_evidence_unverified" and not require_structure
-            ),
         )
         if candidate is not None and (
             candidate[0] == "trend" or volume >= params.calm_volume_multiple
@@ -1588,8 +1585,6 @@ class MarketRegimeDetector:
         params: RegimeParameters,
         evidence_at: float,
         diagnostics: Dict[str, object],
-        *,
-        unconfirmed_range: bool = False,
     ) -> tuple[str, str | None] | None:
         """Test a causal futures VWAP/structure hypothesis, not an ADX cutoff."""
 
@@ -1661,24 +1656,23 @@ class MarketRegimeDetector:
             ),
             ("ema_direction", (fast - slow) * displacement > 0),
         )
-        # Allow modest rolling VWAP drift only when the fallback cannot
-        # classify a range and the local move is below trend displacement.
-        slope_limit = (
-            0.30
-            if structural_v3 and unconfirmed_range and abs(displacement) < 2.0
-            else 0.20
-        )
+        # Rolling VWAP slope corroborates TREND direction. A completed range
+        # path is already proven by low efficiency, bounded displacement and
+        # repeated centre crossings; requiring a nearly flat five-minute VWAP
+        # collapsed those sessions to UNKNOWN / range_evidence_unverified.
+        # Missing VWAP or slope still fails closed above.
         range_checks = (
             ("window", window == 30),
             ("efficiency", efficiency <= 0.25),
             ("displacement", abs(displacement) <= 3.0),
             ("center_crossings", crossings >= 3),
-            ("vwap_slope", abs(slope) < slope_limit),
         )
         trend_failures = tuple(name for name, passed in trend_checks if not passed)
         range_failures = tuple(name for name, passed in range_checks if not passed)
         diagnostics["futures_trend_failures"] = trend_failures
         diagnostics["futures_range_failures"] = range_failures
+        # Confirmed TREND wins first. Historical centre crossings cannot keep
+        # RANGE after a directional breakout or the price-hazard veto above.
         if not trend_failures:
             diagnostics["futures_structure_status"] = "trend"
             return "trend", "CE" if displacement > 0 else "PE"

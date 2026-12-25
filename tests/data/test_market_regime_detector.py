@@ -643,9 +643,11 @@ def test_shadow_continuation_distinguishes_unknown_evidence(
 @pytest.mark.parametrize(
     ("slope", "expected_regime", "expected_status", "expected_failures"),
     [
-        (-0.35386673382786116, "unknown", "structure_ambiguous", ("vwap_slope",)),
-        (-0.30, "unknown", "structure_ambiguous", ("vwap_slope",)),
-        (0.30, "unknown", "structure_ambiguous", ("vwap_slope",)),
+        # 21 Dec 11:36 recorded a complete range path; rolling VWAP drift alone
+        # must not collapse that evidence to UNKNOWN / range_evidence_unverified.
+        (-0.35386673382786116, "range", "range", ()),
+        (-0.30, "range", "range", ()),
+        (0.30, "range", "range", ()),
         (-0.299, "range", "range", ()),
         (0.25, "range", "range", ()),
         (-0.2, "range", "range", ()),
@@ -703,8 +705,8 @@ def test_futures_structure_diagnostics_preserve_admission(
 
     if slope == 0.25:
         for override in (
-            {"future_local_30bar_displacement_atr": 2.0},
-            {"future_local_30bar_displacement_atr": -2.0},
+            {"future_local_30bar_displacement_atr": 3.1},
+            {"future_local_30bar_displacement_atr": -3.1},
             {"future_local_30bar_center_crossings": 2.0},
             {"future_local_30bar_directional_efficiency": 0.26},
             {"volume_ratio": 0.5},
@@ -713,7 +715,9 @@ def test_futures_structure_diagnostics_preserve_admission(
             assert blocked.regime == "unknown"
         with monkeypatch.context() as legacy:
             legacy.setattr(module, "futures_structure_v3_enabled", lambda: False)
-            assert detector.evaluate("NSE:NIFTY", features).regime == "unknown"
+            # Slope is corroboration, not a second range veto, once the
+            # completed path is inefficient, bounded and crossing.
+            assert detector.evaluate("NSE:NIFTY", features).regime == "range"
 
     # Missing spot or mismatched futures evidence must never inherit RANGE.
     missing_spot = detector.evaluate("NSE:NIFTY", {**features, "atr": None})
@@ -728,3 +732,325 @@ def test_futures_structure_diagnostics_preserve_admission(
     assert misaligned.adjustments["futures_structure_status"] == (
         "paired_evidence_unavailable"
     )
+
+
+def test_complete_futures_range_is_not_unknown_from_vwap_drift(monkeypatch) -> None:
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+    from nifty_scalper_bot.core import market_regime as module
+
+    stamp = 1797833100.0
+    monkeypatch.setattr(module.time, "time", lambda: stamp + 61)
+    monkeypatch.setattr(module, "futures_regime_enabled", lambda: True)
+    monkeypatch.setattr(module, "futures_structure_v3_enabled", lambda: True)
+    detector = MarketRegimeDetector()
+    features = {
+        "futures_regime_requested": 1.0,
+        "completed_bar_timestamp": stamp,
+        "verified_completed_bars": 141.0,
+        "price": 25600.0,
+        "price_series": [25600.0, 25600.0],
+        "atr": 11.0,
+        "adx": 18.8395,
+        "ema_fast": 25600.0,
+        "ema_slow": 25601.0,
+        "volume_ratio": 0.872865275142315,
+        "future_completed_bar_timestamp": stamp,
+        "future_verified_completed_bars": 141.0,
+        "future_price": 25640.0,
+        "future_price_series": [25640.0, 25640.0],
+        "future_atr": 11.426348150455786,
+        "future_adx": 16.881946995438515,
+        "future_ema_fast": 25639.65732676101,
+        "future_ema_slow": 25643.507594852093,
+        "future_local_30bar_directional_efficiency": 0.1101055806938225,
+        "future_local_30bar_displacement_atr": -1.916622853744211,
+        "future_local_30bar_center_crossings": 7.0,
+        "future_regime_vwap": 25641.57931464174,
+        "future_regime_vwap_slope_atr": -0.35386673382786116,
+    }
+    snapshot = detector.evaluate("NSE:NIFTY", features)
+    assert snapshot.regime == "range"
+    assert snapshot.reason == "futures_vwap_structure"
+    assert snapshot.adjustments["spot_baseline_regime"] == "unknown"
+    assert strategy_regime_eligible("RangeVWAPReclaim", snapshot.regime)
+    assert not strategy_regime_eligible("VWAPPro", snapshot.regime)
+
+    missing_slope = detector.evaluate(
+        "NSE:NIFTY", {**features, "future_regime_vwap_slope_atr": None}
+    )
+    assert missing_slope.regime == "unknown"
+    assert missing_slope.reason == "futures_range_evidence_unverified"
+
+    incomplete_crossings = detector.evaluate(
+        "NSE:NIFTY", {**features, "future_local_30bar_center_crossings": 2.0}
+    )
+    assert incomplete_crossings.regime == "unknown"
+
+
+_DEC21_STAMP = 1797833100.0
+
+
+def _dec21_futures_features(**overrides: object) -> dict[str, object]:
+    features: dict[str, object] = {
+        "futures_regime_requested": 1.0,
+        "completed_bar_timestamp": _DEC21_STAMP,
+        "verified_completed_bars": 141.0,
+        "price": 25600.0,
+        "price_series": [25600.0, 25600.0],
+        "atr": 11.0,
+        "adx": 18.8395,
+        "ema_fast": 25600.0,
+        "ema_slow": 25601.0,
+        "volume_ratio": 0.872865275142315,
+        "future_completed_bar_timestamp": _DEC21_STAMP,
+        "future_verified_completed_bars": 141.0,
+        "future_price": 25640.0,
+        "future_price_series": [25640.0, 25640.0],
+        "future_atr": 11.426348150455786,
+        "future_adx": 16.881946995438515,
+        "future_ema_fast": 25639.65732676101,
+        "future_ema_slow": 25643.507594852093,
+        "future_local_30bar_directional_efficiency": 0.1101055806938225,
+        "future_local_30bar_displacement_atr": -1.916622853744211,
+        "future_local_30bar_center_crossings": 7.0,
+        "future_regime_vwap": 25641.57931464174,
+        "future_regime_vwap_slope_atr": -0.35386673382786116,
+    }
+    features.update(overrides)
+    return features
+
+
+def _futures_detector(monkeypatch: pytest.MonkeyPatch) -> MarketRegimeDetector:
+    from nifty_scalper_bot.core import market_regime as module
+
+    monkeypatch.setattr(module.time, "time", lambda: _DEC21_STAMP + 61)
+    monkeypatch.setattr(module, "futures_regime_enabled", lambda: True)
+    monkeypatch.setattr(module, "futures_structure_v3_enabled", lambda: True)
+    return MarketRegimeDetector()
+
+
+def _strategy_regime_rejection(name: str, regime: object) -> str | None:
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+
+    if strategy_regime_eligible(name, regime):
+        return None
+    return "strategy_regime_ineligible"
+
+
+@pytest.mark.parametrize(
+    ("label", "overrides"),
+    [
+        ("dec21", {}),
+        (
+            "upward_drift",
+            {
+                "future_local_30bar_displacement_atr": 1.916622853744211,
+                "future_regime_vwap_slope_atr": 0.35386673382786116,
+                "future_ema_fast": 25643.507594852093,
+                "future_ema_slow": 25639.65732676101,
+            },
+        ),
+        (
+            "horizontal",
+            {
+                "future_local_30bar_displacement_atr": 0.05,
+                "future_local_30bar_center_crossings": 8.0,
+                "future_regime_vwap_slope_atr": 0.01,
+            },
+        ),
+    ],
+)
+def test_complete_futures_range_shapes_select_range_vwap(
+    monkeypatch: pytest.MonkeyPatch, label: str, overrides: dict[str, object]
+) -> None:
+    del label
+    detector = _futures_detector(monkeypatch)
+    snapshot = detector.evaluate("NSE:NIFTY", _dec21_futures_features(**overrides))
+    assert snapshot.regime == "range"
+    assert snapshot.reason == "futures_vwap_structure"
+    assert snapshot.adjustments["futures_structure_status"] == "range"
+    assert snapshot.adjustments["futures_range_failures"] == ()
+    assert _strategy_regime_rejection("RangeVWAPReclaim", snapshot.regime) is None
+    assert (
+        _strategy_regime_rejection("VWAPPro", snapshot.regime)
+        == "strategy_regime_ineligible"
+    )
+
+
+def test_established_futures_trend_keeps_vwap_pro_eligibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _futures_detector(monkeypatch)
+    snapshot = detector.evaluate(
+        "NSE:NIFTY",
+        _dec21_futures_features(
+            future_adx=28.0,
+            future_ema_fast=25680.0,
+            future_ema_slow=25620.0,
+            future_price=25690.0,
+            future_price_series=[25620.0, 25650.0, 25690.0],
+            future_local_30bar_directional_efficiency=0.62,
+            future_local_30bar_displacement_atr=2.8,
+            future_local_30bar_center_crossings=1.0,
+            future_regime_vwap=25650.0,
+            future_regime_vwap_slope_atr=0.25,
+        ),
+    )
+    assert snapshot.regime == "trend"
+    assert snapshot.reason == "futures_vwap_structure"
+    assert snapshot.adjustments["futures_structure_side"] == "CE"
+    assert _strategy_regime_rejection("VWAPPro", snapshot.regime) is None
+    assert (
+        _strategy_regime_rejection("RangeVWAPReclaim", snapshot.regime)
+        == "strategy_regime_ineligible"
+    )
+
+
+def test_range_breakout_and_volatility_cannot_keep_range_from_old_crossings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _futures_detector(monkeypatch)
+    breakout = detector.evaluate(
+        "NSE:NIFTY",
+        _dec21_futures_features(
+            future_local_30bar_directional_efficiency=0.55,
+            future_local_30bar_displacement_atr=2.6,
+            future_local_30bar_center_crossings=4.0,
+            future_ema_fast=25680.0,
+            future_ema_slow=25630.0,
+            future_price=25690.0,
+            future_regime_vwap=25640.0,
+            future_regime_vwap_slope_atr=0.40,
+        ),
+    )
+    assert breakout.regime == "trend"
+    assert breakout.reason == "futures_vwap_structure"
+    assert breakout.adjustments["futures_range_failures"] == ("efficiency",)
+
+    displaced = detector.evaluate(
+        "NSE:NIFTY",
+        _dec21_futures_features(future_local_30bar_displacement_atr=-3.01),
+    )
+    assert displaced.regime == "unknown"
+    assert displaced.adjustments["futures_range_failures"] == ("displacement",)
+
+    volatile = detector.evaluate(
+        "NSE:NIFTY",
+        _dec21_futures_features(future_atr=26.0),
+    )
+    assert volatile.regime == "volatile"
+    assert volatile.reason == "futures_atr_above_volatile"
+    assert volatile.adjustments["futures_structure_status"] == (
+        "safety_regime_preempts_structure"
+    )
+    assert _strategy_regime_rejection("RangeVWAPReclaim", volatile.regime) == (
+        "strategy_regime_ineligible"
+    )
+    assert _strategy_regime_rejection("VWAPPro", volatile.regime) == (
+        "strategy_regime_ineligible"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason", "status"),
+    [
+        (
+            {"future_completed_bar_timestamp": _DEC21_STAMP - 60},
+            "futures_evidence_unavailable",
+            "paired_evidence_unavailable",
+        ),
+        (
+            {"future_verified_completed_bars": None},
+            "futures_evidence_unavailable",
+            "paired_evidence_unavailable",
+        ),
+        (
+            {"future_verified_completed_bars": 29.0},
+            "futures_range_evidence_unverified",
+            "structure_evidence_unavailable",
+        ),
+        (
+            {"future_regime_vwap_slope_atr": None},
+            "futures_range_evidence_unverified",
+            "structure_evidence_unavailable",
+        ),
+        (
+            {"future_regime_vwap": None},
+            "futures_range_evidence_unverified",
+            "structure_evidence_unavailable",
+        ),
+    ],
+)
+def test_incomplete_futures_structure_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    reason: str,
+    status: str,
+) -> None:
+    from nifty_scalper_bot.core import market_regime as module
+
+    detector = _futures_detector(monkeypatch)
+    if overrides.get("future_completed_bar_timestamp") == _DEC21_STAMP - 60:
+        monkeypatch.setattr(module.time, "time", lambda: _DEC21_STAMP + 61)
+    snapshot = detector.evaluate("NSE:NIFTY", _dec21_futures_features(**overrides))
+    assert snapshot.regime == "unknown"
+    assert snapshot.reason == reason
+    assert snapshot.adjustments["futures_structure_status"] == status
+    assert snapshot.confidence == 0.0
+    assert _strategy_regime_rejection("RangeVWAPReclaim", snapshot.regime) == (
+        "strategy_regime_ineligible"
+    )
+    assert _strategy_regime_rejection("VWAPPro", snapshot.regime) == (
+        "strategy_regime_ineligible"
+    )
+
+    stale = detector.evaluate("NSE:NIFTY", _dec21_futures_features())
+    monkeypatch.setattr(module.time, "time", lambda: _DEC21_STAMP + 200)
+    aged = detector.evaluate("NSE:NIFTY", _dec21_futures_features())
+    assert stale.regime == "range"
+    assert aged.regime == "unknown"
+    assert aged.reason == "futures_evidence_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "regime", "failures"),
+    [
+        ({"future_local_30bar_directional_efficiency": 0.25}, "range", ()),
+        (
+            {"future_local_30bar_directional_efficiency": 0.2501},
+            "unknown",
+            ("efficiency",),
+        ),
+        ({"future_local_30bar_displacement_atr": -3.0}, "range", ()),
+        ({"future_local_30bar_displacement_atr": 3.0}, "range", ()),
+        (
+            {"future_local_30bar_displacement_atr": -3.01},
+            "unknown",
+            ("displacement",),
+        ),
+        ({"future_local_30bar_center_crossings": 3.0}, "range", ()),
+        (
+            {"future_local_30bar_center_crossings": 2.0},
+            "unknown",
+            ("center_crossings",),
+        ),
+    ],
+)
+def test_futures_range_threshold_boundaries_are_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    regime: str,
+    failures: tuple[str, ...],
+) -> None:
+    detector = _futures_detector(monkeypatch)
+    snapshot = detector.evaluate("NSE:NIFTY", _dec21_futures_features(**overrides))
+    assert snapshot.regime == regime
+    assert snapshot.adjustments["futures_range_failures"] == failures
+    if regime == "range":
+        assert snapshot.reason == "futures_vwap_structure"
+        assert _strategy_regime_rejection("RangeVWAPReclaim", snapshot.regime) is None
+    else:
+        assert snapshot.reason == "futures_range_evidence_unverified"
+        assert _strategy_regime_rejection("RangeVWAPReclaim", snapshot.regime) == (
+            "strategy_regime_ineligible"
+        )
