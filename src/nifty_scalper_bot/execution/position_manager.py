@@ -23,6 +23,9 @@ broker child is write-ahead held before dispatch; an ambiguous attempt cannot
 be retried or forgotten on restart without broker reconciliation.
 Managed broker FILLED/COMPLETE updates without positive broker-reported
 filled_quantity are held unresolved rather than booking requested quantity.
+Terminal resolution of one external order never clears quarantine owned by
+another non-terminal ledger row for the same symbol. Exposes read-only
+post-PnL reconciliation/orphan/exit-lifecycle blockers and conservative_realized_pnl.
 """
 
 from __future__ import annotations
@@ -2965,6 +2968,57 @@ class PositionManager:
                 return "pnl_reconciliation_mismatch"
             return None
 
+    def conservative_realized_pnl(self) -> float | None:
+        """Return conservative net realized P&L (larger loss / smaller profit)."""
+
+        with self._lock:
+            local_confirmed = float(self._local_realized_pnl)
+            broker_confirmed: float | None = None
+            if (
+                self._broker_realized_pnl is not None
+                and self._session_opening_realized_baseline is not None
+            ):
+                broker_confirmed = float(self._broker_realized_pnl) - float(
+                    self._session_opening_realized_baseline
+                )
+            has_local = local_confirmed != 0.0
+            if has_local and broker_confirmed is not None:
+                return min(local_confirmed, broker_confirmed)
+            if broker_confirmed is not None:
+                return broker_confirmed
+            if has_local:
+                return local_confirmed
+            return None
+
+    def current_position_reconciliation_blocker(self) -> str | None:
+        """Return a blocker when recent broker position reconciliation failed."""
+
+        with self._lock:
+            failures = int(getattr(self, "_consecutive_reconcile_failures", 0) or 0)
+            last_error = getattr(self, "_last_reconcile_error", None)
+        if failures > 0 or last_error:
+            return "position_reconciliation_unhealthy"
+        return None
+
+    def current_orphan_position_blocker(self) -> str | None:
+        """Return a blocker when an open position lacks a local entry order owner."""
+
+        for pos in self.get_open_positions():
+            if not getattr(pos, "order_id", None):
+                return "broker_synced_unmanaged_position"
+        return None
+
+    def current_exit_lifecycle_blocker(self) -> str | None:
+        """Return a blocker when terminal fills or cost-basis exposure stay unresolved."""
+
+        summary = self.unresolved_terminal_summary()
+        if isinstance(summary, Mapping) and int(summary.get("count") or 0) > 0:
+            return "unresolved_terminal_order"
+        with self._lock:
+            if self._cost_basis_unresolved_symbols:
+                return "broker_position_cost_basis_unresolved"
+        return None
+
     def require_pnl_session_baseline(self, required: bool = True) -> None:
         """Require a validated session baseline before new entries are accepted."""
 
@@ -3535,10 +3589,35 @@ class PositionManager:
         symbol = str(row.get("symbol") or "")
         with self._lock:
             self._broker_order_ledger[oid] = row
+            canonical_sym = _canonical_key(symbol)
             if classification in _TERMINAL_LEDGER_CLASSIFICATIONS:
-                self._quarantined_broker_exposures.pop(
-                    _canonical_key(symbol), None
+                sibling_row = next(
+                    (
+                        other
+                        for other_id, other in self._broker_order_ledger.items()
+                        if other_id != oid
+                        and isinstance(other, Mapping)
+                        and _canonical_key(str(other.get("symbol") or ""))
+                        == canonical_sym
+                        and str(other.get("classification") or "")
+                        not in _TERMINAL_LEDGER_CLASSIFICATIONS
+                    ),
+                    None,
                 )
+                if sibling_row is None:
+                    self._quarantined_broker_exposures.pop(canonical_sym, None)
+                else:
+                    sibling_blocker = _broker_ledger_blocker(sibling_row) or str(
+                        sibling_row.get("reason")
+                        or sibling_row.get("classification")
+                        or "broker_exposure_quarantined"
+                    )
+                    sibling_exposure = _broker_ledger_exposure(
+                        sibling_row, sibling_blocker
+                    )
+                    self._quarantined_broker_exposures[
+                        str(sibling_exposure["symbol"])
+                    ] = sibling_exposure
             else:
                 blocker = _broker_ledger_blocker(row) or str(
                     reason or classification
