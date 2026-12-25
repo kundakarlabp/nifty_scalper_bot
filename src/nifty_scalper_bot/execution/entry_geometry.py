@@ -1,4 +1,14 @@
-"""Native final-entry identity and gross-geometry validation."""
+"""Native final-entry identity and gross-geometry validation.
+
+Responsibilities: Checks entry intent tags using delimiter-tokenized matching
+so exit-only orders cannot enter through an entry path without rejecting benign
+strategy tags such as ``nifty_guarded_entry``, and validates stop/target
+geometry before order submission.
+Boundaries: Pure validation helper called by OrderManager; does not place or
+cancel orders or fetch market data.
+Safety: Fails closed when an entry lacks a positive stop-loss or carries an
+explicit exit-intent tag token.
+"""
 
 from __future__ import annotations
 
