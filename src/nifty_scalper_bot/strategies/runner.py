@@ -57,6 +57,11 @@ Runtime role:
   the selected candidate or lacks finite, same-contract entry/exit geometry.
 - Pins each live candidate decision to one active basket generation and reports
   the last terminal execution rejection without relaxing quote or risk checks.
+  A routine generation bump may continue only when the armed contract remains
+  in the new basket with the same canonical token and unchanged contract-bound
+  entry/stop/target geometry and fresh contract-specific readiness. The plan
+  carries the revalidated basket version to the final broker guard; its order
+  identity stays unchanged. Dropped or transferred contracts fail closed.
 - Rechecks the canonical regime gate immediately before live entry submission;
   the broker-free guarded VWAP probe must carry the completed retest proof.
 - Gap repair imports complete, valid observed cached bars only; never invents
@@ -11119,6 +11124,151 @@ class StrategyRunner:
                 return readiness
         return None
 
+    def _armed_contract_generation_change_details(
+        self,
+        *,
+        order_symbol: str | None,
+        armed_symbol: str | None,
+        candidate_generation: ActiveContractSelection,
+        current_generation: ActiveContractSelection,
+        armed_stop_loss: object,
+        armed_take_profit: object,
+        current_stop_loss: object,
+        current_take_profit: object,
+        armed_order_flow_symbol: object = None,
+        current_order_flow_symbol: object = None,
+        allow_target_adjustment: bool = False,
+    ) -> dict[str, Any] | None:
+        """Reject a generation bump unless the exact armed contract survived."""
+
+        def _norm(value: object) -> str:
+            return normalize_symbol(str(value or ""))
+
+        def _token(
+            selection: ActiveContractSelection, symbol: str
+        ) -> int:
+            token_map = {
+                _norm(key): raw
+                for key, raw in (getattr(selection, "token_by_symbol", None) or {}).items()
+            }
+            raw = token_map.get(symbol)
+            if raw is None and symbol == _norm(getattr(selection, "selected_ce", None)):
+                raw = getattr(selection, "selected_ce_token", None)
+            if raw is None and symbol == _norm(getattr(selection, "selected_pe", None)):
+                raw = getattr(selection, "selected_pe_token", None)
+            try:
+                token = int(raw)
+            except (TypeError, ValueError):
+                return 0
+            return token if token > 0 else 0
+
+        def _price(value: object) -> float | None:
+            try:
+                parsed = float(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return None
+            return parsed if math.isfinite(parsed) else None
+
+        order_norm = _norm(order_symbol)
+        armed_norm = _norm(armed_symbol)
+        candidate_symbols = {
+            _norm(symbol)
+            for symbol in (getattr(candidate_generation, "option_symbols", ()) or ())
+            if symbol
+        }
+        current_symbols = {
+            _norm(symbol)
+            for symbol in (getattr(current_generation, "option_symbols", ()) or ())
+            if symbol
+        }
+        candidate_token = _token(candidate_generation, order_norm)
+        current_token = _token(current_generation, order_norm)
+        observed_token = self._candidate_token_for_symbol(order_symbol)
+        details: dict[str, Any] = {
+            "candidate_basket_version": getattr(
+                candidate_generation, "basket_version", None
+            ),
+            "current_basket_version": getattr(
+                current_generation, "basket_version", None
+            ),
+            "candidate_selected_ce": getattr(
+                candidate_generation, "selected_ce", None
+            ),
+            "candidate_selected_pe": getattr(
+                candidate_generation, "selected_pe", None
+            ),
+            "current_selected_ce": getattr(current_generation, "selected_ce", None),
+            "current_selected_pe": getattr(current_generation, "selected_pe", None),
+            "order_symbol": order_symbol,
+            "armed_symbol": armed_symbol,
+            "candidate_token": candidate_token or None,
+            "current_token": current_token or None,
+        }
+        if not order_norm or order_norm not in current_symbols:
+            details["reason"] = "armed_contract_dropped_from_active_basket"
+            return details
+        if order_norm not in candidate_symbols:
+            details["reason"] = "armed_contract_not_in_original_basket"
+            return details
+        if (
+            candidate_token <= 0
+            or current_token <= 0
+            or candidate_token != current_token
+            or observed_token != current_token
+        ):
+            details["reason"] = "armed_contract_token_mismatch"
+            return details
+        if not armed_norm or order_norm != armed_norm:
+            details["reason"] = "armed_contract_geometry_transferred"
+            return details
+        for flow_symbol in (armed_order_flow_symbol, current_order_flow_symbol):
+            flow_norm = _norm(flow_symbol)
+            if flow_norm and flow_norm != armed_norm:
+                details["reason"] = "armed_contract_geometry_transferred"
+                return details
+        armed_stop = _price(armed_stop_loss)
+        current_stop = _price(current_stop_loss)
+        armed_target = _price(armed_take_profit)
+        current_target = _price(current_take_profit)
+        if armed_stop is None or current_stop is None or abs(armed_stop - current_stop) > 1e-9:
+            details["reason"] = "armed_contract_geometry_mutated"
+            return details
+        if (
+            armed_target is None
+            or current_target is None
+            or (
+                not allow_target_adjustment
+                and abs(armed_target - current_target) > 1e-9
+            )
+        ):
+            details["reason"] = "armed_contract_geometry_mutated"
+            return details
+        if (
+            not current_generation.basket_version
+            or not candidate_generation.expiry
+            or current_generation.expiry != candidate_generation.expiry
+        ):
+            details["reason"] = "armed_contract_generation_unverified"
+            return details
+        # A retained near-ATM instrument is not necessarily the selected CE/PE.
+        # Reuse the existing canonical readiness snapshot for its own symbol.
+        side = "CE" if order_norm.endswith("CE") else "PE"
+        snapshot = self._option_side_readiness_snapshot(
+            ce_symbol=order_norm if side == "CE" else None,
+            pe_symbol=order_norm if side == "PE" else None,
+        )
+        readiness = snapshot.get(side)
+        if (
+            readiness is None
+            or _norm(readiness.symbol) != order_norm
+            or readiness.token != current_token
+            or not readiness.executable
+        ):
+            details["reason"] = "armed_contract_readiness_unverified"
+            details["candidate_blockers"] = list(readiness.blockers) if readiness else []
+            return details
+        return None
+
     def _candidate_contract_mismatch_details(
         self,
         candidate_symbol: str | None,
@@ -19321,6 +19471,17 @@ class StrategyRunner:
                 if is_live_mode and is_directional_option
                 else None
             )
+            armed_contract_symbol = normalize_symbol(
+                str(trade_symbol or signal.symbol or base_symbol or "")
+            )
+            armed_stop_loss = signal.stop_loss
+            armed_take_profit = signal.take_profit
+            armed_confirmation = metadata.get("confirmation_contract")
+            armed_order_flow_symbol = (
+                armed_confirmation.get("order_flow_symbol")
+                if isinstance(armed_confirmation, Mapping)
+                else None
+            )
             if signal.action == "BUY" and is_directional_option:
                 expiry_blocked, expiry_reason = expiry_theta_block()
                 if expiry_blocked:
@@ -20925,17 +21086,32 @@ class StrategyRunner:
             if candidate_contract_generation is not None:
                 current_generation = self._current_active_contract_selection()
                 if current_generation != candidate_contract_generation:
-                    return _reject_after_dedup(
-                        reason="candidate_basket_generation_changed",
-                        details={
-                            "candidate_basket_version": candidate_contract_generation.basket_version,
-                            "current_basket_version": current_generation.basket_version,
-                            "candidate_selected_ce": candidate_contract_generation.selected_ce,
-                            "candidate_selected_pe": candidate_contract_generation.selected_pe,
-                            "current_selected_ce": current_generation.selected_ce,
-                            "current_selected_pe": current_generation.selected_pe,
-                        },
+                    current_confirmation = metadata.get("confirmation_contract")
+                    generation_block = self._armed_contract_generation_change_details(
+                        order_symbol=order_symbol,
+                        armed_symbol=armed_contract_symbol,
+                        candidate_generation=candidate_contract_generation,
+                        current_generation=current_generation,
+                        armed_stop_loss=armed_stop_loss,
+                        armed_take_profit=armed_take_profit,
+                        current_stop_loss=stop_loss,
+                        current_take_profit=take_profit,
+                        armed_order_flow_symbol=armed_order_flow_symbol,
+                        current_order_flow_symbol=(
+                            current_confirmation.get("order_flow_symbol")
+                            if isinstance(current_confirmation, Mapping)
+                            else None
+                        ),
+                        allow_target_adjustment=bool(
+                            metadata.get("premium_cost_target_adjusted")
+                            or metadata.get("premium_cost_adjusted_target")
+                        ),
                     )
+                    if generation_block is not None:
+                        return _reject_after_dedup(
+                            reason="candidate_basket_generation_changed",
+                            details=generation_block,
+                        )
             readiness_snapshot = self._option_side_readiness_snapshot()
             contract_mismatch = self._candidate_contract_mismatch_details(
                 order_symbol,
@@ -21238,15 +21414,45 @@ class StrategyRunner:
             if candidate_contract_generation is not None:
                 before_submit_generation = self._current_active_contract_selection()
                 if before_submit_generation != candidate_contract_generation:
-                    return _reject_after_dedup(
-                        reason="candidate_basket_generation_changed",
-                        details={
-                            "stage": "before_submit",
-                            "candidate_basket_version": candidate_contract_generation.basket_version,
-                            "current_basket_version": before_submit_generation.basket_version,
-                            "order_symbol": order_symbol,
-                        },
+                    current_confirmation = metadata.get("confirmation_contract")
+                    generation_block = self._armed_contract_generation_change_details(
+                        order_symbol=order_symbol,
+                        armed_symbol=armed_contract_symbol,
+                        candidate_generation=candidate_contract_generation,
+                        current_generation=before_submit_generation,
+                        armed_stop_loss=armed_stop_loss,
+                        armed_take_profit=armed_take_profit,
+                        current_stop_loss=stop_loss,
+                        current_take_profit=take_profit,
+                        armed_order_flow_symbol=armed_order_flow_symbol,
+                        current_order_flow_symbol=(
+                            current_confirmation.get("order_flow_symbol")
+                            if isinstance(current_confirmation, Mapping)
+                            else None
+                        ),
+                        allow_target_adjustment=bool(
+                            metadata.get("premium_cost_target_adjusted")
+                            or metadata.get("premium_cost_adjusted_target")
+                        ),
                     )
+                    if generation_block is not None:
+                        generation_block["stage"] = "before_submit"
+                        return _reject_after_dedup(
+                            reason="candidate_basket_generation_changed",
+                            details=generation_block,
+                        )
+                    # The broker-facing plan must bind to the freshly verified
+                    # generation, or OrderManager correctly rejects it as stale.
+                    # Keep the original client/lifecycle identity and geometry.
+                    plan.basket_version = before_submit_generation.basket_version
+                    selected = {
+                        normalize_symbol(str(before_submit_generation.selected_ce or "")),
+                        normalize_symbol(str(before_submit_generation.selected_pe or "")),
+                    }
+                    if normalize_symbol(order_symbol) not in selected:
+                        plan.trade_provenance["runner_approved_replacement_symbol"] = (
+                            order_symbol
+                        )
             # A queued candidate may outlive its original market regime.
             # Reuse the same manager gate, not a second classifier or risk owner.
             regime_manager = getattr(
