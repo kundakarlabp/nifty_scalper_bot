@@ -41,7 +41,11 @@ the pre-quote ATR used for the completed-candle and protective geometry.
 Accepted ordinary LIVE TREND continuations emit that verified ask and its
 entry-band metrics, preserving the existing structural target and risk distance.
 A strict TREND continuation can correct an outlying LTP distance veto using
-an in-band executable ask, without widening either distance limit.
+an in-band executable ask, without widening the 3.0 ATR anti-chasing ceiling.
+Below-VWAP and opposite-side contracts are attributed to thesis-reset or
+direction-conflict before the absolute VWAP-distance veto. Trend-confirmed
+setups align the fraction gate and TREND ask-recovery check with the same
+effective 3.0 ATR quality cap.
 Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
 The neutral-slope exception remains TREND-only. An isolated continuation-distance
 trial reuses the existing adaptive ATR ceiling and requires an executable breakout.
@@ -792,21 +796,31 @@ class VWAPProStrategy(EliteStrategy):
                 and vwap < bid and ask < observed_ltp
             ):
                 ask_atr = max(atr, ask * 0.01, 1.0)
+                trend_distance_atr_mult = (
+                    effective_quality_max_distance_atr
+                    if strong_fresh_trend_context
+                    else self._max_atr_distance_mult
+                )
+                trend_ask_recovery_atr_limit = (
+                    effective_quality_max_distance_atr
+                    if strong_fresh_trend_context
+                    else self._quality_max_distance_atr
+                )
                 ltp_band = max(
                     self._max_distance_fraction,
-                    self._max_atr_distance_mult * atr_safe / vwap,
+                    trend_distance_atr_mult * atr_safe / vwap,
                 )
                 ask_band = max(
                     self._max_distance_fraction,
-                    self._max_atr_distance_mult * ask_atr / vwap,
+                    trend_distance_atr_mult * ask_atr / vwap,
                 )
                 executable_distance_recovered = bool(
                     (
                         (observed_ltp - vwap) / vwap > ltp_band
-                        or (observed_ltp - vwap) / atr_safe > self._quality_max_distance_atr
+                        or (observed_ltp - vwap) / atr_safe > trend_ask_recovery_atr_limit
                     )
                     and (ask - vwap) / vwap <= ask_band
-                    and (ask - vwap) / ask_atr <= self._quality_max_distance_atr
+                    and (ask - vwap) / ask_atr <= trend_ask_recovery_atr_limit
                 )
                 if executable_distance_recovered:
                     current_price = ask
@@ -817,9 +831,14 @@ class VWAPProStrategy(EliteStrategy):
             configured_proximity_pct = max(0.0, float(self._cfg.proximity_pct))
             configured_proximity_fraction = configured_proximity_pct / 100.0
             near_configured_vwap = distance_pct <= configured_proximity_fraction
+            allowed_distance_atr_mult = (
+                effective_quality_max_distance_atr
+                if strong_fresh_trend_context
+                else self._max_atr_distance_mult
+            )
             allowed_distance = max(
                 self._max_distance_fraction,
-                self._max_atr_distance_mult * distance_atr_reference / max(vwap, 1e-9),
+                allowed_distance_atr_mult * distance_atr_reference / max(vwap, 1e-9),
             )
             vwap_distance_sigma = (
                 distance_points / vwap_stddev
@@ -979,6 +998,53 @@ class VWAPProStrategy(EliteStrategy):
                 self._thesis_anchor_by_scope[thesis_scope] = reset_anchor
                 thesis_anchor = reset_anchor
 
+            # Keep live admission unchanged, but attribute below-VWAP and
+            # opposite-side contracts before abs(price - VWAP) can sweep them
+            # into the distance veto.
+            if close < vwap:
+                self._no_vote("vwap_thesis_reset")
+                return None
+            early_contract_side = preliminary_side
+            if early_contract_side not in {"CE", "PE"}:
+                fallback_side = str(indicators.get("direction_bias") or "").upper()
+                if fallback_side in {"CE", "PE"}:
+                    early_contract_side = fallback_side
+            early_direction_bias = (
+                underlying_direction
+                if underlying_direction in {"CE", "PE"}
+                else direction
+            )
+            early_trend_alignment = bool(
+                early_direction_bias in {"CE", "PE"}
+                and early_contract_side in {"CE", "PE"}
+                and early_direction_bias == early_contract_side
+            )
+            early_require_alignment_live = str(
+                os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_LIVE", "true")
+            ).lower() in {"1", "true", "yes", "on"}
+            early_require_alignment_shadow = str(
+                os.getenv("VWAP_PRO_REQUIRE_UNDERLYING_ALIGNMENT_SHADOW", "false")
+            ).lower() in {"1", "true", "yes", "on"}
+            early_context_fresh = (
+                indicators.get("context_fresh") is not False
+                and context_age_seconds
+                <= float(os.getenv("VWAP_CONTEXT_MAX_AGE_SECONDS", "120") or "120")
+            )
+            if (
+                (
+                    (self._uses_live_entry_policy and early_require_alignment_live)
+                    or (
+                        (not self._uses_live_entry_policy)
+                        and early_require_alignment_shadow
+                    )
+                )
+                and early_contract_side in {"CE", "PE"}
+                and not early_trend_alignment
+                and early_context_fresh
+            ):
+                self._no_vote("underlying_direction_conflict")
+                return None
+
             overextended = bool(
                 distance_pct > allowed_distance
                 or distance_atr > effective_quality_max_distance_atr
@@ -1106,9 +1172,6 @@ class VWAPProStrategy(EliteStrategy):
                 self._no_vote("invalid_price_domain")
                 return None
 
-            if close < vwap:
-                self._no_vote("vwap_thesis_reset")
-                return None
             thesis_anchor = self._thesis_anchor_by_scope.get(thesis_scope) or thesis_anchor
             if not thesis_anchor:
                 self._no_vote("vwap_thesis_not_armed")
@@ -1622,7 +1685,11 @@ class VWAPProStrategy(EliteStrategy):
                         and prior_volume > 0
                     )
                     close_location = (close - current_low) / (current_high - current_low)
-                    continuation_distance_limit = self._quality_max_distance_atr
+                    continuation_distance_limit = (
+                        effective_quality_max_distance_atr
+                        if strong_fresh_trend_context
+                        else self._quality_max_distance_atr
+                    )
                     if (
                         self._research_adaptive_continuation_distance
                         and trend_momentum_regime == MarketRegime.TREND
@@ -1820,9 +1887,14 @@ class VWAPProStrategy(EliteStrategy):
                         )
                         if ordinary_live_trend and ask is not None and ask > 0:
                             quote_atr = max(atr, ask * 0.01, 1.0)
+                            quote_distance_atr_mult = (
+                                effective_quality_max_distance_atr
+                                if strong_fresh_trend_context
+                                else self._max_atr_distance_mult
+                            )
                             quote_distance_fraction = max(
                                 self._max_distance_fraction,
-                                self._max_atr_distance_mult * quote_atr / vwap,
+                                quote_distance_atr_mult * quote_atr / vwap,
                             )
                         if not rebreak_quote_valid:
                             quote_failure = "vwap_trend_rebreak_quote_invalid"
@@ -2056,7 +2128,13 @@ class VWAPProStrategy(EliteStrategy):
                 distance_atr = distance_points / distance_atr_reference
                 allowed_distance = max(
                     self._max_distance_fraction,
-                    self._max_atr_distance_mult * distance_atr_reference / vwap,
+                    (
+                        effective_quality_max_distance_atr
+                        if strong_fresh_trend_context
+                        else self._max_atr_distance_mult
+                    )
+                    * distance_atr_reference
+                    / vwap,
                 )
                 continuation_allowed_distance = allowed_distance
                 near_configured_vwap = distance_pct <= configured_proximity_fraction

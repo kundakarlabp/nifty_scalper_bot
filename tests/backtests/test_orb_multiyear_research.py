@@ -424,9 +424,16 @@ def test_compact_context_preserves_actual_orb_trades(monkeypatch, tmp_path):
         rows = []
         for minute in range(45):
             if kind in {"EQ", "FUT"}:
-                price = 100 if minute < 15 else 104 + (minute - 15) * 0.1
-                opening = 100 if minute == 15 else price
-                high, low = max(price, opening) + 0.2, min(price, opening) - 0.2
+                # A trending opening range stays inside window-scaled ATR
+                # bounds; the first post-range bar is a momentum breakout.
+                if minute < 15:
+                    price = 100 + minute * 0.25
+                    opening = price
+                    high, low = price + 0.3, price - 0.3
+                else:
+                    price = 104.4 + (minute - 15) * 0.1
+                    opening = 103.6 if minute == 15 else price
+                    high, low = max(price, opening) + 0.2, min(price, opening) - 0.2
                 volume = 5000 if minute == 15 else 1000
             else:
                 price = 100 + max(0, minute - 15) * 0.3

@@ -280,7 +280,7 @@ def test_overextended_below_vwap_records_current_reset_anchor(monkeypatch):
     signal = strategy._evaluate_signal(symbol, indicators, 70.0)
 
     assert signal is None
-    assert strategy.last_no_vote_reason == "distance_outside_band"
+    assert strategy.last_no_vote_reason == "vwap_thesis_reset"
     anchor = str(strategy._thesis_anchor_by_scope[(symbol, "2026-09-08")])
     assert "05:10:00+00:00" in anchor
 
