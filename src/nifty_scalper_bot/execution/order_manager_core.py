@@ -60,6 +60,14 @@ Safe-edit notes:
 - OrderManager._lock is never held across PositionManager, BracketManager,
   broker orderbook I/O, or save_orders() persistence in order update/stream
   and dedup paths; cumulative fills reserve in-flight quantities atomically.
+- _find_open_order requires exact order identity (no suffix/substring match);
+  _poll_pending_orders polls PENDING/SUBMITTED/PARTIALLY_FILLED with non-cached
+  LIVE orderbooks; _load_orders restores persisted timestamps and
+  _check_zombie_orders handles float/datetime safely; _update_from_response
+  never fabricates fill_price from order.price; _new_order_details preserves
+  trigger_price; exit-tag checks match delimiter-split tokens; "insufficient
+  margin" fails fast without retrying and instrument-token errors are not
+  classified as broker authentication failures.
 """
 
 from __future__ import annotations
@@ -911,6 +919,7 @@ class OrderManager:
     MAX_RETRIES: int = 3
     RETRY_BLACKLIST: tuple[str, ...] = (
         "insufficient funds",
+        "insufficient margin",
         "invalid symbol",
         "market closed",
     )
@@ -1341,16 +1350,6 @@ class OrderManager:
                     str(order.get("parent_order_id") or "").strip().upper(),
                 }
                 if wanted and wanted_upper in candidates:
-                    return dict(order)
-                tag_value_upper = str(order.get("tag") or "").strip().upper()
-                if (
-                    wanted_upper
-                    and tag_value_upper
-                    and (
-                        wanted_upper in tag_value_upper
-                        or wanted_upper[-8:] in tag_value_upper
-                    )
-                ):
                     return dict(order)
 
             return None
@@ -4054,6 +4053,7 @@ class OrderManager:
                 timestamp=datetime.now(timezone.utc),
                 stop_loss=stop_loss,
                 take_profit=take_profit,
+                trigger_price=trigger_price,
                 tag=tag,
                 product=product,
                 average_price=0.0,
@@ -4733,6 +4733,7 @@ class OrderManager:
                             "market closed",
                             "bad request",
                             "insufficient funds",
+                            "insufficient margin",
                         ]
                     )
                 ):
@@ -8474,11 +8475,13 @@ class OrderManager:
                 "CANCELED",
             ) and old_status not in (OrderStatus.CANCELLED, OrderStatus.FILLED)
             tag_str = (order.tag or "").lower()
+            tag_tokens = {tok for tok in re.split(r"[^a-z0-9]+", tag_str) if tok}
             is_cancelled_exit = (
                 is_cancelled
                 and self._bracket_manager is not None
                 and any(
-                    x in tag_str for x in ["exit", "stop", "target", "square", "guard"]
+                    x in tag_tokens
+                    for x in ("exit", "stop", "target", "square", "guard")
                 )
             )
             should_notify_terminal = True
@@ -9730,23 +9733,36 @@ class OrderManager:
         # We grab the set of IDs we care about immediately. This prevents race conditions
         # where the list of orders might change while we are fetching from the broker.
         with self._lock:
-            pending_ids = {
-                oid
+            pending_snapshots = {
+                oid: int(getattr(o, "filled_quantity", 0) or 0)
                 for oid, o in self._orders.items()
-                if o.status == OrderStatus.PENDING
+                if o.status
+                in {
+                    OrderStatus.PENDING,
+                    OrderStatus.SUBMITTED,
+                    OrderStatus.PARTIALLY_FILLED,
+                }
             }
 
         # Optimization: If nothing is pending, don't waste network calls
-        if not pending_ids:
+        if not pending_snapshots:
             return
 
         try:
             # 2. Bulk Fetch (Network I/O - No Lock)
-            # Fetch the full order book from the broker
-            if hasattr(self._broker, "orders"):
-                all_orders = self._broker.orders()
-            elif hasattr(self._broker, "get_orders"):
-                all_orders = self._broker.get_orders()
+            all_orders: Any = None
+            get_orders = getattr(self._broker, "get_orders", None)
+            orders_fn = getattr(self._broker, "orders", None)
+            if callable(get_orders):
+                if self.is_live_mode():
+                    try:
+                        all_orders = get_orders(allow_cache_fallback=False)
+                    except TypeError:
+                        all_orders = get_orders()
+                else:
+                    all_orders = get_orders()
+            elif callable(orders_fn):
+                all_orders = orders_fn()
             else:
                 return  # Broker doesn't support bulk fetch
 
@@ -9754,28 +9770,45 @@ class OrderManager:
                 return
 
             # 3. Process Updates
-            # Iterate through broker result and update ONLY orders we are tracking
             for remote in all_orders:
+                if not isinstance(remote, Mapping):
+                    continue
                 oid = str(remote.get("order_id") or "")
-
-                # OPTIMIZATION: Only process orders that were pending in our snapshot
-                # This skips the hundreds of old/closed orders in the broker's book
-                if oid in pending_ids:
-                    # Normalize status
-                    status = str(remote.get("status", "")).upper()
-
-                    # Check against significant status updates
-                    if status in ["COMPLETE", "FILLED", "CANCELLED", "REJECTED"]:
-                        self._logger.info(
-                            f"⚡ Bulk Update: {oid} -> {status}",
-                            extra={
-                                "event": "bulk_poll_update",
-                                "order_id": oid,
-                                "status": status,
-                            },
-                        )
-                        # Call the central update handler (Handles its own locking safely)
-                        self.on_order_update(remote)
+                if oid not in pending_snapshots:
+                    continue
+                status = str(remote.get("status", "")).strip().upper()
+                remote_filled = self._coerce_int(remote.get("filled_quantity")) or 0
+                prev_filled = pending_snapshots[oid]
+                terminal_status = status in {
+                    "COMPLETE",
+                    "COMPLETED",
+                    "FILLED",
+                    "CANCELLED",
+                    "CANCELED",
+                    "REJECTED",
+                    "EXPIRED",
+                }
+                partial_advance = (
+                    status
+                    in {
+                        "OPEN",
+                        "TRIGGER PENDING",
+                        "PARTIALLY_FILLED",
+                        "PARTIAL",
+                    }
+                    and remote_filled > prev_filled
+                )
+                if terminal_status or partial_advance:
+                    self._logger.info(
+                        f"⚡ Bulk Update: {oid} -> {status} filled={remote_filled}",
+                        extra={
+                            "event": "bulk_poll_update",
+                            "order_id": oid,
+                            "status": status,
+                            "filled_quantity": remote_filled,
+                        },
+                    )
+                    self.on_order_update(dict(remote))
 
         except Exception as e:
             self._logger.debug(f"Bulk poll failed: {e}")
@@ -9798,7 +9831,19 @@ class OrderManager:
                 intent = str(getattr(order, "intent", "UNKNOWN") or "UNKNOWN")
                 if intent.strip().upper() not in _TRADE_PLAN_IDENTITY_INTENTS:
                     continue
-                age = now - order.timestamp.timestamp()
+                raw_ts = getattr(order, "timestamp", None)
+                order_ts: float | None = None
+                if isinstance(raw_ts, datetime):
+                    order_ts = raw_ts.timestamp()
+                elif isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+                    if math.isfinite(float(raw_ts)):
+                        order_ts = float(raw_ts)
+                elif isinstance(raw_ts, str):
+                    with suppress(ValueError, TypeError):
+                        order_ts = datetime.fromisoformat(raw_ts).timestamp()
+                if order_ts is None:
+                    continue
+                age = now - order_ts
                 if age > ZOMBIE_TIMEOUT:
                     zombies.append(oid)
 
@@ -10036,6 +10081,22 @@ class OrderManager:
                     # Create the order object (OrderDetails is the class actually
                     # stored in self._orders; 'Order' does not exist, which made
                     # every restore raise NameError and silently skip).
+                    raw_timestamp = record.get("timestamp")
+                    restored_timestamp: datetime | float = datetime.now(timezone.utc)
+                    if isinstance(raw_timestamp, str) and raw_timestamp.strip():
+                        with suppress(ValueError, TypeError):
+                            parsed_dt = datetime.fromisoformat(raw_timestamp.strip())
+                            if parsed_dt.tzinfo is None:
+                                parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                            restored_timestamp = parsed_dt
+                    elif isinstance(raw_timestamp, (int, float)) and not isinstance(
+                        raw_timestamp, bool
+                    ):
+                        if math.isfinite(float(raw_timestamp)):
+                            restored_timestamp = datetime.fromtimestamp(
+                                float(raw_timestamp), tz=timezone.utc
+                            )
+
                     order = OrderDetails(
                         order_id=record.get("order_id", oid),
                         symbol=record.get("symbol", ""),
@@ -10044,6 +10105,7 @@ class OrderManager:
                         price=float(record.get("price", 0)),
                         order_type=order_type,
                         status=status,
+                        timestamp=restored_timestamp,  # type: ignore[arg-type]
                         fill_price=(
                             float(record["fill_price"])
                             if record.get("fill_price") is not None
@@ -10513,14 +10575,23 @@ class OrderManager:
         # Classify WHY live orders are blocked, so the caller (and logs) can tell
         # a stale cache apart from auth/config/API failures.
         order_err = (self._last_order_api_error or "").lower()
-        auth_invalid = any(
+        is_instrument_token_error = "instrument token" in order_err
+        auth_invalid = (not is_instrument_token_error) and any(
             t in order_err
             for t in (
-                "token",
-                "api_key",
                 "access_token",
+                "request_token",
+                "auth_token",
+                "auth token",
+                "session token",
+                "enctoken",
+                "invalid token",
+                "token expired",
+                "token is invalid",
+                "api_key",
                 "unauthor",
                 "forbidden",
+                "401",
                 "403",
             )
         )
@@ -13578,10 +13649,17 @@ class OrderManager:
             elif 0 < filled_qty < order.quantity and status not in self.FINAL_STATUSES:
                 order.status = OrderStatus.PARTIALLY_FILLED
             if order.status == OrderStatus.FILLED and order.fill_price is None:
-                if average_price is not None:
-                    order.fill_price = float(average_price)
-                else:
-                    order.fill_price = order.price if order.price else None
+                parsed_avg = (
+                    self._coerce_float(average_price)
+                    if average_price is not None
+                    else None
+                )
+                if (
+                    parsed_avg is not None
+                    and math.isfinite(parsed_avg)
+                    and parsed_avg > 0
+                ):
+                    order.fill_price = float(parsed_avg)
             if order.status == OrderStatus.REJECTED:
                 order.rejection_reason = message
 
