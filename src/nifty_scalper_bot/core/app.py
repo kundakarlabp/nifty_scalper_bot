@@ -5556,7 +5556,10 @@ def risk_breaker_emergency_flatten(
         if attempt == 1:
             reconcile = _reconcile_flatten_attempt(order_manager, submitted_ids)
             retry_reconciled = True
-            retry_remaining_quantity = int(reconcile["remaining_quantity"] or 0)
+            remaining_raw = reconcile.get("remaining_quantity")
+            retry_remaining_quantity = (
+                int(remaining_raw) if isinstance(remaining_raw, int) else 0
+            )
             if reconcile["broker_confirmed_flat"]:
                 last_payload["broker_confirmed_flat"] = True
                 last_payload["unresolved_exposure_escalation"] = False
@@ -5564,8 +5567,11 @@ def risk_breaker_emergency_flatten(
                 last_payload["ok"] = True
                 last_payload["retry_reconciled"] = True
                 last_payload["retry_remaining_quantity"] = 0
-                last_payload["flattened"] = list(
-                    last_payload.get("reduce_submitted") or []
+                submitted_symbols = last_payload.get("reduce_submitted")
+                last_payload["flattened"] = (
+                    [str(item) for item in submitted_symbols]
+                    if isinstance(submitted_symbols, list)
+                    else []
                 )
                 return last_payload
             if (
@@ -5582,11 +5588,11 @@ def risk_breaker_emergency_flatten(
                 last_payload["ok"] = False
                 return last_payload
 
-        failed = []
-        cancelled = []
-        cancel_failed = []
-        reduce_submitted = []
-        submitted_ids = []
+        failed: list[object] = []
+        cancelled: list[str] = []
+        cancel_failed: list[str] = []
+        reduce_submitted: list[str] = []
+        submitted_ids: list[str] = []
         try:
             result = emergency(reason=str(reason))
         except Exception as exc:  # noqa: BLE001
