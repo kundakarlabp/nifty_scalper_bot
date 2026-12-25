@@ -382,7 +382,9 @@ def test_final_selected_contract_guard_and_bracket_binding_are_preserved() -> No
     )
 
 
-def _live_selection_runner(monkeypatch, *, selected: str, alternative: str):
+def _live_selection_runner(
+    monkeypatch, *, selected: str, alternative: str, alternative_ready: bool = True
+):
     runner, _calls = _execution_runner(monkeypatch, ce_ok=True, pe_ok=False)
     runner._resolve_execution_mode_snapshot = lambda: ExecutionModeSnapshot(
         "live", True, False, False, True, True
@@ -408,9 +410,25 @@ def _live_selection_runner(monkeypatch, *, selected: str, alternative: str):
     runner._market_data = SimpleNamespace(
         _token_by_symbol=dict(runner._active_basket_token_by_symbol)
     )
-    runner._option_side_readiness_snapshot = lambda **_kwargs: {
-        "CE": OptionSideReadiness(
-            "CE", selected, 1, True, True, True, 50, 50, True, True, ()
+    runner._option_side_readiness_snapshot = lambda **kwargs: {
+        "CE": (
+            OptionSideReadiness(
+                "CE",
+                alternative,
+                2,
+                True,
+                alternative_ready,
+                True,
+                50,
+                50,
+                True,
+                alternative_ready,
+                () if alternative_ready else ("quote_missing",),
+            )
+            if kwargs.get("ce_symbol") == alternative
+            else OptionSideReadiness(
+                "CE", selected, 1, True, True, True, 50, 50, True, True, ()
+            )
         ),
         "PE": OptionSideReadiness(
             "PE",
@@ -444,13 +462,18 @@ def _live_selection_runner(monkeypatch, *, selected: str, alternative: str):
     return runner
 
 
+@pytest.mark.parametrize("alternative_ready", [True, False])
 def test_selector_binds_near_atm_alternative_as_authoritative_trade_contract(
     monkeypatch,
+    alternative_ready,
 ) -> None:
     selected = "NFO:NIFTY26JUN24000CE"
     alternative = "NFO:NIFTY26JUN23950CE"
     runner = _live_selection_runner(
-        monkeypatch, selected=selected, alternative=alternative
+        monkeypatch,
+        selected=selected,
+        alternative=alternative,
+        alternative_ready=alternative_ready,
     )
     atm_candidate = SimpleNamespace(
         symbol=selected,
@@ -560,6 +583,12 @@ def test_selector_binds_near_atm_alternative_as_authoritative_trade_contract(
         trace_id="authoritative-near-atm",
     )
 
+    if not alternative_ready:
+        assert result.accepted is False
+        assert result.reason == "candidate_option_unready"
+        assert result.details["candidate_blockers"] == ["quote_missing"]
+        assert runner._order_manager.plans == []
+        return
     assert result.accepted is True, (result.reason, result.details)
     assert len(runner._order_manager.plans) == 1
     plan = runner._order_manager.plans[0]
