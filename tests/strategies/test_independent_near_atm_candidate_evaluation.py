@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import dataclasses
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 from tests.strategies.test_candidate_risk_affordability import _Logger, _order_manager
+from tests.strategies.test_candidate_specific_option_readiness import (
+    OptionSideReadiness,
+    _execution_runner,
+    _signal,
+)
 from tests.strategies.test_runner_symbol_role_gate import _independent_fallback_runner
 
-from nifty_scalper_bot.strategies.runner import EntryEvaluationRoute, StrategyRunner
+from nifty_scalper_bot.strategies.runner import (
+    EntryEvaluationRoute,
+    ExecutionModeSnapshot,
+    StrategyRunner,
+)
+from nifty_scalper_bot.strategies.signal_generator import Signal
 from nifty_scalper_bot.strategies.trade_selector import TradeCandidateSelector
 
 
@@ -301,3 +313,379 @@ def test_final_selected_contract_guard_and_bracket_binding_are_preserved() -> No
     assert (
         'metadata["_runner_approved_replacement_symbol"] = selected_symbol' in handler
     )
+
+
+def _live_selection_runner(monkeypatch, *, selected: str, alternative: str):
+    runner, _calls = _execution_runner(monkeypatch, ce_ok=True, pe_ok=False)
+    runner._resolve_execution_mode_snapshot = lambda: ExecutionModeSnapshot(
+        "live", True, False, False, True, True
+    )
+    runner._active_selected_ce = selected
+    runner._active_selected_pe = "NFO:NIFTY26JUN24000PE"
+    runner._active_atm_strike = 24000
+    runner._active_option_symbols = {selected, alternative, runner._active_selected_pe}
+    runner._active_basket_all_symbols = set(runner._active_option_symbols)
+    runner._active_basket_token_by_symbol = {
+        selected: 1,
+        alternative: 2,
+        runner._active_selected_pe: 3,
+    }
+    runner._active_contract_basket = {
+        "selected_ce": selected,
+        "selected_pe": runner._active_selected_pe,
+        "option_symbols": [selected, alternative, runner._active_selected_pe],
+        "token_by_symbol": dict(runner._active_basket_token_by_symbol),
+        "basket_version": "generation-review",
+        "expiry": "2026-06-25",
+    }
+    runner._market_data = SimpleNamespace(
+        _token_by_symbol=dict(runner._active_basket_token_by_symbol)
+    )
+    runner._option_side_readiness_snapshot = lambda **_kwargs: {
+        "CE": OptionSideReadiness(
+            "CE", selected, 1, True, True, True, 50, 50, True, True, ()
+        ),
+        "PE": OptionSideReadiness(
+            "PE",
+            runner._active_selected_pe,
+            3,
+            False,
+            False,
+            True,
+            30,
+            30,
+            False,
+            False,
+            ("quote_missing",),
+        ),
+    }
+    runner._strategy_manager._regime_manager = SimpleNamespace(
+        can_trade=lambda **_kwargs: True,
+        get_filter_reasons=lambda: (),
+    )
+    runner._decision_research_context = lambda **_kwargs: {"marker": "review"}
+    runner._independent_premium_fallback_eligible = lambda symbol: symbol == alternative
+    runner._build_candidate_snapshots_sync_safe = lambda **kwargs: (
+        kwargs["existing_snapshots"],
+        False,
+        "review_fixture",
+    )
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner.expiry_theta_block",
+        lambda: (False, "ok"),
+    )
+    return runner
+
+
+def test_selector_binds_near_atm_alternative_as_authoritative_trade_contract(
+    monkeypatch,
+) -> None:
+    selected = "NFO:NIFTY26JUN24000CE"
+    alternative = "NFO:NIFTY26JUN23950CE"
+    runner = _live_selection_runner(
+        monkeypatch, selected=selected, alternative=alternative
+    )
+    atm_candidate = SimpleNamespace(
+        symbol=selected,
+        entry_price=140.0,
+        stop_loss=128.0,
+        target=164.0,
+        rr=2.0,
+        net_rr=1.6,
+        spread_pct=8.0,
+        tick_age_s=120.0,
+    )
+    alt_candidate = SimpleNamespace(
+        symbol=alternative,
+        entry_price=55.05,
+        stop_loss=50.05,
+        target=65.05,
+        rr=2.0,
+        net_rr=1.7,
+        spread_pct=0.36,
+        tick_age_s=0.1,
+    )
+    runner._trade_candidate_selector = SimpleNamespace(
+        min_option_premium=40.0,
+        max_option_premium=650.0,
+        _last_rejects={},
+        select_ranked_candidates=lambda **_kwargs: [atm_candidate, alt_candidate],
+    )
+    runner._select_capital_eligible_candidate = (
+        StrategyRunner._select_capital_eligible_candidate.__get__(
+            runner, StrategyRunner
+        )
+    )
+    runner._is_symbol_execution_ready = lambda symbol: symbol == alternative
+    runner._ensure_symbol_execution_ready_for_order = (
+        lambda symbol, trace_id=None: symbol == alternative
+    )
+    runner._order_manager = _order_manager(balance=30_000.0)
+    runner._order_manager._risk_manager.settings.per_trade_risk_pct = 5.0
+    runner._order_manager._risk_manager._switches.max_day_loss = 1_500.0
+    runner._order_manager.plans = []
+
+    def submit(plan):
+        runner._order_manager.plans.append(plan)
+        return SimpleNamespace(
+            accepted=True,
+            order_id="OID-ALT",
+            broker_attempted=True,
+            reason="accepted",
+            details={},
+        )
+
+    runner._order_manager.submit_trade_plan_result = submit
+    runner._order_manager.resolve_lot_size = lambda _symbol: 65
+    runner._order_manager._lot_size_for_symbol = lambda _symbol: 65
+    runner._data_hub = SimpleNamespace(
+        get_available_balance=lambda force=False: 30_000.0
+    )
+    runner._risk_manager = SimpleNamespace(available_balance=30_000.0)
+
+    signal = _signal(alternative)
+    signal = dataclasses.replace(
+        signal,
+        stop_loss=50.05,
+        take_profit=65.05,
+        metadata={
+            **signal.metadata,
+            "atm_strike": 24000,
+            "setup_id": "own-near-atm-setup",
+            "confirmation_contract": {
+                **signal.metadata["confirmation_contract"],
+                "order_flow_symbol": alternative,
+            },
+            "_independent_premium_fallback": True,
+            "_independent_premium_selected_origin": selected,
+            "candidate_snapshots": [
+                {
+                    "symbol": selected,
+                    "side": "CE",
+                    "strike": 24000,
+                    "bid": 20.0,
+                    "ask": 80.0,
+                    "ltp": 50.0,
+                    "tick_age_ms": 100_000,
+                    "tradable_quote": False,
+                },
+                {
+                    "symbol": alternative,
+                    "side": "CE",
+                    "strike": 23950,
+                    "bid": 54.85,
+                    "ask": 55.05,
+                    "ltp": 55.0,
+                    "tick_age_ms": 100,
+                    "tradable_quote": True,
+                    "is_selected_option": False,
+                },
+            ],
+        },
+    )
+
+    result = runner._handle_entry_signal_inner(
+        signal,
+        "NSE:NIFTY",
+        alternative,
+        55.05,
+        datetime.now(timezone.utc),
+        trace_id="authoritative-near-atm",
+    )
+
+    assert result.accepted is True, (result.reason, result.details)
+    assert len(runner._order_manager.plans) == 1
+    plan = runner._order_manager.plans[0]
+    assert plan.symbol == alternative
+    assert plan.stop_loss == pytest.approx(50.05)
+    # Cost-floor materialization may lift the alternative's own target; it must
+    # not inherit the stale ATM candidate target of 164.0.
+    assert plan.take_profit != pytest.approx(164.0)
+    assert plan.take_profit > plan.entry_price
+    assert plan.trade_provenance["runner_approved_replacement_symbol"] == alternative
+    assert plan.trade_provenance["confirmation_contract"]["order_flow_symbol"] == (
+        alternative
+    )
+    assert plan.instrument_token == 2
+
+
+def test_stale_atm_does_not_contaminate_independent_near_atm_signal(
+    monkeypatch,
+) -> None:
+    bot, manager, _risk, orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch)
+    )
+    quotes[selected].update(tick_age_ms=100_000, bid=20.0, ask=80.0, ltp=50.0)
+    price = quotes[candidate]["ltp"]
+    own_stop = price - 5.0
+    own_target = price + 10.0
+    manager.generate_signal.return_value = Signal(
+        "BUY",
+        candidate,
+        75,
+        0.9,
+        "VWAPPro",
+        own_stop,
+        own_target,
+        metadata={
+            "strategy": "VWAPPro",
+            "setup_id": "own-candidate-closed-bar",
+            "confirmation_contract": {
+                "passed": True,
+                "order_flow_symbol": candidate,
+            },
+        },
+    )
+    captured = []
+    bot._schedule_signal_preparation = (
+        lambda signal, _price, _now, _trace: captured.append(signal) or (True, None)
+    )
+
+    bot._on_tick(
+        candidate,
+        {
+            "symbol": candidate,
+            "ltp": price,
+            "last_price": price,
+            "bid": quotes[candidate]["bid"],
+            "ask": quotes[candidate]["ask"],
+            "timestamp": time.time(),
+            "source": "ws",
+            "trace_id": "independent-own-setup-stale-atm",
+        },
+    )
+
+    assert len(captured) == 1
+    assert captured[0].symbol == candidate
+    assert captured[0].stop_loss == pytest.approx(own_stop)
+    assert captured[0].take_profit == pytest.approx(own_target)
+    assert captured[0].metadata["setup_id"] == "own-candidate-closed-bar"
+    assert captured[0].metadata["confirmation_contract"]["order_flow_symbol"] == (
+        candidate
+    )
+    assert captured[0].metadata["_independent_premium_selected_origin"] == selected
+    orders.submit.assert_not_called()
+
+
+def test_selected_alternative_still_fails_final_token_revalidation(monkeypatch) -> None:
+    selected = "NFO:NIFTY26JUN24000CE"
+    alternative = "NFO:NIFTY26JUN23950CE"
+    runner = _live_selection_runner(
+        monkeypatch, selected=selected, alternative=alternative
+    )
+    runner._market_data._token_by_symbol[alternative] = 99
+    mismatch = runner._candidate_contract_mismatch_details(
+        alternative,
+        approved_replacement_symbol=alternative,
+    )
+    assert mismatch is not None
+    assert mismatch["reason"] == "active_basket_contract_identity_mismatch"
+    outside = "NFO:NIFTY26JUN24100CE"
+    assert (
+        runner._candidate_contract_mismatch_details(
+            outside, approved_replacement_symbol=outside
+        )
+        is not None
+    )
+
+
+def test_contract_bound_bracket_cannot_transfer_off_signal_contract(
+    monkeypatch,
+) -> None:
+    selected = "NFO:NIFTY26JUN24000CE"
+    alternative = "NFO:NIFTY26JUN23950CE"
+    runner = _live_selection_runner(
+        monkeypatch, selected=selected, alternative=alternative
+    )
+    atm_candidate = SimpleNamespace(
+        symbol=selected,
+        entry_price=80.0,
+        stop_loss=74.0,
+        target=92.0,
+        rr=2.0,
+        net_rr=1.6,
+        spread_pct=0.4,
+    )
+    alt_candidate = SimpleNamespace(
+        symbol=alternative,
+        entry_price=55.0,
+        stop_loss=50.0,
+        target=65.0,
+        rr=2.0,
+        net_rr=1.7,
+        spread_pct=0.3,
+    )
+    capacity_args = {}
+    runner._trade_candidate_selector = SimpleNamespace(
+        min_option_premium=40.0,
+        max_option_premium=650.0,
+        _last_rejects={},
+        select_ranked_candidates=lambda **_kwargs: [atm_candidate, alt_candidate],
+    )
+    runner._select_capital_eligible_candidate = lambda **kwargs: (
+        capacity_args.update(kwargs) or (atm_candidate, {})
+    )
+    signal = _signal(selected)
+    signal = dataclasses.replace(
+        signal,
+        metadata={
+            **signal.metadata,
+            "atm_strike": 24000,
+            "vwap_structural_invalidation": True,
+            "bracket_anchor_mode": "absolute_level",
+            "setup_invalidation_premium": signal.stop_loss,
+            "setup_target_premium": signal.take_profit,
+            "candidate_snapshots": [
+                {
+                    "symbol": selected,
+                    "side": "CE",
+                    "strike": 24000,
+                    "bid": 79.9,
+                    "ask": 80.0,
+                    "ltp": 79.95,
+                    "tick_age_ms": 100,
+                },
+                {
+                    "symbol": alternative,
+                    "side": "CE",
+                    "strike": 23950,
+                    "bid": 54.9,
+                    "ask": 55.0,
+                    "ltp": 54.95,
+                    "tick_age_ms": 100,
+                },
+            ],
+            "direction_contract": {
+                **signal.metadata["direction_contract"],
+                "passed": False,
+            },
+        },
+    )
+    result = runner._handle_entry_signal_inner(
+        signal,
+        "NSE:NIFTY",
+        selected,
+        80.0,
+        datetime.now(timezone.utc),
+        trace_id="contract-bound-bracket",
+    )
+    assert [item.symbol for item in capacity_args["ranked_candidates"]] == [selected]
+    assert result.accepted is False
+    assert runner._order_manager.plans == []
+
+
+def test_live_admission_defaults_remain_on_existing_switches(monkeypatch) -> None:
+    bot, _manager, _risk, _orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch)
+    )
+    quotes[selected]["tick_age_ms"] = 100_000
+    monkeypatch.delenv("INDEPENDENT_ITM_PREMIUM_FALLBACK_ENABLED", raising=False)
+    monkeypatch.delenv("LIVE_ENTRY_SELECTED_ONLY", raising=False)
+    assert bot._independent_premium_fallback_eligible(candidate) is True
+
+    monkeypatch.setenv("LIVE_ENTRY_SELECTED_ONLY", "true")
+    assert bot._independent_premium_fallback_eligible(candidate) is False
+
+    monkeypatch.setenv("LIVE_ENTRY_SELECTED_ONLY", "false")
+    monkeypatch.setenv("INDEPENDENT_ITM_PREMIUM_FALLBACK_ENABLED", "false")
+    assert bot._independent_premium_fallback_eligible(candidate) is False
