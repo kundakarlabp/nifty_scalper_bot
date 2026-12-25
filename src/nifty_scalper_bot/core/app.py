@@ -2395,9 +2395,13 @@ class TradingSessionGuard:
                                 and ctx.market_data_manager
                             ):
                                 raw_client = getattr(
-                                    ctx.market_data_manager, "_provider", None
-                                )
-                            elif hasattr(ctx, "order_manager") and ctx.order_manager:
+                                    ctx.market_data_manager, "_broker", None
+                                ) or getattr(ctx.market_data_manager, "_provider", None)
+                            if (
+                                raw_client is None
+                                and hasattr(ctx, "order_manager")
+                                and ctx.order_manager
+                            ):
                                 raw_client = getattr(ctx.order_manager, "_broker", None)
 
                             # Unwrap if it's a RobustDataProvider or similar wrapper
@@ -9880,9 +9884,12 @@ async def _recompute_and_push_runtime_readiness(
         if not sym or mdm is None:
             return False
         try:
-            token = getattr(mdm, "_resolve_token_for_symbol", lambda _s: None)(
-                sym
-            ) or getattr(mdm, "_symbol_to_token", {}).get(sym)
+            resolver = getattr(mdm, "current_live_token", None) or getattr(
+                mdm, "_resolve_token_for_symbol", None
+            )
+            token = (resolver(sym) if callable(resolver) else None) or getattr(
+                mdm, "_symbol_to_token", {}
+            ).get(sym)
             confirmed = getattr(mdm, "_confirmed_subscriptions", set()) or set()
             return bool(token is not None and int(token) in confirmed)
         except Exception:
