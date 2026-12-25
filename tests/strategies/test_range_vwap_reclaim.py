@@ -1653,3 +1653,69 @@ def test_rolling_only_reclaim_does_not_reserve_live_opportunity(monkeypatch) -> 
     assert records[0]["quote"]["ask"] == 100.0
     assert strategy._active_opportunity is None
     assert not strategy.get_research_snapshot()["opportunities"]
+
+
+def test_range_emit_rolls_back_reservation_when_persist_guard_fails(
+    monkeypatch, tmp_path
+) -> None:
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "ENABLE_LIVE": "false",
+        "ENABLE_LIVE_TRADING": "false",
+        "ORDERS__ENABLE_LIVE": "false",
+        "ENABLE_RANGE_VWAP_LIVE": "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "ALLOW_REAL_BROKER": "false",
+        "ALLOW_NETWORK": "false",
+        "BROKER_SIMULATION": "true",
+        "ENABLE_RANGE_VWAP_REPLAY": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        range_module,
+        "assess_option_cost_risk",
+        lambda *_args, **_kwargs: {
+            "qualified": True,
+            "worst_stop_loss_including_costs": 650.0,
+            "net_reward_risk": 1.6,
+            "stop_price_model": 94.0,
+            "vwap_limited_target_price_model": 112.0,
+            "model_only": True,
+        },
+    )
+    monkeypatch.setattr(
+        PositionManager,
+        "_trading_date_ist",
+        staticmethod(lambda now=None: "2026-11-18"),
+    )
+    owner = PositionManager(str(tmp_path / "positions.json"))
+    engine = History(bars()[:-1])
+    strategy = RangeVWAPReclaimStrategy(RangeVWAPReclaimStrategyConfig(), engine)
+    strategy.attach_persistent_guard(owner)
+    assert strategy._load_persistent_guard(decision_at())
+    strategy._evaluate_signal(
+        OPTION,
+        indicators(decision_at=(decision_at() - timedelta(minutes=1)).isoformat()),
+        100.0,
+    )
+    engine.history = bars()
+
+    real_save_state = owner.save_state
+
+    def _fail_disk(*_args, **_kwargs) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(owner, "save_state", _fail_disk)
+    failed_signal = strategy._evaluate_signal(OPTION, indicators(), 100.0)
+    assert failed_signal is None
+    assert strategy.last_no_vote_reason == "range_durable_setup_reservation_failed"
+    assert strategy._seen == set()
+    assert strategy._consumed_excursions == set()
+    assert strategy._pending_excursions == {}
+
+    monkeypatch.setattr(owner, "save_state", real_save_state)
+    recovered_signal = strategy._evaluate_signal(OPTION, indicators(), 100.0)
+    assert recovered_signal is not None, strategy.last_no_vote_reason
