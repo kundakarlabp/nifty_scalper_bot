@@ -59,8 +59,9 @@ Runtime role:
   the last terminal execution rejection without relaxing quote or risk checks.
   A routine generation bump may continue only when the armed contract remains
   in the new basket with the same canonical token and unchanged contract-bound
-  entry/stop/target geometry; dropped, token-mismatched, or transferred
-  contracts still fail closed.
+  entry/stop/target geometry and fresh contract-specific readiness. The plan
+  carries the revalidated basket version to the final broker guard; its order
+  identity stays unchanged. Dropped or transferred contracts fail closed.
 - Rechecks the canonical regime gate immediately before live entry submission;
   the broker-free guarded VWAP probe must carry the completed retest proof.
 - Gap repair imports complete, valid observed cached bars only; never invents
@@ -11166,17 +11167,18 @@ class StrategyRunner:
                 parsed = float(value)  # type: ignore[arg-type]
             except (TypeError, ValueError):
                 return None
-            return parsed if parsed == parsed else None
+            return parsed if math.isfinite(parsed) else None
 
         order_norm = _norm(order_symbol)
         armed_norm = _norm(armed_symbol)
+        candidate_symbols = {
+            _norm(symbol)
+            for symbol in (getattr(candidate_generation, "option_symbols", ()) or ())
+            if symbol
+        }
         current_symbols = {
             _norm(symbol)
-            for symbol in (
-                *(getattr(current_generation, "option_symbols", ()) or ()),
-                getattr(current_generation, "selected_ce", None),
-                getattr(current_generation, "selected_pe", None),
-            )
+            for symbol in (getattr(current_generation, "option_symbols", ()) or ())
             if symbol
         }
         candidate_token = _token(candidate_generation, order_norm)
@@ -11205,11 +11207,14 @@ class StrategyRunner:
         if not order_norm or order_norm not in current_symbols:
             details["reason"] = "armed_contract_dropped_from_active_basket"
             return details
+        if order_norm not in candidate_symbols:
+            details["reason"] = "armed_contract_not_in_original_basket"
+            return details
         if (
             candidate_token <= 0
             or current_token <= 0
             or candidate_token != current_token
-            or (observed_token is not None and observed_token != current_token)
+            or observed_token != current_token
         ):
             details["reason"] = "armed_contract_token_mismatch"
             return details
@@ -11228,12 +11233,39 @@ class StrategyRunner:
         if armed_stop is None or current_stop is None or abs(armed_stop - current_stop) > 1e-9:
             details["reason"] = "armed_contract_geometry_mutated"
             return details
-        if not allow_target_adjustment and (
+        if (
             armed_target is None
             or current_target is None
-            or abs(armed_target - current_target) > 1e-9
+            or (
+                not allow_target_adjustment
+                and abs(armed_target - current_target) > 1e-9
+            )
         ):
             details["reason"] = "armed_contract_geometry_mutated"
+            return details
+        if (
+            not current_generation.basket_version
+            or not candidate_generation.expiry
+            or current_generation.expiry != candidate_generation.expiry
+        ):
+            details["reason"] = "armed_contract_generation_unverified"
+            return details
+        # A retained near-ATM instrument is not necessarily the selected CE/PE.
+        # Reuse the existing canonical readiness snapshot for its own symbol.
+        side = "CE" if order_norm.endswith("CE") else "PE"
+        snapshot = self._option_side_readiness_snapshot(
+            ce_symbol=order_norm if side == "CE" else None,
+            pe_symbol=order_norm if side == "PE" else None,
+        )
+        readiness = snapshot.get(side)
+        if (
+            readiness is None
+            or _norm(readiness.symbol) != order_norm
+            or readiness.token != current_token
+            or not readiness.executable
+        ):
+            details["reason"] = "armed_contract_readiness_unverified"
+            details["candidate_blockers"] = list(readiness.blockers) if readiness else []
             return details
         return None
 
@@ -21408,6 +21440,18 @@ class StrategyRunner:
                         return _reject_after_dedup(
                             reason="candidate_basket_generation_changed",
                             details=generation_block,
+                        )
+                    # The broker-facing plan must bind to the freshly verified
+                    # generation, or OrderManager correctly rejects it as stale.
+                    # Keep the original client/lifecycle identity and geometry.
+                    plan.basket_version = before_submit_generation.basket_version
+                    selected = {
+                        normalize_symbol(str(before_submit_generation.selected_ce or "")),
+                        normalize_symbol(str(before_submit_generation.selected_pe or "")),
+                    }
+                    if normalize_symbol(order_symbol) not in selected:
+                        plan.trade_provenance["runner_approved_replacement_symbol"] = (
+                            order_symbol
                         )
             # A queued candidate may outlive its original market regime.
             # Reuse the same manager gate, not a second classifier or risk owner.

@@ -21,6 +21,7 @@ from tests.strategies.test_smc_liquidity_v2 import (
 )
 
 from nifty_scalper_bot.core import strategy_live_safety as live_safety
+from nifty_scalper_bot.execution.order_manager_core import OrderManager
 from nifty_scalper_bot.strategies import setup_lifecycle as lifecycle
 from nifty_scalper_bot.strategies.elite_strategies.config_models import (
     SMCStrategyConfig,
@@ -277,34 +278,40 @@ def _live_rotation_runner(monkeypatch, *, option_symbols, selected_ce, selected_
         "expiry": "2026-10-19",
     }
     runner._market_data = SimpleNamespace(_token_by_symbol=dict(tokens))
-    runner._option_side_readiness_snapshot = lambda **_kwargs: {
-        "CE": OptionSideReadiness(
-            "CE",
-            selected_ce,
-            tokens[selected_ce],
-            True,
-            True,
-            True,
-            50,
-            50,
-            True,
-            True,
-            (),
-        ),
-        "PE": OptionSideReadiness(
-            "PE",
-            selected_pe,
-            tokens[selected_pe],
-            True,
-            True,
-            True,
-            50,
-            50,
-            True,
-            True,
-            (),
-        ),
-    }
+
+    def readiness_snapshot(*, ce_symbol=None, pe_symbol=None):
+        ce = ce_symbol or runner._active_selected_ce
+        pe = pe_symbol or runner._active_selected_pe
+        return {
+            "CE": OptionSideReadiness(
+                "CE",
+                ce,
+                tokens[ce],
+                True,
+                True,
+                True,
+                50,
+                50,
+                True,
+                True,
+                (),
+            ),
+            "PE": OptionSideReadiness(
+                "PE",
+                pe,
+                tokens[pe],
+                True,
+                True,
+                True,
+                50,
+                50,
+                True,
+                True,
+                (),
+            ),
+        }
+
+    runner._option_side_readiness_snapshot = readiness_snapshot
     runner._strategy_manager._regime_manager = SimpleNamespace(
         can_trade=lambda **_kwargs: True,
         get_filter_reasons=lambda: (),
@@ -457,6 +464,17 @@ def test_generation_bump_allows_same_contract_token_and_geometry(monkeypatch) ->
     assert runner._order_manager.plans[0].symbol == PE_25350
     assert runner._order_manager.plans[0].stop_loss == pytest.approx(90.0)
     assert runner._order_manager.plans[0].take_profit == pytest.approx(120.0)
+    plan = runner._order_manager.plans[0]
+    # Exercise the real OrderManager contract resolver, not only the
+    # accepting fake submitter. Old basket metadata would be rejected.
+    active = OrderManager._active_contract_for_trade_plan(
+        SimpleNamespace(_active_contract_basket=runner._active_contract_basket),
+        plan,
+    )
+    assert active is not None
+    assert active["instrument_token"] == plan.instrument_token == TOKEN_25350_PE
+    assert active["basket_version"] == plan.basket_version == "generation-25300"
+    assert plan.trade_provenance["runner_approved_replacement_symbol"] == PE_25350
 
 
 def test_generation_bump_hard_blocks_when_armed_contract_dropped(monkeypatch) -> None:
@@ -620,8 +638,75 @@ def test_generation_bump_still_enforces_final_quote_safety(monkeypatch) -> None:
     }
     result = _submit_armed_pe(runner, _armed_pe_signal())
     assert result.accepted is False
-    assert result.reason == "selected_pe_unready"
+    assert result.reason == "candidate_basket_generation_changed"
+    assert result.details["reason"] == "armed_contract_readiness_unverified"
     assert runner._order_manager.plans == []
+
+
+@pytest.mark.parametrize(
+    "failure", ["unknown_token", "missing_membership", "cold_history"]
+)
+def test_generation_bump_requires_own_contract_evidence(monkeypatch, failure) -> None:
+    runner = _live_rotation_runner(
+        monkeypatch,
+        option_symbols=NEAR_ATM_BASKET,
+        selected_ce=CE_25350,
+        selected_pe=PE_25350,
+    )
+    tokens = _token_map(NEAR_ATM_BASKET)
+    source = runner._active_contract_basket
+    new = {
+        **source,
+        "selected_ce": CE_25300,
+        "selected_pe": PE_25300,
+        "basket_version": "new",
+    }
+    from nifty_scalper_bot.core.active_basket import (
+        active_contract_selection_from_basket,
+    )
+
+    before = active_contract_selection_from_basket(source)
+    if failure == "unknown_token":
+        runner._market_data._token_by_symbol.pop(PE_25350)
+    elif failure == "missing_membership":
+        new["selected_pe"] = PE_25350
+        new["option_symbols"] = [s for s in NEAR_ATM_BASKET if s != PE_25350]
+    else:
+        runner._option_side_readiness_snapshot = lambda **_kwargs: {
+            "PE": OptionSideReadiness(
+                "PE",
+                PE_25350,
+                tokens[PE_25350],
+                True,
+                True,
+                True,
+                10,
+                50,
+                False,
+                False,
+                ("history_cold",),
+            )
+        }
+    after = active_contract_selection_from_basket(new)
+    block = runner._armed_contract_generation_change_details(
+        order_symbol=PE_25350,
+        armed_symbol=PE_25350,
+        candidate_generation=before,
+        current_generation=after,
+        armed_stop_loss=90.0,
+        armed_take_profit=120.0,
+        current_stop_loss=90.0,
+        current_take_profit=120.0,
+    )
+    assert block is not None
+    assert (
+        block["reason"]
+        == {
+            "unknown_token": "armed_contract_token_mismatch",
+            "missing_membership": "armed_contract_dropped_from_active_basket",
+            "cold_history": "armed_contract_readiness_unverified",
+        }[failure]
+    )
 
 
 def test_smc_source_closes_lifecycle_at_expiry_invalidation_pops() -> None:
