@@ -70,7 +70,9 @@ Safe-edit notes:
   classified as broker authentication failures. Explicit
   OrderSubmissionRejected responses release entry in-flight reservations.
   LIVE _pre_trade_decision fails closed on zero/negative available balance
-  instead of inventing a fallback balance.
+  instead of inventing a fallback balance. Zero-balance synthetic capital is
+  PAPER-only; SHADOW and SIMULATION also fail closed. PAPER sizes that
+  fallback from the canonical long-option BUY cash helper.
 """
 
 from __future__ import annotations
@@ -137,6 +139,7 @@ from nifty_scalper_bot.execution.margin_engine import (
     MarginEngine,
     MarginInputs,
     SizingResult,
+    estimate_fallback_cash_required,
 )
 from nifty_scalper_bot.execution.options_policy import OptionsExecutionPolicy
 from nifty_scalper_bot.execution.position_snapshot import decode_position_snapshot
@@ -995,6 +998,14 @@ class OrderManager:
     def is_live_mode(self) -> bool:
         """Return True only when this manager is allowed to place live orders."""
         return self.execution_mode in {"LIVE", "LIVE_SIMULATION"} and self._order_live_execution_enabled()
+
+    def _paper_zero_balance_fallback_allowed(self) -> bool:
+        """Allow synthetic zero-balance capital only for PAPER execution."""
+        if self.is_live_mode():
+            return False
+        return bool(
+            self._paper_mode_enabled() or str(self._execution_mode).upper() == "PAPER"
+        )
 
     @classmethod
     def _sanitize_broker_error(cls, exc_or_text: Any) -> str:
@@ -11414,7 +11425,7 @@ class OrderManager:
         margin_buffer = self._margin_buffer if 0 < self._margin_buffer <= 1.0 else 1.0
 
         if available_balance <= 0:
-            if self.is_live_mode():
+            if not self._paper_zero_balance_fallback_allowed():
                 context = {
                     "available_source": available_source,
                     "reference_price": planning_price,
@@ -11432,14 +11443,20 @@ class OrderManager:
                     available=0.0,
                     sizing=sizing,
                 )
+                event = (
+                    "LIVE_MARGIN_UNAVAILABLE"
+                    if self.is_live_mode()
+                    else "MARGIN_UNAVAILABLE"
+                )
                 self._logger.warning(
-                    "LIVE_MARGIN_UNAVAILABLE symbol=%s side=%s qty=%s source=%s",
+                    "%s symbol=%s side=%s qty=%s source=%s",
+                    event,
                     symbol,
                     side,
                     quantity,
                     available_source,
                     extra={
-                        "event": "LIVE_MARGIN_UNAVAILABLE",
+                        "event": event,
                         "symbol": symbol,
                         "side": side,
                         "quantity": quantity,
@@ -11447,7 +11464,13 @@ class OrderManager:
                     },
                 )
                 return decision, context
-            estimated = planning_price * max(quantity, 1) * margin_factor
+            estimated = estimate_fallback_cash_required(
+                symbol=symbol,
+                side=side,
+                price=planning_price,
+                quantity=max(quantity, 1),
+                margin_factor=margin_factor,
+            )
             if estimated <= 0:
                 estimated = float(max(quantity, 1))
             adjusted = estimated / margin_buffer if margin_buffer > 0 else estimated
