@@ -998,6 +998,8 @@ class WebSocketManager:
                 try:
                     raw_token = tick.get("instrument_token", 0)
                     raw_ltp = tick.get("last_price", tick.get("ltp", 0))
+                    if raw_token is None or raw_ltp is None:
+                        raise ValueError("missing tick token or price")
                     token = float(raw_token)
                     ltp = float(raw_ltp)
                     has_market_tick = (
