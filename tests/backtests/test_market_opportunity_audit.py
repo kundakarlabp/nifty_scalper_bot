@@ -105,3 +105,28 @@ def test_spot_only_never_infers_futures_vwap_or_execution() -> None:
     )
     assert all("trend_pullback" not in o.families for o in observations)
     assert all(o.opportunity_id.startswith("spot:") for o in observations)
+
+
+def test_spot_csv_incomplete_opening_is_not_an_evaluated_session(tmp_path):
+    from scripts.audit_market_opportunities import run_spot
+
+    day = datetime(2026, 10, 1, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+    path = tmp_path / "spot.csv"
+    header = "Epoch,Timestamp,Open,High,Low,Close,Volume\n"
+    for offsets, expected in (
+        (range(45, 75), 0),
+        ([*range(10), *range(11, 40)], 10),
+        (range(16), 16),
+    ):
+        rows = []
+        for offset in offsets:
+            stamp = day + timedelta(minutes=offset)
+            rows.append(
+                f"{int(stamp.timestamp())},{stamp.isoformat()},100,101,99,100,0\n"
+            )
+        path.write_text(header + "".join(rows))
+        session = run_spot([path], [], day.date(), day.date())["sessions"][0]
+        assert session["continuous_market_minutes"] == expected
+        assert session["status"] == (
+            "evaluated" if expected >= 16 else "insufficient_market_history"
+        )

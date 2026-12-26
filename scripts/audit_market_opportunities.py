@@ -105,6 +105,21 @@ def option_markout(
     }
 
 
+def _contiguous_opening_minutes(bars: tuple[ResearchBar, ...]) -> int:
+    """Count complete opening-session minutes before the first gap."""
+    continuous = 0
+    for bar in bars:
+        if continuous == 0:
+            if (bar.start.hour, bar.start.minute) != (9, 15):
+                break
+        elif bar.start != bars[continuous - 1].available_at:
+            break
+        if bar.available_at - bar.start != MINUTE:
+            break
+        continuous += 1
+    return continuous
+
+
 def run(
     archive_path: Path,
     rows: list[dict[str, Any]],
@@ -140,14 +155,7 @@ def run(
                     {"day": str(day), "status": "unavailable", "reason": str(exc)}
                 )
                 continue
-            continuous = 0
-            for bar in futures:
-                if continuous == 0:
-                    if (bar.start.hour, bar.start.minute) != (9, 15):
-                        break
-                elif bar.start != futures[continuous - 1].available_at:
-                    break
-                continuous += 1
+            continuous = _contiguous_opening_minutes(futures)
             events = [e for e in rows if e["trading_date"] == str(day)]
             audit = reconcile_market_opportunities(opportunities, events)
             option_data = {}
@@ -338,6 +346,7 @@ def run_spot(
                 {"day": str(day), "status": "unavailable", "reason": str(exc)}
             )
             continue
+        continuous = _contiguous_opening_minutes(bars)
         opportunities = discover_market_opportunities(bars, (), market_source="spot")
         events = [e for e in rows if e["trading_date"] == str(day)]
         audit = reconcile_market_opportunities(opportunities, events)
@@ -350,7 +359,10 @@ def run_spot(
         coverage.append(
             {
                 "day": str(day),
-                "status": "evaluated",
+                "status": (
+                    "evaluated" if continuous >= 16 else "insufficient_market_history"
+                ),
+                "continuous_market_minutes": continuous,
                 "spot_minutes": len(bars),
                 "opportunities": len(opportunities),
                 "trace_events": len(events),
