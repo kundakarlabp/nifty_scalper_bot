@@ -191,6 +191,11 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
                             "full_book_token_verified_ticks"
                         ],
                         "full_book_tick_reasons": epoch["full_book_tick_reasons"],
+                        "market_first": {
+                            key: value
+                            for key, value in epoch.get("market_first", {}).items()
+                            if key != "opportunities"
+                        },
                     }
                     for epoch_index, epoch in enumerate(report["epochs"], 1)
                 ],
