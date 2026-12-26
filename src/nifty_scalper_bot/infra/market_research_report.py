@@ -19,7 +19,8 @@ Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
 retained readiness/evaluation counters, original-epoch audit status, bounded
-full-book rejection counts and tape digests, never raw tapes or fills.
+full-book rejection counts and tape digests, and recovered timely-only episode
+rows with reconciled full-epoch quote markout sums, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1764,8 +1765,28 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     # Bounded comparison episodes contain only market timestamps,
                     # family/side, evidence states and modeled net markouts.
                     episodes = market.get("comparison_episodes")
+                    timely_only = (
+                        market.get("comparison_episodes_scope") == "timely_only"
+                        and type(market.get("delayed_discoveries")) is int
+                        and market["delayed_discoveries"] == detected - market["timely"]
+                        and "quote_status_counts" in row["market_first"]
+                        and isinstance(quote_counts, Mapping)
+                        and quote_counts.get("snapshot_discovery_delayed", 0)
+                        == market["delayed_discoveries"]
+                        and all(
+                            type(market.get(key)) in (int, float)
+                            and math.isfinite(market[key])
+                            for key in ("net_25bps_sum", "net_50bps_sum")
+                        )
+                    )
+                    if (
+                        market.get("comparison_episodes_scope") == "timely_only"
+                        and not timely_only
+                    ):
+                        episodes = None
+                    detail_count = market["timely"] if timely_only else detected
                     if isinstance(episodes, list) and len(episodes) == min(
-                        detected, 32
+                        detail_count, 32
                     ):
                         safe_episodes = []
                         for episode in episodes:
@@ -1786,6 +1807,14 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                                 != header.get("session_date_ist")
                                 or observed.date() != decision.date()
                                 or not decision <= observed
+                                or (
+                                    timely_only
+                                    and (
+                                        (observed - decision).total_seconds() > 60
+                                        or episode.get("quote_status")
+                                        == "snapshot_discovery_delayed"
+                                    )
+                                )
                                 or decision.utcoffset()
                                 != timedelta(hours=5, minutes=30)
                                 or observed.utcoffset() != decision.utcoffset()
@@ -1838,11 +1867,38 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                                     break
                                 safe.update(fields(episode, ("net_25bps", "net_50bps")))
                             safe_episodes.append(safe)
-                        if len(safe_episodes) == len(episodes):
+                        complete_costs_match = True
+                        if timely_only and detail_count <= 32:
+                            priced = [
+                                item
+                                for item in safe_episodes
+                                if item["quote_status"]
+                                == "observed_full_lot_markout_not_fill"
+                            ]
+                            complete_costs_match = len(priced) == market[
+                                "full_lot_cost_labelled"
+                            ] and all(
+                                sum(item[f"net_{bps}bps"] > 0 for item in priced)
+                                == market[f"positive_{bps}bps"]
+                                and round(
+                                    math.fsum(item[f"net_{bps}bps"] for item in priced),
+                                    2,
+                                )
+                                == market[f"net_{bps}bps_sum"]
+                                for bps in (25, 50)
+                            )
+                        if len(safe_episodes) == len(episodes) and complete_costs_match:
                             row["market_first"]["comparison_episodes"] = safe_episodes
                             row["market_first"]["comparison_episodes_truncated"] = (
-                                detected > len(safe_episodes)
+                                detail_count > len(safe_episodes)
                             )
+                            if timely_only:
+                                row["market_first"].update(
+                                    comparison_episodes_scope="timely_only",
+                                    delayed_discoveries=market["delayed_discoveries"],
+                                    net_25bps_sum=market["net_25bps_sum"],
+                                    net_50bps_sum=market["net_50bps_sum"],
+                                )
             row.update(
                 id=header.get("id"),
                 date=header.get("session_date_ist"),

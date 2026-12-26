@@ -15,7 +15,9 @@ It marks unverifiable epochs unavailable and can replay independently verified e
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
 Original epoch identities survive gap exclusions in reports and deferred work.
-read_status recovers bounded readiness and evaluation evidence from terminal
+read_status recovers source-pinned timely-only quote evidence and complete
+per-epoch cost sums from retained terminal original-tape audit reports, plus
+bounded readiness and evaluation evidence from terminal
 paired directional-volatility, local-anchor, adaptive-distance and TCB reports,
 including partially completed jobs and failed comparisons. Baseline metrics
 require completed votes.
@@ -26,6 +28,7 @@ missing quotes or treat an invalid replay as a successful backtest.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -576,6 +579,261 @@ def _read_vwap_arm_summary(path: Path, _mtime_ns: int, size: int) -> dict[str, A
     }
 
 
+_EPOCH_REPORT_LIMIT_BYTES = 32 * 1024 * 1024
+
+
+def _retained_market_projection(market: dict[str, Any], day: str) -> dict[str, Any]:
+    """Reconcile full retained rows before projecting only timely bounded evidence."""
+    rows = market.get("opportunities")
+    if (
+        not isinstance(rows, list)
+        or type(market.get("detected")) is not int
+        or len(rows) != market["detected"]
+        or len(rows) > 8192
+    ):
+        return {}
+    episodes: list[dict[str, Any]] = []
+    nets: list[tuple[float, float]] = []
+    reasons: dict[str, int] = {}
+    allowed_families = {
+        "opening_breakout",
+        "trend_pullback",
+        "range_reversal",
+        "liquidity_sweep",
+    }
+    allowed_statuses = {
+        "snapshot_discovery_delayed",
+        "horizon_crosses_epoch_end",
+        "selection_unavailable",
+        "selection_rotated",
+        "catalog_lot_unverified",
+        "no_tradable_exact_contract_quotes",
+        "no_point_in_time_entry_ask",
+        "insufficient_forward_quotes",
+        "stale_terminal_bid",
+        "full_lot_quote_path_gapped",
+        "assumed_cash_exceeded",
+        "observed_full_lot_markout_not_fill",
+    }
+    allowed_outcomes = {
+        "target_first",
+        "stop_first",
+        "neither",
+        "ambiguous_same_bar",
+        "missing_forward_path",
+    }
+    try:
+        for row in rows:
+            decision = datetime.fromisoformat(row["decision_at"])
+            observed = datetime.fromisoformat(row["first_observed_at"])
+            delay = (observed - decision).total_seconds()
+            reason = row["quote_status"]
+            families = row["families"]
+            outcome = row["underlying"].get("first_barrier", "missing_forward_path")
+            if (
+                decision.utcoffset() != timedelta(hours=5, minutes=30)
+                or observed.utcoffset() != decision.utcoffset()
+                or decision.date().isoformat() != day
+                or observed.date() != decision.date()
+                or delay < 0
+                or (delay > 60) != (reason == "snapshot_discovery_delayed")
+                or reason not in allowed_statuses
+                or not isinstance(families, list)
+                or not 1 <= len(families) <= 4
+                or not all(f in allowed_families for f in families)
+                or row["side"] not in ("CE", "PE")
+                or row["discovery_source"] not in ("snapshot", "ws_minute")
+                or outcome not in allowed_outcomes
+                or type(row["journal_family_side_time_match"]) is not bool
+            ):
+                return {}
+            reasons[reason] = reasons.get(reason, 0) + 1
+            if delay > 60:
+                if row.get("costs"):
+                    return {}
+                continue
+            episode = {
+                "decision_at": decision.isoformat(),
+                "first_observed_at": observed.isoformat(),
+                "families": families,
+                "side": row["side"],
+                "discovery_source": row["discovery_source"],
+                "underlying_outcome": outcome,
+                "journal_matched": row["journal_family_side_time_match"],
+                "quote_status": reason,
+            }
+            if reason == "observed_full_lot_markout_not_fill":
+                a = row["costs"]["25"]["net_rupees"]
+                b = row["costs"]["50"]["net_rupees"]
+                if not all(
+                    type(n) in (int, float) and math.isfinite(n) for n in (a, b)
+                ):
+                    return {}
+                nets.append((float(a), float(b)))
+                episode.update(net_25bps=a, net_50bps=b)
+            elif row.get("costs"):
+                return {}
+            episodes.append(episode)
+        if (
+            reasons != {k: v for k, v in market["quote_status_counts"].items() if v}
+            or len(episodes) != market["timely"]
+            or len(nets) != market["full_lot_cost_labelled"]
+            or sum(a > 0 for a, _ in nets) != market["positive_25bps"]
+            or sum(b > 0 for _, b in nets) != market["positive_50bps"]
+        ):
+            return {}
+        sum25 = round(math.fsum(a for a, _ in nets), 2)
+        sum50 = round(math.fsum(b for _, b in nets), 2)
+        if not math.isfinite(sum25) or not math.isfinite(sum50):
+            return {}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return {}
+    return {
+        "comparison_episodes_scope": "timely_only",
+        "comparison_episodes": episodes[:32],
+        "comparison_episodes_truncated": len(episodes) > 32,
+        "delayed_discoveries": len(rows) - len(episodes),
+        "net_25bps_sum": sum25,
+        "net_50bps_sum": sum50,
+    }
+
+
+@lru_cache(maxsize=4)
+def _read_retained_epoch_summaries(
+    path: Path, mtime_ns: int, size: int
+) -> dict[str, Any]:
+    """Cache only bounded projections of an immutable local audit report."""
+    if size > _EPOCH_REPORT_LIMIT_BYTES or size < 1:
+        return {}
+    try:
+        with path.open("rb") as file:
+            data = file.read(_EPOCH_REPORT_LIMIT_BYTES + 1)
+        after = path.stat()
+        if len(data) != size or after.st_size != size or after.st_mtime_ns != mtime_ns:
+            return {}
+        report = json.loads(data)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(report, dict):
+        return {}
+    epochs = report.get("epochs")
+    day = report.get("session_date_ist")
+    if (
+        report.get("status") != "analysed_research_only"
+        or report.get("source_hash_pinned") is not True
+        or report.get("original_writer_integrity_verified") is not True
+        or report.get("promotion_eligible") is not False
+        or report.get("actual_broker_fills_verified") is not False
+        or not isinstance(day, str)
+        or not isinstance(epochs, list)
+        or not 1 <= len(epochs) <= _MAX_REPLAY_EPOCHS
+        or report.get("original_epoch_count") != len(epochs)
+    ):
+        return {}
+    result: list[dict[str, Any]] = []
+    for epoch in epochs:
+        if not isinstance(epoch, dict):
+            return {}
+        market = epoch.get("market_first")
+        if (
+            not isinstance(market, dict)
+            or epoch.get("writer_integrity_verified") is not True
+        ):
+            return {}
+        projected = _retained_market_projection(market, day)
+        result.append(
+            {
+                **{
+                    key: epoch.get(key)
+                    for key in (
+                        "run_id",
+                        "archive_sha256",
+                        "event_count",
+                        "snapshot_count",
+                    )
+                },
+                "market_counts": {
+                    key: market.get(key)
+                    for key in (
+                        "detected",
+                        "timely",
+                        "full_lot_cost_labelled",
+                        "positive_25bps",
+                        "positive_50bps",
+                        "quote_status_counts",
+                    )
+                },
+                "projection": projected,
+            }
+        )
+    return {
+        "source_uncompressed_sha256": report.get("source_uncompressed_sha256"),
+        "session_date_ist": day,
+        "epochs": result,
+    }
+
+
+def _recover_retained_epoch_evidence(root: Path, status: dict[str, Any]) -> None:
+    """Refresh evidence from the exact completed request, never launch another job."""
+    request_id = status.get("id")
+    expected = status.get("expected_uncompressed_sha256")
+    audit = status.get("epoch_audit")
+    if (
+        status.get("state") != "completed"
+        or status.get("epoch_audit_completed") is not True
+        or status.get("requested_work_completed") is not True
+        or status.get("epoch_audit_report") != "epoch_audit.json"
+        or not isinstance(request_id, str)
+        or re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id) is None
+        or not isinstance(expected, str)
+        or re.fullmatch(r"[a-f0-9]{64}", expected) is None
+        or not isinstance(audit, dict)
+        or audit.get("source_uncompressed_sha256") != expected
+        or audit.get("original_writer_integrity_verified") is not True
+    ):
+        return
+    epochs = audit.get("epochs")
+    if (
+        not isinstance(epochs, list)
+        or not 1 <= len(epochs) <= _MAX_REPLAY_EPOCHS
+        or audit.get("original_epoch_count") != len(epochs)
+    ):
+        return
+    path = root / "data/research" / request_id / "epoch_audit.json"
+    try:
+        metadata = path.stat()
+        retained = _read_retained_epoch_summaries(
+            path, metadata.st_mtime_ns, metadata.st_size
+        )
+    except OSError:
+        return
+    recovered = retained.get("epochs")
+    if (
+        retained.get("source_uncompressed_sha256") != expected
+        or retained.get("session_date_ist") != status.get("session_date")
+        or retained.get("session_date_ist") != audit.get("session_date_ist")
+        or not isinstance(recovered, list)
+        or len(recovered) != len(epochs)
+    ):
+        return
+    for index, (epoch, source) in enumerate(zip(epochs, recovered), 1):
+        if (
+            not isinstance(epoch, dict)
+            or epoch.get("epoch_index") != index
+            or epoch.get("writer_integrity_verified") is not True
+            or any(
+                epoch.get(k) != source[k]
+                for k in ("run_id", "archive_sha256", "event_count", "snapshot_count")
+            )
+        ):
+            continue
+        market = epoch.get("market_first")
+        if isinstance(market, dict) and all(
+            market.get(k) == v for k, v in source["market_counts"].items()
+        ):
+            market.update(source["projection"])
+
+
 def read_status(root: Path) -> dict[str, Any]:
     try:
         status = json.loads((root / "data/research/latest.json").read_text())
@@ -584,6 +842,9 @@ def read_status(root: Path) -> dict[str, Any]:
     if not isinstance(status, dict):
         return {"state": "not_requested", "backtest_completed": False}
     # Recover existing evidence without touching the tape or starting a worker.
+    if status.get("mode") == "epoch_audit":
+        _recover_retained_epoch_evidence(root, status)
+        return status
     profiles = {
         "paired_trend_compression": (
             "trend-compression",
