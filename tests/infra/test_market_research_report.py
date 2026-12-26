@@ -1202,3 +1202,93 @@ def test_logged_setup_funnel_preserves_full_identity_and_repeated_votes(tmp_path
     archived = json.loads(research_report_log_lines(report)[0].split(" ", 1)[1])
     assert archived["logged_setup_funnel"] == summary
     assert report["eligible_for_entry_filter_change"] is False
+
+
+def test_original_epoch_audit_exports_bounded_nonpromotable_status():
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    digest = "a" * 64
+    status = {
+        "mode": "epoch_audit",
+        "id": "epoch-audit-20261224",
+        "start": "2026-12-24",
+        "end": "2026-12-24",
+        "state": "completed",
+        "requested_work_completed": True,
+        "epoch_audit_completed": True,
+        "runtime_replay_completed": False,
+        "expected_uncompressed_sha256": digest,
+        "epoch_audit": {
+            "session_date_ist": "2026-12-24",
+            "source_uncompressed_sha256": digest,
+            "original_epoch_count": 1,
+            "original_writer_integrity_verified": True,
+            "journal_same_day_decision_rows": 2,
+            "journal_assigned_same_epoch_decision_rows": 2,
+            "independent_same_epoch_setups": 1,
+            "epochs": [
+                {
+                    "epoch_index": 1,
+                    "run_id": "b" * 32,
+                    "event_count": 200,
+                    "snapshot_count": 2,
+                    "writer_integrity_verified": True,
+                    "selected_quote_context_available": True,
+                    "full_book_token_verified_ticks": 100,
+                    "archive_sha256": digest,
+                    "symbol": "PRIVATE",
+                    "raw_quote": {"ask": 123},
+                }
+            ],
+            "grouped_outcomes": [
+                {
+                    "strategy": "smc",
+                    "horizon_seconds": 900,
+                    "strict_full_depth_valid": 1,
+                    "raw_quote": "PRIVATE",
+                }
+            ],
+            "outcomes": [{"symbol": "PRIVATE"}],
+        },
+    }
+    lines = runtime_research_log_lines(status)
+    assert len(lines) == 2
+    assert lines[0].startswith("RESEARCH_RUNTIME_STATUS ")
+    assert lines[1].startswith("RESEARCH_RUNTIME_SESSION ")
+    header, epoch = [json.loads(line.split(" ", 1)[1]) for line in lines]
+    assert header["mode"] == "epoch_audit"
+    assert header["epoch_audit_completed"] is True
+    assert header["source_uncompressed_sha256"] == digest
+    assert header["grouped_outcomes"][0]["strict_full_depth_valid"] == 1
+    assert header["actual_broker_fills_verified"] is False
+    assert epoch["id"] == header["id"]
+    assert epoch["epoch_index"] == 1
+    assert epoch["selected_quote_context_available"] is True
+    assert epoch["full_book_token_verified_ticks"] == 100
+    assert all(row["promotion_eligible"] is False for row in (header, epoch))
+    assert "PRIVATE" not in str(lines)
+    assert "raw_quote" not in str(lines)
+
+
+def test_original_epoch_audit_failed_status_does_not_invent_eligible_epoch():
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    lines = runtime_research_log_lines(
+        {
+            "mode": "epoch_audit",
+            "id": "epoch-audit",
+            "start": "2026-12-24",
+            "end": "2026-12-24",
+            "state": "failed",
+            "error_code": "epoch_audit_source_sha256_mismatch",
+        }
+    )
+    assert len(lines) == 1
+    header = json.loads(lines[0].split(" ", 1)[1])
+    assert header["epoch_audit_completed"] is False
+    assert header["sessions_reported"] == 0
+    assert header["actual_broker_fills_verified"] is False
