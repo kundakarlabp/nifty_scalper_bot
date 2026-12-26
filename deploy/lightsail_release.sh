@@ -706,7 +706,11 @@ repair_operator_ingress_if_needed() {
   [ -f "$helper" ] || return 0
   if [ ! -f "$OPERATOR_INGRESS_DEGRADED_MARKER" ] \
     && sudo -n cmp -s "$APP_DIR/deploy/caddy/Caddyfile" /etc/caddy/Caddyfile \
-    && sudo -n cmp -s "$APP_DIR/deploy/systemd/niftybot-admin.service" /etc/systemd/system/niftybot-admin.service; then
+    && sudo -n cmp -s "$APP_DIR/deploy/systemd/niftybot-admin.service" /etc/systemd/system/niftybot-admin.service \
+    && curl --noproxy '*' -fsS --max-time 5 \
+      --resolve 65.0.255.84:443:127.0.0.1 \
+      https://65.0.255.84/livez 2>/dev/null \
+      | grep -Eq '"status"[[:space:]]*:[[:space:]]*"alive"'; then
     return 0
   fi
   if bash "$helper" && restart_admin; then

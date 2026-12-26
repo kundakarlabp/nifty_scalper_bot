@@ -182,3 +182,45 @@ def test_ingress_success_requires_verified_public_certificate() -> None:
     assert " -k " not in script
     release = (ROOT / "deploy/lightsail_release.sh").read_text()
     assert release.count("current_operator_ingress_degraded") >= 2
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_matching_ingress_files_still_require_live_tls(tmp_path, trusted):
+    release = (ROOT / "deploy/lightsail_release.sh").read_text()
+    start = release.index("repair_operator_ingress_if_needed() {")
+    end = release.index("\n}\n", start) + 2
+    helper = tmp_path / "deploy/scripts/apply_operator_ingress.sh"
+    helper.parent.mkdir(parents=True)
+    helper.touch()
+    stub = """
+        AUTO_MODE=true
+        APP_DIR="$1"
+        CONFIG_DIR="$1"
+        OPERATOR_INGRESS_DEGRADED_MARKER="$1/degraded"
+        sudo() { return 0; }
+        curl() {
+          if [ "$TRUSTED" = true ]; then
+            printf '%s' '{"status":"alive"}'
+          else
+            return 60
+          fi
+        }
+        bash() { printf 'repair called\\n'; return 1; }
+        restart_admin() { return 0; }
+        log() { :; }
+        """
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            stub + release[start:end] + "\nrepair_operator_ingress_if_needed",
+            "test",
+            str(tmp_path),
+        ],
+        env={"TRUSTED": str(trusted).lower()},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ("repair called" in result.stdout) is not trusted
+    assert (tmp_path / "degraded").exists() is not trusted
