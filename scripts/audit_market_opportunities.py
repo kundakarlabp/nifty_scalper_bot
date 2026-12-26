@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Run independent, read-only market-first audit against a staged Breeze ZIP.
 
-Input is locally authorized data and optionally normalized persisted bot traces.
-No broker, network, runtime initialization, live promotion or orders.
+Responsibilities: Read validated archive or spot CSV and optional bot traces;
+produce market-first markouts and component-replay diagnostics.
+Ownership: Offline research CLI, not the live strategy or execution runtime.
+Safety: No broker, network, live promotion or orders.
 """
 
 from __future__ import annotations

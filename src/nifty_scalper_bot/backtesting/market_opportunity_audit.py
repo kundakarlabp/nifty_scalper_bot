@@ -1,8 +1,10 @@
 """Market-first completed-bar opportunity benchmark and historical trace matching.
 
-Research only: detect independent futures structures before seeing bot events;
-reconcile by direction, family and time without inferring missing decisions or
-option fills. Underlying markouts are not trade P&L or live admission rules.
+Responsibilities: Detect market structures before seeing bot events and
+reconcile by direction, family and time.
+Ownership: Offline research benchmark, not a production strategy or gate.
+Safety: Never infer missing decisions or option fills. Underlying markouts
+are not trade P&L or live admission rules.
 """
 
 from __future__ import annotations
