@@ -277,3 +277,43 @@ def test_token_rotation_in_basket_commit_advances_subgen() -> None:
         mdm.classify_live_tick_readiness(ce, new_tok, max_age_s=60.0)["reason"]
         == "current_generation_tick_pending"
     )
+
+
+@pytest.mark.parametrize("operation", ["rotation", "reconcile", "mapping_removal"])
+@pytest.mark.parametrize("failure", ["exception", "none", "malformed"])
+def test_unavailable_position_snapshot_never_drops_existing_protection(
+    monkeypatch: pytest.MonkeyPatch, operation: str, failure: str
+) -> None:
+    ws = _FakeWebSocket()
+    mdm = MarketDataManager(kite=None, websocket=ws)
+    held, pm = _seed_protected_universe(mdm)
+    ws.set_tokens(sorted(held.values()))
+    pending_symbol = "NFO:NIFTY26DEC24300PE"
+    pending_token = held[pending_symbol]
+    old_getter = pm.get_pending_orders
+
+    def unavailable() -> Any:
+        if failure == "none":
+            return None
+        if failure == "malformed":
+            return [{}]
+        raise RuntimeError("position snapshot unavailable")
+
+    monkeypatch.setattr(pm, "get_pending_orders", unavailable)
+    ce, pe = "NFO:NIFTY26DEC24500CE", "NFO:NIFTY26DEC24500PE"
+    if operation == "rotation":
+        mdm.set_active_contract_basket(_basket(ce, 2001, pe, 2002))
+    elif operation == "reconcile":
+        mdm.reconcile_active_subscriptions({256265, 90001, 2001, 2002})
+    else:
+        mdm._remove_symbol_token_mapping(token=pending_token, reason="rotation")
+    assert pending_token in mdm.desired_tokens_snapshot()
+    assert pending_token in ws.tokens
+    assert mdm.current_live_token(pending_symbol) == pending_token
+
+    # A successful authoritative empty pending snapshot permits later pruning.
+    monkeypatch.setattr(pm, "get_pending_orders", old_getter)
+    pm._pending.clear()
+    mdm.reconcile_active_subscriptions({256265, 90001, 2001, 2002})
+    assert pending_token not in mdm.desired_tokens_snapshot()
+    assert pending_token not in ws.tokens

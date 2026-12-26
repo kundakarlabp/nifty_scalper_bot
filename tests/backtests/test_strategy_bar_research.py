@@ -2960,3 +2960,40 @@ def test_missing_underlying_history_remains_stale_in_research(tmp_path):
         futures_symbol="NFO:NIFTY26OCTFUT",
     )
     assert context["context_fresh"] is False
+
+
+def test_market_first_component_observation_does_not_change_baseline(
+    tmp_path, monkeypatch
+):
+    from nifty_scalper_bot.backtesting.strategy_research import _scenario, load_archive
+
+    first = archive(tmp_path)
+
+    class Strategy:
+        name = "ORBPro"
+        last_no_vote_reason = "test_no_trigger"
+
+        def generate_signal(self, symbol, indicators, current_price):
+            return None
+
+        @property
+        def evaluation_health(self):
+            return {"healthy": True}
+
+    monkeypatch.setattr(
+        "nifty_scalper_bot.backtesting.strategy_research.build_elite_strategies",
+        lambda settings, engine: [Strategy()],
+    )
+    from nifty_scalper_bot.config.settings import get_settings
+
+    histories, instruments, _ = load_archive(tmp_path)
+    args = (histories, instruments, get_settings().elite, 25.0)
+    baseline = _scenario(*args)
+    targets = {(first + timedelta(minutes=1), "CE")}
+    observed = _scenario(*args, market_audit_targets=targets)
+    trace = observed.pop("market_audit_observations")
+    assert observed == baseline
+    assert len(trace) == 1
+    assert trace[0]["stage"] == "no_signal"
+    assert trace[0]["reason"] == "test_no_trigger"
+    assert trace[0]["decision_at"] == (first + timedelta(minutes=1)).isoformat()

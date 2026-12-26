@@ -151,3 +151,25 @@ def test_trend_confirmed_setup_above_3_atr_still_fails_closed(monkeypatch):
 
     assert signal is None
     assert strategy.last_no_vote_reason == "distance_outside_band"
+
+
+@pytest.mark.parametrize("regime", ["RANGE", "VOLATILE", "UNKNOWN"])
+def test_nontrend_distance_rule_remains_identical_to_baseline(monkeypatch, regime):
+    indicators = _vwap_indicators(
+        atr=1.2,
+        open=102.4,
+        high=103.1,
+        low=102.3,
+        close=102.88,
+        bid=102.85,
+        ask=102.90,
+        prior_open=102.2,
+        prior_high=102.5,
+        prior_low=101.9,
+        prior_close=102.3,
+        current_price=102.88,
+        regime=regime,
+    )
+    strategy, signal = _evaluate_vwap(monkeypatch, indicators, 102.88)
+    assert signal is None
+    assert strategy.last_no_vote_reason == "distance_outside_band"

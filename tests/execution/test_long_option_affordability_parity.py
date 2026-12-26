@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from nifty_scalper_bot.execution.entry_recovery import install_entry_recovery
+from nifty_scalper_bot.execution.entry_recovery import (
+    _affordable_quantity,
+    install_entry_recovery,
+)
 from nifty_scalper_bot.execution.margin_engine import (
     MarginEngine,
     MarginInputs,
@@ -488,3 +492,28 @@ def test_canonical_live_cash_reserve_is_unchanged() -> None:
     assert decision.available == pytest.approx(CAPITAL)
     # 0.9 reserve still applies: 15_000 * 0.9 = 13_500 covers 13_000.
     assert CAPITAL * BUFFER >= required
+
+
+@pytest.mark.parametrize(
+    ("buffer", "price", "expected"),
+    [(0.4, 100.0, 0), (1.0, 230.0, 65), (0.9, 200.0, 65)],
+)
+def test_recovery_cash_reserve_matches_canonical_valid_buffer(
+    buffer: float, price: float, expected: int
+) -> None:
+    manager = _RecoveryManager(lot=65, price=price, margin=CAPITAL)
+    manager._margin_buffer = buffer
+    plan = SimpleNamespace(symbol=SYMBOL_CE, side="BUY", quantity=65)
+    live = _live_engine().plan(
+        replace(
+            _live_inputs(lot=65, price=price, balance=CAPITAL), margin_buffer=buffer
+        )
+    )
+    assert (live.quantity if live.ok else 0) == expected
+    assert _affordable_quantity(manager, plan, price) == expected
+
+
+def test_recovery_does_not_return_fractional_lot() -> None:
+    manager = _RecoveryManager(lot=65, price=80.0, margin=CAPITAL)
+    plan = SimpleNamespace(symbol=SYMBOL_CE, side="BUY", quantity=66)
+    assert _affordable_quantity(manager, plan, 80.0) == 65

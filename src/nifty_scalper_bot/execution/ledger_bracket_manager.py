@@ -18,6 +18,7 @@ Responsibilities:
 
 Boundaries: BoundBracket/core remain authoritative for protective broker actions.
 Safety: Ledger failure cannot suppress SL/TP exits; uncertain fills block new entries.
+A delayed smaller explicit cumulative fill cannot revise the confirmed ledger leg.
 All _ledger_blocked state reads, writes, and snapshots are guarded by self._lock.
 """
 
@@ -314,14 +315,17 @@ class LedgerBracketManager(CanonicalBracketManager):
             )
         except (TypeError, ValueError):
             return False
-        if (
-            registered <= 0
-            or requested <= 0
-            or reported > requested
-            or reported == registered
-        ):
+        if registered <= 0 or requested <= 0 or reported > requested:
             return False
-        if not self._reconcile_entry_fill_quantity(bracket, reported):
+        with self._lock:
+            evidence_before = bracket.broker_confirmed_entry_quantity
+            reconciled = self._reconcile_entry_fill_quantity(bracket, reported)
+            evidence_changed = (
+                bracket.broker_confirmed_entry_quantity != evidence_before
+            )
+        if not reconciled:
+            if evidence_changed and bracket.entry_confirmed:
+                self.save_state()
             return False
 
         if bool(getattr(bracket, "entry_confirmed", False)):
@@ -393,6 +397,21 @@ class LedgerBracketManager(CanonicalBracketManager):
         self, order_id: str, fill_price: float, filled_qty: int | None = None
     ) -> None:
         bracket = self.get_bracket(order_id)
+        reported = self._positive_filled_quantity(filled_qty)
+        with self._lock:
+            if (
+                bracket is not None
+                and reported is not None
+                and reported < bracket.broker_confirmed_entry_quantity
+            ):
+                _core.LOGGER.warning(
+                    "BRACKET_REGRESSIVE_ENTRY_FILL_IGNORED "
+                    "order_id=%s reported=%s confirmed=%s",
+                    order_id,
+                    reported,
+                    bracket.broker_confirmed_entry_quantity,
+                )
+                return
         quantity_reconciled = self._reconcile_confirmed_entry_quantity(
             order_id,
             bracket,

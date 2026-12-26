@@ -1038,7 +1038,7 @@ def test_directional_volatile_requires_executable_retest(monkeypatch, side, mode
         {"bid": None},
         {"bid": 102.0, "ask": 102.1},
         {"bid": 103.1},
-        {"bid": 116.0, "ask": 116.1, "high": 116.2, "close": 116.0},
+        {"bid": 110.0, "ask": 110.1},
         {"ask": float("nan")},
         {"data_age_seconds": None},
         {"data_age_seconds": 30.0},

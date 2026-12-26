@@ -13,8 +13,11 @@ admission and the cost-inclusive budget. Protective exits remain distinct;
 manual loss allowance rebases are at most once per IST trading day, durable,
 and never bypass live exposure, margin, loss streak or protective exits.
 _build_snapshot preserves the frozen max_day_loss ceiling instead of shrinking
-it from post-purchase free cash, and can_trade never lets soft_override bypass
-a tripped breaker or invert STALE handling.
+it from post-purchase free cash. can_trade never lets soft_override bypass
+a breaker, non-STALE risk reasons, or cooldown. Soft session overrides
+cannot suppress a newly tripped hard loss/exposure breaker. RiskState updates loss
+accounting independently of optional metrics and preserves non-quote blocks
+while awaiting the first tick.
 """
 
 from __future__ import annotations
@@ -1029,10 +1032,6 @@ class RiskManager:
         if self._breaker_tripped:
             return False
 
-        soft_override = bool(
-            self._soft_override
-            or os.getenv("RISK__SOFT_OVERRIDE", "false").lower() == "true"
-        )
         allowed, reasons = self.risk_gate_should_trade()
 
         # [FIX] Do NOT hard-block on transient STALE alone (and never invert
@@ -1043,10 +1042,10 @@ class RiskManager:
                     "Soft STALE detected — allowing trade with caution",
                     extra={"symbol": symbol, "event": "soft_stale_override"},
                 )
-            elif not soft_override:
+            else:
                 return False
 
-        if not soft_override and self.cooldown_remaining() > 0:
+        if self.cooldown_remaining() > 0:
             return False
 
         return True
@@ -1962,16 +1961,8 @@ class RiskManager:
             self._trip_breaker(self._format_switch_reason(reason))
 
     def _trip_breaker(self, reason: str) -> None:  # pragma: no cover
-        # [FIX] Nuclear Override: use cached _soft_override field; fall back to env for
-        # cases where reset_on_start() was not yet called (e.g. early __post_init__).
-        if self._soft_override or os.getenv("RISK__SOFT_OVERRIDE", "false").lower() == "true":
-            if not getattr(self, "_override_log_sent", False):
-                self._logger.warning(
-                    f"🛡️ BREAKER TRIED TO TRIP BUT WAS BLOCKED BY OVERRIDE. Reason: {reason}"
-                )
-                self._override_log_sent = True
-            return
-
+        # A session/soft override must not suppress a new authoritative loss
+        # or exposure breach and its protective alert/flatten callback.
         if self._breaker_tripped:
             return
         self._breaker_tripped = True
@@ -2163,15 +2154,6 @@ class RiskState:
 
     def on_trade_update(self, realized_pnl: float, unrealized_pnl: float) -> None:
         """Record realized/unrealized PnL for drawdown tracking."""
-        try:
-            METRICS.set_pnl_breakdown(
-                book="primary", realized=realized_pnl, unrealized=unrealized_pnl
-            )
-        except Exception:
-            get_logger(__name__).exception(
-                "Unhandled exception in risk state", exc_info=True
-            )
-            raise
         equity = realized_pnl + unrealized_pnl
         if not self._initialized_equity:
             self._peak_equity = equity
@@ -2197,6 +2179,14 @@ class RiskState:
         else:
             self._reasons.discard("LOSER_STREAK")
 
+        # Optional telemetry must not prevent the authoritative risk update.
+        try:
+            METRICS.set_pnl_breakdown(
+                book="primary", realized=realized_pnl, unrealized=unrealized_pnl
+            )
+        except Exception:
+            get_logger(__name__).exception("Risk PnL telemetry update failed")
+
     def should_trade(self, now_ns: int | None = None) -> tuple[bool, frozenset[str]]:
         """Return whether trading is allowed and current block reasons."""
         if now_ns is None:
@@ -2221,8 +2211,9 @@ class RiskState:
                     stale_reason = "STALE"
         else:
             if self._last_tick_ns < 0:
-                # [FIX] Do not block before first tick — allow system to bootstrap
-                return True, frozenset()
+                # The first-tick exemption applies only to quote staleness,
+                # not to confirmed drawdown or loss-streak reasons.
+                return not self._reasons, frozenset(self._reasons)
 
             else:
                 age_ms = (now_ns - self._last_tick_ns) / 1_000_000

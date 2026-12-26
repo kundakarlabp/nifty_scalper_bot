@@ -7,7 +7,7 @@ Runtime role:
 - Consumes clean token sets from MDM; ignores data callbacks from retired sessions.
 - Detects silent or stale subscribed streams; pong alone cannot restore readiness.
 - Best-effort ticker close failures during connect/reconnect never abort retry
-  scheduling; empty batches or failed MDM dispatch cannot restore healthy state.
+  scheduling; empty, malformed or undelivered batches cannot restore health.
 - set_order_update_callback delivers Kite account order postbacks serially to
   the canonical order owner off the market tick thread.
 - Must not contain futures/options business logic."""
@@ -15,6 +15,7 @@ Runtime role:
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import threading
 import time
@@ -989,9 +990,29 @@ class WebSocketManager:
         # Make their instant explicit before shared market-time normalization.
         # Copy only affected ticks so raw packet evidence stays unchanged.
         normalized_ticks = ticks
+        has_market_tick = False
         for index, tick in enumerate(ticks):
             if not isinstance(tick, dict):
                 continue
+            if not has_market_tick:
+                try:
+                    raw_token = tick.get("instrument_token", 0)
+                    raw_ltp = tick.get("last_price", tick.get("ltp", 0))
+                    if raw_token is None or raw_ltp is None:
+                        raise ValueError("missing tick token or price")
+                    token = float(raw_token)
+                    ltp = float(raw_ltp)
+                    has_market_tick = (
+                        not isinstance(raw_token, bool)
+                        and not isinstance(raw_ltp, bool)
+                        and math.isfinite(token)
+                        and token > 0
+                        and token.is_integer()
+                        and math.isfinite(ltp)
+                        and ltp > 0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
             corrected = tick
             for field in ("exchange_timestamp", "last_trade_time", "timestamp"):
                 stamp = tick.get(field)
@@ -1023,49 +1044,56 @@ class WebSocketManager:
         if not ticks or process_failed:
             return
 
-        now = time.monotonic()
-        self._last_tick_mono = now
-        self._last_pong_mono = now
-        restored = not self._connected.is_set() or (
-            self._state != ConnectionState.CONNECTED
-        )
-        self._connected.set()
-        self._state = ConnectionState.CONNECTED
-        self._stream_health = "healthy"
-        self._circuit.failures = 0
-        self._circuit.open_until_mono = 0.0
-        if restored:
-            self._logger.info(
-                "WEBSOCKET_CONNECTION_RESTORED_BY_TICK",
-                extra={"event": "WEBSOCKET_CONNECTION_RESTORED_BY_TICK"},
+        # Retain ordinary batch/callback routing for token-only observations,
+        # but only a usable market tick can prove transport recovery.
+        if has_market_tick:
+            now = time.monotonic()
+            self._last_tick_mono = now
+            self._last_pong_mono = now
+            restored = not self._connected.is_set() or (
+                self._state != ConnectionState.CONNECTED
             )
+            self._connected.set()
+            self._state = ConnectionState.CONNECTED
+            self._stream_health = "healthy"
+            self._circuit.failures = 0
+            self._circuit.open_until_mono = 0.0
+            if restored:
+                self._logger.info(
+                    "WEBSOCKET_CONNECTION_RESTORED_BY_TICK",
+                    extra={"event": "WEBSOCKET_CONNECTION_RESTORED_BY_TICK"},
+                )
 
-        update_authoritative = getattr(
-            market_data_manager, "update_authoritative_ticks", None
-        )
-        if callable(update_authoritative):
-            try:
-                update_authoritative(ticks)
-            except Exception as exc:
-                self._logger.error("Failure in _on_ticks.update_authoritative: %s", exc)
-
-        if self._fallback_active and self._fallback_stop_callback is not None:
-            self._fallback_active = False
-            try:
-                self._fallback_stop_callback()
-            except Exception as exc:
-                self._logger.error("Failure in _on_ticks.fallback_stop: %s", exc)
-
-        if not self._first_tick_logged:
-            first = ticks[0]
-            first_token = (
-                first.get("instrument_token", "?") if isinstance(first, dict) else "?"
+            update_authoritative = getattr(
+                market_data_manager, "update_authoritative_ticks", None
             )
-            self._first_tick_logged = True
-            self._logger.info(
-                "FIRST_TICK_RECEIVED instrument_token=%s — pipeline is live",
-                first_token,
-            )
+            if callable(update_authoritative):
+                try:
+                    update_authoritative(ticks)
+                except Exception as exc:
+                    self._logger.error(
+                        "Failure in _on_ticks.update_authoritative: %s", exc
+                    )
+
+            if self._fallback_active and self._fallback_stop_callback is not None:
+                self._fallback_active = False
+                try:
+                    self._fallback_stop_callback()
+                except Exception as exc:
+                    self._logger.error("Failure in _on_ticks.fallback_stop: %s", exc)
+
+            if not self._first_tick_logged:
+                first = ticks[0]
+                first_token = (
+                    first.get("instrument_token", "?")
+                    if isinstance(first, dict)
+                    else "?"
+                )
+                self._first_tick_logged = True
+                self._logger.info(
+                    "FIRST_TICK_RECEIVED instrument_token=%s — pipeline is live",
+                    first_token,
+                )
 
         if dispatched_to_mdm:
             return

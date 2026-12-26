@@ -741,3 +741,24 @@ def test_failed_entry_terminal_callback_is_transition_scoped() -> None:
             "reason": "rejected",
         }
     ]
+
+
+@pytest.mark.parametrize("average", [float("nan"), float("inf")])
+def test_nonfinite_broker_average_cannot_confirm_partial_protection(
+    average: float,
+) -> None:
+    manager = _PartialManager()
+    order = _Order()
+    manager._update_from_response(
+        order,
+        {
+            "status": "PARTIALLY_FILLED",
+            "filled_quantity": 50,
+            "pending_quantity": 50,
+            "average_price": average,
+        },
+    )
+    assert manager.confirmed == []
+    assert (
+        manager._last_order_decision["block_reason"] == "entry_reconciliation_pending"
+    )

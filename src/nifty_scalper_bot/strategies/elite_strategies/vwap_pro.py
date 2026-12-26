@@ -42,7 +42,8 @@ Accepted ordinary LIVE TREND continuations emit that verified ask and its
 entry-band metrics, preserving the existing structural target and risk distance.
 A strict TREND continuation can correct an outlying LTP distance veto using
 an in-band executable ask, using the existing 3 ATR trend ceiling when
-strong fresh trend context independently qualifies. No local anchor change.
+strong fresh canonical TREND context independently qualifies. Other regimes
+retain their prior limits. No local anchor change.
 The existing distance-rejection branch attributes a known thesis reset or
 fresh opposing underlying direction without changing admission or state.
 Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
@@ -756,6 +757,13 @@ class VWAPProStrategy(EliteStrategy):
             trend_momentum_regime = normalize_regime(
                 indicators.get("regime") or indicators.get("market_regime")
             )
+            # Align the candidate limits only for the strict, strong TREND
+            # contract. A locally guarded UNKNOWN is not authoritative TREND.
+            strict_trend_distance_alignment = bool(
+                self._strict_continuation_enabled
+                and trend_momentum_regime is MarketRegime.TREND
+                and strong_fresh_trend_context
+            )
             guarded_unknown = bool(
                 _isolated_broker_replay()
                 and trend_momentum_regime is MarketRegime.UNKNOWN
@@ -797,12 +805,12 @@ class VWAPProStrategy(EliteStrategy):
                 ask_atr = max(atr, ask * 0.01, 1.0)
                 trend_distance_atr_mult = (
                     effective_quality_max_distance_atr
-                    if strong_fresh_trend_context
+                    if strict_trend_distance_alignment
                     else self._max_atr_distance_mult
                 )
                 trend_ask_recovery_atr_limit = (
                     effective_quality_max_distance_atr
-                    if strong_fresh_trend_context
+                    if strict_trend_distance_alignment
                     else self._quality_max_distance_atr
                 )
                 ltp_band = max(
@@ -832,7 +840,7 @@ class VWAPProStrategy(EliteStrategy):
             near_configured_vwap = distance_pct <= configured_proximity_fraction
             allowed_distance_atr_mult = (
                 effective_quality_max_distance_atr
-                if strong_fresh_trend_context
+                if strict_trend_distance_alignment
                 else self._max_atr_distance_mult
             )
             allowed_distance = max(
@@ -1658,7 +1666,7 @@ class VWAPProStrategy(EliteStrategy):
                     close_location = (close - current_low) / (current_high - current_low)
                     continuation_distance_limit = (
                         effective_quality_max_distance_atr
-                        if strong_fresh_trend_context
+                        if strict_trend_distance_alignment
                         else self._quality_max_distance_atr
                     )
                     if (
@@ -1860,7 +1868,7 @@ class VWAPProStrategy(EliteStrategy):
                             quote_atr = max(atr, ask * 0.01, 1.0)
                             quote_distance_atr_mult = (
                                 effective_quality_max_distance_atr
-                                if strong_fresh_trend_context
+                                if strict_trend_distance_alignment
                                 else self._max_atr_distance_mult
                             )
                             quote_distance_fraction = max(
@@ -2101,7 +2109,7 @@ class VWAPProStrategy(EliteStrategy):
                     self._max_distance_fraction,
                     (
                         effective_quality_max_distance_atr
-                        if strong_fresh_trend_context
+                        if strict_trend_distance_alignment
                         else self._max_atr_distance_mult
                     )
                     * distance_atr_reference

@@ -341,3 +341,34 @@ def test_fill_ledger_and_broker_resize_failure_remain_fail_closed(
     assert bracket.exchange_stop_degraded_reason == "modify_failed"
     assert bracket.bracket_id in manager._ledger_blocked
     assert manager.order_manager.place_order.call_count == 1
+
+
+def test_delayed_smaller_confirmed_fill_never_shrinks_protection(
+    monkeypatch, tmp_path
+) -> None:
+    manager = _manager(monkeypatch, tmp_path)
+    manager.confirm_entry_fill("entry-partial", 100.0, 30)
+    manager.confirm_entry_fill("entry-partial", 102.0, 65)
+    bracket, entry = _entry_fill(manager)
+    stop_before = bracket.sl_trigger_price
+    manager.confirm_entry_fill("entry-partial", 100.0, 30)
+    bracket, entry = _entry_fill(manager)
+    assert bracket.quantity == 65
+    assert bracket.remaining_quantity == 65
+    assert bracket.entry_price == 102.0
+    assert bracket.sl_trigger_price == stop_before
+    assert entry.quantity == 65
+    assert entry.price == 102.0
+
+
+def test_confirmed_quantity_evidence_survives_restore(monkeypatch, tmp_path) -> None:
+    manager = _manager(monkeypatch, tmp_path)
+    manager.confirm_entry_fill("entry-partial", 102.0, 65)
+    bracket, _entry = _entry_fill(manager)
+    restored = manager._decode_restored_bracket("entry-partial", bracket.to_dict())
+    assert restored.broker_confirmed_entry_quantity == 65
+    with manager._lock:
+        manager._brackets["entry-partial"] = restored
+    manager.confirm_entry_fill("entry-partial", 100.0, 30)
+    assert restored.quantity == 65
+    assert restored.entry_price == 102.0
