@@ -1303,10 +1303,10 @@ def test_orb_immutable_breakout_volume_failure_remains_terminal(
     assert strategy.generate_signal(CE, context, 50.0) is None
     assert "underlying_volume_confirmation" in strategy.last_structural_failure_reasons
     key = ("2026-09-01", FUTURE, "CE")
-    assert strategy._events[key]["status"] == "CONTRACT_REJECTED"
+    assert strategy._events[key]["status"] == "INVALIDATED"
     context["futures_vwap_slope"] = 1.0
     assert strategy.generate_signal(CE, context, 50.0) is None
-    assert strategy._events[key]["status"] == "CONTRACT_REJECTED"
+    assert strategy._events[key]["status"] == "INVALIDATED"
 
 
 def test_first_post_range_futures_bar_evaluated_once_across_strike_rotation(

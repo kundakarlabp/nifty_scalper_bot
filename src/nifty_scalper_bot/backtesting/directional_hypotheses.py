@@ -366,10 +366,11 @@ class ArchivedDirectionalHypothesis:
 
 
 class ORBRangeScaledResearch(ORBProStrategy):
-    """Research-only 15-minute range scaled to its 1-minute volatility horizon.
+    """Research comparison of raw 1-minute versus window-scaled opening-range ATR.
 
-    Does not change the production ORB class, thresholds, volume confirmation,
-    direction resolution, breakout logic, or broker execution behavior.
+    Production ORBPro now window-scales opening-range width. Direct evidence
+    calls may still supply a 1-minute-normalized width; generate_signal already
+    receives the production-scaled value and must not scale it again.
     """
 
     def __init__(self, config: Any, indicator_engine: IndicatorEngine) -> None:
@@ -393,13 +394,12 @@ class ORBRangeScaledResearch(ORBProStrategy):
             "volume_ratio": volume_ratio,
             "indicators": indicators,
         }
+        window_scale = math.sqrt(max(1, int(self._cfg.orb_minutes)))
         raw = super()._structural_evidence(
-            **inputs, opening_range_atr=opening_range_atr
+            **inputs, opening_range_atr=opening_range_atr * window_scale
         )
         normalized = super()._structural_evidence(
-            **inputs,
-            opening_range_atr=opening_range_atr
-            / math.sqrt(max(1, int(self._cfg.orb_minutes))),
+            **inputs, opening_range_atr=opening_range_atr
         )
         self.research_gate_counts["evaluated"] += 1
         self.research_gate_counts["raw_all_pass"] += int(raw[0])

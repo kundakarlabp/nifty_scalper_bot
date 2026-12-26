@@ -9,6 +9,9 @@ Responsibilities:
 
 Boundaries: No spot-volume proxy, option-led direction, or future-candle access.
 Safety: Missing data fail closed; immutable breakout failures remain terminal.
+Opening-range width is normalized to the ORB window ATR scale, and failed
+underlying structural evidence invalidates the setup rather than labeling it
+as an option-contract rejection.
 """
 
 from __future__ import annotations
@@ -115,6 +118,48 @@ class ORBProStrategy(EliteStrategy):
         completed-bar evidence. They must remain terminal rejections.
         """
         return self.last_structural_failure_reasons == ("futures_vwap_slope_alignment",)
+
+    def _reject_unemitted_signal(
+        self,
+        event: dict[str, Any],
+        *,
+        setup_id: str,
+        symbol: str,
+        side: str,
+    ) -> None:
+        """Terminate a failed setup with the owning lifecycle stage.
+
+        Underlying ORB structural evidence is not an option-contract defect.
+        Premium-stop geometry failures remain contract rejections.
+        """
+        structural_failure = bool(
+            self.last_structural_failure_reasons
+            or getattr(self, "last_no_vote_reason", None)
+            in {
+                "orb_structural_contract_not_passed",
+                "underlying_context_stale",
+            }
+        )
+        if structural_failure:
+            event["status"] = "INVALIDATED"
+            transition_setup(
+                SetupStage.INVALIDATED,
+                strategy="ORBPro",
+                setup_id=setup_id,
+                symbol=symbol,
+                side=side,
+                reason="orb_structural_evidence_rejected",
+            )
+            return
+        event["status"] = "CONTRACT_REJECTED"
+        transition_setup(
+            SetupStage.CONTRACT_REJECTED,
+            strategy="ORBPro",
+            setup_id=setup_id,
+            symbol=symbol,
+            side=side,
+            reason="orb_structural_contract_rejected",
+        )
 
     def notify_entry_accepted(self, side: str, *, setup_id: str | None = None) -> None:
         """Consume an ORB setup only after the canonical entry-accepted callback."""
@@ -582,9 +627,18 @@ class ORBProStrategy(EliteStrategy):
         current_penetration_atr = abs(current_underlying - boundary) / max(
             current_underlying_atr, 1e-9
         )
+        # The balanced-range gate is expressed in window-scale ATR units.
+        # A 15-minute opening range must not be divided by 1-minute ATR.
+        orb_bars = max(
+            1, int(snapshot.get("orb_minutes") or self._cfg.orb_minutes or 1)
+        )
+        opening_range_window_atr = max(
+            breakout_underlying_atr * math.sqrt(orb_bars),
+            1e-9,
+        )
         opening_range_atr = (
             float(snapshot["orb_high"]) - float(snapshot["orb_low"])
-        ) / max(breakout_underlying_atr, 1e-9)
+        ) / opening_range_window_atr
         direction = str(
             indicators.get("underlying_direction_bias")
             or indicators.get("direction_bias")
@@ -994,14 +1048,11 @@ class ORBProStrategy(EliteStrategy):
                             self._last_bar_by_key[key] = last_bar
                         self._no_vote("orb_futures_vwap_slope_not_aligned")
                         return None
-                    event["status"] = "CONTRACT_REJECTED"
-                    transition_setup(
-                        SetupStage.CONTRACT_REJECTED,
-                        strategy="ORBPro",
+                    self._reject_unemitted_signal(
+                        event,
                         setup_id=setup_id,
                         symbol=symbol,
                         side=side,
-                        reason="orb_structural_contract_rejected",
                     )
                     return None
                 return signal
@@ -1140,14 +1191,11 @@ class ORBProStrategy(EliteStrategy):
                     self._last_bar_by_key[key] = last_bar
                 self._no_vote("orb_futures_vwap_slope_not_aligned")
                 return None
-            event["status"] = "CONTRACT_REJECTED"
-            transition_setup(
-                SetupStage.CONTRACT_REJECTED,
-                strategy="ORBPro",
+            self._reject_unemitted_signal(
+                event,
                 setup_id=setup_id,
                 symbol=symbol,
                 side=side,
-                reason="orb_structural_contract_rejected",
             )
             return None
         return signal
