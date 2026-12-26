@@ -5,9 +5,9 @@ Responsibilities: Verify writer sidecars and isolate original process epochs;
 reconcile every IST-day decision through candidate-inclusion and setup-ID
 denominators, report missing selected quote context by role, and measure exact-
 contract forward quote coverage without crossing a restart or basket change.
-Independently classify recorded five-level WS FULL observations against the
-captured instrument catalog and active selected-contract phase; these stricter
-quote markouts are NOT exchange fill or live execution evidence.
+Independently classify recorded five-level WS FULL observations using the
+recorded transport and depth provenance, captured catalog and selected phase.
+These stricter quote markouts are NOT exchange fill or live execution evidence.
 Boundaries: Offline SHADOW-only, no broker or network calls and no live changes.
 Safety: Missing quote paths, incomplete segment fidelity and absent fills never
 become synthesized outcomes or a strategy-promotion recommendation.
@@ -116,7 +116,14 @@ def _recorded_full_book_quote(
     tick: Mapping[str, Any], expected_token: int | None
 ) -> tuple[str, tuple[float, float] | None]:
     """Approve only exact-token, two-sided five-level original WS FULL books."""
-    if str(tick.get("source") or "").lower() != "ws_full":
+    # MDM stores WebSocket transport in source and book provenance in
+    # bid_ask_source. Older normalized records may use source=ws_full alone.
+    source = str(tick.get("source") or "").lower()
+    book_source = str(tick.get("bid_ask_source") or "").lower()
+    if not (
+        (source == "ws" and book_source == "ws_full")
+        or (source == "ws_full" and book_source in {"", "ws_full"})
+    ):
         return "non_full_ws_source", None
     if tick.get("depth_available") is not True:
         return "depth_unavailable", None

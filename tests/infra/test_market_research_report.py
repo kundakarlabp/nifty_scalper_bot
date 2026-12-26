@@ -1237,6 +1237,10 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
                     "writer_integrity_verified": True,
                     "selected_quote_context_available": True,
                     "full_book_token_verified_ticks": 100,
+                    "full_book_tick_reasons": {
+                        "recorded_full_book_token_verified": 100,
+                        "non_full_ws_source": 35,
+                    },
                     "archive_sha256": digest,
                     "symbol": "PRIVATE",
                     "raw_quote": {"ask": 123},
@@ -1267,9 +1271,28 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
     assert epoch["epoch_index"] == 1
     assert epoch["selected_quote_context_available"] is True
     assert epoch["full_book_token_verified_ticks"] == 100
+    assert epoch["full_book_tick_reasons"] == {
+        "recorded_full_book_token_verified": 100,
+        "non_full_ws_source": 35,
+    }
+    assert epoch["selected_option_full_book_candidate_ticks"] == 135
     assert all(row["promotion_eligible"] is False for row in (header, epoch))
     assert "PRIVATE" not in str(lines)
     assert "raw_quote" not in str(lines)
+    for invalid_counts in (
+        {"PRIVATE": 35},
+        {"recorded_full_book_token_verified": 99},
+        {"recorded_full_book_token_verified": 100, "depth_unavailable": -1},
+        {"recorded_full_book_token_verified": 100, "depth_unavailable": True},
+        {"recorded_full_book_token_verified": 100, "depth_unavailable": 101},
+        None,
+    ):
+        status["epoch_audit"]["epochs"][0]["full_book_tick_reasons"] = invalid_counts
+        invalid_lines = runtime_research_log_lines(status)
+        invalid_epoch = json.loads(invalid_lines[1].split(" ", 1)[1])
+        assert "full_book_tick_reasons" not in invalid_epoch
+        assert "selected_option_full_book_candidate_ticks" not in invalid_epoch
+        assert "PRIVATE" not in str(invalid_lines)
 
 
 def test_original_epoch_audit_failed_status_does_not_invent_eligible_epoch():
