@@ -18,8 +18,8 @@ and apply 25 bps per side. Preserve completed rebreak evidence for review.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
-retained readiness/evaluation counters, original-epoch audit status and tape
-digests, never raw tapes or fills.
+retained readiness/evaluation counters, original-epoch audit status, bounded
+full-book rejection counts and tape digests, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1608,6 +1608,35 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     "independent_setups",
                 ),
             )
+            # The worker already retains this partition of selected-option
+            # ticks. Export only its fixed vocabulary and reconciled counts.
+            counts = epoch.get("full_book_tick_reasons")
+            allowed_reasons = {
+                "non_full_ws_source",
+                "depth_unavailable",
+                "quote_not_tradable",
+                "selected_catalog_token_unverified",
+                "tick_instrument_token_missing",
+                "tick_instrument_token_mismatch",
+                "five_level_depth_missing",
+                "five_level_depth_invalid",
+                "five_level_order_invalid",
+                "top_of_book_depth_conflict",
+                "recorded_full_book_token_verified",
+            }
+            event_count = row.get("event_count")
+            verified_count = row.get("full_book_token_verified_ticks")
+            if (
+                isinstance(counts, Mapping)
+                and counts.keys() <= allowed_reasons
+                and all(type(n) is int and n >= 0 for n in counts.values())
+                and type(event_count) is int
+                and type(verified_count) is int
+                and counts.get("recorded_full_book_token_verified", 0) == verified_count
+                and sum(counts.values()) <= event_count
+            ):
+                row["full_book_tick_reasons"] = dict(counts)
+                row["selected_option_full_book_candidate_ticks"] = sum(counts.values())
             row.update(
                 id=header.get("id"),
                 date=header.get("session_date_ist"),

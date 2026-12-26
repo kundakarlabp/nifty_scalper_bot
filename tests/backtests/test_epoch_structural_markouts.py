@@ -344,6 +344,39 @@ def test_recorded_full_book_requires_actual_token_and_all_five_levels():
     )
 
 
+def test_recorded_full_book_uses_mdm_transport_and_explicit_depth_provenance():
+    from nifty_scalper_bot.data.market_data_manager import MarketDataManager
+
+    mdm = MarketDataManager(kite=None)
+    raw = dict(
+        _tick(_CE1),
+        timestamp=datetime.fromisoformat("2026-12-24T09:30:00+05:30"),
+    )
+    # The canonical live normalizer records transport and depth separately.
+    live = mdm.normalize_live_tick(raw, source="ws_full")
+    assert live is not None
+    assert live["source"] == "ws"
+    assert live["bid_ask_source"] == "ws_full"
+    assert audit._recorded_full_book_quote(live, _TOKENS[_CE1]) == (
+        "recorded_full_book_token_verified",
+        (99.0, 101.0),
+    )
+    for invalid in (
+        dict(live, bid_ask_source="quote"),
+        {key: value for key, value in live.items() if key != "bid_ask_source"},
+        dict(live, source="rest"),
+        dict(live, source="poll"),
+        dict(live, source="ws_full", bid_ask_source="quote"),
+    ):
+        assert audit._recorded_full_book_quote(invalid, _TOKENS[_CE1]) == (
+            "non_full_ws_source",
+            None,
+        )
+    assert audit._recorded_full_book_quote(
+        dict(live, instrument_token=999), _TOKENS[_CE1]
+    )[0] == ("tick_instrument_token_mismatch")
+
+
 def test_catalog_token_requires_continuous_snapshot_identity():
     snapshot = _snapshot(_CE1)
     catalog = audit._recorded_option_tokens(snapshot)
