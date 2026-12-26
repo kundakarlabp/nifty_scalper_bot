@@ -2,7 +2,7 @@
 """Run independent, read-only market-first audit against a staged Breeze ZIP.
 
 Responsibilities: Read validated archive or spot CSV and optional bot traces;
-produce market-first markouts and component-replay diagnostics.
+produce market-first markouts and family-attributed component-replay diagnostics.
 Ownership: Offline research CLI, not the live strategy or execution runtime.
 Safety: No broker, network, live promotion or orders.
 """
@@ -30,6 +30,7 @@ from nifty_scalper_bot.backtesting.market_opportunity_audit import (
     MINUTE,
     MarketOpportunity,
     discover_market_opportunities,
+    reconcile_component_observations,
     reconcile_market_opportunities,
     underlying_markout,
 )
@@ -211,33 +212,16 @@ def run(
                     component_error = str(exc)
             for o, record in zip(opportunities, audit["opportunities"]):
                 if component_replay:
-                    selected = [
-                        row
-                        for row in observations
-                        if row["side"] == o.side
-                        and o.decision_at
-                        <= datetime.fromisoformat(row["decision_at"])
-                        < o.decision_at + 5 * MINUTE
-                    ]
-                    stages = {row["stage"] for row in selected}
-                    record["component_observations"] = selected
-                    record["component_status"] = (
-                        "replay_unavailable"
-                        if component_error
-                        else (
-                            "modeled_fill"
-                            if "modeled_fill" in stages
-                            else (
-                                "component_signal"
-                                if "component_signal" in stages
-                                else (
-                                    "evaluated_without_signal"
-                                    if "no_signal" in stages
-                                    else "no_component_evaluation_observed"
-                                )
+                    if component_error:
+                        record["component_status"] = "replay_unavailable"
+                    else:
+                        record.update(
+                            reconcile_component_observations(
+                                o,
+                                observations,
+                                available_strategies=component_strategies,
                             )
                         )
-                    )
                 record["day"] = str(day)
                 record["underlying_outcome"] = underlying_markout(o, futures)
                 option = option_data.get(o.side)
