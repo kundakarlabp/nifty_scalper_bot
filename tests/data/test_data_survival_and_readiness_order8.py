@@ -177,6 +177,36 @@ def test_ws_on_ticks_does_not_mark_healthy_when_dispatch_fails_or_empty() -> Non
     assert manager._circuit.failures == 3
 
 
+@pytest.mark.parametrize(
+    "ticks",
+    [
+        [{}],
+        ["invalid"],
+        [{"instrument_token": 0, "last_price": 200.0}],
+        [{"instrument_token": 100, "last_price": float("nan")}],
+        [{"instrument_token": 100, "last_price": 0.0}],
+    ],
+)
+def test_ws_invalid_batch_cannot_restore_health_or_stop_fallback(ticks: list) -> None:
+    ticker = Mock()
+    manager = WebSocketManager("test-key", "test-session", tokens=[100])
+    manager._ticker = ticker
+    manager._state = ConnectionState.RECONNECTING
+    manager._stream_health = "degraded"
+    manager._circuit.failures = 3
+    manager._fallback_active = True
+    manager._fallback_stop_callback = Mock()
+    manager._market_data_manager = Mock()
+
+    manager._on_ticks(ticker, ticks)
+
+    assert not manager.is_connected()
+    assert manager._stream_health == "degraded"
+    assert manager._circuit.failures == 3
+    assert manager._fallback_active
+    manager._fallback_stop_callback.assert_not_called()
+
+
 def test_app_health_session_refresh_uses_mdm_broker_or_om_broker() -> None:
     from nifty_scalper_bot.core import app as app_module
 
