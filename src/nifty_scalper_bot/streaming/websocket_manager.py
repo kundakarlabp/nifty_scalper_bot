@@ -1024,10 +1024,6 @@ class WebSocketManager:
                 if normalized_ticks is ticks:
                     normalized_ticks = list(ticks)
                 normalized_ticks[index] = corrected
-        # Malformed/control-only batches cannot prove market feed recovery.
-        # Actual per-symbol freshness and depth remain owned by MDM.
-        if not has_market_tick:
-            return
         ticks = normalized_ticks
 
         market_data_manager = getattr(self, "_market_data_manager", None)
@@ -1048,49 +1044,56 @@ class WebSocketManager:
         if not ticks or process_failed:
             return
 
-        now = time.monotonic()
-        self._last_tick_mono = now
-        self._last_pong_mono = now
-        restored = not self._connected.is_set() or (
-            self._state != ConnectionState.CONNECTED
-        )
-        self._connected.set()
-        self._state = ConnectionState.CONNECTED
-        self._stream_health = "healthy"
-        self._circuit.failures = 0
-        self._circuit.open_until_mono = 0.0
-        if restored:
-            self._logger.info(
-                "WEBSOCKET_CONNECTION_RESTORED_BY_TICK",
-                extra={"event": "WEBSOCKET_CONNECTION_RESTORED_BY_TICK"},
+        # Retain ordinary batch/callback routing for token-only observations,
+        # but only a usable market tick can prove transport recovery.
+        if has_market_tick:
+            now = time.monotonic()
+            self._last_tick_mono = now
+            self._last_pong_mono = now
+            restored = not self._connected.is_set() or (
+                self._state != ConnectionState.CONNECTED
             )
+            self._connected.set()
+            self._state = ConnectionState.CONNECTED
+            self._stream_health = "healthy"
+            self._circuit.failures = 0
+            self._circuit.open_until_mono = 0.0
+            if restored:
+                self._logger.info(
+                    "WEBSOCKET_CONNECTION_RESTORED_BY_TICK",
+                    extra={"event": "WEBSOCKET_CONNECTION_RESTORED_BY_TICK"},
+                )
 
-        update_authoritative = getattr(
-            market_data_manager, "update_authoritative_ticks", None
-        )
-        if callable(update_authoritative):
-            try:
-                update_authoritative(ticks)
-            except Exception as exc:
-                self._logger.error("Failure in _on_ticks.update_authoritative: %s", exc)
-
-        if self._fallback_active and self._fallback_stop_callback is not None:
-            self._fallback_active = False
-            try:
-                self._fallback_stop_callback()
-            except Exception as exc:
-                self._logger.error("Failure in _on_ticks.fallback_stop: %s", exc)
-
-        if not self._first_tick_logged:
-            first = ticks[0]
-            first_token = (
-                first.get("instrument_token", "?") if isinstance(first, dict) else "?"
+            update_authoritative = getattr(
+                market_data_manager, "update_authoritative_ticks", None
             )
-            self._first_tick_logged = True
-            self._logger.info(
-                "FIRST_TICK_RECEIVED instrument_token=%s — pipeline is live",
-                first_token,
-            )
+            if callable(update_authoritative):
+                try:
+                    update_authoritative(ticks)
+                except Exception as exc:
+                    self._logger.error(
+                        "Failure in _on_ticks.update_authoritative: %s", exc
+                    )
+
+            if self._fallback_active and self._fallback_stop_callback is not None:
+                self._fallback_active = False
+                try:
+                    self._fallback_stop_callback()
+                except Exception as exc:
+                    self._logger.error("Failure in _on_ticks.fallback_stop: %s", exc)
+
+            if not self._first_tick_logged:
+                first = ticks[0]
+                first_token = (
+                    first.get("instrument_token", "?")
+                    if isinstance(first, dict)
+                    else "?"
+                )
+                self._first_tick_logged = True
+                self._logger.info(
+                    "FIRST_TICK_RECEIVED instrument_token=%s — pipeline is live",
+                    first_token,
+                )
 
         if dispatched_to_mdm:
             return
