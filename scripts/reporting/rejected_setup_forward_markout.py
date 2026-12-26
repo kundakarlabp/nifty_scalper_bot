@@ -4,6 +4,7 @@ Responsibilities: Deduplicate setup identities; compare observed option
 ask/bid quotes and load selected, exact-token FULL-depth option books and
 futures WS price paths for the canonical session-excursion research report.
 load_excursion_quote_paths also returns causal, scope-specific contract lots.
+Shared recorded WS FULL and raw CSV catalog identity parsers serve both readers.
 Optionally reuse validated chronological quote-time indexes for large sessions.
 Boundaries: No broker calls, strategy overrides, or new setup identity owner.
 Safety: Missing/rotated contracts, untradable quotes, and archive gaps are
@@ -16,6 +17,7 @@ import argparse
 import bisect
 import json
 import math
+import re
 import statistics
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -127,6 +129,31 @@ def load_archive_quotes(
     return dict(quotes), archive_fingerprint(path), count
 
 
+def recorded_catalog_positive_int(value: object) -> int | None:
+    """Decode only exact positive integer or broker CSV decimal catalog fields.
+
+    The canonical broker CSV loader preserves text in instrument rows.
+    This conversion is for captured catalog metadata only, never WS ticks
+    or selected basket tokens. Reject coercion of bool, float, signs,
+    exponent notation, whitespace and malformed strings.
+    """
+    if type(value) is int:
+        return value if value > 0 else None
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def recorded_ws_full_source(tick: Mapping[str, Any]) -> bool:
+    """Recognize canonical MDM transport plus book provenance and legacy FULL."""
+    source = str(tick.get("source") or "").lower()
+    book_source = str(tick.get("bid_ask_source") or "").lower()
+    return (source == "ws" and book_source == "ws_full") or (
+        source == "ws_full" and book_source in {"", "ws_full"}
+    )
+
+
 def load_excursion_quote_paths(
     path: Path,
 ) -> tuple[
@@ -182,13 +209,13 @@ def load_excursion_quote_paths(
                     symbol = normalize_symbol(
                         f"{item.get('exchange')}:{item.get('tradingsymbol')}"
                     )
-                    token = item.get("instrument_token")
-                    if type(token) is int and token > 0:
+                    token = recorded_catalog_positive_int(item.get("instrument_token"))
+                    if token is not None:
                         tokens[symbol] = token
-                        lot = item.get("lot_size")
+                        lot = recorded_catalog_positive_int(item.get("lot_size"))
                         if (
-                            type(lot) is int
-                            and 0 < lot < 10000
+                            lot is not None
+                            and lot < 10000
                             and str(item.get("name") or "").upper() == "NIFTY"
                             and str(item.get("instrument_type") or "").upper()
                             == symbol[-2:]
@@ -246,7 +273,7 @@ def load_excursion_quote_paths(
         if (
             side not in {"CE", "PE"}
             or symbol != selected.get(side)
-            or str(payload.get("source") or "").lower() != "ws_full"
+            or not recorded_ws_full_source(payload)
             or payload.get("tradable_quote") is not True
             or payload.get("depth_available") is not True
             or type(payload.get("instrument_token")) is not int

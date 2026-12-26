@@ -4,6 +4,7 @@ Responsibilities: Discover setups from finalized history and dense receive-time
 futures bars; label only freshly observable setups with same-phase full-lot
 option quotes, and provide bounded market-to-journal comparison evidence.
 Ownership: Offline research; the existing market benchmark owns detection rules.
+Captured lots use the shared exact broker CSV catalog parser.
 Safety: Late snapshots never justify earlier entries; no live trading, order
 simulation, claimed fills or strategy promotion.
 """
@@ -17,7 +18,10 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from scripts.reporting.rejected_setup_forward_markout import observed_markout
+from scripts.reporting.rejected_setup_forward_markout import (
+    observed_markout,
+    recorded_catalog_positive_int,
+)
 
 from nifty_scalper_bot.backtesting.breeze_bar_research import ResearchBar
 from nifty_scalper_bot.backtesting.market_opportunity_audit import (
@@ -116,14 +120,15 @@ def captured_lots(
         if not isinstance(row, Mapping):
             continue
         symbol = normalize_symbol(f"{row.get('exchange')}:{row.get('tradingsymbol')}")
-        lot = row.get("lot_size")
+        lot = recorded_catalog_positive_int(row.get("lot_size"))
         if (
             symbol not in tokens
-            or row.get("instrument_token") != tokens[symbol]
+            or recorded_catalog_positive_int(row.get("instrument_token"))
+            != tokens[symbol]
             or str(row.get("name") or "").upper() != "NIFTY"
             or str(row.get("instrument_type") or "").upper() != symbol[-2:]
-            or type(lot) is not int
-            or not 0 < lot < 10000
+            or lot is None
+            or lot >= 10000
         ):
             continue
         if symbol in lots and lots[symbol] != lot:
@@ -379,6 +384,17 @@ def analyze_market_first(
         "ws_discovered": sum(row["discovery_source"] == "ws_minute" for row in rows),
         "quote_horizon_seconds": HORIZON_SECONDS,
         "available_snapshots": len(context["market_first_snapshots"]),
+        "verified_future_snapshots": context.get(
+            "market_first_verified_future_snapshots"
+        ),
+        "catalog_rows": context.get("market_first_catalog_rows"),
+        "catalog_csv_token_rows": context.get("market_first_catalog_csv_token_rows"),
+        "max_snapshot_future_bars": max(
+            (len(item[2]) for item in context["market_first_snapshots"]), default=0
+        ),
+        "fresh_full_lot_ticks": sum(
+            len(quotes) for quotes in context["market_first_full_lot_quotes"].values()
+        ),
         "evaluated_snapshots": snapshots_evaluated,
         "max_continuous_opening_minutes": max_continuous,
         "detected": len(rows),

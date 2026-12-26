@@ -1244,6 +1244,11 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
                     "archive_sha256": digest,
                     "market_first": {
                         "quote_horizon_seconds": 300,
+                        "verified_future_snapshots": 2,
+                        "catalog_rows": 100,
+                        "catalog_csv_token_rows": 100,
+                        "fresh_full_lot_ticks": 50,
+                        "max_snapshot_future_bars": 375,
                         "ws_minutes_evaluated": 30,
                         "ws_discovered": 1,
                         "available_snapshots": 2,
@@ -1325,6 +1330,9 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
     assert epoch["selected_quote_context_available"] is True
     assert epoch["full_book_token_verified_ticks"] == 100
     assert epoch["market_first"]["detected"] == 2
+    assert epoch["market_first"]["verified_future_snapshots"] == 2
+    assert epoch["market_first"]["fresh_full_lot_ticks"] == 50
+    assert epoch["market_first"]["catalog_csv_token_rows"] == 100
     assert epoch["market_first"]["target_first_without_candidate_match"] == 1
     assert (
         epoch["market_first"]["quote_status_counts"]["snapshot_discovery_delayed"] == 1

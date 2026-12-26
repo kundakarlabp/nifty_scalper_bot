@@ -1694,6 +1694,32 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     == detected
                 ):
                     row["market_first"] = {key: market[key] for key in market_fields}
+                    # Optional bounded coverage counts distinguish failed
+                    # catalog identity, missing completed history and quote gaps.
+                    catalog_rows = market.get("catalog_rows")
+                    catalog_csv_rows = market.get("catalog_csv_token_rows")
+                    if (
+                        type(catalog_rows) is int
+                        and type(catalog_csv_rows) is int
+                        and 0 <= catalog_csv_rows <= catalog_rows <= 1_000_000
+                    ):
+                        row["market_first"]["catalog_rows"] = catalog_rows
+                        row["market_first"]["catalog_csv_token_rows"] = catalog_csv_rows
+                    coverage_bounds = {
+                        "verified_future_snapshots": market["available_snapshots"],
+                        "max_snapshot_future_bars": 375,
+                        "fresh_full_lot_ticks": row.get(
+                            "full_book_token_verified_ticks"
+                        ),
+                    }
+                    for key, bound in coverage_bounds.items():
+                        value = market.get(key)
+                        if (
+                            type(value) is int
+                            and type(bound) is int
+                            and 0 <= value <= bound
+                        ):
+                            row["market_first"][key] = value
                     family_counts = market.get("family_counts")
                     families = {
                         "opening_breakout",
