@@ -191,10 +191,12 @@ interval is the polling interval, **not a guaranteed deployment deadline**:
 CI duration, broker exposure/arming, and transient network failures can defer
 a release without compromising live position protection.
 
-There is **no market-hours restart blackout**. After full candidate
-validation the updater exclusively locks the live BUY order-submission path
-and publishes an entry hold acknowledged by the running engine. Protective
-SELL exits remain available. Two independently fresh Kite snapshots must
+There is **no market-hours restart blackout or elapsed-time release cooldown**.
+A new CI-approved revision or requested restart is considered on the next
+non-overlapping timer cycle, even immediately after a successful release.
+After full candidate validation the updater exclusively locks the live BUY
+order-submission path and publishes an entry hold acknowledged by the running
+engine. Protective SELL exits remain available. Two independently fresh Kite snapshots must
 show zero net/day positions and **only terminal orders**, with fresh reconciled
 engine health and no entry arming. A pending/unknown order, open position,
 unavailable API, failed reconciliation or missing hold acknowledgement
