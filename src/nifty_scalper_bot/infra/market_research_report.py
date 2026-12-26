@@ -1637,6 +1637,186 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             ):
                 row["full_book_tick_reasons"] = dict(counts)
                 row["selected_option_full_book_candidate_ticks"] = sum(counts.values())
+            # Only emit reconciled, bounded market-first summary counters.
+            market = epoch.get("market_first")
+            market_fields = (
+                "quote_horizon_seconds",
+                "ws_minutes_evaluated",
+                "ws_discovered",
+                "available_snapshots",
+                "evaluated_snapshots",
+                "max_continuous_opening_minutes",
+                "detected",
+                "timely",
+                "journal_matched",
+                "target_first",
+                "stop_first",
+                "neither",
+                "target_first_without_candidate_match",
+                "stop_first_without_candidate_match",
+                "ambiguous_same_bar",
+                "missing_forward_path",
+                "full_lot_cost_labelled",
+                "positive_25bps",
+                "positive_50bps",
+            )
+            if isinstance(market, Mapping) and all(
+                type(market.get(key)) is int and market[key] >= 0
+                for key in market_fields
+            ):
+                detected = market["detected"]
+                if (
+                    market["quote_horizon_seconds"] == 300
+                    and type(row.get("snapshot_count")) is int
+                    and market["available_snapshots"] <= row["snapshot_count"]
+                    and market["ws_minutes_evaluated"] <= 375
+                    and market["ws_discovered"] <= detected
+                    and market["evaluated_snapshots"] <= market["available_snapshots"]
+                    and market["max_continuous_opening_minutes"] <= 375
+                    and market["journal_matched"] <= detected
+                    and market["target_first_without_candidate_match"]
+                    <= market["target_first"]
+                    and market["stop_first_without_candidate_match"]
+                    <= market["stop_first"]
+                    and market["positive_25bps"] <= market["full_lot_cost_labelled"]
+                    and market["positive_50bps"] <= market["full_lot_cost_labelled"]
+                    and market["full_lot_cost_labelled"] <= market["timely"] <= detected
+                    and sum(
+                        market[key]
+                        for key in (
+                            "target_first",
+                            "stop_first",
+                            "neither",
+                            "ambiguous_same_bar",
+                            "missing_forward_path",
+                        )
+                    )
+                    == detected
+                ):
+                    row["market_first"] = {key: market[key] for key in market_fields}
+                    family_counts = market.get("family_counts")
+                    families = {
+                        "opening_breakout",
+                        "trend_pullback",
+                        "range_reversal",
+                        "liquidity_sweep",
+                    }
+                    if isinstance(family_counts, Mapping) and (
+                        family_counts.keys() <= families
+                        and all(
+                            type(n) is int and 0 <= n <= detected
+                            for n in family_counts.values()
+                        )
+                    ):
+                        row["market_first"]["family_counts"] = dict(family_counts)
+                    quote_counts = market.get("quote_status_counts")
+                    quote_reasons = {
+                        "snapshot_discovery_delayed",
+                        "horizon_crosses_epoch_end",
+                        "selection_unavailable",
+                        "selection_rotated",
+                        "catalog_lot_unverified",
+                        "no_tradable_exact_contract_quotes",
+                        "no_point_in_time_entry_ask",
+                        "insufficient_forward_quotes",
+                        "stale_terminal_bid",
+                        "full_lot_quote_path_gapped",
+                        "assumed_cash_exceeded",
+                        "observed_full_lot_markout_not_fill",
+                    }
+                    if (
+                        isinstance(quote_counts, Mapping)
+                        and quote_counts.keys() <= quote_reasons
+                        and all(
+                            type(n) is int and n >= 0 for n in quote_counts.values()
+                        )
+                        and sum(quote_counts.values()) == detected
+                        and quote_counts.get("observed_full_lot_markout_not_fill", 0)
+                        == market["full_lot_cost_labelled"]
+                    ):
+                        row["market_first"]["quote_status_counts"] = dict(quote_counts)
+                    # Bounded comparison episodes contain only market timestamps,
+                    # family/side, evidence states and modeled net markouts.
+                    episodes = market.get("comparison_episodes")
+                    if isinstance(episodes, list) and len(episodes) == min(
+                        detected, 32
+                    ):
+                        safe_episodes = []
+                        for episode in episodes:
+                            if not isinstance(episode, Mapping):
+                                break
+                            try:
+                                decision, observed = (
+                                    datetime.fromisoformat(str(episode[key]))
+                                    for key in ("decision_at", "first_observed_at")
+                                )
+                            except (KeyError, ValueError, TypeError):
+                                break
+                            episode_families = episode.get("families")
+                            if (
+                                decision.tzinfo is None
+                                or observed.tzinfo is None
+                                or decision.date().isoformat()
+                                != header.get("session_date_ist")
+                                or observed.date() != decision.date()
+                                or not decision <= observed
+                                or decision.utcoffset()
+                                != timedelta(hours=5, minutes=30)
+                                or observed.utcoffset() != decision.utcoffset()
+                                or episode.get("side") not in ("CE", "PE")
+                                or not isinstance(episode_families, list)
+                                or not 1 <= len(episode_families) <= 4
+                                or not all(
+                                    isinstance(f, str) and f in families
+                                    for f in episode_families
+                                )
+                                or episode.get("discovery_source")
+                                not in ("snapshot", "ws_minute")
+                                or episode.get("underlying_outcome")
+                                not in (
+                                    "target_first",
+                                    "stop_first",
+                                    "neither",
+                                    "ambiguous_same_bar",
+                                    "missing_forward_path",
+                                )
+                                or type(episode.get("journal_matched")) is not bool
+                                or not isinstance(episode.get("quote_status"), str)
+                                or episode["quote_status"] not in quote_reasons
+                            ):
+                                break
+                            safe = {
+                                "decision_at": decision.isoformat(),
+                                "first_observed_at": observed.isoformat(),
+                                "families": episode_families,
+                                **fields(
+                                    episode,
+                                    (
+                                        "side",
+                                        "discovery_source",
+                                        "underlying_outcome",
+                                        "journal_matched",
+                                        "quote_status",
+                                    ),
+                                ),
+                            }
+                            if (
+                                episode["quote_status"]
+                                == "observed_full_lot_markout_not_fill"
+                            ):
+                                if not all(
+                                    type(episode.get(key)) in (int, float)
+                                    and math.isfinite(episode[key])
+                                    for key in ("net_25bps", "net_50bps")
+                                ):
+                                    break
+                                safe.update(fields(episode, ("net_25bps", "net_50bps")))
+                            safe_episodes.append(safe)
+                        if len(safe_episodes) == len(episodes):
+                            row["market_first"]["comparison_episodes"] = safe_episodes
+                            row["market_first"]["comparison_episodes_truncated"] = (
+                                detected > len(safe_episodes)
+                            )
             row.update(
                 id=header.get("id"),
                 date=header.get("session_date_ist"),

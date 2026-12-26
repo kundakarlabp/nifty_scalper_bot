@@ -1242,6 +1242,59 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
                         "non_full_ws_source": 35,
                     },
                     "archive_sha256": digest,
+                    "market_first": {
+                        "quote_horizon_seconds": 300,
+                        "ws_minutes_evaluated": 30,
+                        "ws_discovered": 1,
+                        "available_snapshots": 2,
+                        "evaluated_snapshots": 2,
+                        "max_continuous_opening_minutes": 375,
+                        "detected": 2,
+                        "timely": 1,
+                        "journal_matched": 0,
+                        "target_first": 1,
+                        "stop_first": 1,
+                        "target_first_without_candidate_match": 1,
+                        "stop_first_without_candidate_match": 1,
+                        "neither": 0,
+                        "ambiguous_same_bar": 0,
+                        "missing_forward_path": 0,
+                        "full_lot_cost_labelled": 1,
+                        "positive_25bps": 1,
+                        "positive_50bps": 0,
+                        "family_counts": {"liquidity_sweep": 2},
+                        "quote_status_counts": {
+                            "observed_full_lot_markout_not_fill": 1,
+                            "snapshot_discovery_delayed": 1,
+                        },
+                        "comparison_episodes": [
+                            {
+                                "decision_at": "2026-12-24T11:49:00+05:30",
+                                "first_observed_at": "2026-12-24T11:49:01+05:30",
+                                "side": "PE",
+                                "families": ["liquidity_sweep"],
+                                "discovery_source": "snapshot",
+                                "underlying_outcome": "target_first",
+                                "journal_matched": False,
+                                "quote_status": "observed_full_lot_markout_not_fill",
+                                "net_25bps": 100.0,
+                                "net_50bps": -5.0,
+                                "symbol": "PRIVATE",
+                            },
+                            {
+                                "decision_at": "2026-12-24T12:00:00+05:30",
+                                "first_observed_at": "2026-12-24T12:05:00+05:30",
+                                "side": "CE",
+                                "families": ["liquidity_sweep"],
+                                "discovery_source": "snapshot",
+                                "underlying_outcome": "stop_first",
+                                "journal_matched": False,
+                                "quote_status": "snapshot_discovery_delayed",
+                                "net_25bps": 999.0,
+                            },
+                        ],
+                        "opportunities": [{"symbol": "PRIVATE"}],
+                    },
                     "symbol": "PRIVATE",
                     "raw_quote": {"ask": 123},
                 }
@@ -1271,6 +1324,24 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
     assert epoch["epoch_index"] == 1
     assert epoch["selected_quote_context_available"] is True
     assert epoch["full_book_token_verified_ticks"] == 100
+    assert epoch["market_first"]["detected"] == 2
+    assert epoch["market_first"]["target_first_without_candidate_match"] == 1
+    assert (
+        epoch["market_first"]["quote_status_counts"]["snapshot_discovery_delayed"] == 1
+    )
+    assert "opportunities" not in epoch["market_first"]
+    episodes = epoch["market_first"]["comparison_episodes"]
+    assert len(episodes) == 2
+    assert episodes[0]["net_25bps"] == 100.0
+    assert "symbol" not in episodes[0]
+    assert "net_25bps" not in episodes[1]
+    original_market = status["epoch_audit"]["epochs"][0]["market_first"]
+    status["epoch_audit"]["epochs"][0]["market_first"] = dict(
+        original_market, detected=3
+    )
+    invalid_market_lines = runtime_research_log_lines(status)
+    assert "market_first" not in json.loads(invalid_market_lines[1].split(" ", 1)[1])
+    status["epoch_audit"]["epochs"][0]["market_first"] = original_market
     assert epoch["full_book_tick_reasons"] == {
         "recorded_full_book_token_verified": 100,
         "non_full_ws_source": 35,

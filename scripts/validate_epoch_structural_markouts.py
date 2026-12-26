@@ -28,6 +28,13 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from scripts.reporting.market_first_epoch import (
+    analyze_market_first,
+    captured_lots,
+    completed_history,
+    observed_futures_tick,
+    source_quote_fresh,
+)
 from scripts.reporting.rejected_setup_forward_markout import (
     load_archive_quotes,
     observed_markout,
@@ -191,6 +198,14 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
     full_book_quotes: dict[tuple[int, str], list[tuple[float, float, float]]] = (
         defaultdict(list)
     )
+    market_first_snapshots = []
+    market_first_futures_ticks: dict[
+        tuple[str, datetime], list[tuple[float, float, int] | None]
+    ] = defaultdict(list)
+    market_first_lots = captured_lots(first, catalog)
+    market_first_full_lot_quotes: dict[
+        tuple[int, str], list[tuple[float, float, float]]
+    ] = defaultdict(list)
     full_book_reasons: Counter[str] = Counter()
     selected_full_book_ticks = 0
     unselected_option_ticks = 0
@@ -221,16 +236,70 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
                 phase_id += 1
                 phase_key = selection_identity
             selections.append((timestamp, selection[0], selection[1], phase_id))
+            # Independent history is bound to the selected futures contract
+            # in the same immutable original instrument catalog.
+            future_tokens = {
+                row["instrument_token"]
+                for row in first.get("instruments") or []
+                if isinstance(row, Mapping)
+                and normalize_symbol(
+                    f"{row.get('exchange')}:{row.get('tradingsymbol')}"
+                )
+                == selection[2]
+                and type(row.get("instrument_token")) is int
+                and row["instrument_token"] > 0
+            }
+            mapping = (event["payload"].get("basket") or {}).get("token_by_symbol")
+            future_verified = (
+                len(future_tokens) == 1
+                and isinstance(mapping, Mapping)
+                and mapping.get(selection[2]) in future_tokens
+            )
+            market_first_snapshots.append(
+                (
+                    timestamp,
+                    selection[2],
+                    (
+                        completed_history(event["payload"], selection[2], timestamp)
+                        if future_verified
+                        else []
+                    ),
+                    completed_history(
+                        event["payload"], normalize_symbol(chosen["SPOT"]), timestamp
+                    ),
+                )
+            )
+            future_token = next(iter(future_tokens)) if future_verified else None
+            if active and (
+                active.get("FUT") != selection[2]
+                or active.get("FUT_token") != future_token
+            ):
+                minute = instant.astimezone(_IST).replace(second=0, microsecond=0)
+                previous_future = str(active["FUT"])
+                market_first_futures_ticks[(previous_future, minute)].append(None)
+                market_first_futures_ticks[(selection[2], minute)].append(None)
             active = {
                 "phase": phase_id,
                 "CE": selection[0],
                 "PE": selection[1],
                 "CE_token": ce_token,
                 "PE_token": pe_token,
+                "FUT": selection[2],
+                "FUT_token": future_token,
             }
         elif event["kind"] == "tick" and active:
             tick = event["payload"]
             symbol = normalize_symbol(str(tick.get("symbol") or ""))
+            if symbol == active["FUT"]:
+                if str(tick.get("source") or "").lower() in {"ws", "ws_full"}:
+                    minute = instant.astimezone(_IST).replace(second=0, microsecond=0)
+                    token = active["FUT_token"]
+                    market_first_futures_ticks[(symbol, minute)].append(
+                        observed_futures_tick(
+                            tick, timestamp, token if type(token) is int else None
+                        )
+                    )
+                continue
             if not symbol.startswith("NFO:") or not symbol.endswith(("CE", "PE")):
                 continue
             side = symbol[-2:]
@@ -242,6 +311,16 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
             full_book_reasons[reason] += 1
             if book is not None:
                 full_book_quotes[(phase_id, symbol)].append((timestamp, *book))
+                lot = market_first_lots.get(symbol)
+                if (
+                    lot is not None
+                    and source_quote_fresh(tick, timestamp)
+                    and tick["depth"]["buy"][0]["quantity"] >= lot
+                    and tick["depth"]["sell"][0]["quantity"] >= lot
+                ):
+                    market_first_full_lot_quotes[(phase_id, symbol)].append(
+                        (timestamp, *book)
+                    )
     if first_ts is None or last_ts is None or not selections:
         raise ValueError("epoch_audit_empty_epoch")
     if sum(full_book_reasons.values()) != selected_full_book_ticks:
@@ -259,6 +338,10 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
         "selections": selections,
         "quotes": quotes,
         "full_book_quotes": dict(full_book_quotes),
+        "market_first_snapshots": market_first_snapshots,
+        "market_first_futures_ticks": dict(market_first_futures_ticks),
+        "market_first_lots": market_first_lots,
+        "market_first_full_lot_quotes": dict(market_first_full_lot_quotes),
         "selected_option_full_book_candidate_ticks": selected_full_book_ticks,
         "unselected_option_tick_count": unselected_option_ticks,
         "full_book_tick_reasons": dict(sorted(full_book_reasons.items())),
@@ -600,6 +683,7 @@ def audit_original_session(
                         "basket_segments_missing_by_requirement"
                     ],
                     "independent_setups": len(opportunities),
+                    "market_first": analyze_market_first(c, opportunities),
                 }
             )
     if archive_fingerprint(session) != physical_sha:

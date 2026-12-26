@@ -452,3 +452,190 @@ def test_mid_epoch_token_identity_gap_cannot_bridge_full_book_markout(
     assert sum(epoch["full_book_tick_reasons"].values()) == (
         epoch["selected_option_full_book_candidate_ticks"]
     )
+
+
+def test_market_first_snapshot_discovers_without_any_candidate_journal(
+    tmp_path, monkeypatch
+):
+    # A causal opening breakout is visible in finalized futures history.
+    # Its original market decision was 09:36; only the snapshot availability
+    # (09:36:01) can authorize a quote observation.
+    start = datetime.fromisoformat("2026-11-11T09:15:00+05:30")
+
+    def history(count):
+        bars = []
+        for i in range(count):
+            price = 100.0 if i < 20 else 104.0 + (i - 20) * 0.25
+            bars.append(
+                {
+                    "timestamp": (start + timedelta(minutes=i)).isoformat(),
+                    "open": price,
+                    "high": price + 0.5,
+                    "low": price - 0.5,
+                    "close": price,
+                    "volume": 100,
+                }
+            )
+        return {_FUT: bars, _SPOT: bars}
+
+    def snapshot(count):
+        state = _snapshot(_CE1)
+        for row in state["instruments"]:
+            if row["tradingsymbol"].endswith(("CE", "PE")):
+                row.update(
+                    name="NIFTY", instrument_type=row["tradingsymbol"][-2:], lot_size=65
+                )
+        state["history"] = history(count)
+        return state
+
+    folder = tmp_path / "replay_archive"
+    archive = ReplayArchive(folder)
+    at = start + timedelta(minutes=21, seconds=1)
+    archive.record("snapshot", snapshot(21), at)
+    for symbol in (_CE1, _PE, _FUT, _SPOT):
+        tick = _tick(symbol)
+        tick.update(
+            source="ws",
+            bid_ask_source="ws_full",
+            source_timestamp_valid=True,
+            timestamp=at.isoformat(),
+        )
+        archive.record("tick", tick, at)
+    for sec in range(5, 901, 5):
+        when = at + timedelta(seconds=sec)
+        tick = _tick(_CE1)
+        tick.update(
+            source="ws",
+            bid_ask_source="ws_full",
+            source_timestamp_valid=True,
+            timestamp=when.isoformat(),
+        )
+        archive.record("tick", tick, when)
+    archive.record("snapshot", snapshot(45), start + timedelta(minutes=45, seconds=1))
+    archive.close()
+    db = tmp_path / "trades.db"
+    db.touch()
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setattr(audit, "load_candidate_decision_rows", lambda _: [])
+    result = audit.audit_original_session(folder / "2026-11-11.jsonl", db)
+    assert result["independent_same_epoch_setups"] == 0
+    market = result["epochs"][0]["market_first"]
+    assert market["detected"] >= 1
+    assert market["journal_matched"] == 0
+    first = market["opportunities"][0]
+    assert first["decision_at"] == (start + timedelta(minutes=21)).isoformat()
+    assert first["capture_delay_seconds"] == 1
+    assert first["quote_status"] == "observed_full_lot_markout_not_fill"
+    assert first["costs"]["25"]["net_rupees"] < 0
+    assert first["actual_risk_and_balance_verified"] is False
+    assert market["promotion_eligible"] is False
+
+
+def test_snapshot_history_never_uses_future_or_provisional_bars():
+    from scripts.reporting.market_first_epoch import (
+        completed_history,
+        source_quote_fresh,
+    )
+
+    start = datetime.fromisoformat("2026-11-11T09:15:00+05:30")
+    at = start + timedelta(minutes=2)
+    base = {"open": 100, "high": 101, "low": 99, "close": 100, "volume": 100}
+    snap = {
+        "history": {
+            _FUT: [
+                dict(base, timestamp=start.isoformat()),
+                dict(
+                    base,
+                    timestamp=(start + timedelta(minutes=1)).isoformat(),
+                    provisional=True,
+                ),
+                dict(base, timestamp=at.isoformat()),
+            ]
+        }
+    }
+    assert len(completed_history(snap, _FUT, at.timestamp())) == 1
+    assert not source_quote_fresh({"timestamp": at.isoformat()}, at.timestamp())
+    assert not source_quote_fresh(
+        {"timestamp": start.isoformat(), "source_timestamp_valid": True}, at.timestamp()
+    )
+
+
+def test_market_first_dense_futures_ws_minute_uses_only_known_history():
+    from scripts.reporting.market_first_epoch import (
+        analyze_market_first,
+        completed_history,
+        observed_futures_minute,
+        observed_futures_tick,
+    )
+
+    start = datetime.fromisoformat("2026-11-11T09:15:00+05:30")
+    moment = start + timedelta(minutes=20)
+    history = {
+        "history": {
+            _FUT: [
+                {
+                    "timestamp": (start + timedelta(minutes=i)).isoformat(),
+                    "open": 100,
+                    "high": 100.5,
+                    "low": 99.5,
+                    "close": 100,
+                    "volume": 100,
+                }
+                for i in range(20)
+            ]
+        }
+    }
+    bars = completed_history(history, _FUT, moment.timestamp())
+    ticks = [(moment.timestamp() + sec, 104.0, 5) for sec in range(0, 60, 5)]
+    assert observed_futures_minute(moment, ticks) is not None
+    assert observed_futures_minute(moment, ticks + [None]) is None
+    assert observed_futures_minute(moment, ticks[2:]) is None
+    assert observed_futures_minute(moment, ticks[:3] + ticks[6:]) is None
+    valid_tick = {
+        "source": "ws",
+        "instrument_token": _TOKENS[_FUT],
+        "ltp": 104.0,
+        "volume_delta": 5,
+        "volume_delta_untrusted": False,
+        "volume_delta_reset": False,
+        "source_timestamp_valid": True,
+        "timestamp": moment.isoformat(),
+    }
+    assert observed_futures_tick(valid_tick, moment.timestamp(), _TOKENS[_FUT])
+    assert (
+        observed_futures_tick(
+            dict(valid_tick, volume_delta_untrusted=True),
+            moment.timestamp(),
+            _TOKENS[_FUT],
+        )
+        is None
+    )
+    context = {
+        "market_first_snapshots": [(moment.timestamp(), _FUT, bars, [])],
+        "market_first_futures_ticks": {(_FUT, moment): ticks},
+        "end": moment.timestamp() + 600,
+        "selections": [(moment.timestamp(), _CE1, _PE, 0)],
+        "market_first_lots": {},
+        "market_first_full_lot_quotes": {},
+    }
+    result = analyze_market_first(context, [])
+    assert result["ws_discovered"] == 1
+    assert result["detected"] == result["timely"] == 1
+    row = result["opportunities"][0]
+    assert row["decision_at"] == (moment + timedelta(minutes=1)).isoformat()
+    assert row["first_observed_at"] == row["decision_at"]
+    assert row["quote_status"] == "catalog_lot_unverified"
+    assert row["underlying"]["status"] == "missing_forward_path"
+    # No retrospective discovery can be called a timely entry.
+    late = moment + timedelta(minutes=3)
+    later = observed_futures_minute(moment, ticks)
+    assert later is not None
+    delayed = dict(
+        context,
+        market_first_snapshots=[(late.timestamp(), _FUT, bars + [later], [])],
+        market_first_futures_ticks={},
+    )
+    result = analyze_market_first(delayed, [])
+    assert result["detected"] == 1
+    assert result["timely"] == 0
+    assert result["opportunities"][0]["quote_status"] == "snapshot_discovery_delayed"
