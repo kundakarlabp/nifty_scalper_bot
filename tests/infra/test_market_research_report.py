@@ -1394,3 +1394,44 @@ def test_original_epoch_audit_failed_status_does_not_invent_eligible_epoch():
     assert header["epoch_audit_completed"] is False
     assert header["sessions_reported"] == 0
     assert header["actual_broker_fills_verified"] is False
+
+
+def test_sweep_delay_audit_aggregate_reconciles_and_excludes_raw_data():
+    from nifty_scalper_bot.infra.market_research_report import (
+        _bounded_sweep_delay_audit,
+    )
+
+    def item(paired, missing):
+        stats = {
+            "early_sum": 100.0 if paired else 0.0,
+            "late_sum": 40.0 if paired else 0.0,
+            "early_positive": paired,
+            "late_positive": paired,
+            "late_worse": paired,
+            "raw": "PRIVATE",
+        }
+        return {
+            "paired": paired,
+            "unavailable_reasons": missing,
+            "net_25bps": stats,
+            "net_50bps": stats,
+        }
+
+    audit = {
+        "baseline_priced": 1,
+        "delays": {
+            "30": item(1, {}),
+            "60": item(0, {"assumed_cash_exceeded": 1}),
+            "120": item(1, {}),
+        },
+    }
+    market = {"full_lot_cost_labelled": 2, "sweep_delay_audit": audit}
+    reasons = {"observed_full_lot_markout_not_fill", "assumed_cash_exceeded"}
+    safe = _bounded_sweep_delay_audit(market, reasons)
+    assert safe is not None and safe["baseline_priced"] == 1
+    assert safe["delays"]["60"]["paired"] == 0
+    assert "PRIVATE" not in str(safe)
+    audit["delays"]["60"]["unavailable_reasons"] = {"PRIVATE": 1}
+    assert _bounded_sweep_delay_audit(market, reasons) is None
+    audit["delays"]["60"]["unavailable_reasons"] = {}
+    assert _bounded_sweep_delay_audit(market, reasons) is None
