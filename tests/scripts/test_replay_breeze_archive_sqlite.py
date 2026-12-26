@@ -14,6 +14,14 @@ import pytest
 from scripts.replay_breeze_archive_sqlite import execute, prepare_causal_day
 
 
+@pytest.fixture(autouse=True)
+def _isolated_shadow_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ENABLE_LIVE", "false")
+    monkeypatch.setenv("ENABLE_LIVE_TRADING", "false")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "false")
+
+
 def _databases(root: Path, *, omit_ce: bool = False) -> tuple[Path, Path]:
     minute = root / "intraday.sqlite"
     eod = root / "eod.sqlite"

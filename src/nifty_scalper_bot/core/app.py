@@ -4402,13 +4402,15 @@ def _data_ready(mdm: MarketDataManager | None) -> bool:
 
 def _option_evaluation_min_bars() -> int:
     """Reuse the existing canonical evaluation history floor."""
-    return int(
+    configured = int(
         os.getenv(
             "READINESS_OPTION_EVAL_MIN_BARS",
             os.getenv("OPTION_EVAL_MIN_LIVE_BARS", "5"),
         )
         or 5
     )
+    # A nonpositive configuration is never proof of observed option history.
+    return configured if configured > 0 else 5
 
 
 def _compute_indicator_readiness(ctx: BotContext) -> bool:

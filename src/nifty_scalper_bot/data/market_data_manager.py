@@ -33,7 +33,8 @@ Runtime role:
 - Basket commits and subscription reconciliation union entry tokens with the
   full protected universe (open positions, active brackets, pending orders,
   and quarantined broker exposures) fetched outside MDM's lock, preserve
-  protected symbol-token mappings, and initialize or repair token-bound
+  protected symbol-token mappings, retain subscriptions on incomplete position
+  snapshots, and initialize or repair token-bound
   subscription generations without resetting healthy active feeds.
 - Health-monitor RuntimeErrors and scout REST 401/403 errors degrade quote
   API availability with interruptible backoff instead of calling os._exit(1),
@@ -2720,7 +2721,7 @@ class MarketDataManager:
             None — all errors caught internally.
         """
         desired = {int(t) for t in desired_tokens if t and int(t) > 0}
-        external_protected = self._external_protected_symbols()
+        external_protected, protection_complete = self._external_protected_symbols()
 
         with self._lock:
             # An ATM basket is NOT the full protected subscription universe.
@@ -2745,6 +2746,11 @@ class MarketDataManager:
             else:
                 current_ws = set(self._desired_tokens)
 
+            # An incomplete ownership snapshot is not proof that existing
+            # subscriptions are safe to remove. Still admit new basket tokens.
+            if not protection_complete or unresolved_protected:
+                desired.update(self._desired_tokens)
+                desired.update(current_ws)
             before = len(current_ws)
             to_add = desired - current_ws
             to_remove = current_ws - desired
@@ -2807,6 +2813,7 @@ class MarketDataManager:
             "after": after,
             "protected_tokens_retained": preserved,
             "protected_symbols_unresolved": len(unresolved_protected),
+            "protected_snapshot_complete": int(protection_complete),
         }
         if preserved or unresolved_protected:
             self._logger.warning(
@@ -3160,26 +3167,40 @@ class MarketDataManager:
         """Return tokens that should persist outside active option rotations."""
         return set()
 
-    def _external_protected_symbols(self) -> set[str]:
-        """Read open, pending, and quarantined symbols from PositionManager unlocked."""
+    def _external_protected_symbols(self) -> tuple[set[str], bool]:
+        """Read protected symbols unlocked; distinguish failed and empty snapshots."""
         symbols: set[str] = set()
+        complete = True
         manager = getattr(self, "_position_manager", None)
         if manager is None:
-            return symbols
+            return symbols, complete
 
         def _add_symbol(raw_symbol: Any) -> None:
-            if raw_symbol:
-                text = str(raw_symbol).strip()
-                if text:
-                    symbols.add(self._canonical_symbol(text))
+            nonlocal complete
+            if isinstance(raw_symbol, str) and raw_symbol.strip():
+                symbols.add(self._canonical_symbol(raw_symbol.strip()))
+            else:
+                complete = False
 
         def _read_rows(method_name: str) -> Any:
+            nonlocal complete
             getter = getattr(manager, method_name, None)
-            if not callable(getter):
-                return ()
             try:
-                return getter() or ()
+                if not callable(getter):
+                    raise TypeError("snapshot getter unavailable")
+                rows = getter()
+                if (
+                    not isinstance(rows, Iterable)
+                    or isinstance(rows, (str, bytes, bytearray))
+                    or (
+                        isinstance(rows, Mapping)
+                        and method_name != "get_quarantined_broker_exposures"
+                    )
+                ):
+                    raise TypeError("snapshot shape unavailable")
+                return rows
             except Exception as exc:  # noqa: BLE001 - never block ticks/rotations
+                complete = False
                 log_throttled(
                     self._logger,
                     f"mdm_protected_lookup_failed:{method_name}",
@@ -3206,7 +3227,7 @@ class MarketDataManager:
         if isinstance(quarantined, Mapping):
             for key, row in quarantined.items():
                 _add_symbol(key)
-                if isinstance(row, Mapping):
+                if isinstance(row, Mapping) and row.get("symbol"):
                     _add_symbol(row.get("symbol"))
         elif isinstance(quarantined, Iterable) and not isinstance(
             quarantined, (str, bytes, bytearray)
@@ -3217,7 +3238,7 @@ class MarketDataManager:
                 else:
                     _add_symbol(row)
 
-        return symbols
+        return symbols, complete
 
     def _protected_live_symbols_locked(
         self, external_symbols: Iterable[str] = ()
@@ -3258,7 +3279,7 @@ class MarketDataManager:
     ) -> None:
         new_tokens = {int(t) for t in tokens if t and int(t) > 0}
         new_tokens |= self._persistent_context_tokens()
-        external_protected = self._external_protected_symbols()
+        external_protected, protection_complete = self._external_protected_symbols()
         preserved = 0
         unresolved_protected: list[str] = []
         protected_symbols: set[str] = set()
@@ -3270,6 +3291,10 @@ class MarketDataManager:
             preserved = len(protected_tokens - new_tokens)
             new_tokens.update(protected_tokens)
             old_tokens = set(self._desired_tokens)
+            if not protection_complete or unresolved_protected:
+                new_tokens.update(old_tokens)
+                new_tokens.update(self._dispatched_subscriptions)
+                new_tokens.update(self._confirmed_subscriptions)
             removed = old_tokens - new_tokens
             added = new_tokens - old_tokens
             self._desired_tokens = set(new_tokens)
@@ -10088,11 +10113,12 @@ class MarketDataManager:
             ) or self._token_to_symbol.get(token_int)
         if normalized is not None:
             normalized = self._canonical_symbol(normalized)
-        external = (
-            self._external_protected_symbols()
-            if protected_symbols is None
-            else protected_symbols
-        )
+        if protected_symbols is None:
+            external, protection_complete = self._external_protected_symbols()
+            if not protection_complete:
+                return
+        else:
+            external = set(protected_symbols)
         protected = self._protected_live_symbols_locked(external)
         if normalized is not None and normalized in protected:
             canonical_token = self._current_symbol_token_locked(normalized)

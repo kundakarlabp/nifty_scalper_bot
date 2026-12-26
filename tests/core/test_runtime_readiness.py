@@ -105,3 +105,14 @@ def test_option_eval_warmup_does_not_wait_for_unrelated_strategy_minimum(monkeyp
     # Global context/basket hard readiness still owns arming.
     assert ctx.live_orders_armed is False
     assert app._sync_indicator_readiness(ctx, data_hard_ready=False) is False
+
+
+@pytest.mark.parametrize("configured_floor", ["0", "-5"])
+def test_invalid_nonpositive_option_floor_never_marks_empty_history_ready(
+    monkeypatch, configured_floor
+):
+    monkeypatch.setenv("READINESS_OPTION_EVAL_MIN_BARS", configured_floor)
+    ctx = _indicator_sync_ctx([0])
+    assert app._sync_indicator_readiness(ctx, data_hard_ready=True) is False
+    assert ctx.data_hub.indicators_ready is False
+    assert ctx.live_orders_armed is False

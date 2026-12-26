@@ -24,8 +24,6 @@ RELEASE_HOLD_FILE="${CONFIG_DIR}/auto_release_entry_hold"
 RELEASE_ENTRY_LOCK_FILE="${CONFIG_DIR}/auto_release_entry_lock"
 RELEASE_HOLD_ACTIVE=false
 FORCE_RESTART=false
-AUTO_RELEASE_COOLDOWN_SECONDS="${AUTO_RELEASE_COOLDOWN_SECONDS:-900}"
-AUTO_RELEASE_LAST_SUCCESS_FILE="${CONFIG_DIR}/auto_release_last_success_epoch"
 AUTO_MODE=false
 WAIT_FOR_LOCK=false
 SYSTEMD_ENTRYPOINT_MIGRATED=false
@@ -56,18 +54,6 @@ record_release_restart() {
     "$AUTO_MODE" "$FORCE_RESTART" >> "$events_file" || \
     log "WARNING: release restart provenance could not be persisted"
   logger -t niftybot-deploy "RELEASE_RESTART_PROVENANCE stage=$stage previous_sha=${old_sha:0:12} candidate_sha=${new_sha:0:12} auto=$AUTO_MODE force_restart=$FORCE_RESTART" 2>/dev/null || true
-}
-
-# Coalesce closely spaced validated merges without a market-hours schedule.
-# A cooldown is advisory for healthy AUTO releases only, never broker recovery.
-recent_successful_release() {
-  local last now interval="${AUTO_RELEASE_COOLDOWN_SECONDS:-900}"
-  [[ "$interval" =~ ^[0-9]{1,5}$ ]] || interval=900
-  [ -f "$AUTO_RELEASE_LAST_SUCCESS_FILE" ] || return 1
-  last="$(cat "$AUTO_RELEASE_LAST_SUCCESS_FILE" 2>/dev/null || true)"
-  [[ "$last" =~ ^[0-9]{10,}$ ]] || return 1
-  now="$(date +%s)"
-  [ "$now" -ge "$last" ] && [ "$((now - last))" -lt "$interval" ]
 }
 
 write_status() {
@@ -706,7 +692,11 @@ repair_operator_ingress_if_needed() {
   [ -f "$helper" ] || return 0
   if [ ! -f "$OPERATOR_INGRESS_DEGRADED_MARKER" ] \
     && sudo -n cmp -s "$APP_DIR/deploy/caddy/Caddyfile" /etc/caddy/Caddyfile \
-    && sudo -n cmp -s "$APP_DIR/deploy/systemd/niftybot-admin.service" /etc/systemd/system/niftybot-admin.service; then
+    && sudo -n cmp -s "$APP_DIR/deploy/systemd/niftybot-admin.service" /etc/systemd/system/niftybot-admin.service \
+    && curl --noproxy '*' -fsS --max-time 5 \
+      --resolve 65.0.255.84:443:127.0.0.1 \
+      https://65.0.255.84/livez 2>/dev/null \
+      | grep -Eq '"status"[[:space:]]*:[[:space:]]*"alive"'; then
     return 0
   fi
   if bash "$helper" && restart_admin; then
@@ -765,20 +755,8 @@ if [ "$AUTO_MODE" = true ]; then
     write_status fetch_failed "git fetch failed"; exit 1;
   }
   AFTER="$(git rev-parse origin/main)"
-  # Preserve merge-anytime and the no-market-clock release contract.
-  # Consolidate rapid automatic releases only after the last verified restart;
-  # A queued wake of a verified unloaded QUIET process is not a routine release.
-  # --force still follows all downstream CI, broker-flat and rollback gates.
-  if [ "$FORCE_RESTART" != true ] \
-    && { [ "$BEFORE" != "$AFTER" ] || [ -f "$RESTART_PENDING_FILE" ]; } \
-    && recent_successful_release \
-    && { [ ! -f "$RESTART_PENDING_FILE" ] || ! quiet_control_plane_unloaded; } \
-    && service_healthy_confirmed "$BEFORE"; then
-    write_status deferred_release_cooldown "healthy engine ${BEFORE:0:7}; candidate ${AFTER:0:7} queued until automatic restart cooldown ends"
-    log "Routine automatic engine restart coalesced after recent healthy release"
-    poll_research_request
-    exit 0
-  fi
+  # No wall-clock release cooldown. Only CI, deployment serialization and
+  # the broker-safe handoff may delay a pending release or requested restart.
   if auto_release_should_defer; then
     # Never start a different/partially installed revision to recover a live process.
     # A missing or differing runtime provenance requires operator reconciliation.
@@ -1138,9 +1116,6 @@ sudo systemctl restart "$SERVICE"
 if wait_for_service "$AFTER"; then
   record_release_restart verified_healthy "$BEFORE" "$AFTER"
   mkdir -p "$CONFIG_DIR" || true
-  if date +%s > "$AUTO_RELEASE_LAST_SUCCESS_FILE.tmp"; then
-    mv -f "$AUTO_RELEASE_LAST_SUCCESS_FILE.tmp" "$AUTO_RELEASE_LAST_SUCCESS_FILE" || true
-  fi
   rm -f "$RESTART_PENDING_FILE" "$VERIFIED_TOKEN_ROTATION_FILE"
   # Auxiliary networking hardening happens only after the guarded engine
   # restart passed release checks. It never restarts or reconfigures trading.

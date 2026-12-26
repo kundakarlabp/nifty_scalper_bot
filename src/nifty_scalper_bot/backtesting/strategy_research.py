@@ -2,6 +2,8 @@
 
 Responsibilities: Reuse canonical strategy components and historical observations
 to compare predeclared admission hypotheses with bounded cost/fill assumptions.
+Optional market-first observation targets record component decisions without
+changing evaluation, admission, or fill logic.
 Ownership: Research-only report generation, not a second live decision or order path.
 Safety: Never promote archive rankings directly to LIVE or treat incomplete
 historical option contracts and depth as verified execution evidence.
@@ -669,6 +671,7 @@ def _scenario(
     require_option_premium_confirmation: bool = False,
     simulate_bounded_orb_target_repair: bool = False,
     smc_exit_policy: str = "premium",
+    market_audit_targets: set[tuple[datetime, str]] | None = None,
 ) -> dict[str, Any]:
     if smc_exit_policy not in {"premium", "structural_close_with_premium_guard"}:
         raise ValueError("smc_exit_policy_invalid")
@@ -734,6 +737,28 @@ def _scenario(
     current_day = None
     last_bars: dict[str, dict[str, Any]] = {}
     slip = slippage_bps / 10000.0
+    market_audit_observations: list[dict[str, Any]] = []
+
+    def _record_market_audit(
+        key: tuple[str, str],
+        decision_at: datetime,
+        stage: str,
+        reason: str | None = None,
+    ) -> None:
+        if market_audit_targets is None:
+            return
+        side = instruments[key[1]]["instrument_type"]
+        if (decision_at, side) in market_audit_targets:
+            market_audit_observations.append(
+                {
+                    "decision_at": decision_at.isoformat(),
+                    "side": side,
+                    "strategy": key[0],
+                    "symbol": key[1],
+                    "stage": stage,
+                    "reason": reason,
+                }
+            )
 
     def _record_vwap_stage(stage: str, observed_at: datetime) -> None:
         day = observed_at.date().isoformat()
@@ -905,6 +930,9 @@ def _scenario(
             # An unfilled candidate must not consume a setup for other strikes.
             setup_id = str(intent.get("setup_id") or "").strip()
             if key[0] == "SMC" and setup_id in smc_filled_setups:
+                _record_market_audit(
+                    key, intent["available_at"], "blocked", "smc_setup_already_filled"
+                )
                 _reject(key[0], "smc_setup_already_filled", timestamp)
                 _record_smc_post_signal_rejection(
                     key[0], setup_id, "smc_setup_already_filled"
@@ -912,12 +940,18 @@ def _scenario(
                 continue
             bar = bars.get(key[1])
             if bar is None or timestamp != intent["available_at"]:
+                _record_market_audit(
+                    key, intent["available_at"], "blocked", "next_minute_unavailable"
+                )
                 _reject(key[0], "next_minute_unavailable", timestamp)
                 _record_smc_post_signal_rejection(
                     key[0], intent.get("setup_id"), "next_minute_unavailable"
                 )
                 continue
             if strict_liquidity and bar["volume"] <= 0:
+                _record_market_audit(
+                    key, intent["available_at"], "blocked", "next_minute_has_no_trades"
+                )
                 _reject(key[0], "next_minute_has_no_trades", timestamp)
                 _record_smc_post_signal_rejection(
                     key[0], intent.get("setup_id"), "next_minute_has_no_trades"
@@ -943,6 +977,9 @@ def _scenario(
                 and take_profit is not None
                 and 0 < stop_loss < entry < take_profit
             ):
+                _record_market_audit(
+                    key, intent["available_at"], "blocked", "gap_invalidates_geometry"
+                )
                 _reject(key[0], "gap_invalidates_geometry", timestamp)
                 _record_smc_post_signal_rejection(
                     key[0], intent.get("setup_id"), "gap_invalidates_geometry"
@@ -1030,11 +1067,15 @@ def _scenario(
                     else:
                         orb_admission_economics["passed"] += 1
                 if economics.net_rr < minimum_net_rr:
+                    _record_market_audit(
+                        key, intent["available_at"], "blocked", "cost_net_rr_rejected"
+                    )
                     _reject(key[0], "cost_net_rr_rejected", timestamp)
                     _record_smc_post_signal_rejection(
                         key[0], intent.get("setup_id"), "cost_net_rr_rejected"
                     )
                     continue
+            _record_market_audit(key, intent["available_at"], "modeled_fill")
             entry_funnels[key[0]]["accepted_fills"] += 1
             if key[0] == "VWAPPro":
                 _record_vwap_stage("accepted_fills", timestamp)
@@ -1319,7 +1360,9 @@ def _scenario(
             )
             for strategy in strategies:
                 key = (strategy.name, symbol)
+                decision_at = timestamp + timedelta(minutes=1)
                 if key in positions:
+                    _record_market_audit(key, decision_at, "existing_modeled_position")
                     continue
                 evaluated[strategy.name] += 1
                 if strategy.name == "VWAPPro":
@@ -1371,6 +1414,7 @@ def _scenario(
                     smc_armed_setups.update(active_smc_setups)
                 if signal is None:
                     no_vote = getattr(strategy, "last_no_vote_reason", "no_signal")
+                    _record_market_audit(key, decision_at, "no_signal", str(no_vote))
                     _reject(strategy.name, no_vote, timestamp)
                     if active_smc_setups:
                         smc_setup_rejections.setdefault(no_vote, set()).update(
@@ -1385,6 +1429,7 @@ def _scenario(
                         ):
                             structural_gate_failures[reason] += 1
                     continue
+                _record_market_audit(key, decision_at, "component_signal")
                 entry_funnels[strategy.name]["signals_emitted"] += 1
                 if strategy.name == "VWAPPro":
                     _record_vwap_stage("signals_emitted", timestamp)
@@ -1410,6 +1455,9 @@ def _scenario(
                     or take_profit is None
                     or not 0 < stop_loss < bar["close"] < take_profit
                 ):
+                    _record_market_audit(
+                        key, decision_at, "blocked", "invalid_signal_geometry"
+                    )
                     _reject(strategy.name, "invalid_signal_geometry", timestamp)
                     _record_smc_post_signal_rejection(
                         strategy.name,
@@ -1446,6 +1494,7 @@ def _scenario(
                             strategy.name, metadata.get("setup_id"), rejection
                         )
                         continue
+                _record_market_audit(key, decision_at, "modeled_entry_intent")
                 entry_funnels[strategy.name]["next_bar_intents"] += 1
                 if strategy.name == "VWAPPro":
                     _record_vwap_stage("next_bar_intents", timestamp)
@@ -1530,6 +1579,11 @@ def _scenario(
     for trades in stress_outcomes.values():
         trades.sort(key=lambda trade: (trade["exit_time"], trade["symbol"]))
     return {
+        **(
+            {"market_audit_observations": market_audit_observations}
+            if market_audit_targets is not None
+            else {}
+        ),
         "slippage_bps_per_side": slippage_bps,
         "archive_weekly_atm_proxy_enabled": require_archived_weekly_atm,
         "orb_replay_regimes": dict(orb_replay_regimes),
@@ -1813,6 +1867,32 @@ def run_orb_session_research(
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def run_market_first_component_audit(
+    directory: Path, targets: set[tuple[datetime, str]]
+) -> dict[str, Any]:
+    """Observe existing component decisions at independently selected times."""
+    if os.getenv("EXECUTION_MODE", "SHADOW").upper() != "SHADOW":
+        raise ValueError("research_requires_shadow_process")
+    histories, instruments, digest = load_archive(directory)
+    settings = get_settings().elite
+    result = _scenario(
+        histories,
+        instruments,
+        settings,
+        25.0,
+        market_audit_targets=targets,
+    )
+    return {
+        "scope": "current_component_replay_not_live_pipeline",
+        "data_sha256": digest,
+        "observations": result["market_audit_observations"],
+        "configuration": {
+            name: asdict(getattr(settings, name)) for name in ("orb", "smc", "vwap")
+        },
+        "strategies": sorted(result["strategies"]),
+    }
 
 
 def run_archived_research(
