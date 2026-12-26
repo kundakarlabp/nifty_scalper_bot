@@ -1,11 +1,7 @@
 {
-  "id": "research-20261221-distance-scaled-20261222",
+  "id": "research-20261224-epoch-audit-20261226",
   "days": 1,
-  "mode": "runtime",
-  "session_date": "2026-12-21",
-  "profile": "paired_vwap_adaptive_distance",
-  "epoch_indexes": [
-    3,
-    4
-  ]
+  "mode": "epoch_audit",
+  "session_date": "2026-12-24",
+  "expected_uncompressed_sha256": "5a2440f88c85cca242f44890b39a880e25ab9f8ef5d9f3f21ff7c4d1c7954a86"
 }
