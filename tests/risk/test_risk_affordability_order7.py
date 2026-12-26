@@ -151,3 +151,17 @@ def test_live_margin_check_never_invents_one_million_fallback_balance(
     assert decision.ok is False
     assert decision.available == 0.0
     assert "unavailable_balance" in decision.reason
+
+
+def test_soft_override_cannot_suppress_new_hard_loss_breaker(tmp_path: Path) -> None:
+    pm = PositionManager(state_file=str(tmp_path / "positions.json"))
+    rm = RiskManager(
+        settings=RiskSettings(daily_loss_pct=5.0, max_daily_loss_absolute=1000.0),
+        position_manager=pm,
+        account_balance=20_000.0,
+    )
+    rm.reset_on_start(override=True)
+    rm._switches.record_pnl(-1200.0)
+    rm._trip_on_switch_breach()
+    assert rm._breaker_tripped is True
+    assert "Daily loss" in (rm._breaker_reason or "")
