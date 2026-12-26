@@ -1,9 +1,11 @@
-"""Independent market benchmarks from original epoch snapshots and WS ticks.
+"""Purpose: Independent market benchmarks from original epoch snapshots and WS ticks.
 
-Use finalized history and dense receive-time futures bars, not candidate rows.
-A late history snapshot cannot justify an earlier option entry. Label only
-freshly observable benchmarks using same-phase recorded full-lot quotes.
-No live trading, order simulation, claimed fills or strategy promotion.
+Responsibilities: Discover setups from finalized history and dense receive-time
+futures bars; label only freshly observable setups with same-phase full-lot
+option quotes, and provide bounded market-to-journal comparison evidence.
+Ownership: Offline research; the existing market benchmark owns detection rules.
+Safety: Late snapshots never justify earlier entries; no live trading, order
+simulation, claimed fills or strategy promotion.
 """
 
 from __future__ import annotations

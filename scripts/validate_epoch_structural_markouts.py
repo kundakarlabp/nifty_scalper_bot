@@ -7,6 +7,8 @@ denominators, report missing selected quote context by role, and measure exact-
 contract forward quote coverage without crossing a restart or basket change.
 Independently classify recorded five-level WS FULL observations using the
 recorded transport and depth provenance, captured catalog and selected phase.
+Also pass original completed histories and exact-token WS receive-time minutes
+to the independent market-first benchmark, distinct from journal candidates.
 These stricter quote markouts are NOT exchange fill or live execution evidence.
 Boundaries: Offline SHADOW-only, no broker or network calls and no live changes.
 Safety: Missing quote paths, incomplete segment fidelity and absent fills never
