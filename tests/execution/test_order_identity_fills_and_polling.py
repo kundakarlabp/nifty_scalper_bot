@@ -333,3 +333,172 @@ def test_new_order_details_preserves_trigger_price_on_sl_order(
     stored = om._orders.get(order_id)
     assert stored is not None
     assert stored.trigger_price == pytest.approx(90.0)
+
+
+@pytest.mark.parametrize("status", [OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED])
+def test_same_status_regressive_cumulative_fill_cannot_corrupt_confirmed_price(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: OrderStatus
+) -> None:
+    om = _make_om(monkeypatch, tmp_path, _BrokerBook([]))
+    filled = 65 if status == OrderStatus.PARTIALLY_FILLED else 130
+    order = OrderDetails(
+        order_id="ORD-REGRESS",
+        symbol="NFO:NIFTY26DEC24500CE",
+        side="BUY",
+        order_type="LIMIT",
+        quantity=130,
+        price=125.0,
+        status=status,
+        filled_quantity=filled,
+        applied_filled_quantity=filled,
+        fill_price=111.0,
+        intent="ENTRY",
+    )
+    om._orders[order.order_id] = order
+    om.on_order_update(
+        {
+            "order_id": order.order_id,
+            "status": status.name,
+            "filled_quantity": 0,
+            "average_price": 99.0,
+            "price": 125.0,
+        }
+    )
+    assert order.filled_quantity == filled
+    assert order.fill_price == 111.0
+
+
+def test_unfilled_stream_ack_cannot_seed_fill_price_from_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    om = _make_om(monkeypatch, tmp_path, _BrokerBook([]))
+    order = OrderDetails(
+        order_id="ORD-ACK",
+        symbol="NFO:NIFTY26DEC24500CE",
+        side="BUY",
+        order_type="LIMIT",
+        quantity=65,
+        price=125.0,
+        status=OrderStatus.PENDING,
+        intent="ENTRY",
+    )
+    om._orders[order.order_id] = order
+    om.on_order_update(
+        {
+            "order_id": order.order_id,
+            "status": "OPEN",
+            "filled_quantity": 0,
+            "average_price": 0.0,
+            "price": 125.0,
+        }
+    )
+    assert order.filled_quantity == 0
+    assert order.fill_price is None
+
+
+def test_unpriced_positive_fill_waits_for_confirmed_average_and_is_repolled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    broker = _BrokerBook([])
+    om = _make_om(monkeypatch, tmp_path, broker)
+    order = OrderDetails(
+        order_id="ORD-UNPRICED",
+        symbol="NFO:NIFTY26DEC24500CE",
+        side="BUY",
+        order_type="LIMIT",
+        quantity=65,
+        price=125.0,
+        status=OrderStatus.PENDING,
+        intent="ENTRY",
+    )
+    om._orders[order.order_id] = order
+    applied: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        om._positions,
+        "apply_broker_order_update",
+        lambda _id, payload: applied.append(dict(payload)),
+    )
+    row = {
+        "order_id": order.order_id,
+        "status": "COMPLETE",
+        "filled_quantity": 65,
+        "price": 125.0,
+    }
+    om.on_order_update(row)
+    assert order.status == OrderStatus.FILLED
+    assert order.filled_quantity == 65
+    assert order.fill_price is None
+    assert order.applied_filled_quantity == 0
+    assert applied == []
+    broker.rows = [{**row, "average_price": 119.0}]
+    om._poll_pending_orders()
+    assert order.fill_price == 119.0
+    assert order.applied_filled_quantity == 65
+    assert len(applied) == 1
+    assert applied[0]["average_price"] == 119.0
+
+
+def test_position_manager_refuses_unpriced_broker_fill(tmp_path: Path) -> None:
+    pm = PositionManager(state_file=str(tmp_path / "positions.json"))
+    pm.add_pending_order(
+        order_id="ORD-NOAVG",
+        symbol="NFO:NIFTY26DEC24500CE",
+        side="BUY",
+        qty=65,
+        price=125.0,
+        order_type="LIMIT",
+        intent="ENTRY",
+    )
+    raw = {
+        "order_id": "ORD-NOAVG",
+        "status": "FILLED",
+        "filled_quantity": 65,
+        "symbol": "NFO:NIFTY26DEC24500CE",
+        "transaction_type": "BUY",
+        "quantity": 65,
+        "price": 125.0,
+    }
+    pm.apply_broker_order_update("ORD-NOAVG", raw)
+    assert pm.get_open_positions() == []
+    ledger = pm._broker_order_ledger["ORD-NOAVG"]
+    assert ledger["reason"] == "missing_confirmed_fill_price"
+    assert ledger["broker_fill_evidence"] is False
+    assert (
+        pm.current_entry_protection_blocker("NFO:NIFTY26DEC24500CE")
+        == "broker_state_unverified"
+    )
+    pm.apply_broker_order_update("ORD-NOAVG", {**raw, "average_price": 119.0})
+    assert pm.get_open_positions()[0].entry_price == 119.0
+
+
+def test_position_manager_preserves_cumulative_fill_against_delayed_partial(
+    tmp_path: Path,
+) -> None:
+    pm = PositionManager(state_file=str(tmp_path / "positions.json"))
+    symbol = "NFO:NIFTY26DEC24500CE"
+    pm.add_pending_order(
+        order_id="PM-REGRESS",
+        symbol=symbol,
+        side="BUY",
+        qty=130,
+        price=125.0,
+        order_type="LIMIT",
+        intent="ENTRY",
+    )
+    raw = {
+        "order_id": "PM-REGRESS",
+        "status": "PARTIALLY_FILLED",
+        "filled_quantity": 65,
+        "symbol": symbol,
+        "transaction_type": "BUY",
+        "quantity": 130,
+        "price": 125.0,
+        "average_price": 111.0,
+    }
+    pm.apply_broker_order_update("PM-REGRESS", raw)
+    pm.apply_broker_order_update(
+        "PM-REGRESS", {**raw, "filled_quantity": 0, "average_price": 99.0}
+    )
+    ledger = pm._broker_order_ledger["PM-REGRESS"]
+    assert ledger["filled_quantity"] == 65
+    assert ledger["average_price"] == 111.0
