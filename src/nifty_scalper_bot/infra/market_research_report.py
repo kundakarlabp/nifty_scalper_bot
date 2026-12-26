@@ -18,7 +18,8 @@ and apply 25 bps per side. Preserve completed rebreak evidence for review.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
-retained readiness and evaluation counters and tape digests, never raw tapes or fills.
+retained readiness/evaluation counters, original-epoch audit status and tape
+digests, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1495,8 +1496,9 @@ def research_report_log_lines(report: Mapping[str, Any]) -> list[str]:
 
 
 def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
-    """Export bounded replay results, TCB metrics and retained VWAP gate counters."""
-    if status.get("mode") != "runtime":
+    """Export bounded runtime comparison or original-epoch audit evidence."""
+    mode = status.get("mode")
+    if mode not in ("runtime", "epoch_audit"):
         return []
 
     def fields(row: Mapping[str, Any], keys: Sequence[str]) -> dict[str, Any]:
@@ -1514,6 +1516,109 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             ):
                 selected[key] = value
         return selected
+
+    if mode == "epoch_audit":
+        audit = status.get("epoch_audit")
+        if not isinstance(audit, Mapping):
+            audit = {}
+        raw_epochs = audit.get("epochs")
+        epochs = (
+            [row for row in raw_epochs[:16] if isinstance(row, Mapping)]
+            if isinstance(raw_epochs, list)
+            else []
+        )
+        raw_groups = audit.get("grouped_outcomes")
+        groups = (
+            [
+                fields(
+                    row,
+                    (
+                        "strategy",
+                        "horizon_seconds",
+                        "independent_setup_outcomes",
+                        "quote_valid",
+                        "quote_missing",
+                        "strict_full_depth_valid",
+                        "strict_full_depth_missing",
+                        "cost_modelled",
+                        "cost_unavailable",
+                    ),
+                )
+                for row in raw_groups[:32]
+                if isinstance(row, Mapping)
+            ]
+            if isinstance(raw_groups, list)
+            else []
+        )
+        expected = status.get("expected_uncompressed_sha256")
+        source = audit.get("source_uncompressed_sha256")
+        hash_verified = (
+            isinstance(expected, str)
+            and re.fullmatch(r"[a-f0-9]{64}", expected) is not None
+            and expected == source
+        )
+        header = fields(status, ("id", "start", "end", "state", "error_code"))
+        header.update(
+            fields(
+                audit,
+                (
+                    "session_date_ist",
+                    "source_uncompressed_sha256",
+                    "original_epoch_count",
+                    "original_writer_integrity_verified",
+                    "journal_same_day_decision_rows",
+                    "journal_assigned_same_epoch_decision_rows",
+                    "independent_same_epoch_setups",
+                ),
+            ),
+            mode="epoch_audit",
+            epoch_audit_completed=(
+                status.get("state") == "completed"
+                and status.get("epoch_audit_completed") is True
+                and hash_verified
+            ),
+            source_hash_verified=hash_verified,
+            requested_work_completed=status.get("requested_work_completed") is True,
+            runtime_replay_completed=False,
+            actual_broker_fills_verified=False,
+            promotion_eligible=False,
+            sessions_reported=len(epochs),
+            sessions_truncated=isinstance(raw_epochs, list) and len(raw_epochs) > 16,
+            grouped_outcomes=groups,
+        )
+        lines = [
+            "RESEARCH_RUNTIME_STATUS "
+            + json.dumps(header, separators=(",", ":"), allow_nan=False)
+        ]
+        for epoch in epochs:
+            row = fields(
+                epoch,
+                (
+                    "epoch_index",
+                    "run_id",
+                    "archive_sha256",
+                    "event_count",
+                    "snapshot_count",
+                    "writer_integrity_verified",
+                    "full_book_token_verified_ticks",
+                    "selected_quote_context_available",
+                    "basket_segments",
+                    "verified_basket_segments",
+                    "canonical_decision_rows",
+                    "independent_setups",
+                ),
+            )
+            row.update(
+                id=header.get("id"),
+                date=header.get("session_date_ist"),
+                mode="epoch_audit",
+                promotion_eligible=False,
+            )
+            lines.append(
+                "RESEARCH_RUNTIME_SESSION "
+                + json.dumps(row, separators=(",", ":"), allow_nan=False)
+            )
+        return lines
 
     def stress_fields(item: Mapping[str, Any]) -> dict[str, Any]:
         selected = fields(

@@ -7,7 +7,8 @@ Responsibilities:
   and completed-trade evidence under the canonical research output location.
 - Report source, missing-data and exit limitations without trading-policy edits.
 - Audit an original SHA-pinned replay tape and journal using the same isolated
-  off-market SHADOW worker; never download or replace production evidence.
+  off-market SHADOW worker; retain original ordered epoch identity and bounded
+  quote-context proof for the existing remote status archive, never raw quotes.
 
 Modeled component research never proves live-pipeline parity or profitability.
 No order placement, automatic LIVE promotion or parallel research collector.
@@ -173,15 +174,25 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
                 "grouped_outcomes": report["grouped_outcomes"],
                 "epochs": [
                     {
+                        "epoch_index": epoch_index,
+                        "run_id": epoch["run_id"],
+                        "archive_sha256": epoch["archive_sha256"],
                         "event_count": epoch["event_count"],
                         "snapshot_count": epoch["snapshot_count"],
+                        "selected_quote_context_available": epoch[
+                            "selected_quote_context_available"
+                        ],
+                        "basket_segments": epoch["basket_segments"],
+                        "verified_basket_segments": epoch["verified_basket_segments"],
+                        "canonical_decision_rows": epoch["canonical_decision_rows"],
+                        "independent_setups": epoch["independent_setups"],
                         "writer_integrity_verified": epoch["writer_integrity_verified"],
                         "full_book_token_verified_ticks": epoch[
                             "full_book_token_verified_ticks"
                         ],
                         "full_book_tick_reasons": epoch["full_book_tick_reasons"],
                     }
-                    for epoch in report["epochs"]
+                    for epoch_index, epoch in enumerate(report["epochs"], 1)
                 ],
                 "actual_broker_fills_verified": False,
                 "promotion_eligible": False,
