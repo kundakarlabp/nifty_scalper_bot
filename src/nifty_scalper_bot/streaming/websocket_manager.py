@@ -7,7 +7,7 @@ Runtime role:
 - Consumes clean token sets from MDM; ignores data callbacks from retired sessions.
 - Detects silent or stale subscribed streams; pong alone cannot restore readiness.
 - Best-effort ticker close failures during connect/reconnect never abort retry
-  scheduling; empty batches or failed MDM dispatch cannot restore healthy state.
+  scheduling; empty, malformed or undelivered batches cannot restore health.
 - set_order_update_callback delivers Kite account order postbacks serially to
   the canonical order owner off the market tick thread.
 - Must not contain futures/options business logic."""
@@ -15,6 +15,7 @@ Runtime role:
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import threading
 import time
@@ -989,9 +990,27 @@ class WebSocketManager:
         # Make their instant explicit before shared market-time normalization.
         # Copy only affected ticks so raw packet evidence stays unchanged.
         normalized_ticks = ticks
+        has_market_tick = False
         for index, tick in enumerate(ticks):
             if not isinstance(tick, dict):
                 continue
+            if not has_market_tick:
+                try:
+                    raw_token = tick.get("instrument_token", 0)
+                    raw_ltp = tick.get("last_price", tick.get("ltp", 0))
+                    token = float(raw_token)
+                    ltp = float(raw_ltp)
+                    has_market_tick = (
+                        not isinstance(raw_token, bool)
+                        and not isinstance(raw_ltp, bool)
+                        and math.isfinite(token)
+                        and token > 0
+                        and token.is_integer()
+                        and math.isfinite(ltp)
+                        and ltp > 0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
             corrected = tick
             for field in ("exchange_timestamp", "last_trade_time", "timestamp"):
                 stamp = tick.get(field)
@@ -1003,6 +1022,10 @@ class WebSocketManager:
                 if normalized_ticks is ticks:
                     normalized_ticks = list(ticks)
                 normalized_ticks[index] = corrected
+        # Malformed/control-only batches cannot prove market feed recovery.
+        # Actual per-symbol freshness and depth remain owned by MDM.
+        if not has_market_tick:
+            return
         ticks = normalized_ticks
 
         market_data_manager = getattr(self, "_market_data_manager", None)
