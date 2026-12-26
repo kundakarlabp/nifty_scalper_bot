@@ -1,4 +1,8 @@
-"""Race-safe clock finalization for MarketDataManager candle engines."""
+"""Race-safe clock finalization for MarketDataManager candle engines.
+
+The default flush clock shares the runtime wall-clock source so historical
+simulation does not finalize a forming exchange minute using real wall time.
+"""
 
 from __future__ import annotations
 
@@ -227,7 +231,7 @@ def install_candle_clock_flush_hardening(manager_cls: type[Any]) -> None:
         now_ts = (
             _coerce_ist_timestamp(now)
             if now is not None
-            else pd.Timestamp.now(tz=_IST_TZ)
+            else pd.Timestamp(time.time(), unit="s", tz=_IST_TZ)
         )
         if now_ts is None:
             return 0
