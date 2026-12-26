@@ -41,7 +41,9 @@ the pre-quote ATR used for the completed-candle and protective geometry.
 Accepted ordinary LIVE TREND continuations emit that verified ask and its
 entry-band metrics, preserving the existing structural target and risk distance.
 A strict TREND continuation can correct an outlying LTP distance veto using
-an in-band executable ask, without widening either distance limit.
+an in-band executable ask, using the existing 3 ATR trend ceiling when
+strong fresh canonical TREND context independently qualifies. Other regimes
+retain their prior limits. No local anchor change.
 The existing distance-rejection branch attributes a known thesis reset or
 fresh opposing underlying direction without changing admission or state.
 Eligible VOLATILE setups report insufficient futures slope separately from regime rejection.
@@ -755,6 +757,13 @@ class VWAPProStrategy(EliteStrategy):
             trend_momentum_regime = normalize_regime(
                 indicators.get("regime") or indicators.get("market_regime")
             )
+            # Align the candidate limits only for the strict, strong TREND
+            # contract. A locally guarded UNKNOWN is not authoritative TREND.
+            strict_trend_distance_alignment = bool(
+                self._strict_continuation_enabled
+                and trend_momentum_regime is MarketRegime.TREND
+                and strong_fresh_trend_context
+            )
             guarded_unknown = bool(
                 _isolated_broker_replay()
                 and trend_momentum_regime is MarketRegime.UNKNOWN
@@ -794,21 +803,31 @@ class VWAPProStrategy(EliteStrategy):
                 and vwap < bid and ask < observed_ltp
             ):
                 ask_atr = max(atr, ask * 0.01, 1.0)
+                trend_distance_atr_mult = (
+                    effective_quality_max_distance_atr
+                    if strict_trend_distance_alignment
+                    else self._max_atr_distance_mult
+                )
+                trend_ask_recovery_atr_limit = (
+                    effective_quality_max_distance_atr
+                    if strict_trend_distance_alignment
+                    else self._quality_max_distance_atr
+                )
                 ltp_band = max(
                     self._max_distance_fraction,
-                    self._max_atr_distance_mult * atr_safe / vwap,
+                    trend_distance_atr_mult * atr_safe / vwap,
                 )
                 ask_band = max(
                     self._max_distance_fraction,
-                    self._max_atr_distance_mult * ask_atr / vwap,
+                    trend_distance_atr_mult * ask_atr / vwap,
                 )
                 executable_distance_recovered = bool(
                     (
                         (observed_ltp - vwap) / vwap > ltp_band
-                        or (observed_ltp - vwap) / atr_safe > self._quality_max_distance_atr
+                        or (observed_ltp - vwap) / atr_safe > trend_ask_recovery_atr_limit
                     )
                     and (ask - vwap) / vwap <= ask_band
-                    and (ask - vwap) / ask_atr <= self._quality_max_distance_atr
+                    and (ask - vwap) / ask_atr <= trend_ask_recovery_atr_limit
                 )
                 if executable_distance_recovered:
                     current_price = ask
@@ -819,9 +838,14 @@ class VWAPProStrategy(EliteStrategy):
             configured_proximity_pct = max(0.0, float(self._cfg.proximity_pct))
             configured_proximity_fraction = configured_proximity_pct / 100.0
             near_configured_vwap = distance_pct <= configured_proximity_fraction
+            allowed_distance_atr_mult = (
+                effective_quality_max_distance_atr
+                if strict_trend_distance_alignment
+                else self._max_atr_distance_mult
+            )
             allowed_distance = max(
                 self._max_distance_fraction,
-                self._max_atr_distance_mult * distance_atr_reference / max(vwap, 1e-9),
+                allowed_distance_atr_mult * distance_atr_reference / max(vwap, 1e-9),
             )
             vwap_distance_sigma = (
                 distance_points / vwap_stddev
@@ -1640,7 +1664,11 @@ class VWAPProStrategy(EliteStrategy):
                         and prior_volume > 0
                     )
                     close_location = (close - current_low) / (current_high - current_low)
-                    continuation_distance_limit = self._quality_max_distance_atr
+                    continuation_distance_limit = (
+                        effective_quality_max_distance_atr
+                        if strict_trend_distance_alignment
+                        else self._quality_max_distance_atr
+                    )
                     if (
                         self._research_adaptive_continuation_distance
                         and trend_momentum_regime == MarketRegime.TREND
@@ -1838,9 +1866,14 @@ class VWAPProStrategy(EliteStrategy):
                         )
                         if ordinary_live_trend and ask is not None and ask > 0:
                             quote_atr = max(atr, ask * 0.01, 1.0)
+                            quote_distance_atr_mult = (
+                                effective_quality_max_distance_atr
+                                if strict_trend_distance_alignment
+                                else self._max_atr_distance_mult
+                            )
                             quote_distance_fraction = max(
                                 self._max_distance_fraction,
-                                self._max_atr_distance_mult * quote_atr / vwap,
+                                quote_distance_atr_mult * quote_atr / vwap,
                             )
                         if not rebreak_quote_valid:
                             quote_failure = "vwap_trend_rebreak_quote_invalid"
@@ -2074,7 +2107,13 @@ class VWAPProStrategy(EliteStrategy):
                 distance_atr = distance_points / distance_atr_reference
                 allowed_distance = max(
                     self._max_distance_fraction,
-                    self._max_atr_distance_mult * distance_atr_reference / vwap,
+                    (
+                        effective_quality_max_distance_atr
+                        if strict_trend_distance_alignment
+                        else self._max_atr_distance_mult
+                    )
+                    * distance_atr_reference
+                    / vwap,
                 )
                 continuation_allowed_distance = allowed_distance
                 near_configured_vwap = distance_pct <= configured_proximity_fraction
