@@ -92,3 +92,19 @@ def test_risk_state_uses_data_hub_freshness() -> None:
     assert allowed_after is True
     assert "STALE" not in reasons_after
     assert hub.calls
+
+
+def test_before_first_tick_does_not_erase_confirmed_loss_blocks() -> None:
+    state = RiskState(
+        quote_stale_ms_threshold=500,
+        spread_widen_mult=3.0,
+        max_intraday_dd=-1000.0,
+        max_consecutive_losses=2,
+    )
+    assert state.should_trade() == (True, frozenset())
+    state.on_trade_update(0.0, 0.0)
+    state.on_trade_update(-600.0, 0.0)
+    state.on_trade_update(-1200.0, 0.0)
+    allowed, reasons = state.should_trade()
+    assert not allowed
+    assert {"DD", "LOSER_STREAK"} <= reasons

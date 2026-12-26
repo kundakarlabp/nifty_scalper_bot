@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import time_ns
 from types import SimpleNamespace
 from typing import Any
 
@@ -40,7 +42,7 @@ def test_build_snapshot_preserves_frozen_max_day_loss_after_premium_debit(
     ), "daily_loss_limit must not collapse to 5% of remaining free cash (187.50)"
 
 
-def test_risk_state_on_trade_update_handles_metrics_error_without_missing_logger(
+def test_risk_state_records_drawdown_and_streak_when_metrics_fail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import nifty_scalper_bot.risk.risk_manager as rm_mod
@@ -55,10 +57,16 @@ def test_risk_state_on_trade_update_handles_metrics_error_without_missing_logger
         quote_stale_ms_threshold=5000,
         spread_widen_mult=3.0,
         max_intraday_dd=-1000.0,
-        max_consecutive_losses=3,
+        max_consecutive_losses=2,
     )
-    with pytest.raises(RuntimeError, match="metrics down"):
-        state.on_trade_update(-100.0, 0.0)
+    now = time_ns()
+    state.on_tick(100.0, 101.0, ts_ns=now)
+    state.on_trade_update(0.0, 0.0)
+    state.on_trade_update(-600.0, 0.0)
+    state.on_trade_update(-1200.0, 0.0)
+    allowed, reasons = state.should_trade(now_ns=now)
+    assert not allowed
+    assert {"DD", "LOSER_STREAK"} <= reasons
 
 
 def test_risk_manager_soft_override_never_bypasses_tripped_breaker_or_inverts_stale(
@@ -76,7 +84,7 @@ def test_risk_manager_soft_override_never_bypasses_tripped_breaker_or_inverts_st
         max_intraday_dd=-1000.0,
         max_consecutive_losses=3,
     )
-    state._reasons.add("STALE")
+    state.on_tick(100.0, 101.0, ts_ns=time_ns() - 6_000_000_000)
     rm.bind_risk_state(state)
 
     rm._soft_override = True
@@ -90,6 +98,13 @@ def test_risk_manager_soft_override_never_bypasses_tripped_breaker_or_inverts_st
     with_override = rm.can_trade("NFO:NIFTY26DEC24500CE")
     # Soft override must never be stricter than normal mode on STALE alone.
     assert with_override == without_override
+
+    state.on_tick(100.0, 101.0, ts_ns=time_ns())
+    state._reasons.update({"DD", "LOSER_STREAK"})
+    assert not rm.can_trade("NFO:NIFTY26DEC24500CE")
+    state._reasons.clear()
+    rm._cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=60)
+    assert not rm.can_trade("NFO:NIFTY26DEC24500CE")
 
 
 def test_live_margin_check_never_invents_one_million_fallback_balance(
