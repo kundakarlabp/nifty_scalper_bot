@@ -64,7 +64,9 @@ Safe-edit notes:
   _poll_pending_orders polls PENDING/SUBMITTED/PARTIALLY_FILLED with non-cached
   LIVE orderbooks; _load_orders restores persisted timestamps and
   _check_zombie_orders handles float/datetime safely; _update_from_response
-  never fabricates fill_price from order.price; _new_order_details preserves
+  and stream ingress never fabricate fill_price from order.price; unresolved
+  cumulative fill prices are repolled and do not activate accounting/protection;
+  explicit regressive cumulative quantities are ignored. _new_order_details preserves
   trigger_price; exit-tag checks match delimiter-split tokens; "insufficient
   margin" fails fast without retrying and instrument-token errors are not
   classified as broker authentication failures. Explicit
@@ -6948,10 +6950,8 @@ class OrderManager:
             )
             return
         try:
-            entry_price = float(
-                order.fill_price or order.average_price or order.price or 0.0
-            )
-            qty = int(order.filled_quantity or order.quantity or 0)
+            entry_price = float(order.fill_price or order.average_price or 0.0)
+            qty = int(order.filled_quantity or 0)
             if entry_price <= 0 or qty <= 0:
                 self._logger.warning(
                     "Skipping bracket registration due to invalid fill data",
@@ -8337,6 +8337,8 @@ class OrderManager:
                 return True
             incoming_quantity = int(numeric_quantity)
         previous_quantity = int(getattr(order, "filled_quantity", 0) or 0)
+        if raw_quantity not in (None, "") and incoming_quantity < previous_quantity:
+            return True
         if incoming_quantity > previous_quantity:
             return False
         if previous_status in self.FINAL_STATUSES:
@@ -8467,11 +8469,22 @@ class OrderManager:
             order.status = new_status
             order.filled_quantity = broker_filled_quantity
 
-            avg_px = order_update.get("average_price")
-            if avg_px and float(avg_px) > 0:
-                order.fill_price = float(avg_px)
-            elif not order.fill_price:
-                order.fill_price = float(order_update.get("price", 0.0) or 0.0)
+            avg_px = self._coerce_float(
+                order_update.get("average_price") or order_update.get("averagePrice")
+            )
+            if (
+                incoming_filled_quantity > 0
+                and avg_px is not None
+                and math.isfinite(avg_px)
+                and avg_px > 0
+            ):
+                order.fill_price = avg_px
+                order.average_price = avg_px
+            elif broker_filled_quantity > previous_broker_filled:
+                # An average from an earlier partial fill is not the new
+                # cumulative average. Preserve broker quantity, not a guess.
+                order.fill_price = None
+                order.average_price = 0.0
 
             high_water_applied = max(applied_filled_quantity, inflight_filled_quantity)
             fill_delta = max(0, broker_filled_quantity - high_water_applied)
@@ -8482,6 +8495,19 @@ class OrderManager:
                     or new_status == OrderStatus.PARTIALLY_FILLED
                 )
             ) or (adopted and order.filled_quantity > 0)
+            if is_fill_update and not (
+                order.fill_price is not None
+                and math.isfinite(order.fill_price)
+                and order.fill_price > 0
+            ):
+                is_fill_update = False
+                self._logger.critical(
+                    "BROKER_FILL_PRICE_RECONCILIATION_REQUIRED "
+                    "order_id=%s symbol=%s filled=%s",
+                    order_id,
+                    order.symbol,
+                    broker_filled_quantity,
+                )
             if is_fill_update:
                 reserved_fill_qty = max(
                     inflight_filled_quantity, broker_filled_quantity
@@ -9752,7 +9778,11 @@ class OrderManager:
         # where the list of orders might change while we are fetching from the broker.
         with self._lock:
             pending_snapshots = {
-                oid: int(getattr(o, "filled_quantity", 0) or 0)
+                oid: int(
+                    (getattr(o, "applied_filled_quantity", 0) or 0)
+                    if o.fill_price is None
+                    else (getattr(o, "filled_quantity", 0) or 0)
+                )
                 for oid, o in self._orders.items()
                 if o.status
                 in {
@@ -9760,6 +9790,10 @@ class OrderManager:
                     OrderStatus.SUBMITTED,
                     OrderStatus.PARTIALLY_FILLED,
                 }
+                or (
+                    o.fill_price is None
+                    and o.filled_quantity > o.applied_filled_quantity
+                )
             }
 
         # Optimization: If nothing is pending, don't waste network calls
@@ -13699,10 +13733,20 @@ class OrderManager:
 
             order.status = status
             order.filled_quantity = filled_qty
-            if filled_qty > previous_filled and average_price is not None:
+            if filled_qty > 0 and (
+                filled_qty > previous_filled or order.fill_price is None
+            ):
                 latest_average = self._coerce_float(average_price)
-                if latest_average and math.isfinite(latest_average):
+                if (
+                    latest_average is not None
+                    and math.isfinite(latest_average)
+                    and latest_average > 0
+                ):
                     order.fill_price = latest_average
+                    order.average_price = latest_average
+                else:
+                    order.fill_price = None
+                    order.average_price = 0.0
             if filled_qty >= order.quantity and status not in {
                 OrderStatus.CANCELLED,
                 OrderStatus.REJECTED,
@@ -13727,6 +13771,15 @@ class OrderManager:
                 order.rejection_reason = message
 
             self._register_order(order)
+            if filled_qty > 0 and order.fill_price is None:
+                self._logger.critical(
+                    "BROKER_FILL_PRICE_RECONCILIATION_REQUIRED "
+                    "order_id=%s symbol=%s filled=%s",
+                    order.order_id,
+                    order.symbol,
+                    filled_qty,
+                )
+                return order
             if (
                 filled_qty > int(getattr(order, "applied_filled_quantity", 0) or 0)
                 and previous_status in self.FINAL_STATUSES

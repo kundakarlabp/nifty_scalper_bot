@@ -23,6 +23,8 @@ broker child is write-ahead held before dispatch; an ambiguous attempt cannot
 be retried or forgotten on restart without broker reconciliation.
 Managed broker FILLED/COMPLETE updates without positive broker-reported
 filled_quantity are held unresolved rather than booking requested quantity.
+Managed positive fills without a finite positive average remain unresolved in
+the broker ledger; regressive cumulative reports cannot replace confirmed data.
 Terminal resolution of one external order never clears quarantine owned by
 another non-terminal ledger row for the same symbol. Exposes read-only
 post-PnL reconciliation/orphan/exit-lifecycle blockers and conservative_realized_pnl.
@@ -641,7 +643,7 @@ def _broker_order_payload(row: Any) -> dict[str, Any]:
         "side": _broker_order_side(payload),
         "quantity": _broker_order_quantity(payload),
         "filled_quantity": _broker_order_filled_quantity(payload) if filled_raw is not None else _broker_order_quantity(payload),
-        "average_price": _broker_order_float(_broker_order_get(payload, "average_price", "avg_price", "fill_price", "price")),
+        "average_price": _broker_order_float(_broker_order_get(payload, "average_price", "avg_price", "fill_price")),
         "product": str(_broker_order_get(payload, "product", "product_type") or "MIS").strip().upper(),
     })
     return payload
@@ -3455,7 +3457,6 @@ class PositionManager:
                 fill_price_raw = (
                     broker_payload.get("average_price")
                     or broker_payload.get("fill_price")
-                    or broker_payload.get("price")
                 )
                 filled_qty = (
                     broker_payload.get("filled_quantity")
@@ -3528,8 +3529,27 @@ class PositionManager:
                 "COMPLETE",
                 "COMPLETED",
             } and (not raw_fill_reported or reported_fill_qty <= 0)
+            reported_average = _broker_order_float(payload.get("average_price"))
+            missing_fill_price = bool(
+                raw_fill_reported and reported_fill_qty > 0
+                and (not math.isfinite(reported_average) or reported_average <= 0)
+            )
             with self._lock:
+                previous = self._broker_order_ledger.get(oid)
                 local = self._orders.get(oid)
+                previous_confirmed = (
+                    _broker_order_int(previous.get("filled_quantity"))
+                    if previous and (
+                        previous.get("broker_fill_evidence")
+                        or previous.get("reason") == "missing_confirmed_fill_price"
+                    ) else 0
+                )
+                previous_confirmed = max(
+                    previous_confirmed,
+                    int(getattr(local, "applied_filled_quantity", 0) or 0),
+                )
+                if raw_fill_reported and reported_fill_qty < previous_confirmed:
+                    return
                 exact_identity = bool(
                     local is not None
                     and _canonical_key(payload.get("symbol")) == local.symbol
@@ -3539,16 +3559,20 @@ class PositionManager:
                 row = _broker_ledger_row(
                     existing=previous,
                     broker_payload=payload,
-                    classification="managed_order",
+                    classification=(
+                        "broker_state_unverified" if missing_fill_price else "managed_order"
+                    ),
                     broker_position_state=None,
                     broker_position_qty=None,
                     reason=(
-                        "missing_confirmed_fill_quantity" if missing_fill_qty else None
+                        "missing_confirmed_fill_quantity" if missing_fill_qty else
+                        "missing_confirmed_fill_price" if missing_fill_price else None
                     ),
                     managed=True,
                 )
                 row["broker_fill_evidence"] = bool(
                     exact_identity and raw_fill_reported and not missing_fill_qty
+                    and not missing_fill_price
                 )
                 self._broker_order_ledger[oid] = row
             if missing_fill_qty:
@@ -3566,6 +3590,13 @@ class PositionManager:
                         "status": status_upper,
                         "reason": "missing_confirmed_fill_quantity",
                     },
+                )
+                self.save_state()
+                return
+            if missing_fill_price:
+                self._logger.warning(
+                    "BROKER_FILL_MISSING_CONFIRMED_PRICE order_id=%s filled=%s",
+                    oid, reported_fill_qty,
                 )
                 self.save_state()
                 return

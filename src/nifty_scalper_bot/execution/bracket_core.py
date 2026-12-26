@@ -4,6 +4,9 @@
 """Thread-safe bracket manager with virtual (internal) SL/TP execution.
 
 Runtime role:
+- Persist confirmed entry cumulative quantity so a delayed smaller fill cannot
+  shrink existing protection or re-anchor its price. Legacy inferred quantity
+  remains correctable by the first explicit broker fill quantity.
 - Replaces broker-side bracket orders with high-speed internal monitoring of
   stop-loss and take-profit for each open position.
 - Supports ATR trailing, multi-target exits (TP1/TP2), partial scaling, and
@@ -366,6 +369,7 @@ class BracketState:
     tp_trigger_price: float  # Final/Ultimate TP
     initial_sl_trigger_price: float = 0.0
     requested_entry_quantity: int = 0
+    broker_confirmed_entry_quantity: int = 0
 
     # Multi-Target & Scaling State (NEW)
     remaining_quantity: int = 0
@@ -529,6 +533,7 @@ class BracketState:
             "side": self.side,
             "quantity": self.quantity,
             "requested_entry_quantity": self.requested_entry_quantity,
+            "broker_confirmed_entry_quantity": self.broker_confirmed_entry_quantity,
             "entry_price": self.entry_price,
             "sl_trigger_price": self.sl_trigger_price,
             "tp_trigger_price": self.tp_trigger_price,
@@ -1773,7 +1778,11 @@ class BracketManager:
         requested = int(bracket.requested_entry_quantity or registered or 0)
         if filled <= 0 or registered <= 0 or requested <= 0:
             return False
-        if filled > requested or filled == registered:
+        confirmed = int(bracket.broker_confirmed_entry_quantity or 0)
+        if filled > requested or filled < confirmed:
+            return False
+        if filled == registered:
+            bracket.broker_confirmed_entry_quantity = max(confirmed, filled)
             return False
         already_exited = max(0, registered - int(bracket.remaining_quantity or 0))
         if filled < already_exited:
@@ -1788,6 +1797,7 @@ class BracketManager:
             )
             return False
         bracket.quantity = filled
+        bracket.broker_confirmed_entry_quantity = max(confirmed, filled)
         bracket.remaining_quantity = max(0, filled - already_exited)
         LOGGER.warning(
             "BRACKET_QTY_RECONCILED order_id=%s symbol=%s requested=%s previous=%s filled=%s remaining=%s",
@@ -1824,6 +1834,12 @@ class BracketManager:
             if bracket is None or not bracket.entry_confirmed:
                 return False
             qty_before = int(bracket.quantity or 0)
+            try:
+                reported = int(filled_qty) if filled_qty is not None else 0
+            except (TypeError, ValueError, OverflowError):
+                reported = 0
+            if 0 < reported < bracket.broker_confirmed_entry_quantity:
+                return True
             self._reconcile_entry_fill_quantity(bracket, filled_qty)
             old_price = float(bracket.entry_price or 0.0)
             try:
@@ -7403,11 +7419,13 @@ class BracketManager:
             payload.get("requested_entry_quantity", quantity) or 0
         )
         remaining = int(payload.get("remaining_quantity", quantity) or 0)
+        confirmed_quantity = int(payload.get("broker_confirmed_entry_quantity") or 0)
         if (
             quantity <= 0
             or requested_quantity < quantity
             or remaining < 0
             or remaining > quantity
+            or not 0 <= confirmed_quantity <= quantity
         ):
             raise ValueError(f"{entry_id}: invalid quantity state")
         trailing_config = payload.get("trailing_config") or {}
@@ -7439,6 +7457,7 @@ class BracketManager:
             side=str(payload.get("side") or ""),
             quantity=quantity,
             requested_entry_quantity=requested_quantity,
+            broker_confirmed_entry_quantity=confirmed_quantity,
             entry_price=entry_price,
             sl_trigger_price=finite_float(
                 "stop loss", payload.get("sl_trigger_price", 0.0)

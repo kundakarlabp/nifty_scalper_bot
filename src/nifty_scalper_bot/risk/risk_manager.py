@@ -14,7 +14,8 @@ manual loss allowance rebases are at most once per IST trading day, durable,
 and never bypass live exposure, margin, loss streak or protective exits.
 _build_snapshot preserves the frozen max_day_loss ceiling instead of shrinking
 it from post-purchase free cash. can_trade never lets soft_override bypass
-a breaker, non-STALE risk reasons, or cooldown. RiskState updates loss
+a breaker, non-STALE risk reasons, or cooldown. Soft session overrides
+cannot suppress a newly tripped hard loss/exposure breaker. RiskState updates loss
 accounting independently of optional metrics and preserves non-quote blocks
 while awaiting the first tick.
 """
@@ -1960,16 +1961,8 @@ class RiskManager:
             self._trip_breaker(self._format_switch_reason(reason))
 
     def _trip_breaker(self, reason: str) -> None:  # pragma: no cover
-        # [FIX] Nuclear Override: use cached _soft_override field; fall back to env for
-        # cases where reset_on_start() was not yet called (e.g. early __post_init__).
-        if self._soft_override or os.getenv("RISK__SOFT_OVERRIDE", "false").lower() == "true":
-            if not getattr(self, "_override_log_sent", False):
-                self._logger.warning(
-                    f"🛡️ BREAKER TRIED TO TRIP BUT WAS BLOCKED BY OVERRIDE. Reason: {reason}"
-                )
-                self._override_log_sent = True
-            return
-
+        # A session/soft override must not suppress a new authoritative loss
+        # or exposure breach and its protective alert/flatten callback.
         if self._breaker_tripped:
             return
         self._breaker_tripped = True

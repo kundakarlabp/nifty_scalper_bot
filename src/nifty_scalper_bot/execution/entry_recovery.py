@@ -11,6 +11,7 @@ Responsibilities:
 Boundaries: Wrap existing OrderManager operations; no new independent entry route.
 Safety: Never retry ambiguous broker outcomes before reconciliation. Terminal
 zero-fill cancellation is released only after confirmed flat broker exposure.
+Nonfinite broker fill averages never authorize partial-fill protection.
 - Match delayed live orders by saved identity and prove a terminal flat settlement.
 """
 
@@ -1427,7 +1428,7 @@ def _finalize_partial_entry(
         )
     except (TypeError, ValueError):
         average = 0.0
-    if average <= 0:
+    if not math.isfinite(average) or average <= 0:
         state["state"] = "ENTRY_RECONCILIATION_UNKNOWN"
         state["last_error"] = "entry_reconciliation_pending"
         _latch_entry_blocker(
