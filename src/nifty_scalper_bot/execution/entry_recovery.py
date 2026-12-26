@@ -4,7 +4,7 @@ Responsibilities:
 - Classify failures via broker_recovery recovery decisions and action limits.
 - Revalidate fresh quotes, available size and whole-lot quantities before retry.
 - Recovery resize uses the canonical long-option BUY cash helper: fully paid
-  premium with one cash reserve.
+  premium with the actual configured cash reserve and whole-lot sizing.
 - Reconcile uncertain responses against exact broker orderbook identity and
   contract; preserve unresolved same-symbol orders and partial-fill exposure.
 
@@ -448,9 +448,14 @@ def _affordable_quantity(manager: Any, plan: Any, fresh_price: float) -> int:
         return 0
     lot = _lot_size(manager, str(plan.symbol))
     factor = max(float(getattr(manager, "_margin_factor", 1.0) or 1.0), 1.0)
-    buffer = min(
-        max(float(getattr(manager, "_margin_buffer", 0.95) or 0.95), 0.5), 0.98
-    )
+    # The canonical owner already validates its configured reserve. Do not
+    # clamp a valid buffer to a different risk budget during recovery.
+    try:
+        buffer = float(getattr(manager, "_margin_buffer", 0.95))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(buffer) or not 0 < buffer <= 1.0:
+        return 0
     plan_side = str(getattr(plan, "side", "BUY") or "BUY").upper()
     side: Literal["BUY", "SELL"] = "BUY" if plan_side == "BUY" else "SELL"
     per_lot = estimate_fallback_cash_required(
@@ -461,7 +466,7 @@ def _affordable_quantity(manager: Any, plan: Any, fresh_price: float) -> int:
         margin_factor=factor,
     )
     lots = int((available * buffer) // per_lot) if per_lot > 0 else 0
-    return min(int(plan.quantity), max(lots, 0) * lot)
+    return _whole_lot_quantity(min(int(plan.quantity), max(lots, 0) * lot), lot)
 
 
 def _freeze_quantity(manager: Any, plan: Any) -> int:
