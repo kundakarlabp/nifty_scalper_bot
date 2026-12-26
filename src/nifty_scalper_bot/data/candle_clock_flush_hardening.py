@@ -1,7 +1,9 @@
 """Race-safe clock finalization for MarketDataManager candle engines.
 
-The default flush clock shares the runtime wall-clock source so historical
-simulation does not finalize a forming exchange minute using real wall time.
+Responsibility: Finalize elapsed candle minutes and protect unapplied queued ticks.
+Ownership: MarketDataManager owns delivery; CandleEngine owns completed bars.
+Safety: The default flush uses the runtime clock, never real wall time in a
+frozen-time simulation; explicit replay timestamps and grace remain authoritative.
 """
 
 from __future__ import annotations
