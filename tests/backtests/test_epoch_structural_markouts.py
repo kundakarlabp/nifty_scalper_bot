@@ -43,6 +43,46 @@ def _snapshot(ce: str) -> dict:
     }
 
 
+def _broker_csv_snapshot(ce: str) -> dict:
+    """Use the real CSV producer and instrument manager, no broker/network."""
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.core.instrument_manager import InstrumentManager
+    from nifty_scalper_bot.data.rest.zerodha_client import ZerodhaKiteClient
+
+    header = "instrument_token,tradingsymbol,name,exchange,instrument_type,lot_size"
+    data = "\n".join(
+        [header]
+        + [
+            f"{token},{symbol.split(':')[1]},NIFTY,NFO,"
+            f"{'FUT' if symbol.endswith('FUT') else symbol[-2:]},65"
+            for symbol, token in _TOKENS.items()
+            if symbol.startswith("NFO:")
+        ]
+    )
+    broker = SimpleNamespace(
+        _fetch_instrument_csv=lambda exchange: data,
+        _default_exchange="NFO",
+        _instrument_cache={},
+        token_map={},
+        _last_log_instrument_load=0.0,
+        _log_throttle_interval=0.0,
+    )
+    broker.instruments = lambda exchange: ZerodhaKiteClient.load_instruments(
+        broker, exchange
+    )
+    manager = InstrumentManager(broker)
+    manager.load()
+    raw = manager.get_nifty_instruments_snapshot()
+    assert raw and all(
+        type(row["instrument_token"]) is str and type(row["lot_size"]) is str
+        for row in raw
+    )
+    state = _snapshot(ce)
+    state["instruments"] = raw
+    return state
+
+
 def _tick(symbol: str) -> dict:
     depth = {
         "buy": [{"price": 99 - i, "quantity": 65} for i in range(5)],
@@ -454,8 +494,9 @@ def test_mid_epoch_token_identity_gap_cannot_bridge_full_book_markout(
     )
 
 
+@pytest.mark.parametrize("csv_catalog", [False, True])
 def test_market_first_snapshot_discovers_without_any_candidate_journal(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, csv_catalog
 ):
     # A causal opening breakout is visible in finalized futures history.
     # Its original market decision was 09:36; only the snapshot availability
@@ -479,9 +520,9 @@ def test_market_first_snapshot_discovers_without_any_candidate_journal(
         return {_FUT: bars, _SPOT: bars}
 
     def snapshot(count):
-        state = _snapshot(_CE1)
+        state = _broker_csv_snapshot(_CE1) if csv_catalog else _snapshot(_CE1)
         for row in state["instruments"]:
-            if row["tradingsymbol"].endswith(("CE", "PE")):
+            if not csv_catalog and row["tradingsymbol"].endswith(("CE", "PE")):
                 row.update(
                     name="NIFTY", instrument_type=row["tradingsymbol"][-2:], lot_size=65
                 )
@@ -521,6 +562,12 @@ def test_market_first_snapshot_discovers_without_any_candidate_journal(
     assert result["independent_same_epoch_setups"] == 0
     market = result["epochs"][0]["market_first"]
     assert market["detected"] >= 1
+    assert market["verified_future_snapshots"] == 2
+    assert market["catalog_csv_token_rows"] == (
+        market["catalog_rows"] if csv_catalog else 0
+    )
+    assert market["max_snapshot_future_bars"] == 45
+    assert market["fresh_full_lot_ticks"] > 0
     assert market["journal_matched"] == 0
     first = market["opportunities"][0]
     assert first["decision_at"] == (start + timedelta(minutes=21)).isoformat()
@@ -639,3 +686,73 @@ def test_market_first_dense_futures_ws_minute_uses_only_known_history():
     assert result["detected"] == 1
     assert result["timely"] == 0
     assert result["opportunities"][0]["quote_status"] == "snapshot_discovery_delayed"
+
+
+def test_range_excursion_reader_recognizes_actual_mdm_full_book(tmp_path):
+    from scripts.reporting.rejected_setup_forward_markout import (
+        load_excursion_quote_paths,
+    )
+
+    from nifty_scalper_bot.data.market_data_manager import MarketDataManager
+
+    at = datetime.fromisoformat("2026-12-24T10:00:00+05:30")
+    recorder = ReplayArchive(tmp_path)
+    recorder.record("snapshot", _broker_csv_snapshot(_CE1), at)
+    mdm = MarketDataManager(kite=None)
+    tick = mdm.normalize_live_tick(dict(_tick(_CE1), timestamp=at), source="ws_full")
+    assert tick is not None
+    assert tick["source"] == "ws"
+    assert tick["bid_ask_source"] == "ws_full"
+    for offset, value in enumerate(
+        (
+            tick,
+            dict(tick, source="ws_full"),
+            dict(tick, source="poll"),
+            dict(tick, source="rest"),
+            dict(tick, bid_ask_source="quote"),
+            dict(tick, source="ws_full", bid_ask_source="quote"),
+            {key: value for key, value in tick.items() if key != "bid_ask_source"},
+            dict(tick, instrument_token=999),
+        ),
+        1,
+    ):
+        recorder.record("tick", value, at + timedelta(seconds=offset))
+    recorder.close()
+    _, books, scope_lots = load_excursion_quote_paths(tmp_path / "2026-12-24.jsonl")
+    assert scope_lots[(books[_CE1][0][-1], _CE1)] == 65
+    assert [row[0] for row in books[_CE1]] == [
+        (at + timedelta(seconds=offset)).timestamp() for offset in (1, 2)
+    ]
+
+
+def test_broker_csv_catalog_parser_never_coerces_tick_or_basket_identity():
+    from scripts.reporting.market_first_epoch import captured_lots
+    from scripts.reporting.rejected_setup_forward_markout import (
+        recorded_catalog_positive_int,
+    )
+
+    snapshot = _broker_csv_snapshot(_CE1)
+    catalog = audit._recorded_option_tokens(snapshot)
+    assert catalog[_CE1] == _TOKENS[_CE1]
+    assert captured_lots(snapshot, catalog)[_CE1] == 65
+    for value in (True, 1.0, 0, -1, "1.0", "+1", "1e3", " 1", "１", "", None):
+        assert recorded_catalog_positive_int(value) is None
+    assert recorded_catalog_positive_int("101") == 101
+    assert recorded_catalog_positive_int(101) == 101
+    snapshot["basket"]["token_by_symbol"][_CE1] = str(_TOKENS[_CE1])
+    assert audit._selected_snapshot_token(_CE1, snapshot, catalog) is None
+    assert (
+        audit._recorded_full_book_quote(
+            dict(_tick(_CE1), instrument_token=str(_TOKENS[_CE1])), _TOKENS[_CE1]
+        )[0]
+        == "tick_instrument_token_missing"
+    )
+    assert (
+        audit._recorded_full_book_quote(
+            dict(_tick(_CE1), instrument_token=999), _TOKENS[_CE1]
+        )[0]
+        == "tick_instrument_token_mismatch"
+    )
+    duplicate = dict(snapshot["instruments"][0], instrument_token="999")
+    snapshot["instruments"].append(duplicate)
+    assert _CE1 not in audit._recorded_option_tokens(snapshot)

@@ -6,7 +6,7 @@ reconcile every IST-day decision through candidate-inclusion and setup-ID
 denominators, report missing selected quote context by role, and measure exact-
 contract forward quote coverage without crossing a restart or basket change.
 Independently classify recorded five-level WS FULL observations using the
-recorded transport and depth provenance, captured catalog and selected phase.
+shared recorded WS and broker CSV catalog provenance, selected phase and depth.
 Also pass original completed histories and exact-token WS receive-time minutes
 to the independent market-first benchmark, distinct from journal candidates.
 These stricter quote markouts are NOT exchange fill or live execution evidence.
@@ -40,6 +40,8 @@ from scripts.reporting.market_first_epoch import (
 from scripts.reporting.rejected_setup_forward_markout import (
     load_archive_quotes,
     observed_markout,
+    recorded_catalog_positive_int,
+    recorded_ws_full_source,
 )
 
 from nifty_scalper_bot.backtesting.replay_fidelity import _selected, audit_session
@@ -95,8 +97,8 @@ def _recorded_option_tokens(snapshot: Mapping[str, Any]) -> dict[str, int]:
         if str(row.get("exchange") or "").upper() != "NFO":
             continue
         symbol = normalize_symbol(f"NFO:{row.get('tradingsymbol') or ''}")
-        token = row.get("instrument_token")
-        if not symbol.endswith(("CE", "PE")) or type(token) is not int or token <= 0:
+        token = recorded_catalog_positive_int(row.get("instrument_token"))
+        if not symbol.endswith(("CE", "PE")) or token is None:
             continue
         if symbol in tokens and tokens[symbol] != token:
             conflicted.add(symbol)
@@ -116,7 +118,7 @@ def _selected_snapshot_token(
     if mapping is not None:
         if not isinstance(mapping, Mapping):
             return None
-        if mapping.get(symbol) != token:
+        if type(mapping.get(symbol)) is not int or mapping.get(symbol) != token:
             return None
     return token
 
@@ -125,14 +127,7 @@ def _recorded_full_book_quote(
     tick: Mapping[str, Any], expected_token: int | None
 ) -> tuple[str, tuple[float, float] | None]:
     """Approve only exact-token, two-sided five-level original WS FULL books."""
-    # MDM stores WebSocket transport in source and book provenance in
-    # bid_ask_source. Older normalized records may use source=ws_full alone.
-    source = str(tick.get("source") or "").lower()
-    book_source = str(tick.get("bid_ask_source") or "").lower()
-    if not (
-        (source == "ws" and book_source == "ws_full")
-        or (source == "ws_full" and book_source in {"", "ws_full"})
-    ):
+    if not recorded_ws_full_source(tick):
         return "non_full_ws_source", None
     if tick.get("depth_available") is not True:
         return "depth_unavailable", None
@@ -197,10 +192,19 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
     last_ts: float | None = None
     selections: list[tuple[float, str, str, int]] = []
     catalog = _recorded_option_tokens(first)
+    catalog_rows = [
+        row for row in first.get("instruments") or [] if isinstance(row, Mapping)
+    ]
+    catalog_csv_token_rows = sum(
+        isinstance(row.get("instrument_token"), str)
+        and recorded_catalog_positive_int(row["instrument_token"]) is not None
+        for row in catalog_rows
+    )
     full_book_quotes: dict[tuple[int, str], list[tuple[float, float, float]]] = (
         defaultdict(list)
     )
     market_first_snapshots = []
+    verified_future_snapshots = 0
     market_first_futures_ticks: dict[
         tuple[str, datetime], list[tuple[float, float, int] | None]
     ] = defaultdict(list)
@@ -241,22 +245,26 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
             # Independent history is bound to the selected futures contract
             # in the same immutable original instrument catalog.
             future_tokens = {
-                row["instrument_token"]
+                token
                 for row in first.get("instruments") or []
                 if isinstance(row, Mapping)
                 and normalize_symbol(
                     f"{row.get('exchange')}:{row.get('tradingsymbol')}"
                 )
                 == selection[2]
-                and type(row.get("instrument_token")) is int
-                and row["instrument_token"] > 0
+                and (
+                    token := recorded_catalog_positive_int(row.get("instrument_token"))
+                )
+                is not None
             }
             mapping = (event["payload"].get("basket") or {}).get("token_by_symbol")
             future_verified = (
                 len(future_tokens) == 1
                 and isinstance(mapping, Mapping)
+                and type(mapping.get(selection[2])) is int
                 and mapping.get(selection[2]) in future_tokens
             )
+            verified_future_snapshots += int(future_verified)
             market_first_snapshots.append(
                 (
                     timestamp,
@@ -341,6 +349,9 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
         "quotes": quotes,
         "full_book_quotes": dict(full_book_quotes),
         "market_first_snapshots": market_first_snapshots,
+        "market_first_verified_future_snapshots": verified_future_snapshots,
+        "market_first_catalog_rows": len(catalog_rows),
+        "market_first_catalog_csv_token_rows": catalog_csv_token_rows,
         "market_first_futures_ticks": dict(market_first_futures_ticks),
         "market_first_lots": market_first_lots,
         "market_first_full_lot_quotes": dict(market_first_full_lot_quotes),
