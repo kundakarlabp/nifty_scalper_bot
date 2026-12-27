@@ -111,8 +111,10 @@ def _evaluate(
 
         def get_session_vwap_at(self, _symbol, timestamp):
             current = datetime.fromisoformat(indicators["latest_bar_ts"])
-            assert timestamp == current - timedelta(minutes=1)
-            return indicators.get("prior_session_vwap", 100.0)
+            minute_age = int((current - timestamp).total_seconds() / 60)
+            if minute_age == 1:
+                return indicators.get("prior_session_vwap", 100.0)
+            return indicators.get("earlier_session_vwap", {}).get(minute_age)
 
     strategy = VWAPProStrategy(VWAPProStrategyConfig(), _CompletedBarEngine())
     symbol = f"NFO:NIFTY2691523400{side}"
@@ -1977,11 +1979,13 @@ def test_observed_vwap_touch_can_retest_without_bearish_candle_requirement(
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
-def test_missed_completed_session_vwap_touch_recovers_expired_cache(
-    monkeypatch, side, live_entry_policy_mode
+@pytest.mark.parametrize(
+    "old_anchor", ["2026-09-10 04:20:00+00:00", "2026-09-10 04:28:00+00:00"]
+)
+def test_missed_completed_session_vwap_touch_recovers_cached_anchor(
+    monkeypatch, side, live_entry_policy_mode, old_anchor
 ):
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
-    old_anchor = "2026-09-10 04:20:00+00:00"
     new_anchor = "2026-09-10 04:29:00+00:00"
     inputs = dict(
         side=side,
@@ -2136,3 +2140,74 @@ def test_guarded_unknown_vwap_only_accepts_executable_retest(monkeypatch, side):
     ):
         _, rejected = _evaluate(monkeypatch, **{**small, **changes})
         assert rejected is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("touch_age", [2, 3])
+def test_missed_earlier_completed_vwap_touch_preserves_momentum_identity(
+    monkeypatch, side, touch_age, live_entry_policy_mode
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    old_anchor = "2026-09-10 04:20:00+00:00"
+    new_anchor = f"2026-09-10 04:{30-touch_age:02d}:00+00:00"
+    inputs = dict(
+        side=side,
+        enabled=False,
+        execution_mode=live_entry_policy_mode,
+        low=100.0,
+        prior_high=102.0,
+        immediate_prior_overrides={"open": 101.0, "low": 100.5, "close": 101.5},
+        earlier_session_vwap={2: 100.0, 3: 100.0},
+        prior_low=98.0,
+    )
+    if touch_age == 3:
+        # The newer minute is above its own as-of reference (no new touch).
+        inputs["earlier_session_vwap"] = {2: 97.0, 3: 100.0}
+    _, uninterrupted = _evaluate(monkeypatch, **inputs, cached_thesis_anchor=new_anchor)
+    assert uninterrupted is not None
+    assert uninterrupted.metadata["vwap_continuation_proof"] == "momentum_breakout"
+    strategy, skipped = _evaluate(
+        monkeypatch, **inputs, cached_thesis_anchor=old_anchor
+    )
+    assert skipped is not None
+    assert skipped.metadata["setup_id"] == uninterrupted.metadata["setup_id"]
+    assert skipped.metadata["setup_candle_timestamp"] == new_anchor
+    assert skipped.metadata["vwap_missed_touch_recovered"] is True
+    assert (skipped.entry_price, skipped.stop_loss, skipped.target) == (
+        uninterrupted.entry_price,
+        uninterrupted.stop_loss,
+        uninterrupted.target,
+    )
+    scope = (f"NFO:NIFTY2691523400{side}", "2026-09-10")
+    assert strategy._thesis_anchor_by_scope[scope] == new_anchor
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"prior_session_vwap": None, "earlier_session_vwap": {2: 100.0}},
+        {"earlier_session_vwap": {3: 100.0}},
+        {"earlier_session_vwap": {2: 97.0, 3: 97.0, 4: 100.0}},
+        {"earlier_session_vwap": {2: float("nan"), 3: 100.0}},
+    ],
+)
+def test_older_missed_touch_requires_complete_asof_proof_in_existing_window(
+    monkeypatch, side, changes
+):
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    old_anchor = "2026-09-10 04:20:00+00:00"
+    inputs = dict(
+        side=side,
+        enabled=False,
+        low=100.0,
+        prior_high=102.0,
+        immediate_prior_overrides={"open": 101.0, "low": 100.5, "close": 101.5},
+        prior_low=98.0,
+        cached_thesis_anchor=old_anchor,
+    )
+    strategy, signal = _evaluate(monkeypatch, **{**inputs, **changes})
+    assert signal is None
+    assert strategy.last_no_vote_reason == "vwap_continuation_thesis_expired"
+    scope = (f"NFO:NIFTY2691523400{side}", "2026-09-10")
+    assert strategy._thesis_anchor_by_scope[scope] == old_anchor
