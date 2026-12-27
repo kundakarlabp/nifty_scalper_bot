@@ -1436,3 +1436,81 @@ def test_delayed_option_bar_cannot_rewind_orb_consumed_minute(monkeypatch) -> No
     assert strategy._events[key]["status"] == "EMITTED"
     assert strategy.generate_signal(CE, current, 50.0) is None
     assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("return_inside", [True, False])
+@pytest.mark.parametrize("terminal_status", ["EMITTED", "CONTRACT_REJECTED"])
+def test_orb_consumed_breakout_releases_after_skipped_inside_bar(
+    monkeypatch, side: str, return_inside: bool, terminal_status: str
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "true")
+
+    def mirror(bar: dict[str, object]) -> dict[str, object]:
+        if side == "CE":
+            return bar
+        return {
+            **bar,
+            "open": 48000 - float(bar["open"]),
+            "high": 48000 - float(bar["low"]),
+            "low": 48000 - float(bar["high"]),
+            "close": 48000 - float(bar["close"]),
+        }
+
+    rows = [mirror(bar) for bar in _opening_rows()]
+    rows.append(
+        mirror(_bar(15, open_=24008, high=24034, low=24006, close=24030, volume=3000))
+    )
+    strategy = _strategy({FUTURE: rows})
+    symbol = CE if side == "CE" else PE
+    if terminal_status == "CONTRACT_REJECTED":
+        monkeypatch.setenv("ORB_TARGET_RR", "1e308")
+    first = strategy.generate_signal(
+        symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+    )
+    if terminal_status == "EMITTED":
+        assert first is not None
+        strategy.notify_entry_accepted(side, setup_id=first.metadata["setup_id"])
+    else:
+        assert first is None
+        monkeypatch.setenv("ORB_TARGET_RR", "1.8")
+    key = ("2026-09-01", FUTURE, side)
+    assert strategy._events[key]["status"] == terminal_status
+    first_breakout = strategy._events[key]["breakout_timestamp"]
+
+    # The runner does not evaluate the option on this completed underlying bar.
+    if return_inside:
+        middle = _bar(16, open_=24018, high=24019, low=24010, close=24015)
+    else:
+        middle = _bar(16, open_=24030, high=24034, low=24021, close=24021)
+    rows.append(mirror(middle))
+    rows.append(
+        mirror(
+            _bar(
+                17,
+                open_=24015 if return_inside else 24021,
+                high=24038,
+                low=24014 if return_inside else 24021,
+                close=24034,
+                volume=3000,
+            )
+        )
+    )
+    second = strategy.generate_signal(
+        symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+    )
+    if return_inside:
+        assert second is not None
+        assert second.metadata["breakout_timestamp"] != first_breakout.timestamp()
+        assert (
+            second.metadata["breakout_timestamp"] == rows[-1]["timestamp"].timestamp()
+        )
+    else:
+        assert second is None
+        assert strategy.last_no_vote_reason == (
+            "orb_event_already_emitted"
+            if terminal_status == "EMITTED"
+            else "orb_event_inactive"
+        )
