@@ -1,7 +1,8 @@
 """Market-first completed-bar opportunity benchmark and historical trace matching.
 
 Responsibilities: Detect market structures before seeing bot events and
-reconcile by direction, family and time.
+reconcile observed traces and component replay by direction, family and time.
+Keep unreplayed families and unrelated temporal component evidence distinct.
 Ownership: Offline research benchmark, not a production strategy or gate.
 Safety: Never infer missing decisions or option fills. Underlying markouts
 are not trade P&L or live admission rules.
@@ -224,6 +225,69 @@ def underlying_markout(
         "mae_atr": max(0.0, max(adverse)) / atr,
         "terminal_atr": sign * (path[-1].close - entry) / atr,
         "first_barrier": barrier,
+    }
+
+
+def _component_stage(rows: Sequence[Mapping[str, Any]]) -> str:
+    stages = {row["stage"] for row in rows}
+    for stage, status in (
+        ("modeled_fill", "modeled_fill"),
+        ("blocked", "component_block_observed"),
+        ("modeled_entry_intent", "modeled_entry_intent_observed"),
+        ("component_signal", "component_signal"),
+        ("no_signal", "evaluated_without_signal"),
+        ("existing_modeled_position", "existing_modeled_position_observed"),
+    ):
+        if stage in stages:
+            return status
+    return "no_component_evaluation_observed"
+
+
+def reconcile_component_observations(
+    opportunity: MarketOpportunity,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    available_strategies: Sequence[str],
+) -> dict[str, Any]:
+    """Associate matching families; time proximity is not setup identity."""
+    nearby = []
+    for row in rows:
+        observed_at = datetime.fromisoformat(str(row["decision_at"]))
+        if observed_at.tzinfo is None:
+            raise ValueError("component_observation_timezone_required")
+        if (
+            row["side"] == opportunity.side
+            and opportunity.decision_at
+            <= observed_at
+            < opportunity.decision_at + MATCH_WINDOW
+        ):
+            nearby.append(row)
+    family_statuses: dict[str, str] = {}
+    expected = {
+        FAMILY_STRATEGY[family]
+        for family in opportunity.families
+        if family in FAMILY_STRATEGY and FAMILY_STRATEGY[family] in available_strategies
+    }
+    for family in opportunity.families:
+        strategy = FAMILY_STRATEGY.get(family)
+        family_statuses[family] = (
+            _component_stage([row for row in nearby if row["strategy"] == strategy])
+            if strategy in expected
+            else "component_family_not_replayed"
+        )
+    compatible = [row for row in nearby if row["strategy"] in expected]
+    contextual = [row for row in nearby if row["strategy"] not in expected]
+    return {
+        "component_status": (
+            _component_stage(compatible)
+            if expected
+            else "component_family_not_replayed"
+        ),
+        "component_family_statuses": family_statuses,
+        "component_observations": compatible,
+        "component_context_observations": contextual,
+        "component_context_status": _component_stage(contextual),
+        "component_match_scope": "family_side_time_not_exact_setup_identity",
     }
 
 

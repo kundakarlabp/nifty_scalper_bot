@@ -1354,3 +1354,180 @@ def test_paired_budget_reserves_both_epochs_before_market(profile):
     assert jobs._worker_wait_timeout_seconds(request) == 7500
     assert jobs._runtime_budget_seconds(request, per_epoch=True) == 7200
     jobs._require_research_offmarket(late, request, label="paired_replay")
+
+
+def test_retained_epoch_report_recovers_timely_details_and_complete_cost_sums(tmp_path):
+    from datetime import datetime, timedelta
+
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+    from nifty_scalper_bot.ops.research_jobs import read_status, write_json
+
+    start = datetime.fromisoformat("2026-12-21T09:15:00+05:30")
+    digest = "a" * 64
+    request_id = "research-test-market-first"
+    folder = tmp_path / "data/research" / request_id
+    folder.mkdir(parents=True)
+
+    def opportunity(minute, delayed, net=None):
+        decision = start + timedelta(minutes=minute)
+        observed = decision + timedelta(seconds=120 if delayed else 5)
+        return {
+            "decision_at": decision.isoformat(),
+            "first_observed_at": observed.isoformat(),
+            "capture_delay_seconds": 120 if delayed else 5,
+            "discovery_source": "snapshot" if delayed else "ws_minute",
+            "families": ["range_reversal"],
+            "side": "CE",
+            "underlying": {"first_barrier": "stop_first"},
+            "journal_family_side_time_match": False,
+            "quote_status": (
+                "snapshot_discovery_delayed"
+                if delayed
+                else (
+                    "observed_full_lot_markout_not_fill"
+                    if net is not None
+                    else "selection_rotated"
+                )
+            ),
+            **(
+                {"costs": {"25": {"net_rupees": net}, "50": {"net_rupees": net - 10}}}
+                if net is not None
+                else {}
+            ),
+            "raw_quote": "PRIVATE",
+        }
+
+    def epoch(index, timely, nets):
+        rows = [opportunity(i, True) for i in range(40)] + [
+            opportunity(40 + index * 50 + i, False, nets[i] if i < len(nets) else None)
+            for i in range(timely)
+        ]
+        counts = {
+            "snapshot_discovery_delayed": 40,
+            "observed_full_lot_markout_not_fill": len(nets),
+            "selection_rotated": timely - len(nets),
+        }
+        market = {
+            "quote_horizon_seconds": 300,
+            "ws_minutes_evaluated": 100,
+            "ws_discovered": timely,
+            "available_snapshots": 1,
+            "evaluated_snapshots": 1,
+            "max_continuous_opening_minutes": 200,
+            "detected": len(rows),
+            "timely": timely,
+            "journal_matched": 0,
+            "target_first": 0,
+            "stop_first": len(rows),
+            "neither": 0,
+            "target_first_without_candidate_match": 0,
+            "stop_first_without_candidate_match": len(rows),
+            "ambiguous_same_bar": 0,
+            "missing_forward_path": 0,
+            "full_lot_cost_labelled": len(nets),
+            "positive_25bps": sum(n > 0 for n in nets),
+            "positive_50bps": sum(n - 10 > 0 for n in nets),
+            "quote_status_counts": counts,
+            "opportunities": rows,
+            "comparison_episodes": [],  # old cap was consumed by delayed rows
+        }
+        return {
+            "run_id": str(index) * 32,
+            "archive_sha256": str(index) * 64,
+            "event_count": 200,
+            "snapshot_count": 1,
+            "writer_integrity_verified": True,
+            "market_first": market,
+        }
+
+    epochs = [epoch(1, 3, [100, -50]), epoch(2, 34, [25] * 33)]
+    status_epochs = [
+        {
+            **e,
+            "epoch_index": i,
+            "market_first": {
+                k: v for k, v in e["market_first"].items() if k != "opportunities"
+            },
+        }
+        for i, e in enumerate(epochs, 1)
+    ]
+    audit = {
+        "session_date_ist": start.date().isoformat(),
+        "source_uncompressed_sha256": digest,
+        "original_epoch_count": 2,
+        "original_writer_integrity_verified": True,
+        "epochs": status_epochs,
+    }
+    status = {
+        "mode": "epoch_audit",
+        "id": request_id,
+        "state": "completed",
+        "epoch_audit_completed": True,
+        "requested_work_completed": True,
+        "expected_uncompressed_sha256": digest,
+        "session_date": start.date().isoformat(),
+        "epoch_audit_report": "epoch_audit.json",
+        "epoch_audit": audit,
+    }
+    report = {
+        **audit,
+        "source_hash_pinned": True,
+        "epochs": epochs,
+        "status": "analysed_research_only",
+        "promotion_eligible": False,
+        "actual_broker_fills_verified": False,
+    }
+    latest = folder.parent / "latest.json"
+    path = folder / "epoch_audit.json"
+    write_json(latest, status)
+    write_json(path, report)
+    recovered = read_status(tmp_path)
+    lines = runtime_research_log_lines(recovered)
+    markets = [json.loads(line.split(" ", 1)[1])["market_first"] for line in lines[1:]]
+    assert len(markets) == 2
+    for market, total, reported, expected_sum in (
+        (markets[0], 3, 3, 50.0),
+        (markets[1], 34, 32, 825.0),
+    ):
+        assert market["comparison_episodes_scope"] == "timely_only"
+        assert len(market["comparison_episodes"]) == reported
+        assert market["comparison_episodes_truncated"] is (total > reported)
+        assert market["delayed_discoveries"] == 40
+        assert market["net_25bps_sum"] == expected_sum
+        assert all(
+            e["quote_status"] != "snapshot_discovery_delayed"
+            for e in market["comparison_episodes"]
+        )
+    assert markets[0]["net_50bps_sum"] == 30.0
+    assert markets[1]["net_50bps_sum"] == 495.0
+    # Full detail must reconcile with the published complete cost sum.
+    recovered["epoch_audit"]["epochs"][0]["market_first"]["net_25bps_sum"] = 999.0
+    invalid = runtime_research_log_lines(recovered)
+    assert (
+        "net_25bps_sum" not in json.loads(invalid[1].split(" ", 1)[1])["market_first"]
+    )
+    assert "PRIVATE" not in str(recovered)
+    assert json.loads(latest.read_text()) == status
+    assert json.loads(path.read_text()) == report
+    # An altered identity or denominator must not authorize recovered evidence.
+    for bad_report in (
+        {**report, "source_uncompressed_sha256": "b" * 64},
+        {**report, "epochs": [{**epochs[0], "run_id": "x" * 32}, epochs[1]]},
+        {
+            **report,
+            "epochs": [
+                {
+                    **epochs[0],
+                    "market_first": {**epochs[0]["market_first"], "timely": 999},
+                },
+                epochs[1],
+            ],
+        },
+    ):
+        write_json(path, bad_report)
+        bad = runtime_research_log_lines(read_status(tmp_path))
+        first = json.loads(bad[1].split(" ", 1)[1])["market_first"]
+        assert "net_25bps_sum" not in first
+        assert "comparison_episodes_scope" not in first

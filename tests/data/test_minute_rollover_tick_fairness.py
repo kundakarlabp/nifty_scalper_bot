@@ -3,11 +3,14 @@ from __future__ import annotations
 from collections import deque
 
 import pandas as pd
+import pytest
+from freezegun import freeze_time
 
 from nifty_scalper_bot.data.candle_clock_flush_hardening import (
     install_candle_clock_flush_hardening,
 )
 from nifty_scalper_bot.data.candle_engine import CandleEngine
+from nifty_scalper_bot.data.market_data_hardening import _flush_due_candles
 from nifty_scalper_bot.data.market_data_manager import MarketDataManager
 
 
@@ -241,3 +244,37 @@ def test_clock_hardening_does_not_replace_native_mdm_queue_hot_path() -> None:
     assert MarketDataManager._pop_pending_tick_batch is pop_batch
     assert process.__module__ == "nifty_scalper_bot.data.market_data_manager"
     assert pop_batch.__module__ == "nifty_scalper_bot.data.market_data_manager"
+
+
+@pytest.mark.parametrize("active_owner", [False, True])
+def test_clock_flush_uses_the_simulated_exchange_clock_by_default(active_owner) -> None:
+    """The wall clock must not finalize the current replay minute early."""
+    install_candle_clock_flush_hardening(MarketDataManager)
+    symbol = "NFO:NIFTY26AUGFUT"
+    minute = pd.Timestamp("2026-08-11T12:22:00+05:30")
+    with freeze_time("2026-08-11T12:22:10+05:30") as clock:
+        mdm = MarketDataManager(kite=None)
+        engine = CandleEngine(symbol=symbol)
+        engine.current_candle = {
+            "timestamp": minute,
+            "open": 24400.0,
+            "high": 24405.0,
+            "low": 24395.0,
+            "close": 24402.0,
+            "volume": 100,
+        }
+        mdm._engines[symbol] = engine
+        if active_owner:
+            flushed = mdm.flush_due_candles(grace_seconds=1.5)
+        else:
+            flushed = _flush_due_candles(mdm, grace_seconds=1.5)
+        assert flushed == 0
+        assert engine.current_candle is not None
+        assert engine.latest_finalized_minute() is None
+        clock.move_to("2026-08-11T12:23:02+05:30")
+        if active_owner:
+            flushed = mdm.flush_due_candles(grace_seconds=1.5)
+        else:
+            flushed = _flush_due_candles(mdm, grace_seconds=1.5)
+        assert flushed == 1
+        assert engine.latest_finalized_minute() == minute

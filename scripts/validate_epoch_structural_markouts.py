@@ -5,9 +5,11 @@ Responsibilities: Verify writer sidecars and isolate original process epochs;
 reconcile every IST-day decision through candidate-inclusion and setup-ID
 denominators, report missing selected quote context by role, and measure exact-
 contract forward quote coverage without crossing a restart or basket change.
-Independently classify recorded five-level WS FULL observations against the
-captured instrument catalog and active selected-contract phase; these stricter
-quote markouts are NOT exchange fill or live execution evidence.
+Independently classify recorded five-level WS FULL observations using the
+shared recorded WS and broker CSV catalog provenance, selected phase and depth.
+Also pass original completed histories and exact-token WS receive-time minutes
+to the independent market-first benchmark, distinct from journal candidates.
+These stricter quote markouts are NOT exchange fill or live execution evidence.
 Boundaries: Offline SHADOW-only, no broker or network calls and no live changes.
 Safety: Missing quote paths, incomplete segment fidelity and absent fills never
 become synthesized outcomes or a strategy-promotion recommendation.
@@ -28,9 +30,18 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from scripts.reporting.market_first_epoch import (
+    analyze_market_first,
+    captured_lots,
+    completed_history,
+    observed_futures_tick,
+    source_quote_fresh,
+)
 from scripts.reporting.rejected_setup_forward_markout import (
     load_archive_quotes,
     observed_markout,
+    recorded_catalog_positive_int,
+    recorded_ws_full_source,
 )
 
 from nifty_scalper_bot.backtesting.replay_fidelity import _selected, audit_session
@@ -86,8 +97,8 @@ def _recorded_option_tokens(snapshot: Mapping[str, Any]) -> dict[str, int]:
         if str(row.get("exchange") or "").upper() != "NFO":
             continue
         symbol = normalize_symbol(f"NFO:{row.get('tradingsymbol') or ''}")
-        token = row.get("instrument_token")
-        if not symbol.endswith(("CE", "PE")) or type(token) is not int or token <= 0:
+        token = recorded_catalog_positive_int(row.get("instrument_token"))
+        if not symbol.endswith(("CE", "PE")) or token is None:
             continue
         if symbol in tokens and tokens[symbol] != token:
             conflicted.add(symbol)
@@ -107,7 +118,7 @@ def _selected_snapshot_token(
     if mapping is not None:
         if not isinstance(mapping, Mapping):
             return None
-        if mapping.get(symbol) != token:
+        if type(mapping.get(symbol)) is not int or mapping.get(symbol) != token:
             return None
     return token
 
@@ -116,7 +127,7 @@ def _recorded_full_book_quote(
     tick: Mapping[str, Any], expected_token: int | None
 ) -> tuple[str, tuple[float, float] | None]:
     """Approve only exact-token, two-sided five-level original WS FULL books."""
-    if str(tick.get("source") or "").lower() != "ws_full":
+    if not recorded_ws_full_source(tick):
         return "non_full_ws_source", None
     if tick.get("depth_available") is not True:
         return "depth_unavailable", None
@@ -181,9 +192,26 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
     last_ts: float | None = None
     selections: list[tuple[float, str, str, int]] = []
     catalog = _recorded_option_tokens(first)
+    catalog_rows = [
+        row for row in first.get("instruments") or [] if isinstance(row, Mapping)
+    ]
+    catalog_csv_token_rows = sum(
+        isinstance(row.get("instrument_token"), str)
+        and recorded_catalog_positive_int(row["instrument_token"]) is not None
+        for row in catalog_rows
+    )
     full_book_quotes: dict[tuple[int, str], list[tuple[float, float, float]]] = (
         defaultdict(list)
     )
+    market_first_snapshots = []
+    verified_future_snapshots = 0
+    market_first_futures_ticks: dict[
+        tuple[str, datetime], list[tuple[float, float, int] | None]
+    ] = defaultdict(list)
+    market_first_lots = captured_lots(first, catalog)
+    market_first_full_lot_quotes: dict[
+        tuple[int, str], list[tuple[float, float, float]]
+    ] = defaultdict(list)
     full_book_reasons: Counter[str] = Counter()
     selected_full_book_ticks = 0
     unselected_option_ticks = 0
@@ -214,16 +242,74 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
                 phase_id += 1
                 phase_key = selection_identity
             selections.append((timestamp, selection[0], selection[1], phase_id))
+            # Independent history is bound to the selected futures contract
+            # in the same immutable original instrument catalog.
+            future_tokens = {
+                token
+                for row in first.get("instruments") or []
+                if isinstance(row, Mapping)
+                and normalize_symbol(
+                    f"{row.get('exchange')}:{row.get('tradingsymbol')}"
+                )
+                == selection[2]
+                and (
+                    token := recorded_catalog_positive_int(row.get("instrument_token"))
+                )
+                is not None
+            }
+            mapping = (event["payload"].get("basket") or {}).get("token_by_symbol")
+            future_verified = (
+                len(future_tokens) == 1
+                and isinstance(mapping, Mapping)
+                and type(mapping.get(selection[2])) is int
+                and mapping.get(selection[2]) in future_tokens
+            )
+            verified_future_snapshots += int(future_verified)
+            market_first_snapshots.append(
+                (
+                    timestamp,
+                    selection[2],
+                    (
+                        completed_history(event["payload"], selection[2], timestamp)
+                        if future_verified
+                        else []
+                    ),
+                    completed_history(
+                        event["payload"], normalize_symbol(chosen["SPOT"]), timestamp
+                    ),
+                )
+            )
+            future_token = next(iter(future_tokens)) if future_verified else None
+            if active and (
+                active.get("FUT") != selection[2]
+                or active.get("FUT_token") != future_token
+            ):
+                minute = instant.astimezone(_IST).replace(second=0, microsecond=0)
+                previous_future = str(active["FUT"])
+                market_first_futures_ticks[(previous_future, minute)].append(None)
+                market_first_futures_ticks[(selection[2], minute)].append(None)
             active = {
                 "phase": phase_id,
                 "CE": selection[0],
                 "PE": selection[1],
                 "CE_token": ce_token,
                 "PE_token": pe_token,
+                "FUT": selection[2],
+                "FUT_token": future_token,
             }
         elif event["kind"] == "tick" and active:
             tick = event["payload"]
             symbol = normalize_symbol(str(tick.get("symbol") or ""))
+            if symbol == active["FUT"]:
+                if str(tick.get("source") or "").lower() in {"ws", "ws_full"}:
+                    minute = instant.astimezone(_IST).replace(second=0, microsecond=0)
+                    token = active["FUT_token"]
+                    market_first_futures_ticks[(symbol, minute)].append(
+                        observed_futures_tick(
+                            tick, timestamp, token if type(token) is int else None
+                        )
+                    )
+                continue
             if not symbol.startswith("NFO:") or not symbol.endswith(("CE", "PE")):
                 continue
             side = symbol[-2:]
@@ -235,6 +321,16 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
             full_book_reasons[reason] += 1
             if book is not None:
                 full_book_quotes[(phase_id, symbol)].append((timestamp, *book))
+                lot = market_first_lots.get(symbol)
+                if (
+                    lot is not None
+                    and source_quote_fresh(tick, timestamp)
+                    and tick["depth"]["buy"][0]["quantity"] >= lot
+                    and tick["depth"]["sell"][0]["quantity"] >= lot
+                ):
+                    market_first_full_lot_quotes[(phase_id, symbol)].append(
+                        (timestamp, *book)
+                    )
     if first_ts is None or last_ts is None or not selections:
         raise ValueError("epoch_audit_empty_epoch")
     if sum(full_book_reasons.values()) != selected_full_book_ticks:
@@ -252,6 +348,13 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
         "selections": selections,
         "quotes": quotes,
         "full_book_quotes": dict(full_book_quotes),
+        "market_first_snapshots": market_first_snapshots,
+        "market_first_verified_future_snapshots": verified_future_snapshots,
+        "market_first_catalog_rows": len(catalog_rows),
+        "market_first_catalog_csv_token_rows": catalog_csv_token_rows,
+        "market_first_futures_ticks": dict(market_first_futures_ticks),
+        "market_first_lots": market_first_lots,
+        "market_first_full_lot_quotes": dict(market_first_full_lot_quotes),
         "selected_option_full_book_candidate_ticks": selected_full_book_ticks,
         "unselected_option_tick_count": unselected_option_ticks,
         "full_book_tick_reasons": dict(sorted(full_book_reasons.items())),
@@ -593,6 +696,7 @@ def audit_original_session(
                         "basket_segments_missing_by_requirement"
                     ],
                     "independent_setups": len(opportunities),
+                    "market_first": analyze_market_first(c, opportunities),
                 }
             )
     if archive_fingerprint(session) != physical_sha:

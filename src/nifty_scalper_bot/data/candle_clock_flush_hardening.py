@@ -1,4 +1,10 @@
-"""Race-safe clock finalization for MarketDataManager candle engines."""
+"""Race-safe clock finalization for MarketDataManager candle engines.
+
+Responsibility: Finalize elapsed candle minutes and protect unapplied queued ticks.
+Ownership: MarketDataManager owns delivery; CandleEngine owns completed bars.
+Safety: The default flush uses the runtime clock, never real wall time in a
+frozen-time simulation; explicit replay timestamps and grace remain authoritative.
+"""
 
 from __future__ import annotations
 
@@ -227,7 +233,7 @@ def install_candle_clock_flush_hardening(manager_cls: type[Any]) -> None:
         now_ts = (
             _coerce_ist_timestamp(now)
             if now is not None
-            else pd.Timestamp.now(tz=_IST_TZ)
+            else pd.Timestamp(time.time(), unit="s", tz=_IST_TZ)
         )
         if now_ts is None:
             return 0

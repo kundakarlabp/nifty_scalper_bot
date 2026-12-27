@@ -130,3 +130,124 @@ def test_spot_csv_incomplete_opening_is_not_an_evaluated_session(tmp_path):
         assert session["status"] == (
             "evaluated" if expected >= 16 else "insufficient_market_history"
         )
+
+
+def test_component_replay_does_not_credit_an_unrelated_strategy() -> None:
+    from nifty_scalper_bot.backtesting.market_opportunity_audit import (
+        reconcile_component_observations,
+    )
+
+    opportunity = replace(
+        discover_market_opportunities(_bars(), _bars())[0],
+        families=("liquidity_sweep", "range_reversal"),
+    )
+    decision = opportunity.decision_at
+
+    def row(strategy, stage, stamp=decision, side=opportunity.side):
+        return {
+            "decision_at": stamp.isoformat(),
+            "side": side,
+            "strategy": strategy,
+            "stage": stage,
+        }
+
+    observations = [
+        row("ORBPro", "modeled_fill"),
+        row("SMC", "no_signal"),
+        row("SMC", "modeled_fill", decision + timedelta(minutes=5)),
+        row("SMC", "modeled_fill", side="PE" if opportunity.side == "CE" else "CE"),
+    ]
+    result = reconcile_component_observations(
+        opportunity, observations, available_strategies=("ORBPro", "SMC", "VWAPPro")
+    )
+    assert result["component_status"] == "evaluated_without_signal"
+    assert result["component_family_statuses"] == {
+        "liquidity_sweep": "evaluated_without_signal",
+        "range_reversal": "component_family_not_replayed",
+    }
+    assert result["component_context_status"] == "modeled_fill"
+    assert result["component_observations"] == [observations[1]]
+    assert result["component_context_observations"] == [observations[0]]
+
+
+def test_unreplayed_component_family_is_not_a_missed_signal() -> None:
+    from nifty_scalper_bot.backtesting.market_opportunity_audit import (
+        reconcile_component_observations,
+    )
+
+    opportunity = replace(
+        discover_market_opportunities(_bars(), _bars())[0],
+        families=("range_reversal",),
+    )
+    result = reconcile_component_observations(
+        opportunity, [], available_strategies=("ORBPro", "SMC", "VWAPPro")
+    )
+    assert result["component_status"] == "component_family_not_replayed"
+
+
+def test_matching_component_fill_and_missing_observation_are_distinct() -> None:
+    from nifty_scalper_bot.backtesting.market_opportunity_audit import (
+        reconcile_component_observations,
+    )
+
+    opportunity = replace(
+        discover_market_opportunities(_bars(), _bars())[0],
+        families=("opening_breakout",),
+    )
+    matched = reconcile_component_observations(
+        opportunity,
+        [
+            {
+                "decision_at": opportunity.decision_at.isoformat(),
+                "side": opportunity.side,
+                "strategy": "ORBPro",
+                "stage": "modeled_fill",
+            }
+        ],
+        available_strategies=("ORBPro",),
+    )
+    missing = reconcile_component_observations(
+        opportunity, [], available_strategies=("ORBPro",)
+    )
+    assert matched["component_status"] == "modeled_fill"
+    assert missing["component_status"] == "no_component_evaluation_observed"
+
+
+def test_component_replay_preserves_post_signal_progress_and_block() -> None:
+    from nifty_scalper_bot.backtesting.market_opportunity_audit import (
+        reconcile_component_observations,
+    )
+
+    opportunity = replace(
+        discover_market_opportunities(_bars(), _bars())[0],
+        families=("opening_breakout",),
+    )
+    base = {
+        "decision_at": opportunity.decision_at.isoformat(),
+        "side": opportunity.side,
+        "strategy": "ORBPro",
+    }
+    observations = [
+        {**base, "stage": "component_signal"},
+        {**base, "stage": "modeled_entry_intent"},
+    ]
+    intent = reconcile_component_observations(
+        opportunity, observations, available_strategies=("ORBPro",)
+    )
+    assert intent["component_status"] == "modeled_entry_intent_observed"
+    blocked = reconcile_component_observations(
+        opportunity,
+        [*observations, {**base, "stage": "blocked"}],
+        available_strategies=("ORBPro",),
+    )
+    assert blocked["component_status"] == "component_block_observed"
+    filled = reconcile_component_observations(
+        opportunity,
+        [
+            *observations,
+            {**base, "stage": "blocked"},
+            {**base, "stage": "modeled_fill"},
+        ],
+        available_strategies=("ORBPro",),
+    )
+    assert filled["component_status"] == "modeled_fill"

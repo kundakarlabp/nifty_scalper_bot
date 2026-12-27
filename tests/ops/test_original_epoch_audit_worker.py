@@ -121,6 +121,13 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
             ],
             "epochs": [
                 {
+                    "run_id": "b" * 32,
+                    "archive_sha256": "c" * 64,
+                    "selected_quote_context_available": True,
+                    "basket_segments": 1,
+                    "verified_basket_segments": 1,
+                    "canonical_decision_rows": 20,
+                    "independent_setups": 15,
                     "event_count": 100,
                     "snapshot_count": 2,
                     "writer_integrity_verified": True,
@@ -128,6 +135,13 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
                     "full_book_tick_reasons": {"recorded_full_book_token_verified": 22},
                 },
                 {
+                    "run_id": "d" * 32,
+                    "archive_sha256": "e" * 64,
+                    "selected_quote_context_available": False,
+                    "basket_segments": 2,
+                    "verified_basket_segments": 1,
+                    "canonical_decision_rows": 19,
+                    "independent_setups": 15,
                     "event_count": 200,
                     "snapshot_count": 2,
                     "writer_integrity_verified": True,
@@ -159,6 +173,11 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
     assert result["backtest_completed"] is False
     assert result["promotion_eligible"] is False
     assert result["epoch_audit"]["original_epoch_count"] == 2
+    epochs = result["epoch_audit"]["epochs"]
+    assert [epoch["epoch_index"] for epoch in epochs] == [1, 2]
+    assert epochs[0]["selected_quote_context_available"] is True
+    assert epochs[1]["selected_quote_context_available"] is False
+    assert epochs[0]["archive_sha256"] == "c" * 64
     assert result["epoch_audit"]["grouped_outcomes"][0]["strict_full_depth_valid"] == 4
     assert "outcomes" not in result["epoch_audit"]
     private = json.loads(

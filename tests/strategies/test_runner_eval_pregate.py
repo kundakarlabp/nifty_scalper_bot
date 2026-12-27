@@ -320,6 +320,9 @@ def test_stale_context_rejection_cannot_bypass_same_bar_throttle(monkeypatch) ->
     [
         ("regime_volume_alignment_pending", "regime_gate", True, True),
         ("regime_volume_alignment_pending", "regime_gate", False, False),
+        ("regime_volume_alignment_refresh_overdue", "regime_gate", True, True),
+        ("regime_volume_alignment_refresh_overdue", "regime_gate", False, False),
+        ("regime_volume_alignment_refresh_overdue", "context_contract", True, False),
         ("regime_unknown", "regime_gate", True, False),
         ("regime_low_activity", "regime_gate", True, False),
         ("regime_transition_unconfirmed", "regime_gate", True, False),
@@ -365,7 +368,12 @@ def test_selected_same_bar_retries_only_recoverable_regime_pairing(
 
 
 @pytest.mark.parametrize(
-    "prior_reason", ["regime_transition_unconfirmed", "regime_low_activity"]
+    "prior_reason",
+    [
+        "regime_transition_unconfirmed",
+        "regime_low_activity",
+        "regime_volume_alignment_refresh_overdue",
+    ],
 )
 def test_selected_option_retries_after_regime_confirms_without_new_candle(
     monkeypatch,
@@ -426,8 +434,13 @@ def test_selected_option_retries_after_regime_confirms_without_new_candle(
     assert runner._same_bar_eval_reason(**kwargs) is None
 
 
+@pytest.mark.parametrize(
+    "prior_reason",
+    ["regime_volume_alignment_pending", "regime_volume_alignment_refresh_overdue"],
+)
 def test_pairing_hold_does_not_retry_when_only_confirmation_disappears(
     monkeypatch,
+    prior_reason,
 ) -> None:
     runner = _runner()
     manager = DirectionAwareStrategyManager()
@@ -444,7 +457,7 @@ def test_pairing_hold_does_not_retry_when_only_confirmation_disappears(
     manager.decision = SimpleNamespace(
         blocked_at="regime_gate",
         final_block_reason="regime_gate_block",
-        reason="regime_volume_alignment_pending",
+        reason=prior_reason,
         created_ts=1000.1,
     )
     wall_clock[0] = 1001.0

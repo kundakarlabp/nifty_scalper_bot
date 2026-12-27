@@ -1202,3 +1202,195 @@ def test_logged_setup_funnel_preserves_full_identity_and_repeated_votes(tmp_path
     archived = json.loads(research_report_log_lines(report)[0].split(" ", 1)[1])
     assert archived["logged_setup_funnel"] == summary
     assert report["eligible_for_entry_filter_change"] is False
+
+
+def test_original_epoch_audit_exports_bounded_nonpromotable_status():
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    digest = "a" * 64
+    status = {
+        "mode": "epoch_audit",
+        "id": "epoch-audit-20261224",
+        "start": "2026-12-24",
+        "end": "2026-12-24",
+        "state": "completed",
+        "requested_work_completed": True,
+        "epoch_audit_completed": True,
+        "runtime_replay_completed": False,
+        "expected_uncompressed_sha256": digest,
+        "epoch_audit": {
+            "session_date_ist": "2026-12-24",
+            "source_uncompressed_sha256": digest,
+            "original_epoch_count": 1,
+            "original_writer_integrity_verified": True,
+            "journal_same_day_decision_rows": 2,
+            "journal_assigned_same_epoch_decision_rows": 2,
+            "independent_same_epoch_setups": 1,
+            "epochs": [
+                {
+                    "epoch_index": 1,
+                    "run_id": "b" * 32,
+                    "event_count": 200,
+                    "snapshot_count": 2,
+                    "writer_integrity_verified": True,
+                    "selected_quote_context_available": True,
+                    "full_book_token_verified_ticks": 100,
+                    "full_book_tick_reasons": {
+                        "recorded_full_book_token_verified": 100,
+                        "non_full_ws_source": 35,
+                    },
+                    "archive_sha256": digest,
+                    "market_first": {
+                        "quote_horizon_seconds": 300,
+                        "verified_future_snapshots": 2,
+                        "catalog_rows": 100,
+                        "catalog_csv_token_rows": 100,
+                        "fresh_full_lot_ticks": 50,
+                        "max_snapshot_future_bars": 375,
+                        "ws_minutes_evaluated": 30,
+                        "ws_discovered": 1,
+                        "available_snapshots": 2,
+                        "evaluated_snapshots": 2,
+                        "max_continuous_opening_minutes": 375,
+                        "detected": 2,
+                        "timely": 1,
+                        "journal_matched": 0,
+                        "target_first": 1,
+                        "stop_first": 1,
+                        "target_first_without_candidate_match": 1,
+                        "stop_first_without_candidate_match": 1,
+                        "neither": 0,
+                        "ambiguous_same_bar": 0,
+                        "missing_forward_path": 0,
+                        "full_lot_cost_labelled": 1,
+                        "positive_25bps": 1,
+                        "positive_50bps": 0,
+                        "family_counts": {"liquidity_sweep": 2},
+                        "quote_status_counts": {
+                            "observed_full_lot_markout_not_fill": 1,
+                            "snapshot_discovery_delayed": 1,
+                        },
+                        "comparison_episodes": [
+                            {
+                                "decision_at": "2026-12-24T11:49:00+05:30",
+                                "first_observed_at": "2026-12-24T11:49:01+05:30",
+                                "side": "PE",
+                                "families": ["liquidity_sweep"],
+                                "discovery_source": "snapshot",
+                                "underlying_outcome": "target_first",
+                                "journal_matched": False,
+                                "quote_status": "observed_full_lot_markout_not_fill",
+                                "net_25bps": 100.0,
+                                "net_50bps": -5.0,
+                                "symbol": "PRIVATE",
+                            },
+                            {
+                                "decision_at": "2026-12-24T12:00:00+05:30",
+                                "first_observed_at": "2026-12-24T12:05:00+05:30",
+                                "side": "CE",
+                                "families": ["liquidity_sweep"],
+                                "discovery_source": "snapshot",
+                                "underlying_outcome": "stop_first",
+                                "journal_matched": False,
+                                "quote_status": "snapshot_discovery_delayed",
+                                "net_25bps": 999.0,
+                            },
+                        ],
+                        "opportunities": [{"symbol": "PRIVATE"}],
+                    },
+                    "symbol": "PRIVATE",
+                    "raw_quote": {"ask": 123},
+                }
+            ],
+            "grouped_outcomes": [
+                {
+                    "strategy": "smc",
+                    "horizon_seconds": 900,
+                    "strict_full_depth_valid": 1,
+                    "raw_quote": "PRIVATE",
+                }
+            ],
+            "outcomes": [{"symbol": "PRIVATE"}],
+        },
+    }
+    lines = runtime_research_log_lines(status)
+    assert len(lines) == 2
+    assert lines[0].startswith("RESEARCH_RUNTIME_STATUS ")
+    assert lines[1].startswith("RESEARCH_RUNTIME_SESSION ")
+    header, epoch = [json.loads(line.split(" ", 1)[1]) for line in lines]
+    assert header["mode"] == "epoch_audit"
+    assert header["epoch_audit_completed"] is True
+    assert header["source_uncompressed_sha256"] == digest
+    assert header["grouped_outcomes"][0]["strict_full_depth_valid"] == 1
+    assert header["actual_broker_fills_verified"] is False
+    assert epoch["id"] == header["id"]
+    assert epoch["epoch_index"] == 1
+    assert epoch["selected_quote_context_available"] is True
+    assert epoch["full_book_token_verified_ticks"] == 100
+    assert epoch["market_first"]["detected"] == 2
+    assert epoch["market_first"]["verified_future_snapshots"] == 2
+    assert epoch["market_first"]["fresh_full_lot_ticks"] == 50
+    assert epoch["market_first"]["catalog_csv_token_rows"] == 100
+    assert epoch["market_first"]["target_first_without_candidate_match"] == 1
+    assert (
+        epoch["market_first"]["quote_status_counts"]["snapshot_discovery_delayed"] == 1
+    )
+    assert "opportunities" not in epoch["market_first"]
+    episodes = epoch["market_first"]["comparison_episodes"]
+    assert len(episodes) == 2
+    assert episodes[0]["net_25bps"] == 100.0
+    assert "symbol" not in episodes[0]
+    assert "net_25bps" not in episodes[1]
+    original_market = status["epoch_audit"]["epochs"][0]["market_first"]
+    status["epoch_audit"]["epochs"][0]["market_first"] = dict(
+        original_market, detected=3
+    )
+    invalid_market_lines = runtime_research_log_lines(status)
+    assert "market_first" not in json.loads(invalid_market_lines[1].split(" ", 1)[1])
+    status["epoch_audit"]["epochs"][0]["market_first"] = original_market
+    assert epoch["full_book_tick_reasons"] == {
+        "recorded_full_book_token_verified": 100,
+        "non_full_ws_source": 35,
+    }
+    assert epoch["selected_option_full_book_candidate_ticks"] == 135
+    assert all(row["promotion_eligible"] is False for row in (header, epoch))
+    assert "PRIVATE" not in str(lines)
+    assert "raw_quote" not in str(lines)
+    for invalid_counts in (
+        {"PRIVATE": 35},
+        {"recorded_full_book_token_verified": 99},
+        {"recorded_full_book_token_verified": 100, "depth_unavailable": -1},
+        {"recorded_full_book_token_verified": 100, "depth_unavailable": True},
+        {"recorded_full_book_token_verified": 100, "depth_unavailable": 101},
+        None,
+    ):
+        status["epoch_audit"]["epochs"][0]["full_book_tick_reasons"] = invalid_counts
+        invalid_lines = runtime_research_log_lines(status)
+        invalid_epoch = json.loads(invalid_lines[1].split(" ", 1)[1])
+        assert "full_book_tick_reasons" not in invalid_epoch
+        assert "selected_option_full_book_candidate_ticks" not in invalid_epoch
+        assert "PRIVATE" not in str(invalid_lines)
+
+
+def test_original_epoch_audit_failed_status_does_not_invent_eligible_epoch():
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    lines = runtime_research_log_lines(
+        {
+            "mode": "epoch_audit",
+            "id": "epoch-audit",
+            "start": "2026-12-24",
+            "end": "2026-12-24",
+            "state": "failed",
+            "error_code": "epoch_audit_source_sha256_mismatch",
+        }
+    )
+    assert len(lines) == 1
+    header = json.loads(lines[0].split(" ", 1)[1])
+    assert header["epoch_audit_completed"] is False
+    assert header["sessions_reported"] == 0
+    assert header["actual_broker_fills_verified"] is False

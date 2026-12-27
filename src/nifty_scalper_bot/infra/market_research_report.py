@@ -18,7 +18,9 @@ and apply 25 bps per side. Preserve completed rebreak evidence for review.
 Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
-retained readiness and evaluation counters and tape digests, never raw tapes or fills.
+retained readiness/evaluation counters, original-epoch audit status, bounded
+full-book rejection counts and tape digests, and recovered timely-only episode
+rows with reconciled full-epoch quote markout sums, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1495,8 +1497,9 @@ def research_report_log_lines(report: Mapping[str, Any]) -> list[str]:
 
 
 def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
-    """Export bounded replay results, TCB metrics and retained VWAP gate counters."""
-    if status.get("mode") != "runtime":
+    """Export bounded runtime comparison or original-epoch audit evidence."""
+    mode = status.get("mode")
+    if mode not in ("runtime", "epoch_audit"):
         return []
 
     def fields(row: Mapping[str, Any], keys: Sequence[str]) -> dict[str, Any]:
@@ -1514,6 +1517,399 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             ):
                 selected[key] = value
         return selected
+
+    if mode == "epoch_audit":
+        audit = status.get("epoch_audit")
+        if not isinstance(audit, Mapping):
+            audit = {}
+        raw_epochs = audit.get("epochs")
+        epochs = (
+            [row for row in raw_epochs[:16] if isinstance(row, Mapping)]
+            if isinstance(raw_epochs, list)
+            else []
+        )
+        raw_groups = audit.get("grouped_outcomes")
+        groups = (
+            [
+                fields(
+                    row,
+                    (
+                        "strategy",
+                        "horizon_seconds",
+                        "independent_setup_outcomes",
+                        "quote_valid",
+                        "quote_missing",
+                        "strict_full_depth_valid",
+                        "strict_full_depth_missing",
+                        "cost_modelled",
+                        "cost_unavailable",
+                    ),
+                )
+                for row in raw_groups[:32]
+                if isinstance(row, Mapping)
+            ]
+            if isinstance(raw_groups, list)
+            else []
+        )
+        expected = status.get("expected_uncompressed_sha256")
+        source = audit.get("source_uncompressed_sha256")
+        hash_verified = (
+            isinstance(expected, str)
+            and re.fullmatch(r"[a-f0-9]{64}", expected) is not None
+            and expected == source
+        )
+        header = fields(status, ("id", "start", "end", "state", "error_code"))
+        header.update(
+            fields(
+                audit,
+                (
+                    "session_date_ist",
+                    "source_uncompressed_sha256",
+                    "original_epoch_count",
+                    "original_writer_integrity_verified",
+                    "journal_same_day_decision_rows",
+                    "journal_assigned_same_epoch_decision_rows",
+                    "independent_same_epoch_setups",
+                ),
+            ),
+            mode="epoch_audit",
+            epoch_audit_completed=(
+                status.get("state") == "completed"
+                and status.get("epoch_audit_completed") is True
+                and hash_verified
+            ),
+            source_hash_verified=hash_verified,
+            requested_work_completed=status.get("requested_work_completed") is True,
+            runtime_replay_completed=False,
+            actual_broker_fills_verified=False,
+            promotion_eligible=False,
+            sessions_reported=len(epochs),
+            sessions_truncated=isinstance(raw_epochs, list) and len(raw_epochs) > 16,
+            grouped_outcomes=groups,
+        )
+        lines = [
+            "RESEARCH_RUNTIME_STATUS "
+            + json.dumps(header, separators=(",", ":"), allow_nan=False)
+        ]
+        for epoch in epochs:
+            row = fields(
+                epoch,
+                (
+                    "epoch_index",
+                    "run_id",
+                    "archive_sha256",
+                    "event_count",
+                    "snapshot_count",
+                    "writer_integrity_verified",
+                    "full_book_token_verified_ticks",
+                    "selected_quote_context_available",
+                    "basket_segments",
+                    "verified_basket_segments",
+                    "canonical_decision_rows",
+                    "independent_setups",
+                ),
+            )
+            # The worker already retains this partition of selected-option
+            # ticks. Export only its fixed vocabulary and reconciled counts.
+            counts = epoch.get("full_book_tick_reasons")
+            allowed_reasons = {
+                "non_full_ws_source",
+                "depth_unavailable",
+                "quote_not_tradable",
+                "selected_catalog_token_unverified",
+                "tick_instrument_token_missing",
+                "tick_instrument_token_mismatch",
+                "five_level_depth_missing",
+                "five_level_depth_invalid",
+                "five_level_order_invalid",
+                "top_of_book_depth_conflict",
+                "recorded_full_book_token_verified",
+            }
+            event_count = row.get("event_count")
+            verified_count = row.get("full_book_token_verified_ticks")
+            if (
+                isinstance(counts, Mapping)
+                and counts.keys() <= allowed_reasons
+                and all(type(n) is int and n >= 0 for n in counts.values())
+                and type(event_count) is int
+                and type(verified_count) is int
+                and counts.get("recorded_full_book_token_verified", 0) == verified_count
+                and sum(counts.values()) <= event_count
+            ):
+                row["full_book_tick_reasons"] = dict(counts)
+                row["selected_option_full_book_candidate_ticks"] = sum(counts.values())
+            # Only emit reconciled, bounded market-first summary counters.
+            market = epoch.get("market_first")
+            market_fields = (
+                "quote_horizon_seconds",
+                "ws_minutes_evaluated",
+                "ws_discovered",
+                "available_snapshots",
+                "evaluated_snapshots",
+                "max_continuous_opening_minutes",
+                "detected",
+                "timely",
+                "journal_matched",
+                "target_first",
+                "stop_first",
+                "neither",
+                "target_first_without_candidate_match",
+                "stop_first_without_candidate_match",
+                "ambiguous_same_bar",
+                "missing_forward_path",
+                "full_lot_cost_labelled",
+                "positive_25bps",
+                "positive_50bps",
+            )
+            if isinstance(market, Mapping) and all(
+                type(market.get(key)) is int and market[key] >= 0
+                for key in market_fields
+            ):
+                detected = market["detected"]
+                if (
+                    market["quote_horizon_seconds"] == 300
+                    and type(row.get("snapshot_count")) is int
+                    and market["available_snapshots"] <= row["snapshot_count"]
+                    and market["ws_minutes_evaluated"] <= 375
+                    and market["ws_discovered"] <= detected
+                    and market["evaluated_snapshots"] <= market["available_snapshots"]
+                    and market["max_continuous_opening_minutes"] <= 375
+                    and market["journal_matched"] <= detected
+                    and market["target_first_without_candidate_match"]
+                    <= market["target_first"]
+                    and market["stop_first_without_candidate_match"]
+                    <= market["stop_first"]
+                    and market["positive_25bps"] <= market["full_lot_cost_labelled"]
+                    and market["positive_50bps"] <= market["full_lot_cost_labelled"]
+                    and market["full_lot_cost_labelled"] <= market["timely"] <= detected
+                    and sum(
+                        market[key]
+                        for key in (
+                            "target_first",
+                            "stop_first",
+                            "neither",
+                            "ambiguous_same_bar",
+                            "missing_forward_path",
+                        )
+                    )
+                    == detected
+                ):
+                    row["market_first"] = {key: market[key] for key in market_fields}
+                    # Optional bounded coverage counts distinguish failed
+                    # catalog identity, missing completed history and quote gaps.
+                    catalog_rows = market.get("catalog_rows")
+                    catalog_csv_rows = market.get("catalog_csv_token_rows")
+                    if (
+                        type(catalog_rows) is int
+                        and type(catalog_csv_rows) is int
+                        and 0 <= catalog_csv_rows <= catalog_rows <= 1_000_000
+                    ):
+                        row["market_first"]["catalog_rows"] = catalog_rows
+                        row["market_first"]["catalog_csv_token_rows"] = catalog_csv_rows
+                    coverage_bounds = {
+                        "verified_future_snapshots": market["available_snapshots"],
+                        "max_snapshot_future_bars": 375,
+                        "fresh_full_lot_ticks": row.get(
+                            "full_book_token_verified_ticks"
+                        ),
+                    }
+                    for key, bound in coverage_bounds.items():
+                        value = market.get(key)
+                        if (
+                            type(value) is int
+                            and type(bound) is int
+                            and 0 <= value <= bound
+                        ):
+                            row["market_first"][key] = value
+                    family_counts = market.get("family_counts")
+                    families = {
+                        "opening_breakout",
+                        "trend_pullback",
+                        "range_reversal",
+                        "liquidity_sweep",
+                    }
+                    if isinstance(family_counts, Mapping) and (
+                        family_counts.keys() <= families
+                        and all(
+                            type(n) is int and 0 <= n <= detected
+                            for n in family_counts.values()
+                        )
+                    ):
+                        row["market_first"]["family_counts"] = dict(family_counts)
+                    quote_counts = market.get("quote_status_counts")
+                    quote_reasons = {
+                        "snapshot_discovery_delayed",
+                        "horizon_crosses_epoch_end",
+                        "selection_unavailable",
+                        "selection_rotated",
+                        "catalog_lot_unverified",
+                        "no_tradable_exact_contract_quotes",
+                        "no_point_in_time_entry_ask",
+                        "insufficient_forward_quotes",
+                        "stale_terminal_bid",
+                        "full_lot_quote_path_gapped",
+                        "assumed_cash_exceeded",
+                        "observed_full_lot_markout_not_fill",
+                    }
+                    if (
+                        isinstance(quote_counts, Mapping)
+                        and quote_counts.keys() <= quote_reasons
+                        and all(
+                            type(n) is int and n >= 0 for n in quote_counts.values()
+                        )
+                        and sum(quote_counts.values()) == detected
+                        and quote_counts.get("observed_full_lot_markout_not_fill", 0)
+                        == market["full_lot_cost_labelled"]
+                    ):
+                        row["market_first"]["quote_status_counts"] = dict(quote_counts)
+                    # Bounded comparison episodes contain only market timestamps,
+                    # family/side, evidence states and modeled net markouts.
+                    episodes = market.get("comparison_episodes")
+                    timely_only = (
+                        market.get("comparison_episodes_scope") == "timely_only"
+                        and type(market.get("delayed_discoveries")) is int
+                        and market["delayed_discoveries"] == detected - market["timely"]
+                        and "quote_status_counts" in row["market_first"]
+                        and isinstance(quote_counts, Mapping)
+                        and quote_counts.get("snapshot_discovery_delayed", 0)
+                        == market["delayed_discoveries"]
+                        and all(
+                            type(market.get(key)) in (int, float)
+                            and math.isfinite(market[key])
+                            for key in ("net_25bps_sum", "net_50bps_sum")
+                        )
+                    )
+                    if (
+                        market.get("comparison_episodes_scope") == "timely_only"
+                        and not timely_only
+                    ):
+                        episodes = None
+                    detail_count = market["timely"] if timely_only else detected
+                    if isinstance(episodes, list) and len(episodes) == min(
+                        detail_count, 32
+                    ):
+                        safe_episodes = []
+                        for episode in episodes:
+                            if not isinstance(episode, Mapping):
+                                break
+                            try:
+                                decision, observed = (
+                                    datetime.fromisoformat(str(episode[key]))
+                                    for key in ("decision_at", "first_observed_at")
+                                )
+                            except (KeyError, ValueError, TypeError):
+                                break
+                            episode_families = episode.get("families")
+                            if (
+                                decision.tzinfo is None
+                                or observed.tzinfo is None
+                                or decision.date().isoformat()
+                                != header.get("session_date_ist")
+                                or observed.date() != decision.date()
+                                or not decision <= observed
+                                or (
+                                    timely_only
+                                    and (
+                                        (observed - decision).total_seconds() > 60
+                                        or episode.get("quote_status")
+                                        == "snapshot_discovery_delayed"
+                                    )
+                                )
+                                or decision.utcoffset()
+                                != timedelta(hours=5, minutes=30)
+                                or observed.utcoffset() != decision.utcoffset()
+                                or episode.get("side") not in ("CE", "PE")
+                                or not isinstance(episode_families, list)
+                                or not 1 <= len(episode_families) <= 4
+                                or not all(
+                                    isinstance(f, str) and f in families
+                                    for f in episode_families
+                                )
+                                or episode.get("discovery_source")
+                                not in ("snapshot", "ws_minute")
+                                or episode.get("underlying_outcome")
+                                not in (
+                                    "target_first",
+                                    "stop_first",
+                                    "neither",
+                                    "ambiguous_same_bar",
+                                    "missing_forward_path",
+                                )
+                                or type(episode.get("journal_matched")) is not bool
+                                or not isinstance(episode.get("quote_status"), str)
+                                or episode["quote_status"] not in quote_reasons
+                            ):
+                                break
+                            safe = {
+                                "decision_at": decision.isoformat(),
+                                "first_observed_at": observed.isoformat(),
+                                "families": episode_families,
+                                **fields(
+                                    episode,
+                                    (
+                                        "side",
+                                        "discovery_source",
+                                        "underlying_outcome",
+                                        "journal_matched",
+                                        "quote_status",
+                                    ),
+                                ),
+                            }
+                            if (
+                                episode["quote_status"]
+                                == "observed_full_lot_markout_not_fill"
+                            ):
+                                if not all(
+                                    type(episode.get(key)) in (int, float)
+                                    and math.isfinite(episode[key])
+                                    for key in ("net_25bps", "net_50bps")
+                                ):
+                                    break
+                                safe.update(fields(episode, ("net_25bps", "net_50bps")))
+                            safe_episodes.append(safe)
+                        complete_costs_match = True
+                        if timely_only and detail_count <= 32:
+                            priced = [
+                                item
+                                for item in safe_episodes
+                                if item["quote_status"]
+                                == "observed_full_lot_markout_not_fill"
+                            ]
+                            complete_costs_match = len(priced) == market[
+                                "full_lot_cost_labelled"
+                            ] and all(
+                                sum(item[f"net_{bps}bps"] > 0 for item in priced)
+                                == market[f"positive_{bps}bps"]
+                                and round(
+                                    math.fsum(item[f"net_{bps}bps"] for item in priced),
+                                    2,
+                                )
+                                == market[f"net_{bps}bps_sum"]
+                                for bps in (25, 50)
+                            )
+                        if len(safe_episodes) == len(episodes) and complete_costs_match:
+                            row["market_first"]["comparison_episodes"] = safe_episodes
+                            row["market_first"]["comparison_episodes_truncated"] = (
+                                detail_count > len(safe_episodes)
+                            )
+                            if timely_only:
+                                row["market_first"].update(
+                                    comparison_episodes_scope="timely_only",
+                                    delayed_discoveries=market["delayed_discoveries"],
+                                    net_25bps_sum=market["net_25bps_sum"],
+                                    net_50bps_sum=market["net_50bps_sum"],
+                                )
+            row.update(
+                id=header.get("id"),
+                date=header.get("session_date_ist"),
+                mode="epoch_audit",
+                promotion_eligible=False,
+            )
+            lines.append(
+                "RESEARCH_RUNTIME_SESSION "
+                + json.dumps(row, separators=(",", ":"), allow_nan=False)
+            )
+        return lines
 
     def stress_fields(item: Mapping[str, Any]) -> dict[str, Any]:
         selected = fields(

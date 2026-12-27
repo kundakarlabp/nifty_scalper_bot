@@ -1,11 +1,7 @@
 {
-  "id": "research-20261221-distance-scaled-20261222",
+  "id": "research-20261221-market-first-catalog-20261226",
   "days": 1,
-  "mode": "runtime",
+  "mode": "epoch_audit",
   "session_date": "2026-12-21",
-  "profile": "paired_vwap_adaptive_distance",
-  "epoch_indexes": [
-    3,
-    4
-  ]
+  "expected_uncompressed_sha256": "4ac2d10181012fb4af82680f8eb8c70bb9ab393233cb64568a8a1497d00386af"
 }

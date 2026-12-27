@@ -116,3 +116,35 @@ def test_invalid_nonpositive_option_floor_never_marks_empty_history_ready(
     assert app._sync_indicator_readiness(ctx, data_hard_ready=True) is False
     assert ctx.data_hub.indicators_ready is False
     assert ctx.live_orders_armed is False
+
+
+def test_strategy_specific_warmup_unblocks_live_evaluation_without_arming(monkeypatch):
+    from nifty_scalper_bot.core import strategy_live_safety as guard
+
+    monkeypatch.setenv("READINESS_OPTION_EVAL_MIN_BARS", "5")
+    monkeypatch.setenv("OPTION_EVAL_MIN_BARS", "5")
+    bars = [5]
+    ctx = _indicator_sync_ctx(bars)
+    manager = SimpleNamespace(
+        _data_hub=ctx.data_hub, _indicator_engine=ctx.indicator_engine
+    )
+    symbol = next(iter(ctx.strategy_runner._active_symbols))
+    monkeypatch.setattr(guard, "_is_live", lambda _manager: True)
+    monkeypatch.setattr(guard, "_latest_underlying_bar_fresh_block", lambda *_: None)
+    monkeypatch.setattr(guard, "_context_fresh_block", lambda *_: None)
+
+    app._sync_indicator_readiness(ctx, data_hard_ready=True)
+    assert guard._evaluation_readiness_block(manager, symbol) is None
+    assert ctx.live_orders_armed is False
+
+    monkeypatch.setattr(
+        guard, "_context_fresh_block", lambda *_: {"reason": "stale_context"}
+    )
+    assert (
+        guard._evaluation_readiness_block(manager, symbol)["reason"] == "stale_context"
+    )
+    app._sync_indicator_readiness(ctx, data_hard_ready=False)
+    assert (
+        guard._evaluation_readiness_block(manager, symbol)["reason"]
+        == "live_hub_indicators_not_ready"
+    )

@@ -12735,7 +12735,10 @@ class StrategyRunner:
         # Losing a previously confirmed marker is not new evidence to retry on.
         pairing_recovered = bool(
             regime_gate
-            and previous_reason == "regime_volume_alignment_pending"
+            and previous_reason in {
+                "regime_volume_alignment_pending",
+                "regime_volume_alignment_refresh_overdue",
+            }
             and (bars_changed or new_confirmation)
         )
         # This schedules a full re-evaluation, never trades the quiet regime.

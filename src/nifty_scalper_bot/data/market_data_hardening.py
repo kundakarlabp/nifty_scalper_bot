@@ -4,7 +4,8 @@ The hooks here are deliberately narrow.  They harden live-data failure modes
 without changing contract selection, strategy logic, or order execution.
 Fresh WebSocket proof requires explicit transport and nonfuture broker time.
 Native MDM ingress owns receipt accounting and pre-loop buffering; do not
-replace it with the legacy fallback queue adapter.
+replace it with the legacy fallback queue adapter. Clock flushes use the
+runtime wall-clock source, including when simulation controls time.
 """
 
 from __future__ import annotations
@@ -504,7 +505,11 @@ def _flush_due_candles(self: Any, *, now: Any | None = None, grace_seconds: floa
         if grace_seconds is not None
         else max(float(getattr(self, "_candle_flush_grace_s", 1.5) or 1.5), 0.0)
     )
-    now_ts = _coerce_ist_timestamp(now) if now is not None else pd.Timestamp.now(tz=_IST_TZ)
+    now_ts = (
+        _coerce_ist_timestamp(now)
+        if now is not None
+        else pd.Timestamp(time.time(), unit="s", tz=_IST_TZ)
+    )
     if now_ts is None:
         return 0
 
