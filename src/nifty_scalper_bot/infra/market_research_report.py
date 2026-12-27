@@ -21,7 +21,9 @@ Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
 retained readiness/evaluation counters, original-epoch audit status, bounded
 full-book rejection counts and tape digests, and recovered timely-only episode
 rows with reconciled full-epoch quote markout sums and bounded paired sweep
-entry-delay aggregates, never raw tapes or fills.
+entry-delay aggregates. Export bounded selected-versus-fixed-OTM strike
+aggregates for common cash-eligible quote paths, not risk eligibility, raw
+tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
