@@ -11,9 +11,10 @@ One normalized regime and executable quote serve all continuation checks.
 Strict continuation reuses the momentum profile’s completed direction checks.
 Explicit canonical direction confidence cannot be replaced by component values.
 Chronological thesis resets cannot rewind a newer same-session anchor.
-An expired cached LIVE TREND thesis can recover a missed adjacent completed
-session-VWAP crossing using its verified as-of reference, not an above-VWAP
-local pullback or an approximation of historical exchange VWAP.
+A cached LIVE TREND thesis can recover the latest missed completed session-VWAP
+touch within its existing three-minute window using verified as-of references.
+This preserves setup identity without renewing an above-VWAP pullback or
+approximating historical exchange VWAP.
 Safety: Reject invalid explicit quote ages and non-observed history before
 arming or confirming a thesis. Never bypass bid/ask quality, trend proof, risk geometry or
 live trade safeguards merely to increase candidate frequency. The default-on
@@ -1703,25 +1704,55 @@ class VWAPProStrategy(EliteStrategy):
                     strong_momentum = bool(
                         momentum_continuation_confirmed and close > prior_close
                     )
-                    # An uninterrupted evaluator would already have reset on
-                    # this completed below-VWAP wick. Recover only that missed
-                    # observation, using the same session VWAP domain and the
-                    # actual preceding minute, not the current bar's timestamp.
-                    # Exchange VWAP has no equivalent historical proof here.
+                    # Reconcile cached state with the latest genuinely observed
+                    # session-VWAP touch before the current strict TREND rebreak.
+                    # Keep the same three-minute eligibility window and exact
+                    # per-bar as-of reference. A missing newer bar/reference
+                    # cannot be skipped to invent an older reset.
+                    recovered_touch_ts = None
                     if (
-                        expired_trend_breakout
+                        (fresh_breakout or expired_trend_breakout)
+                        and (retest or strong_momentum)
                         and is_live
+                        and trend_momentum_regime == MarketRegime.TREND
+                        and not directional_volatile
                         and vwap_source == "session_vwap"
                         and not thesis_recovered_from_history
                         and not thesis_touch
-                        and retest
-                        and prior_vwap is not None
-                        and prior_low < prior_vwap
-                        and _resolve_session_token({}, prior_ts) == session_scope
-                        and anchor_ts < prior_ts < current_ts
                         and self._thesis_anchor_by_scope.get(thesis_scope) == thesis_anchor
+                        and callable(prior_vwap_getter)
                     ):
-                        thesis_anchor = _normalize_thesis_anchor(prior_ts)
+                        expected_ts = current_ts - timedelta(minutes=1)
+                        for row in reversed(last_bars[-4:-1]):
+                            row_ts = datetime.fromisoformat(
+                                _normalize_thesis_anchor(row["timestamp"])
+                            )
+                            if (
+                                row_ts != expected_ts
+                                or row_ts <= anchor_ts
+                                or _resolve_session_token({}, row_ts) != session_scope
+                                or row.get("is_complete") is not True
+                                or not is_observed_completed_row(row)
+                            ):
+                                break
+                            geometry = prior_premium_geometry(row)
+                            row_volume = _optional_float(row.get("volume"))
+                            if geometry is None or row_volume is None or row_volume <= 0:
+                                break
+                            reference = (
+                                prior_vwap
+                                if row_ts == prior_ts
+                                else _optional_float(prior_vwap_getter(symbol, row_ts))
+                            )
+                            if reference is None or reference <= 0:
+                                break
+                            _, _, row_low, _ = geometry
+                            if row_low < reference:
+                                recovered_touch_ts = row_ts
+                                break
+                            expected_ts -= timedelta(minutes=1)
+                    if recovered_touch_ts is not None:
+                        thesis_anchor = _normalize_thesis_anchor(recovered_touch_ts)
                         self._thesis_anchor_by_scope[thesis_scope] = thesis_anchor
                         thesis_recovered_from_history = True
                         missed_touch_recovered = True
@@ -1740,9 +1771,9 @@ class VWAPProStrategy(EliteStrategy):
                         )
                         LOGGER.info(
                             "VWAP_THESIS_MISSED_TOUCH_RECOVERED symbol=%s session=%s "
-                            "previous_anchor=%s recovered_anchor=%s prior_low=%s prior_vwap=%s",
+                            "previous_anchor=%s recovered_anchor=%s",
                             symbol_scope, session_scope, original_thesis_anchor,
-                            thesis_anchor, prior_low, prior_vwap,
+                            thesis_anchor,
                             extra={"event": "VWAP_THESIS_MISSED_TOUCH_RECOVERED", "symbol": symbol_scope},
                         )
                     if expired_trend_breakout and (retest or strong_momentum):
