@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 from scripts.reporting.market_first_epoch import (
     analyze_market_first,
     captured_lots,
+    captured_otm_neighbors,
     completed_history,
     observed_futures_tick,
     source_quote_fresh,
@@ -212,6 +213,15 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
     market_first_full_lot_quotes: dict[
         tuple[int, str], list[tuple[float, float, float]]
     ] = defaultdict(list)
+    neighbors = captured_otm_neighbors(first, catalog, market_first_lots)
+    strike_scopes: list[
+        tuple[float, int, int, dict[str, tuple[str, str, int, int, int, int]]]
+    ] = []
+    strike_full_lot_quotes: dict[tuple[int, str], list[tuple[float, float, float]]] = (
+        defaultdict(list)
+    )
+    strike_scope_id = -1
+    active_neighbors: dict[str, tuple[str, str, int, int, int, int]] = {}
     full_book_reasons: Counter[str] = Counter()
     selected_full_book_ticks = 0
     unselected_option_ticks = 0
@@ -242,6 +252,68 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
                 phase_id += 1
                 phase_key = selection_identity
             selections.append((timestamp, selection[0], selection[1], phase_id))
+            # A nearby alternative must be subscribed in the original basket,
+            # not merely listed in an instrument dump. Any mapping/generation
+            # change starts a separate comparison scope.
+            basket = event["payload"].get("basket") or {}
+            generation_map = event["payload"].get("subscription_generations")
+            option_symbols = basket.get("option_symbols")
+            option_mapping = basket.get("token_by_symbol")
+            current_neighbors: dict[str, tuple[str, str, int, int, int, int]] = {}
+            if (
+                isinstance(option_symbols, list)
+                and isinstance(generation_map, Mapping)
+                and isinstance(option_mapping, Mapping)
+            ):
+                for side, selected, selected_token in (
+                    ("CE", selection[0], ce_token),
+                    ("PE", selection[1], pe_token),
+                ):
+                    neighbor = neighbors.get(selected)
+                    if (
+                        selected_token is None
+                        or neighbor is None
+                        or neighbor not in option_symbols
+                    ):
+                        continue
+                    token = catalog[neighbor]
+                    generation = generation_map.get(neighbor)
+                    selected_generation = generation_map.get(selected)
+                    if (
+                        isinstance(selected_generation, list)
+                        and len(selected_generation) == 2
+                        and type(selected_generation[0]) is int
+                        and selected_generation[0] == selected_token
+                        and type(selected_generation[1]) is int
+                        and selected_generation[1] >= 0
+                        and type(option_mapping.get(neighbor)) is int
+                        and option_mapping[neighbor] == token
+                        and isinstance(generation, list)
+                        and len(generation) == 2
+                        and type(generation[0]) is int
+                        and generation[0] == token
+                        and type(generation[1]) is int
+                        and generation[1] >= 0
+                    ):
+                        current_neighbors[side] = (
+                            selected,
+                            neighbor,
+                            token,
+                            generation[1],
+                            selected_token,
+                            selected_generation[1],
+                        )
+            if (
+                not strike_scopes
+                or strike_scopes[-1][1] != phase_id
+                or active_neighbors != current_neighbors
+            ):
+                strike_scope_id += 1
+            active_neighbors = current_neighbors
+            strike_scopes.append(
+                (timestamp, phase_id, strike_scope_id, current_neighbors)
+            )
+
             # Independent history is bound to the selected futures contract
             # in the same immutable original instrument catalog.
             future_tokens = {
@@ -315,6 +387,25 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
             side = symbol[-2:]
             if symbol != active[side]:
                 unselected_option_ticks += 1
+                neighbor = active_neighbors.get(side)
+                if neighbor is not None and symbol == neighbor[1]:
+                    generation = tick.get("_mdm_subscription_generation")
+                    _, book = _recorded_full_book_quote(tick, neighbor[2])
+                    lot = market_first_lots.get(symbol)
+                    if (
+                        book is not None
+                        and lot is not None
+                        and (
+                            generation is None
+                            or (type(generation) is int and generation == neighbor[3])
+                        )
+                        and source_quote_fresh(tick, timestamp)
+                        and tick["depth"]["buy"][0]["quantity"] >= lot
+                        and tick["depth"]["sell"][0]["quantity"] >= lot
+                    ):
+                        strike_full_lot_quotes[(strike_scope_id, symbol)].append(
+                            (timestamp, *book)
+                        )
                 continue
             selected_full_book_ticks += 1
             reason, book = _recorded_full_book_quote(tick, active[f"{side}_token"])
@@ -331,6 +422,16 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
                     market_first_full_lot_quotes[(phase_id, symbol)].append(
                         (timestamp, *book)
                     )
+                    neighbor = active_neighbors.get(side)
+                    generation = tick.get("_mdm_subscription_generation")
+                    if neighbor is not None and (
+                        generation is None
+                        or type(generation) is int
+                        and generation == neighbor[5]
+                    ):
+                        strike_full_lot_quotes[(strike_scope_id, symbol)].append(
+                            (timestamp, *book)
+                        )
     if first_ts is None or last_ts is None or not selections:
         raise ValueError("epoch_audit_empty_epoch")
     if sum(full_book_reasons.values()) != selected_full_book_ticks:
@@ -354,6 +455,8 @@ def _epoch_context(path: Path, run_id: str) -> dict[str, Any]:
         "market_first_catalog_csv_token_rows": catalog_csv_token_rows,
         "market_first_futures_ticks": dict(market_first_futures_ticks),
         "market_first_lots": market_first_lots,
+        "strike_scopes": strike_scopes,
+        "strike_full_lot_quotes": dict(strike_full_lot_quotes),
         "market_first_full_lot_quotes": dict(market_first_full_lot_quotes),
         "selected_option_full_book_candidate_ticks": selected_full_book_ticks,
         "unselected_option_tick_count": unselected_option_ticks,

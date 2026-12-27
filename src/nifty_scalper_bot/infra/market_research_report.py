@@ -1556,6 +1556,69 @@ def _bounded_sweep_delay_audit(
     return {"baseline_priced": base, "delays": safe}
 
 
+def _bounded_strike_pair_audit(market: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Export cash-only paired markouts, never alternative risk or trade claims."""
+    audit = market.get("strike_pair_audit")
+    families = {
+        "opening_breakout",
+        "trend_pullback",
+        "range_reversal",
+        "liquidity_sweep",
+    }
+    if not isinstance(audit, Mapping) or set(audit) != families | {"all"}:
+        return None
+    safe: dict[str, Any] = {}
+    keys = (
+        "timely",
+        "identity_scoped",
+        "selected_priced",
+        "neighbor_priced",
+        "both_priced",
+        "both_cash_eligible",
+        "neighbor_only_cash_eligible",
+        "neighbor_cheaper",
+    )
+    for family, stats in audit.items():
+        if not isinstance(stats, Mapping) or not all(
+            type(stats.get(k)) is int and stats[k] >= 0 for k in keys
+        ):
+            return None
+        if not (
+            stats["both_cash_eligible"]
+            <= stats["both_priced"]
+            <= min(stats["selected_priced"], stats["neighbor_priced"])
+            <= max(stats["selected_priced"], stats["neighbor_priced"])
+            <= stats["identity_scoped"]
+            <= stats["timely"]
+            <= market["timely"]
+            and stats["neighbor_only_cash_eligible"] + stats["both_cash_eligible"]
+            <= stats["both_priced"]
+            and stats["neighbor_cheaper"] <= stats["both_priced"]
+            and (family != "all" or stats["timely"] == market["timely"])
+        ):
+            return None
+        projected = {k: stats[k] for k in keys}
+        for scenario in ("net_25bps", "net_50bps"):
+            values = stats.get(scenario)
+            if not isinstance(values, Mapping):
+                return None
+            sums = ("selected_sum", "neighbor_sum")
+            counts = ("selected_positive", "neighbor_positive", "neighbor_better")
+            paired = stats["both_cash_eligible"]
+            if not all(
+                type(values.get(k)) in (int, float) and math.isfinite(values[k])
+                for k in sums
+            ) or not all(
+                type(values.get(k)) is int and 0 <= values[k] <= paired for k in counts
+            ):
+                return None
+            if paired == 0 and any(values[k] != 0 for k in sums):
+                return None
+            projected[scenario] = {k: values[k] for k in (*sums, *counts)}
+        safe[family] = projected
+    return safe
+
+
 def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
     """Export bounded runtime comparison or original-epoch audit evidence."""
     mode = status.get("mode")
@@ -1825,6 +1888,9 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     delay_audit = _bounded_sweep_delay_audit(market, quote_reasons)
                     if delay_audit is not None:
                         row["market_first"]["sweep_delay_audit"] = delay_audit
+                    strike_audit = _bounded_strike_pair_audit(market)
+                    if strike_audit is not None:
+                        row["market_first"]["strike_pair_audit"] = strike_audit
                     # Bounded comparison episodes contain only market timestamps,
                     # family/side, evidence states and modeled net markouts.
                     episodes = market.get("comparison_episodes")

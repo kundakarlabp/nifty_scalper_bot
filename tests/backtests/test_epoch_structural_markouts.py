@@ -819,3 +819,142 @@ def test_sweep_delay_markout_same_phase_fixed_endpoint_and_cash():
     early_rotated = _quote_outcome(rotated, "CE", at)
     assert early_rotated["quote_status"] == "selection_rotated"
     assert _sweep_delay_quote_outcomes(rotated, "CE", at, early_rotated) == {}
+
+
+def test_fixed_otm_neighbor_is_exact_expiry_side_lot_and_strike():
+    from scripts.reporting.market_first_epoch import (
+        captured_lots,
+        captured_otm_neighbors,
+    )
+
+    snapshot = _broker_csv_snapshot(_CE1)
+    for row in snapshot["instruments"]:
+        if row["tradingsymbol"] == _CE1.split(":")[1]:
+            row.update(strike="23700.0", expiry="2026-11-03")
+        elif row["tradingsymbol"] == _CE2.split(":")[1]:
+            row.update(strike="23750.0", expiry="2026-11-03")
+    tokens = audit._recorded_option_tokens(snapshot)
+    lots = captured_lots(snapshot, tokens)
+    assert captured_otm_neighbors(snapshot, tokens, lots)[_CE1] == _CE2
+    for row in snapshot["instruments"]:
+        if row["tradingsymbol"] == _CE2.split(":")[1]:
+            row["expiry"] = "2026-11-10"
+    assert _CE1 not in captured_otm_neighbors(snapshot, tokens, lots)
+
+
+def test_fixed_otm_cash_only_pair_preserves_endpoint_and_scope():
+    from scripts.reporting.market_first_epoch import _strike_pair, _strike_pair_summary
+
+    at = 1000.0
+
+    def quotes(ask, move):
+        return [
+            (at + sec, ask - 0.25 + move * sec / 300, ask + move * sec / 300)
+            for sec in range(0, 301, 2)
+        ]
+
+    context = {
+        "end": at + 300,
+        "market_first_lots": {_CE1: 65, _CE2: 65},
+        "strike_full_lot_quotes": {
+            (0, _CE1): quotes(200, 2),
+            (0, _CE2): quotes(100, 5),
+        },
+        "strike_scopes": [(at, 0, 0, {"CE": (_CE1, _CE2, 102, 1, 101, 1)})],
+    }
+    pair = _strike_pair(context, "CE", at)
+    assert pair["selected"]["cash_eligible"] is True
+    assert pair["neighbor"]["cash_eligible"] is True
+    summary = _strike_pair_summary([{"strike_pair": pair}])
+    assert summary["both_cash_eligible"] == 1
+    assert summary["neighbor_cheaper"] == 1
+    assert summary["net_50bps"]["neighbor_better"] == 1
+    pricey = {
+        **context,
+        "strike_full_lot_quotes": {
+            (0, _CE1): quotes(300, 2),
+            (0, _CE2): quotes(100, 5),
+        },
+    }
+    summary = _strike_pair_summary([{"strike_pair": _strike_pair(pricey, "CE", at)}])
+    assert summary["neighbor_only_cash_eligible"] == 1
+    assert summary["both_cash_eligible"] == 0
+    assert summary["net_50bps"]["neighbor_sum"] == 0
+    rotated = {
+        **context,
+        "strike_scopes": [
+            *context["strike_scopes"],
+            (at + 1, 0, 1, {"CE": (_CE1, _CE2, 102, 2, 101, 1)}),
+        ],
+    }
+    assert _strike_pair(rotated, "CE", at)["status"] == "neighbor_scope_changed"
+    empty = {**context, "strike_full_lot_quotes": {(0, _CE1): quotes(200, 2)}}
+    summary = _strike_pair_summary([{"strike_pair": _strike_pair(empty, "CE", at)}])
+    assert summary["selected_priced"] == 1
+    assert summary["neighbor_priced"] == 0
+    assert summary["both_priced"] == 0
+
+
+def test_recorded_neighbor_requires_original_subscription_token_and_generation(
+    tmp_path,
+):
+    start = datetime.fromisoformat("2026-11-03T09:20:00+05:30")
+    snapshot = _broker_csv_snapshot(_CE1)
+    for row in snapshot["instruments"]:
+        if row["tradingsymbol"] == _CE1.split(":")[1]:
+            row.update(strike="23700.0", expiry="2026-11-03")
+        elif row["tradingsymbol"] == _CE2.split(":")[1]:
+            row.update(strike="23750.0", expiry="2026-11-03")
+    snapshot["basket"]["option_symbols"] = [_CE1, _CE2, _PE]
+    snapshot["subscription_generations"] = {
+        _CE1: [_TOKENS[_CE1], 1],
+        _CE2: [_TOKENS[_CE2], 1],
+    }
+    archive = ReplayArchive(tmp_path)
+    archive.record("snapshot", snapshot, start)
+    for offset, symbol in enumerate((_CE1, _PE, _FUT, _SPOT), 1):
+        archive.record("tick", _tick(symbol), start + timedelta(seconds=offset))
+    for offset, overrides in (
+        (5, {}),
+        (6, {"instrument_token": 999}),
+        (7, {"_mdm_subscription_generation": 2}),
+        (8, {"source": "rest"}),
+    ):
+        instant = start + timedelta(seconds=offset)
+        tick = dict(
+            _tick(_CE2),
+            timestamp=instant.isoformat(),
+            source_timestamp_valid=True,
+            _mdm_subscription_generation=1,
+        )
+        tick.update(overrides)
+        archive.record("tick", tick, instant)
+    instant = start + timedelta(seconds=8, milliseconds=500)
+    archive.record(
+        "tick",
+        dict(
+            _tick(_CE1),
+            timestamp=instant.isoformat(),
+            source_timestamp_valid=True,
+            _mdm_subscription_generation=1,
+        ),
+        instant,
+    )
+    snapshot["subscription_generations"] = {}
+    archive.record("snapshot", snapshot, start + timedelta(seconds=9))
+    instant = start + timedelta(seconds=10)
+    archive.record(
+        "tick",
+        dict(_tick(_CE2), timestamp=instant.isoformat(), source_timestamp_valid=True),
+        instant,
+    )
+    archive.close()
+    context = audit._epoch_context(tmp_path / "2026-11-03.jsonl", archive.run_id)
+    assert context["strike_scopes"][0][3]["CE"][1] == _CE2
+    assert context["strike_scopes"][-1][3] == {}
+    assert context["strike_full_lot_quotes"] == {
+        (0, _CE2): [((start + timedelta(seconds=5)).timestamp(), 99.0, 101.0)],
+        (0, _CE1): [
+            ((start + timedelta(seconds=8, milliseconds=500)).timestamp(), 99.0, 101.0)
+        ],
+    }
