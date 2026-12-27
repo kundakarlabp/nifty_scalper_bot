@@ -4,6 +4,8 @@ Responsibilities:
 - Build ORB evidence from completed futures candles and selected option quotes.
 - Track one setup per breakout and admit momentum or a later confirmed retest.
 - Attribute terminal rejection to underlying structure, context, or contract.
+- Release a terminal event on an observed completed return inside the range,
+  even when candidate evaluation skipped that bar.
 - Use the canonical taxonomy for guarded live RANGE breakout evaluation.
 - Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
   retest candle without reviving permanently invalid breakouts.
@@ -905,30 +907,38 @@ class ORBProStrategy(EliteStrategy):
         current_close = float(current_bar["close"])
 
         event = self._events.get(key)
-        if event is not None and event.get("status") == "EMITTED":
-            back_inside = (
-                current_close <= orb_high if side == "CE" else current_close >= orb_low
-            )
-            if back_inside:
-                self._events.pop(key, None)
-                event = None
-            else:
-                self._no_vote("orb_event_already_emitted")
-                return None
         if event is not None and event.get("status") in {
+            "EMITTED",
             "INVALIDATED",
             "EXPIRED",
             "CONTRACT_REJECTED",
             "CONTEXT_VETOED",
         }:
-            back_inside = (
-                current_close <= orb_high if side == "CE" else current_close >= orb_low
+            # A completed return inside the opening range releases this
+            # terminal event even if option evaluation skipped that bar.
+            # Start after the prior evaluation and original breakout; never
+            # reuse an earlier reset or a future bar to replay the same event.
+            reset_after = max(
+                last_bar or event["breakout_timestamp"], event["breakout_timestamp"]
+            )
+            back_inside = any(
+                reset_after < bar["timestamp"] <= current_ts
+                and (
+                    float(bar["close"]) <= orb_high
+                    if side == "CE"
+                    else float(bar["close"]) >= orb_low
+                )
+                for bar in snapshot["rows"]
             )
             if back_inside:
                 self._events.pop(key, None)
                 event = None
             else:
-                self._no_vote("orb_event_inactive")
+                self._no_vote(
+                    "orb_event_already_emitted"
+                    if event.get("status") == "EMITTED"
+                    else "orb_event_inactive"
+                )
                 return None
 
         if event is None:
