@@ -10,6 +10,8 @@ A trend sweep needs distinct volume, timed structure, or retest/reclaim proof;
 price displacement alone is not sufficient.
 Expiry and invalidation close the shared SETUP_LIFECYCLE record immediately so
 a later basket rotation cannot relabel a dead setup as contract-rotated.
+A completed post-sweep close through the extreme invalidates the setup even
+when candidate evaluation skipped that candle.
 """
 
 from __future__ import annotations
@@ -1158,22 +1160,21 @@ class SMCStrategy(EliteStrategy):
                     return None
 
                 side = str(event["side"])
-                if side == "CE" and float(current["close"]) <= float(
-                    event["sweep_extreme"]
-                ):
-                    self._terminalize_setup(
-                        event_key,
-                        event,
-                        symbol=symbol,
-                        stage=SetupStage.INVALIDATED,
-                        reason="smc_sweep_invalidated",
-                    )
-                    self._events.pop(event_key, None)
-                    self._no_vote("smc_sweep_invalidated")
-                    return None
-                if side == "PE" and float(current["close"]) >= float(
-                    event["sweep_extreme"]
-                ):
+                # A blocked candidate evaluation can skip one or more completed
+                # underlying bars. Their observed invalidation remains binding
+                # even if the latest close has recovered through the sweep level.
+                extreme = float(event["sweep_extreme"])
+                invalidated = False
+                for bar in reversed(snapshot["rows"]):
+                    if bar["timestamp"] < event["sweep_ts"]:
+                        break
+                    close = float(bar["close"])
+                    if (side == "CE" and close <= extreme) or (
+                        side == "PE" and close >= extreme
+                    ):
+                        invalidated = True
+                        break
+                if invalidated:
                     self._terminalize_setup(
                         event_key,
                         event,

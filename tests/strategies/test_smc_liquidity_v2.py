@@ -1376,3 +1376,55 @@ def test_live_smc_rotated_option_cannot_rescue_invalidated_sweep(monkeypatch) ->
         is None
     )
     assert strategy.last_no_vote_reason == "smc_sweep_invalidated"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("invalidated", [True, False])
+def test_smc_skipped_completed_bar_preserves_sweep_invalidation(
+    monkeypatch, side: str, invalidated: bool
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2500)
+    middle = (
+        _bar(31, open_=23984, high=23986, low=23969, close=23972, volume=1800)
+        if invalidated
+        else _bar(31, open_=23984, high=23990, low=23976, close=23985, volume=1800)
+    )
+    confirm = _bar(32, open_=23984, high=24000, low=23982, close=23998, volume=2200)
+
+    def mirror(bar: dict[str, Any]) -> dict[str, Any]:
+        if side == "CE":
+            return bar
+        return {
+            **bar,
+            "open": 48000 - bar["open"],
+            "high": 48000 - bar["low"],
+            "low": 48000 - bar["high"],
+            "close": 48000 - bar["close"],
+        }
+
+    rows = [mirror(bar) for bar in rows]
+    strategy = _strategy(rows)
+    symbol = CE if side == "CE" else PE
+    rows.append(mirror(sweep))
+    assert (
+        strategy.generate_signal(
+            symbol, _indicators(side, latest_bar_ts=sweep["timestamp"]), 102.0
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "smc_awaiting_confirmation"
+    # The underlying candle completed while candidate evaluation was gated.
+    # The next option evaluation must honor it before emitting a vote.
+    rows.extend([mirror(middle), mirror(confirm)])
+    signal = strategy.generate_signal(
+        symbol, _indicators(side, latest_bar_ts=confirm["timestamp"]), 103.0
+    )
+    if invalidated:
+        assert signal is None
+        assert strategy.last_no_vote_reason == "smc_sweep_invalidated"
+        assert (FUTURES, side) not in strategy._events
+    else:
+        assert signal is not None
+        assert signal.metadata["sweep_timestamp"] == sweep["timestamp"]
