@@ -133,6 +133,7 @@ def test_only_verified_range_reversal_may_use_neutral_context(monkeypatch) -> No
         "underlying_direction_state": "NEUTRAL",
         "regime": "RANGE",
         "range_neutral_context_verified": True,
+        "direction_context_source": "spot_futures_neutral",
     }
     manager = _manager()
     approved = manager._combine_strategy_votes(
@@ -141,6 +142,11 @@ def test_only_verified_range_reversal_may_use_neutral_context(monkeypatch) -> No
     assert approved is not None
     assert approved.metadata["direction_contract"]["underlying_state"] == "NEUTRAL"
     assert approved.metadata["direction_contract"]["reversal_exemption"] is True
+    assert (
+        approved.metadata["direction_contract"]["range_neutral_context_verified"]
+        is True
+    )
+    assert approved.metadata["direction_contract"]["underlying_direction"] == ""
 
     # An explicitly verified futures-led range reversal may also oppose
     # confirmed older trend direction; a normal trigger never inherits it.
@@ -151,6 +157,10 @@ def test_only_verified_range_reversal_may_use_neutral_context(monkeypatch) -> No
     )
     assert countertrend is not None
     assert countertrend.metadata["direction_contract"]["reversal_exemption"] is True
+    assert (
+        countertrend.metadata["direction_contract"]["range_neutral_context_verified"]
+        is False
+    )
 
     # A supplementary trigger must neither veto the verified reversal nor
     # inherit its exception. Test both orderings and both direction paths.

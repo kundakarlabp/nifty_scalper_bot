@@ -55,7 +55,8 @@ Direction-authority invariant:
 - SMC-only independent confirmation cannot veto a separately confirmed VWAP
   trigger on the same underlying side; opposing context still fails closed.
 - A verified range reversal may stand alone when other same-side triggers
-  cannot satisfy the underlying direction contract.
+  cannot satisfy the underlying direction contract. Carry explicit neutral-range
+  provenance to the runner without inventing an underlying directional bias.
 - Bounded research parity and sampled no-vote telemetry never authorize entry.
 - Install the existing live-safety guard only after this module defines its
   complete manager class, independent of package import order."""
@@ -5663,6 +5664,9 @@ class StrategyManager(_BaseStrategyManager):
                     "underlying_direction": direction,
                     "reversal_exemption": bool(
                         range_reversal_verified and side != direction
+                    ),
+                    "range_neutral_context_verified": bool(
+                        neutral_range_reversal and not direction
                     ),
                     "underlying_state": direction_state or None,
                     "source": indicator_map.get("direction_context_source"),

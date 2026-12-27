@@ -1230,3 +1230,204 @@ def test_frozen_direction_preserves_candidate_policy(
     else:
         assert reason == "context_direction_conflict"
         assert details["direction_bias"] == "PE"
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize(
+    ("corruption", "expected"),
+    [
+        (None, "range_vwap_final_order_cash_risk_or_contract_mismatch"),
+        ("valid_final_risk", "order_submitted"),
+        (
+            "mismatched_final_lot",
+            "range_vwap_final_order_cash_risk_or_contract_mismatch",
+        ),
+        ("missing_attestation", "direction_contract_incomplete"),
+        ("unavailable_state", "direction_contract_incomplete"),
+        ("wrong_source", "direction_contract_incomplete"),
+        ("no_reversal_exemption", "direction_contract_incomplete"),
+        ("wrong_side", "direction_contract_incomplete"),
+        ("no_option_flow", "direction_contract_incomplete"),
+        ("reversal_disabled", "direction_contract_incomplete"),
+        ("not_range_strategy", "direction_contract_incomplete"),
+        ("missing_direction_field", "direction_contract_incomplete"),
+        ("failed_direction", "direction_contract_not_passed"),
+        ("transition", "direction_contract_incomplete"),
+    ],
+)
+def test_verified_neutral_range_manager_vote_reaches_final_cash_risk_check(
+    monkeypatch,
+    side,
+    corruption,
+    expected,
+):
+    from nifty_scalper_bot.core.strategy_manager import (
+        StrategyEvidence,
+        StrategyManager,
+    )
+
+    for name, value in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ENABLE_RANGE_VWAP_LIVE": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+    runner, _ = _execution_runner(monkeypatch, ce_ok=True, pe_ok=True)
+    symbol = f"NFO:{side}"
+    manager = StrategyManager.__new__(StrategyManager)
+    manager._last_no_signal_decision_by_symbol = {}
+    original = _signal(symbol)
+    original = dataclasses.replace(
+        original,
+        reason="RangeVWAPReclaim",
+        metadata={
+            **original.metadata,
+            "strategy": "RangeVWAPReclaim",
+            "strategy_name": "RangeVWAPReclaim",
+            "role": "trigger",
+            "side": side,
+            "trade_side": side,
+            "contract_side": side,
+            "setup_pass": True,
+            "trigger_conditions_met": True,
+            "is_selected_option": True,
+            "candidate_selected": True,
+            "quote_usable_for_order_plan": True,
+            "quote_depth_valid": True,
+            "tradable_quote": True,
+            "spread_pct": 0.2,
+            "required_data_present": True,
+            "stale_data_used": False,
+            "range_option_flow_verified": True,
+            "range_structure": {
+                "qualified": True,
+                "side": side,
+                "reversal_direction_source": "two_completed_futures_candles",
+            },
+            # Deliberately omit final repricing proof. The runner must
+            # reach its independent cash-risk veto, not submit an order.
+            "option_cost_risk": {
+                "qualified": True,
+                "model_only": True,
+                "worst_stop_loss_including_costs": 700.0,
+                "net_reward_risk": 1.6,
+            },
+        },
+    )
+    evidence = StrategyEvidence(
+        strategy="RangeVWAPReclaim",
+        side=side,
+        reasons=["fixture"],
+        metadata=dict(original.metadata),
+    )
+    approved = manager._combine_strategy_votes(
+        symbol=symbol,
+        signals=[(original, evidence)],
+        indicators={
+            "underlying_direction_state": "NEUTRAL",
+            "range_neutral_context_verified": True,
+            "regime": "RANGE",
+            "context_fresh": True,
+            "context_age_seconds": 0.1,
+            "direction_context_source": "spot_futures_neutral",
+            "selected_ce": "NFO:CE",
+            "selected_pe": "NFO:PE",
+        },
+    )
+    assert approved is not None
+    contract = approved.metadata["direction_contract"]
+    assert contract["underlying_direction"] == ""
+    assert contract["range_neutral_context_verified"] is True
+    if corruption == "missing_attestation":
+        contract.pop("range_neutral_context_verified")
+    elif corruption == "unavailable_state":
+        contract["underlying_state"] = "UNAVAILABLE"
+    elif corruption == "wrong_source":
+        contract["source"] = "spot_futures_agree"
+    elif corruption == "no_reversal_exemption":
+        contract["reversal_exemption"] = False
+    elif corruption == "wrong_side":
+        contract["side"] = "PE" if side == "CE" else "CE"
+    elif corruption == "no_option_flow":
+        approved.metadata["range_option_flow_verified"] = False
+    elif corruption == "reversal_disabled":
+        monkeypatch.setenv("ENABLE_RANGE_VWAP_LIVE", "false")
+    elif corruption == "not_range_strategy":
+        approved.metadata["strategy"] = "VWAPPro"
+    elif corruption == "missing_direction_field":
+        contract.pop("underlying_direction")
+    elif corruption == "failed_direction":
+        contract["passed"] = False
+    elif corruption == "transition":
+        contract["underlying_state"] = "TRANSITION"
+    elif corruption in {"valid_final_risk", "mismatched_final_lot"}:
+        candidate = SimpleNamespace(
+            symbol=symbol,
+            entry_price=100.0,
+            stop_loss=91.0,
+            target=120.0,
+            rr=2.22,
+            net_rr=1.8,
+            spread_pct=1.0,
+        )
+        runner._trade_candidate_selector = SimpleNamespace(
+            _last_rejects={},
+            min_option_premium=25.0,
+            max_option_premium=650.0,
+            select_ranked_candidates=lambda **_: [candidate],
+        )
+        runner._select_capital_eligible_candidate = lambda **_: (candidate, {})
+        runner._order_manager.resolve_lot_size = lambda _: 65
+        runner._order_manager._lot_size_for_symbol = lambda _: 65
+        approved = dataclasses.replace(approved, quantity=1, stop_loss=91.0)
+        approved.metadata.update(
+            {
+                "atm_strike": 25000,
+                "bracket_anchor_mode": "absolute_level",
+                "option_cost_risk": {
+                    **approved.metadata["option_cost_risk"],
+                    "observed_contract_lot_size": (
+                        65 if corruption == "valid_final_risk" else 50
+                    ),
+                    "slippage_each_side_bps": 25.0,
+                    "stop_price_model": 91.0,
+                    "modeled_stressed_stop_fill_price": 90.5,
+                    "modeled_extra_exit_spread_points": 0.2,
+                    "vwap_limited_target_price_model": 120.0,
+                },
+                "candidate_snapshots": [
+                    {
+                        "symbol": symbol,
+                        "side": side,
+                        "strike": 25000,
+                        "bid": 99.0,
+                        "ask": 100.0,
+                        "ltp": 99.5,
+                        "tick_age_ms": 10.0,
+                    }
+                ],
+            }
+        )
+
+    result = runner._handle_entry_signal_inner(
+        approved,
+        "NSE:NIFTY",
+        symbol,
+        100.0,
+        datetime(2026, 10, 1, 4, 0, tzinfo=timezone.utc),
+        trace_id="neutral-range",
+    )
+    assert result.reason == expected, result
+    if corruption == "valid_final_risk":
+        assert result.accepted
+        assert len(runner._order_manager.plans) == 1
+        assert (
+            runner._order_manager.plans[0].trade_provenance["direction_contract"]
+            == contract
+        )
+    else:
+        assert not result.accepted
+        assert runner._order_manager.plans == []
