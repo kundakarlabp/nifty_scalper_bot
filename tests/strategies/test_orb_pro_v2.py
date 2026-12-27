@@ -1514,3 +1514,167 @@ def test_orb_consumed_breakout_releases_after_skipped_inside_bar(
             if terminal_status == "EMITTED"
             else "orb_event_inactive"
         )
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("prior_retest", [False, True])
+def test_orb_new_breakout_parity_after_skipped_old_resolution(
+    monkeypatch, side: str, prior_retest: bool
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "true")
+
+    def mirror(bar: dict[str, object]) -> dict[str, object]:
+        if side == "CE":
+            return bar
+        return {
+            **bar,
+            "open": 48000 - float(bar["open"]),
+            "high": 48000 - float(bar["low"]),
+            "low": 48000 - float(bar["high"]),
+            "close": 48000 - float(bar["close"]),
+        }
+
+    rows = [mirror(bar) for bar in _opening_rows()]
+    rows.append(
+        mirror(_bar(15, open_=24014, high=24034, low=24012, close=24030, volume=900))
+    )
+    continuous = _strategy({FUTURE: rows})
+    skipped = _strategy({FUTURE: rows})
+    symbol = CE if side == "CE" else PE
+    first = _base_indicators(side, rows[-1]["timestamp"])
+    assert continuous.generate_signal(symbol, first, 50.0) is None
+    assert skipped.generate_signal(symbol, first, 50.0) is None
+    assert skipped.last_no_vote_reason == "awaiting_orb_retest"
+
+    if prior_retest:
+        rows.append(
+            mirror(
+                _bar(16, open_=24024, high=24026, low=24019, close=24021, volume=400)
+            )
+        )
+        vote = continuous.generate_signal(
+            symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+        )
+        if vote is not None:
+            continuous.notify_entry_accepted(side, setup_id=vote.metadata["setup_id"])
+    inside_minute = 17 if prior_retest else 16
+    rows.append(
+        mirror(
+            _bar(
+                inside_minute,
+                open_=24018,
+                high=24020,
+                low=24000,
+                close=24008,
+                volume=400,
+            )
+        )
+    )
+    assert (
+        continuous.generate_signal(
+            symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+
+    rows.append(
+        mirror(
+            _bar(
+                inside_minute + 1,
+                open_=24008,
+                high=24042,
+                low=24006,
+                close=24038,
+                volume=3000,
+            )
+        )
+    )
+    last = _base_indicators(side, rows[-1]["timestamp"])
+    reference = continuous.generate_signal(symbol, last, 50.0)
+    candidate = skipped.generate_signal(symbol, last, 50.0)
+    assert reference is not None
+    assert candidate is not None
+    assert candidate.metadata["setup_id"] == reference.metadata["setup_id"]
+    assert candidate.metadata["breakout_timestamp"] == rows[-1]["timestamp"].timestamp()
+
+
+@pytest.mark.parametrize("skip_inside", [False, True])
+@pytest.mark.parametrize("inside_reset", [False, True])
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_orb_expiry_on_inside_bar_does_not_lock_fresh_breakout(
+    monkeypatch, skip_inside: bool, inside_reset: bool, side: str
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "true")
+    monkeypatch.setenv("ORB_BREAKOUT_MAX_AGE_SECONDS", "60")
+
+    def mirror(bar: dict[str, object]) -> dict[str, object]:
+        if side == "CE":
+            return bar
+        return {
+            **bar,
+            "open": 48000 - float(bar["open"]),
+            "high": 48000 - float(bar["low"]),
+            "low": 48000 - float(bar["high"]),
+            "close": 48000 - float(bar["close"]),
+        }
+
+    rows = [mirror(bar) for bar in _opening_rows()]
+    rows.append(
+        mirror(_bar(15, open_=24014, high=24034, low=24012, close=24030, volume=900))
+    )
+    strategy = _strategy({FUTURE: rows})
+    symbol = CE if side == "CE" else PE
+    assert (
+        strategy.generate_signal(
+            symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "awaiting_orb_retest"
+    rows.append(
+        mirror(_bar(16, open_=24030, high=24042, low=24026, close=24034, volume=500))
+    )
+    assert (
+        strategy.generate_signal(
+            symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    middle = (
+        _bar(17, open_=24018, high=24020, low=24000, close=24008, volume=400)
+        if inside_reset
+        else _bar(17, open_=24034, high=24038, low=24021, close=24025, volume=400)
+    )
+    rows.append(mirror(middle))
+    if not skip_inside:
+        assert (
+            strategy.generate_signal(
+                symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+            )
+            is None
+        )
+        assert strategy.last_no_vote_reason == "orb_breakout_expired"
+    current = (
+        _bar(18, open_=24008, high=24042, low=24006, close=24038, volume=3000)
+        if inside_reset
+        else _bar(18, open_=24025, high=24042, low=24023, close=24038, volume=3000)
+    )
+    rows.append(mirror(current))
+    candidate = strategy.generate_signal(
+        symbol, _base_indicators(side, rows[-1]["timestamp"]), 50.0
+    )
+    if inside_reset:
+        assert candidate is not None
+        assert (
+            candidate.metadata["breakout_timestamp"]
+            == rows[-1]["timestamp"].timestamp()
+        )
+    else:
+        assert candidate is None
+        assert strategy.last_no_vote_reason == (
+            "orb_breakout_expired" if skip_inside else "orb_event_inactive"
+        )

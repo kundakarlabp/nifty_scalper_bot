@@ -5,7 +5,8 @@ Responsibilities:
 - Track one setup per breakout and admit momentum or a later confirmed retest.
 - Attribute terminal rejection to underlying structure, context, or contract.
 - Release a terminal event on an observed completed return inside the range,
-  even when candidate evaluation skipped that bar.
+  even when candidate evaluation skipped that bar. A prior resolved active
+  setup must not suppress a distinct new crossover after a verified reset.
 - Use the canonical taxonomy for guarded live RANGE breakout evaluation.
 - Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
   retest candle without reviving permanently invalid breakouts.
@@ -950,19 +951,120 @@ class ORBProStrategy(EliteStrategy):
             if event is not None:
                 self._events[key] = event
 
+        if event is not None:
+            breakout_ts = event["breakout_timestamp"]
+            max_age = max(60.0, _env_float("ORB_BREAKOUT_MAX_AGE_SECONDS", 600.0))
+            boundary = float(event["boundary"])
+            event_underlying_atr = _safe_float(event.get("underlying_atr"))
+            event_atr = max(
+                1.0,
+                (
+                    event_underlying_atr
+                    if event_underlying_atr is not None
+                    else underlying_atr
+                ),
+            )
+            event_tolerance = (
+                max(0.0, _env_float("ORB_RETEST_TOLERANCE_ATR", 0.15)) * event_atr
+            )
+            setup_id = (
+                f"orbv2:{snapshot['session_date']}:{snapshot['symbol']}:{side}:"
+                f"{breakout_ts.isoformat()}"
+            )
+
+            # Follow the completed-bar clock, not the option evaluation clock.
+            # An observed prior expiry, invalidation or missed first retest
+            # must terminate the old event in chronological order.
+            terminal_at = None
+            terminal_reason = ""
+            terminal_stage = SetupStage.EXPIRED
+            for following in snapshot["rows"]:
+                following_ts = following["timestamp"]
+                if not breakout_ts < following_ts < current_ts:
+                    continue
+                if (following_ts - breakout_ts).total_seconds() > max_age:
+                    terminal_at = following_ts
+                    terminal_reason = "orb_breakout_expired"
+                    break
+                resolution = self._classify_retest_bar(
+                    following,
+                    side=side,
+                    boundary=boundary,
+                    tolerance=event_tolerance,
+                    strict_retest_wick=strict_retest_wick,
+                )
+                if resolution == "INVALIDATED":
+                    terminal_at = following_ts
+                    terminal_reason = "orb_breakout_invalidated"
+                    terminal_stage = SetupStage.INVALIDATED
+                    break
+                if resolution == "RETESTED":
+                    terminal_at = following_ts
+                    terminal_reason = "orb_retest_missed"
+                    break
+            if (
+                terminal_at is None
+                and (current_ts - breakout_ts).total_seconds() > max_age
+            ):
+                terminal_at = current_ts
+                terminal_reason = "orb_breakout_expired"
+
+            if terminal_at is not None:
+                event["status"] = terminal_stage.value
+                transition_setup(
+                    terminal_stage,
+                    strategy="ORBPro",
+                    setup_id=setup_id,
+                    symbol=symbol,
+                    side=side,
+                    reason=terminal_reason,
+                )
+                # A fully resolved old event is never replayed. A genuine
+                # completed inside-range reset can, however, release it for
+                # a distinct current breakout. A missed retest requires a
+                # later reset, not the retest itself.
+                previous_ts = snapshot["previous"]["timestamp"]
+                previous_inside = (
+                    previous_close <= boundary
+                    if side == "CE"
+                    else previous_close >= boundary
+                )
+                current_inside = (
+                    current_close <= boundary
+                    if side == "CE"
+                    else current_close >= boundary
+                )
+                reset_before_breakout = (
+                    (
+                        previous_ts > terminal_at
+                        if terminal_reason == "orb_retest_missed"
+                        else previous_ts >= terminal_at
+                    )
+                    and previous_inside
+                    and (
+                        current_close > boundary + buffer
+                        if side == "CE"
+                        else current_close < boundary - buffer
+                    )
+                )
+                if reset_before_breakout:
+                    self._events.pop(key, None)
+                    event = None
+                else:
+                    if current_inside:
+                        self._events.pop(key, None)
+                    self._no_vote(terminal_reason)
+                    return None
+
         if event is None:
-            if side == "CE":
-                boundary = orb_high
-                fresh_breakout = (
-                    previous_close <= boundary + buffer
-                    and current_close > boundary + buffer
-                )
-            else:
-                boundary = orb_low
-                fresh_breakout = (
-                    previous_close >= boundary - buffer
-                    and current_close < boundary - buffer
-                )
+            boundary = orb_high if side == "CE" else orb_low
+            fresh_breakout = (
+                previous_close <= boundary + buffer
+                and current_close > boundary + buffer
+                if side == "CE"
+                else previous_close >= boundary - buffer
+                and current_close < boundary - buffer
+            )
             if not fresh_breakout:
                 self._no_vote("no_fresh_underlying_breakout")
                 return None
@@ -1051,81 +1153,6 @@ class ORBProStrategy(EliteStrategy):
                 reason="awaiting_orb_retest",
             )
             self._no_vote("awaiting_orb_retest")
-            return None
-
-        breakout_ts = event["breakout_timestamp"]
-        breakout_age = max(0.0, (current_ts - breakout_ts).total_seconds())
-        if breakout_age > max(60.0, _env_float("ORB_BREAKOUT_MAX_AGE_SECONDS", 600.0)):
-            event["status"] = "EXPIRED"
-            transition_setup(
-                SetupStage.EXPIRED,
-                strategy="ORBPro",
-                setup_id=(
-                    f"orbv2:{snapshot['session_date']}:{snapshot['symbol']}:{side}:"
-                    f"{breakout_ts.isoformat()}"
-                ),
-                symbol=symbol,
-                side=side,
-                reason="orb_breakout_expired",
-            )
-            self._no_vote("orb_breakout_expired")
-            return None
-
-        boundary = float(event["boundary"])
-        event_underlying_atr = _safe_float(event.get("underlying_atr"))
-        event_atr = max(
-            1.0,
-            (
-                event_underlying_atr
-                if event_underlying_atr is not None
-                else underlying_atr
-            ),
-        )
-        event_tolerance = (
-            max(0.0, _env_float("ORB_RETEST_TOLERANCE_ATR", 0.15)) * event_atr
-        )
-        prior_resolution: str | None = None
-        for following in snapshot["rows"]:
-            following_ts = following["timestamp"]
-            if not breakout_ts < following_ts < current_ts:
-                continue
-            prior_resolution = self._classify_retest_bar(
-                following,
-                side=side,
-                boundary=boundary,
-                tolerance=event_tolerance,
-                strict_retest_wick=strict_retest_wick,
-            )
-            if prior_resolution is not None:
-                break
-
-        setup_id = (
-            f"orbv2:{snapshot['session_date']}:{snapshot['symbol']}:{side}:"
-            f"{breakout_ts.isoformat()}"
-        )
-        if prior_resolution == "INVALIDATED":
-            event["status"] = "INVALIDATED"
-            transition_setup(
-                SetupStage.INVALIDATED,
-                strategy="ORBPro",
-                setup_id=setup_id,
-                symbol=symbol,
-                side=side,
-                reason="orb_breakout_invalidated",
-            )
-            self._no_vote("orb_breakout_invalidated")
-            return None
-        if prior_resolution == "RETESTED":
-            event["status"] = "EXPIRED"
-            transition_setup(
-                SetupStage.EXPIRED,
-                strategy="ORBPro",
-                setup_id=setup_id,
-                symbol=symbol,
-                side=side,
-                reason="orb_retest_missed",
-            )
-            self._no_vote("orb_retest_missed")
             return None
 
         current_resolution = self._classify_retest_bar(
