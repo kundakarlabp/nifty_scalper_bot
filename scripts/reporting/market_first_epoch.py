@@ -3,6 +3,8 @@
 Responsibilities: Discover setups from finalized history and dense receive-time
 futures bars; label only freshly observable setups with same-phase full-lot
 option quotes, and provide bounded market-to-journal comparison evidence.
+Research sweep-only delayed entries share the original endpoint and contract
+phase; withheld quotes and cost/affordability failures remain explicit.
 Ownership: Offline research; the existing market benchmark owns detection rules.
 Captured lots use the shared exact broker CSV catalog parser.
 Safety: Late snapshots never justify earlier entries; no live trading, order
@@ -38,6 +40,7 @@ from nifty_scalper_bot.utils.symbols import normalize_symbol
 IST = ZoneInfo("Asia/Kolkata")
 MAX_DISCOVERY_DELAY = 60
 HORIZON_SECONDS = 300
+SWEEP_DELAY_SECONDS = (30, 60, 120)
 ASSUMED_CASH = 15000.0
 FAMILY_NAMES = tuple(FAMILY_STRATEGY)
 
@@ -209,14 +212,20 @@ def observed_futures_tick(
     return at, float(price), int(volume)
 
 
-def _quote_outcome(context: Mapping[str, Any], side: str, at: float) -> dict[str, Any]:
-    if at + HORIZON_SECONDS > context["end"]:
+def _quote_outcome(
+    context: Mapping[str, Any],
+    side: str,
+    at: float,
+    *,
+    horizon_seconds: int = HORIZON_SECONDS,
+) -> dict[str, Any]:
+    if at + horizon_seconds > context["end"]:
         return {"quote_status": "horizon_crosses_epoch_end"}
     selection = next((s for s in reversed(context["selections"]) if s[0] <= at), None)
     if selection is None:
         return {"quote_status": "selection_unavailable"}
     if any(
-        at < s[0] <= at + HORIZON_SECONDS and s[3] != selection[3]
+        at < s[0] <= at + horizon_seconds and s[3] != selection[3]
         for s in context["selections"]
     ):
         return {"quote_status": "selection_rotated"}
@@ -226,12 +235,12 @@ def _quote_outcome(context: Mapping[str, Any], side: str, at: float) -> dict[str
         return {"quote_status": "catalog_lot_unverified"}
     quotes = context["market_first_full_lot_quotes"].get((selection[3], symbol), ())
     markout, status = observed_markout(
-        quotes, decision_ts=at, horizon_s=HORIZON_SECONDS
+        quotes, decision_ts=at, horizon_s=horizon_seconds
     )
     if markout is None:
         return {"quote_status": status}
     if not _quote_path_dense(
-        [tick[0] for tick in quotes], decision_ts=at, horizon_s=HORIZON_SECONDS
+        [tick[0] for tick in quotes], decision_ts=at, horizon_s=horizon_seconds
     ):
         return {"quote_status": "full_lot_quote_path_gapped"}
     costs = {
@@ -253,6 +262,66 @@ def _quote_outcome(context: Mapping[str, Any], side: str, at: float) -> dict[str
         "required_cash_rupees": round(required, 2),
         "actual_risk_and_balance_verified": False,
     }
+
+
+def _sweep_delay_quote_outcomes(
+    context: Mapping[str, Any], side: str, at: float, early: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Pair later executable-quote proxies with the original five-minute exit."""
+    if early.get("quote_status") != "observed_full_lot_markout_not_fill":
+        # No comparably observed baseline; cannot construct timing evidence.
+        return {}
+    result = {}
+    for delay in SWEEP_DELAY_SECONDS:
+        late = _quote_outcome(
+            context, side, at + delay, horizon_seconds=HORIZON_SECONDS - delay
+        )
+        if late.get("quote_status") == "observed_full_lot_markout_not_fill" and (
+            late["lot"] != early["lot"]
+            or late["markout"]["terminal_bid"] != early["markout"]["terminal_bid"]
+        ):
+            late = {"quote_status": "fixed_endpoint_mismatch"}
+        result[str(delay)] = late
+    return result
+
+
+def _sweep_delay_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Per-delay matched cohorts, never combine independently unavailable prices."""
+    baseline = [
+        row
+        for row in rows
+        if "liquidity_sweep" in row["families"]
+        and row.get("quote_status") == "observed_full_lot_markout_not_fill"
+    ]
+    delays = {}
+    for seconds in SWEEP_DELAY_SECONDS:
+        key = str(seconds)
+        pairs = []
+        reasons: Counter[str] = Counter()
+        for row in baseline:
+            late = row.get("sweep_delay_quote_outcomes", {}).get(key, {})
+            status = late.get("quote_status", "timing_comparison_unavailable")
+            if status == "observed_full_lot_markout_not_fill":
+                pairs.append((row["costs"], late["costs"]))
+            else:
+                reasons[status] += 1
+        statistics = {}
+        for bps in ("25", "50"):
+            early = [pair[0][bps]["net_rupees"] for pair in pairs]
+            late = [pair[1][bps]["net_rupees"] for pair in pairs]
+            statistics[f"net_{bps}bps"] = {
+                "early_sum": round(math.fsum(early), 2),
+                "late_sum": round(math.fsum(late), 2),
+                "early_positive": sum(n > 0 for n in early),
+                "late_positive": sum(n > 0 for n in late),
+                "late_worse": sum(b < a for a, b in zip(early, late)),
+            }
+        delays[key] = {
+            "paired": len(pairs),
+            "unavailable_reasons": dict(reasons),
+            **statistics,
+        }
+    return {"baseline_priced": len(baseline), "delays": delays}
 
 
 def analyze_market_first(
@@ -344,6 +413,10 @@ def analyze_market_first(
         }
         if 0 <= delay <= MAX_DISCOVERY_DELAY:
             row.update(_quote_outcome(context, opportunity.side, first_seen))
+            if "liquidity_sweep" in opportunity.families:
+                row["sweep_delay_quote_outcomes"] = _sweep_delay_quote_outcomes(
+                    context, opportunity.side, first_seen, row
+                )
         rows.append(row)
     labels = Counter(
         row["underlying"].get("first_barrier", "missing_forward_path") for row in rows
@@ -422,6 +495,7 @@ def analyze_market_first(
         "positive_50bps": sum(item["50"]["net_rupees"] > 0 for item in costs),
         "family_counts": family_counts,
         "quote_status_counts": dict(Counter(row["quote_status"] for row in rows)),
+        "sweep_delay_audit": _sweep_delay_summary(rows),
         "opportunities": rows,
         "actual_broker_fills_verified": False,
         "promotion_eligible": False,

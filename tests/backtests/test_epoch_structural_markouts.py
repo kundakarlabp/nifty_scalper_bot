@@ -756,3 +756,66 @@ def test_broker_csv_catalog_parser_never_coerces_tick_or_basket_identity():
     duplicate = dict(snapshot["instruments"][0], instrument_token="999")
     snapshot["instruments"].append(duplicate)
     assert _CE1 not in audit._recorded_option_tokens(snapshot)
+
+
+def test_sweep_delay_markout_same_phase_fixed_endpoint_and_cash():
+    from scripts.reporting.market_first_epoch import (
+        _quote_outcome,
+        _sweep_delay_quote_outcomes,
+        _sweep_delay_summary,
+    )
+
+    at = 1000.0
+    phase = 0
+    quotes = [
+        (at + tick, 100 + tick / 100, 100.1 + tick / 100) for tick in range(0, 301, 2)
+    ]
+    context = {
+        "end": at + 300,
+        "selections": [(at, _CE1, _PE, phase)],
+        "market_first_lots": {_CE1: 65},
+        "market_first_full_lot_quotes": {(phase, _CE1): quotes},
+    }
+    early = _quote_outcome(context, "CE", at)
+    assert early["quote_status"] == "observed_full_lot_markout_not_fill"
+    comparisons = _sweep_delay_quote_outcomes(context, "CE", at, early)
+    assert set(comparisons) == {"30", "60", "120"}
+    for seconds, item in comparisons.items():
+        assert item["quote_status"] == "observed_full_lot_markout_not_fill"
+        assert item["markout"]["terminal_bid"] == early["markout"]["terminal_bid"]
+        assert item["markout"]["entry_ask"] > early["markout"]["entry_ask"]
+        assert item["costs"]["25"]["net_rupees"] < early["costs"]["25"]["net_rupees"]
+    summary = _sweep_delay_summary(
+        [
+            {
+                "families": ["liquidity_sweep"],
+                **early,
+                "sweep_delay_quote_outcomes": comparisons,
+            }
+        ]
+    )
+    assert summary["baseline_priced"] == 1
+    assert summary["delays"]["60"]["paired"] == 1
+    assert (
+        summary["delays"]["60"]["net_25bps"]["early_sum"]
+        == early["costs"]["25"]["net_rupees"]
+    )
+    assert (
+        summary["delays"]["60"]["net_25bps"]["late_sum"]
+        == comparisons["60"]["costs"]["25"]["net_rupees"]
+    )
+
+    # An eligible original entry does not justify a later entry beyond its cash budget.
+    pricey = [q if q[0] != at + 60 else (q[0], 300.0, 300.1) for q in quotes]
+    high = {**context, "market_first_full_lot_quotes": {(phase, _CE1): pricey}}
+    early_high = _quote_outcome(high, "CE", at)
+    late_high = _sweep_delay_quote_outcomes(high, "CE", at, early_high)
+    assert late_high["60"]["quote_status"] == "assumed_cash_exceeded"
+    # Rotation anywhere before the shared endpoint makes the original unpriced.
+    rotated = {
+        **context,
+        "selections": [(at, _CE1, _PE, phase), (at + 60, _CE1, _PE, 1)],
+    }
+    early_rotated = _quote_outcome(rotated, "CE", at)
+    assert early_rotated["quote_status"] == "selection_rotated"
+    assert _sweep_delay_quote_outcomes(rotated, "CE", at, early_rotated) == {}

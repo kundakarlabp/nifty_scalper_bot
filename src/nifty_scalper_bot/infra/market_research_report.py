@@ -20,7 +20,8 @@ this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
 retained readiness/evaluation counters, original-epoch audit status, bounded
 full-book rejection counts and tape digests, and recovered timely-only episode
-rows with reconciled full-epoch quote markout sums, never raw tapes or fills.
+rows with reconciled full-epoch quote markout sums and bounded paired sweep
+entry-delay aggregates, never raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1496,6 +1497,65 @@ def research_report_log_lines(report: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _bounded_sweep_delay_audit(
+    market: Mapping[str, Any], quote_reasons: set[str]
+) -> dict[str, Any] | None:
+    """Allowlist reconciled paired quote-cost aggregates, not entry signals."""
+    audit = market.get("sweep_delay_audit")
+    if not isinstance(audit, Mapping):
+        return None
+    base = audit.get("baseline_priced")
+    delays = audit.get("delays")
+    if (
+        type(base) is not int
+        or not 0 <= base <= market["full_lot_cost_labelled"]
+        or not isinstance(delays, Mapping)
+        or set(delays) != {"30", "60", "120"}
+    ):
+        return None
+    safe = {}
+    allowed_missing = (quote_reasons - {"observed_full_lot_markout_not_fill"}) | {
+        "fixed_endpoint_mismatch",
+        "timing_comparison_unavailable",
+    }
+    for delay, item in delays.items():
+        if not isinstance(item, Mapping):
+            return None
+        paired = item.get("paired")
+        reasons = item.get("unavailable_reasons")
+        if (
+            type(paired) is not int
+            or not 0 <= paired <= base
+            or not isinstance(reasons, Mapping)
+            or not reasons.keys() <= allowed_missing
+            or not all(type(n) is int and n >= 0 for n in reasons.values())
+            or sum(reasons.values()) + paired != base
+        ):
+            return None
+        result = {"paired": paired, "unavailable_reasons": dict(reasons)}
+        for key in ("net_25bps", "net_50bps"):
+            stats = item.get(key)
+            if not isinstance(stats, Mapping):
+                return None
+            sums = ("early_sum", "late_sum")
+            counts = ("early_positive", "late_positive", "late_worse")
+            if (
+                not all(
+                    type(stats.get(k)) in (int, float) and math.isfinite(stats[k])
+                    for k in sums
+                )
+                or not all(
+                    type(stats.get(k)) is int and 0 <= stats[k] <= paired
+                    for k in counts
+                )
+                or (paired == 0 and any(stats[k] != 0 for k in sums))
+            ):
+                return None
+            result[key] = {k: stats[k] for k in (*sums, *counts)}
+        safe[delay] = result
+    return {"baseline_priced": base, "delays": safe}
+
+
 def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
     """Export bounded runtime comparison or original-epoch audit evidence."""
     mode = status.get("mode")
@@ -1762,6 +1822,9 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                         == market["full_lot_cost_labelled"]
                     ):
                         row["market_first"]["quote_status_counts"] = dict(quote_counts)
+                    delay_audit = _bounded_sweep_delay_audit(market, quote_reasons)
+                    if delay_audit is not None:
+                        row["market_first"]["sweep_delay_audit"] = delay_audit
                     # Bounded comparison episodes contain only market timestamps,
                     # family/side, evidence states and modeled net markouts.
                     episodes = market.get("comparison_episodes")
