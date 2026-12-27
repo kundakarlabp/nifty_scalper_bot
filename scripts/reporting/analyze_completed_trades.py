@@ -2,8 +2,9 @@
 
 Responsibilities: Isolate canonical Range VWAP trade outcomes, observed
 paired bid/ask execution-quality coverage, pre-entry volatility/payoff
-cohorts and 10/25/50-bps stress scenarios. Optionally verify Console fills
-through the private Kite/exchange order mapping in a saved state snapshot.
+cohorts, exact-order entry timing and 10/25/50-bps stress scenarios. Optionally
+verify Console fills through the private Kite/exchange order mapping in a saved
+state snapshot.
 Safety: No missing premium/quantity, broker-cost identity or independent-trade
 sample may be inferred as zero loss. Calibration is read-only and cannot
 automatically promote any parameter. Sensitivities are not fill-path replays;
@@ -15,7 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sqlite3
 import sys
+from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
@@ -76,6 +79,123 @@ def load_trade_ledger_rows(db_path: Path) -> list[dict[str, Any]]:
         limit=None,
         closed_only=True,
     )
+
+
+def exact_order_entry_timing(db_path: Path) -> dict[str, Any]:
+    """Use raw journal observations, never a trade-ID-level first attempt.
+
+    The journal records observed fills, not exchange fill time or signal birth.
+    A registration's explicit decision_ts must precede its acknowledgement and
+    fill and be causally recent at registration, as in the ledger contract.
+    """
+    groups: dict[str, list[sqlite3.Row]] = {}
+    missing_identity_fill_rows = 0
+    invalid_timestamp_fill_rows = 0
+    uri = f"{db_path.expanduser().resolve().as_uri()}?mode=ro"
+    try:
+        with sqlite3.connect(uri, uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT timestamp,event_name,order_id,trade_id,symbol,meta_json "
+                "FROM trade_events WHERE event_name IN "
+                "('bracket.registered','order.acknowledged','entry.filled')"
+            )
+            for row in rows:
+                order = str(row["order_id"] or "").strip()
+                if not all(
+                    str(row[key] or "").strip()
+                    for key in ("order_id", "trade_id", "symbol")
+                ):
+                    missing_identity_fill_rows += int(
+                        row["event_name"] == "entry.filled"
+                    )
+                    continue
+                if _positive_timestamp(row["timestamp"]) is None:
+                    invalid_timestamp_fill_rows += int(
+                        row["event_name"] == "entry.filled"
+                    )
+                    continue
+                groups.setdefault(order, []).append(row)
+    except sqlite3.OperationalError as exc:
+        if "no such table: trade_events" not in str(exc).lower():
+            raise
+
+    decisions: list[float] = []
+    acknowledgements: list[float] = []
+    unmatched: Counter[str] = Counter()
+    observed = 0
+    for events in groups.values():
+        fills = [
+            float(e["timestamp"]) for e in events if e["event_name"] == "entry.filled"
+        ]
+        if not fills:
+            continue
+        observed += 1
+        if len({(e["trade_id"], e["symbol"]) for e in events}) != 1:
+            unmatched["conflicting_order_identity"] += 1
+            continue
+        fill = min(fills)
+        acks = [
+            float(e["timestamp"])
+            for e in events
+            if e["event_name"] == "order.acknowledged" and float(e["timestamp"]) <= fill
+        ]
+        registered = [
+            e
+            for e in events
+            if e["event_name"] == "bracket.registered" and float(e["timestamp"]) <= fill
+        ]
+        explicit: set[float] = set()
+        invalid_registration = False
+        for event in registered:
+            try:
+                meta = json.loads(event["meta_json"] or "{}")
+                decision = _positive_timestamp(meta.get("decision_ts"))
+            except (TypeError, ValueError, AttributeError):
+                decision = None
+            if decision is None or not 0 <= float(event["timestamp"]) - decision <= 300:
+                invalid_registration = True
+                continue
+            explicit.add(decision)
+        if len(explicit) > 1:
+            unmatched["conflicting_decisions"] += 1
+            continue
+        if invalid_registration or not explicit or not acks:
+            unmatched["incomplete_causal_attempt"] += 1
+            continue
+        decision = next(iter(explicit))
+        acknowledgement = min(acks)
+        if not decision <= acknowledgement <= fill:
+            unmatched["incomplete_causal_attempt"] += 1
+            continue
+        decisions.append(fill - decision)
+        acknowledgements.append(fill - acknowledgement)
+    return {
+        "scope": "historical_journal_first_observed_fill_per_exact_order",
+        "observed_filled_orders": observed,
+        "missing_identity_fill_rows": missing_identity_fill_rows,
+        "invalid_timestamp_fill_rows": invalid_timestamp_fill_rows,
+        "matched_orders": len(decisions),
+        "median_decision_to_observed_fill_seconds": (
+            round(median(decisions), 6) if decisions else None
+        ),
+        "median_ack_to_observed_fill_seconds": (
+            round(median(acknowledgements), 6) if acknowledgements else None
+        ),
+        "unmatched_reasons": dict(sorted(unmatched.items())),
+        "signal_birth_inferred": False,
+        "exchange_fill_time_inferred": False,
+    }
+
+
+def _positive_timestamp(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def build_analysis(
@@ -681,11 +801,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         report["selected_strategy_note"] = (
             "Closed-trade metrics and candidate decisions are strategy-filtered; "
-            "historical journal integrity and broker reconciliation are global."
+            "historical journal integrity, exact-order timing and broker "
+            "reconciliation are global."
             if args.strategy
             else None
         )
         report["ledger_integrity"] = summarize_ledger_integrity(all_ledger_rows)
+        report["exact_order_entry_timing"] = exact_order_entry_timing(args.trades_db)
         report["broker_tradebook_reconciliation"] = (
             summarize_broker_tradebook_reconciliation(
                 all_ledger_rows,

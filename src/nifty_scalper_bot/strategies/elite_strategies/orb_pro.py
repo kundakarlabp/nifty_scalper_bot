@@ -3,6 +3,7 @@
 Responsibilities:
 - Build ORB evidence from completed futures candles and selected option quotes.
 - Track one setup per breakout and admit momentum or a later confirmed retest.
+- Attribute terminal rejection to underlying structure, context, or contract.
 - Use the canonical taxonomy for guarded live RANGE breakout evaluation.
 - Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
   retest candle without reviving permanently invalid breakouts.
@@ -115,6 +116,34 @@ class ORBProStrategy(EliteStrategy):
         completed-bar evidence. They must remain terminal rejections.
         """
         return self.last_structural_failure_reasons == ("futures_vwap_slope_alignment",)
+
+    def _reject_unemitted_signal(
+        self,
+        event: dict[str, Any],
+        *,
+        setup_id: str,
+        symbol: str,
+        side: str,
+    ) -> None:
+        """Record the owning terminal stage without changing gate decisions."""
+        reason = getattr(self, "last_no_vote_reason", None)
+        if reason == "orb_structural_contract_not_passed":
+            stage = SetupStage.INVALIDATED
+            reason = "orb_structural_evidence_rejected"
+        elif reason == "underlying_context_stale":
+            stage = SetupStage.CONTEXT_VETOED
+        else:
+            stage = SetupStage.CONTRACT_REJECTED
+            reason = reason or "orb_signal_build_rejected"
+        event["status"] = stage.value
+        transition_setup(
+            stage,
+            strategy="ORBPro",
+            setup_id=setup_id,
+            symbol=symbol,
+            side=side,
+            reason=reason,
+        )
 
     def notify_entry_accepted(self, side: str, *, setup_id: str | None = None) -> None:
         """Consume an ORB setup only after the canonical entry-accepted callback."""
@@ -890,6 +919,7 @@ class ORBProStrategy(EliteStrategy):
             "INVALIDATED",
             "EXPIRED",
             "CONTRACT_REJECTED",
+            "CONTEXT_VETOED",
         }:
             back_inside = (
                 current_close <= orb_high if side == "CE" else current_close >= orb_low
@@ -994,14 +1024,11 @@ class ORBProStrategy(EliteStrategy):
                             self._last_bar_by_key[key] = last_bar
                         self._no_vote("orb_futures_vwap_slope_not_aligned")
                         return None
-                    event["status"] = "CONTRACT_REJECTED"
-                    transition_setup(
-                        SetupStage.CONTRACT_REJECTED,
-                        strategy="ORBPro",
+                    self._reject_unemitted_signal(
+                        event,
                         setup_id=setup_id,
                         symbol=symbol,
                         side=side,
-                        reason="orb_structural_contract_rejected",
                     )
                     return None
                 return signal
@@ -1140,14 +1167,11 @@ class ORBProStrategy(EliteStrategy):
                     self._last_bar_by_key[key] = last_bar
                 self._no_vote("orb_futures_vwap_slope_not_aligned")
                 return None
-            event["status"] = "CONTRACT_REJECTED"
-            transition_setup(
-                SetupStage.CONTRACT_REJECTED,
-                strategy="ORBPro",
+            self._reject_unemitted_signal(
+                event,
                 setup_id=setup_id,
                 symbol=symbol,
                 side=side,
-                reason="orb_structural_contract_rejected",
             )
             return None
         return signal

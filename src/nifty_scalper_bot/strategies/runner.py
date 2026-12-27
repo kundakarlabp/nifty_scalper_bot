@@ -16,6 +16,8 @@ Runtime role:
   Preserves original target-cost geometry for the final cumulative uplift cap;
   a hypothetical economic floor cannot veto verified viable bracket economics.
   Share OrderManager's contract lot resolver with candidate economic ranking.
+  Revalidate the manager's attested neutral-range reversal without requiring
+  a fictitious directional bias; independent execution and cash-risk gates remain.
   Pass verified Trend and Range VWAP absolute levels to the selector for their
   own contract only; keep the verified VWAP materialization safety checks.
 - Maintains active history counts and uses shared direction-context resolution;
@@ -20708,9 +20710,29 @@ class StrategyRunner:
                 direction_contract.get("underlying_direction") or ""
             ).upper()
             contract_side = str(direction_contract.get("side") or current_side).upper()
-            if contract_side not in {"CE", "PE"} or contract_direction not in {"CE", "PE"}:
+            contract_state = str(direction_contract.get("underlying_state") or "").upper()
+            # A fresh neutral range has no CE/PE trend authority. Require the
+            # manager's explicit neutral-range attestation and the same
+            # independently verified reversal proof, not a synthetic bias.
+            neutral_range_direction = bool(
+                direction_contract.get("underlying_direction") == ""
+                and contract_state == "NEUTRAL"
+                and direction_contract.get("source") == "spot_futures_neutral"
+                and direction_contract.get("range_neutral_context_verified") is True
+                and direction_contract.get("reversal_exemption") is True
+                and direction_contract.get("side") in {"CE", "PE"}
+                and current_side == contract_side
+                and verified_range_vwap_reversal(
+                    metadata, strategy=signal_strategy, side=current_side
+                )
+            )
+            if contract_side not in {"CE", "PE"} or (
+                contract_direction not in {"CE", "PE"} and not neutral_range_direction
+            ):
                 contract_failures.append("direction_contract_incomplete")
-            elif contract_side != contract_direction or current_side != contract_direction:
+            elif not neutral_range_direction and (
+                contract_side != contract_direction or current_side != contract_direction
+            ):
                 # No blanket countertrend admission. A manager-stamped exception
                 # must independently pass the same structural reversal contract.
                 if not (
@@ -20723,7 +20745,7 @@ class StrategyRunner:
                     )
                 ):
                     contract_failures.append("countertrend_direction_mismatch")
-            if str(direction_contract.get("underlying_state") or "").upper() == "TRANSITION":
+            if contract_state == "TRANSITION":
                 contract_failures.append("underlying_direction_transition")
 
             decision_research_context = self._decision_research_context(
