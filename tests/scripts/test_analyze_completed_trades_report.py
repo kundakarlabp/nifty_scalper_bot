@@ -453,3 +453,65 @@ def test_range_transition_economics_requires_causal_broker_costed_evidence() -> 
     assert incomplete["completed_range_trades"] == 20
     assert incomplete["trades_with_causal_volatility_and_economic_provenance"] == 19
     assert incomplete["cohorts"][0]["research_sample_sufficient"] is False
+
+
+def test_cli_entry_timing_matches_filled_order_not_first_attempt(tmp_path, capsys):
+    database = tmp_path / "journal.db"
+    with sqlite3.connect(database) as conn:
+        ensure_trade_ledger_schema(conn)
+        conn.execute(
+            "CREATE TABLE trade_events (id INTEGER PRIMARY KEY, timestamp REAL, "
+            "event_type TEXT, event_name TEXT, symbol TEXT, side TEXT, order_id TEXT, "
+            "trade_id TEXT, signal_id TEXT, trace_id TEXT, strategy TEXT, "
+            "reason_code TEXT, build_sha TEXT, meta_json TEXT)"
+        )
+
+        def event(name, ts, order, trade="same-trade", decision=None, symbol="NIFTYCE"):
+            conn.execute(
+                "INSERT INTO trade_events (timestamp,event_name,symbol,order_id,"
+                "trade_id,meta_json) VALUES (?,?,?,?,?,?)",
+                (ts, name, symbol, order, trade, json.dumps({"decision_ts": decision})),
+            )
+
+        # The earlier attempt has no recorded fill. Do not use its timestamps.
+        event("order.acknowledged", 100.5, "old")
+        event("bracket.registered", 100.7, "old", decision=100)
+        event("order.acknowledged", 200.5, "filled")
+        event("bracket.registered", 200.7, "filled", decision=200)
+        event("entry.filled", 201.5, "filled")
+        event("entry.filled", 201.8, "filled")  # duplicate/partial observation
+        event("candidate.approved", 202, None)  # post-fill, not decision time
+        # Different order's ack or decision must never rescue an incomplete fill.
+        event("entry.filled", 206, "missing", trade="other")
+        event("order.acknowledged", 205, "wrong", trade="other")
+        event("bracket.registered", 205.5, "wrong", trade="other", decision=205)
+        # Bad decision order and conflicting registration evidence stay unknown.
+        event("order.acknowledged", 300.5, "future", trade="future")
+        event("bracket.registered", 300.7, "future", trade="future", decision=302)
+        event("entry.filled", 301.5, "future", trade="future")
+        event("order.acknowledged", 400.5, "conflict", trade="conflict")
+        event("bracket.registered", 400.7, "conflict", trade="conflict", decision=400)
+        event("bracket.registered", 400.8, "conflict", trade="conflict", decision=399)
+        event("entry.filled", 401.5, "conflict", trade="conflict")
+        event("entry.filled", 500, None, trade="no-order")
+        # An order ID cannot join inconsistent trade or symbol identities.
+        event("order.acknowledged", 600.5, "identity", trade="identity")
+        event("bracket.registered", 600.7, "identity", trade="identity", decision=600)
+        event("entry.filled", 601.5, "identity", trade="identity", symbol="NIFTYPE")
+        # Acknowledgement after the observed fill is not causal coverage.
+        event("bracket.registered", 700.5, "late", trade="late", decision=700)
+        event("entry.filled", 701, "late", trade="late")
+        event("order.acknowledged", 702, "late", trade="late")
+    assert module.main(["--trades-db", str(database)]) == 0
+    timing = json.loads(capsys.readouterr().out)["exact_order_entry_timing"]
+    assert timing["observed_filled_orders"] == 6
+    assert timing["missing_identity_fill_rows"] == 1
+    assert timing["matched_orders"] == 1
+    assert timing["median_decision_to_observed_fill_seconds"] == 1.5
+    assert timing["median_ack_to_observed_fill_seconds"] == 1.0
+    assert timing["unmatched_reasons"] == {
+        "incomplete_causal_attempt": 3,
+        "conflicting_decisions": 1,
+        "conflicting_order_identity": 1,
+    }
+    assert timing["signal_birth_inferred"] is False

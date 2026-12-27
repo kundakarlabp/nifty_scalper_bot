@@ -1264,6 +1264,59 @@ def test_orb_wrong_slope_at_breakout_can_only_recover_with_later_retest(
     assert signal.metadata["entry_branch"] == "retest"
 
 
+@pytest.mark.parametrize(
+    ("range_max", "target_rr", "expected_stage", "expected_reason"),
+    [
+        ("0.25", "1.8", "INVALIDATED", "orb_structural_evidence_rejected"),
+        ("2.0", "1e308", "CONTRACT_REJECTED", "orb_invalid_premium_stop_geometry"),
+    ],
+)
+def test_orb_momentum_rejection_uses_owning_stage(
+    monkeypatch, range_max, target_rr, expected_stage, expected_reason
+):
+    from nifty_scalper_bot.strategies.elite_strategies import orb_pro
+
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "true")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", range_max)
+    monkeypatch.setenv("ORB_TARGET_RR", target_rr)
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    observed = []
+    monkeypatch.setattr(
+        orb_pro,
+        "transition_setup",
+        lambda stage, **kw: observed.append((stage.value, kw["reason"])),
+    )
+    strategy = _strategy({FUTURE: rows})
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    assert observed[-1] == (expected_stage, expected_reason)
+    assert strategy._events[("2026-09-01", FUTURE, "CE")]["status"] == expected_stage
+    # Rejection remains terminal until price re-enters the opening range.
+    rows.append(_bar(16, open_=24_030.0, high=24_034.0, low=24_025.0, close=24_031.0))
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    assert strategy.last_no_vote_reason == "orb_event_inactive"
+
+
 def test_orb_immutable_breakout_volume_failure_remains_terminal(
     monkeypatch,
 ) -> None:
@@ -1303,10 +1356,10 @@ def test_orb_immutable_breakout_volume_failure_remains_terminal(
     assert strategy.generate_signal(CE, context, 50.0) is None
     assert "underlying_volume_confirmation" in strategy.last_structural_failure_reasons
     key = ("2026-09-01", FUTURE, "CE")
-    assert strategy._events[key]["status"] == "CONTRACT_REJECTED"
+    assert strategy._events[key]["status"] == "INVALIDATED"
     context["futures_vwap_slope"] = 1.0
     assert strategy.generate_signal(CE, context, 50.0) is None
-    assert strategy._events[key]["status"] == "CONTRACT_REJECTED"
+    assert strategy._events[key]["status"] == "INVALIDATED"
 
 
 def test_first_post_range_futures_bar_evaluated_once_across_strike_rotation(
