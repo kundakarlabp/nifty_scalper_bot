@@ -1435,3 +1435,49 @@ def test_sweep_delay_audit_aggregate_reconciles_and_excludes_raw_data():
     assert _bounded_sweep_delay_audit(market, reasons) is None
     audit["delays"]["60"]["unavailable_reasons"] = {}
     assert _bounded_sweep_delay_audit(market, reasons) is None
+
+
+def test_strike_pair_aggregate_reconciles_and_does_not_export_raw_contracts():
+    from nifty_scalper_bot.infra.market_research_report import (
+        _bounded_strike_pair_audit,
+    )
+
+    def stats():
+        return {
+            "timely": 2,
+            "identity_scoped": 2,
+            "selected_priced": 2,
+            "neighbor_priced": 2,
+            "both_priced": 2,
+            "both_cash_eligible": 1,
+            "neighbor_only_cash_eligible": 1,
+            "neighbor_cheaper": 2,
+            **{
+                key: {
+                    "selected_sum": -50.0,
+                    "neighbor_sum": 10.0,
+                    "selected_positive": 0,
+                    "neighbor_positive": 1,
+                    "neighbor_better": 1,
+                }
+                for key in ("net_25bps", "net_50bps")
+            },
+            "symbol": "do-not-export",
+        }
+
+    audit = {
+        key: stats()
+        for key in (
+            "all",
+            "opening_breakout",
+            "trend_pullback",
+            "range_reversal",
+            "liquidity_sweep",
+        )
+    }
+    market = {"timely": 2, "strike_pair_audit": audit}
+    safe = _bounded_strike_pair_audit(market)
+    assert safe is not None
+    assert "symbol" not in safe["all"]
+    audit["all"]["neighbor_priced"] = 1
+    assert _bounded_strike_pair_audit(market) is None

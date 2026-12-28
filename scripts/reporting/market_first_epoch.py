@@ -3,6 +3,7 @@
 Responsibilities: Discover setups from finalized history and dense receive-time
 futures bars; label only freshly observable setups with same-phase full-lot
 option quotes, and provide bounded market-to-journal comparison evidence.
+Fixed one-step OTM quote pairs preserve the same opportunity clock and scope.
 Research sweep-only delayed entries share the original endpoint and contract
 phase; withheld quotes and cost/affordability failures remain explicit.
 Ownership: Offline research; the existing market benchmark owns detection rules.
@@ -16,7 +17,8 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -35,6 +37,7 @@ from nifty_scalper_bot.infra.market_research_report import (
     _cost_model,
     _quote_path_dense,
 )
+from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
 from nifty_scalper_bot.utils.symbols import normalize_symbol
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -138,6 +141,161 @@ def captured_lots(
             conflicts.add(symbol)
         lots[symbol] = lot
     return {symbol: lot for symbol, lot in lots.items() if symbol not in conflicts}
+
+
+def captured_otm_neighbors(
+    snapshot: Mapping[str, Any], tokens: Mapping[str, int], lots: Mapping[str, int]
+) -> dict[str, str]:
+    """Predeclare one 50-point OTM neighbor from unique exact catalog identity."""
+    identities: dict[str, tuple[date, int, str, int]] = {}
+    conflicts: set[str] = set()
+    for raw in snapshot.get("instruments") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        symbol = normalize_symbol(f"{raw.get('exchange')}:{raw.get('tradingsymbol')}")
+        if symbol not in lots or recorded_catalog_positive_int(
+            raw.get("instrument_token")
+        ) != tokens.get(symbol):
+            continue
+        try:
+            expiry = date.fromisoformat(str(raw["expiry"]))
+            strike = Decimal(str(raw["strike"]))
+            if not strike.is_finite() or strike <= 0 or strike % 1:
+                continue
+            identity = (expiry, int(strike), symbol[-2:], lots[symbol])
+        except (ValueError, TypeError, KeyError, InvalidOperation):
+            continue
+        if symbol in identities and identities[symbol] != identity:
+            conflicts.add(symbol)
+        identities[symbol] = identity
+    by_identity: dict[tuple[date, int, str, int], list[str]] = {}
+    for symbol, identity in identities.items():
+        if symbol not in conflicts:
+            by_identity.setdefault(identity, []).append(symbol)
+    result = {}
+    for symbol, (expiry, strike, side, lot) in identities.items():
+        if symbol in conflicts or side not in ("CE", "PE"):
+            continue
+        neighbors = by_identity.get(
+            (expiry, strike + (50 if side == "CE" else -50), side, lot), []
+        )
+        if len(neighbors) == 1:
+            result[symbol] = neighbors[0]
+    return result
+
+
+def _strike_proxy(
+    quotes: Sequence[tuple[float, float, float]], at: float, lot: int
+) -> dict[str, Any]:
+    """Compare same-clock full-lot quote paths; reserve cash from entry only."""
+    markout, status = observed_markout(
+        quotes, decision_ts=at, horizon_s=HORIZON_SECONDS
+    )
+    if markout is None:
+        return {"status": status}
+    if not _quote_path_dense(
+        [tick[0] for tick in quotes], decision_ts=at, horizon_s=HORIZON_SECONDS
+    ):
+        return {"status": "full_lot_quote_path_gapped"}
+    ask = float(markout["entry_ask"])
+    paid = ask * 1.005
+    reserve = estimate_round_trip_cost(
+        entry_price=paid, exit_price=paid, quantity=lot
+    ).total
+    return {
+        "status": "observed_full_lot_markout_not_fill",
+        "entry_ask": ask,
+        "cash_eligible": paid * lot + reserve <= ASSUMED_CASH,
+        "costs": {
+            str(bps): _cost_model(
+                markout, quantity=lot, adverse_slippage_bps=bps, depth_verified=True
+            )["terminal"]["net_rupees"]
+            for bps in (25, 50)
+        },
+    }
+
+
+def _strike_pair(context: Mapping[str, Any], side: str, at: float) -> dict[str, Any]:
+    """One fixed OTM neighbor, not a hindsight-best contract or trading intent."""
+    if at + HORIZON_SECONDS > context["end"]:
+        return {"status": "horizon_crosses_epoch_end"}
+    scopes = context.get("strike_scopes", ())
+    scope = next((s for s in reversed(scopes) if s[0] <= at), None)
+    if scope is None or side not in scope[3]:
+        return {"status": "neighbor_identity_unavailable"}
+    if any(at < s[0] <= at + HORIZON_SECONDS and s[2] != scope[2] for s in scopes):
+        return {"status": "neighbor_scope_changed"}
+    selected, neighbor, *_ = scope[3][side]
+    lot = context["market_first_lots"].get(selected)
+    if lot is None or lot != context["market_first_lots"].get(neighbor):
+        return {"status": "catalog_lot_unverified"}
+    original = _strike_proxy(
+        context["strike_full_lot_quotes"].get((scope[2], selected), ()),
+        at,
+        lot,
+    )
+    alternate = _strike_proxy(
+        context["strike_full_lot_quotes"].get((scope[2], neighbor), ()), at, lot
+    )
+    return {
+        "status": "compared_paths",
+        "selected_symbol": selected,
+        "neighbor_symbol": neighbor,
+        "selected": original,
+        "neighbor": alternate,
+    }
+
+
+def _strike_pair_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Keep same opportunity paired denominators and explicit cash-only labels."""
+    pairs = [row["strike_pair"] for row in rows if "strike_pair" in row]
+    observed = [
+        p
+        for p in pairs
+        if p["status"] == "compared_paths"
+        and p["selected"]["status"]
+        == p["neighbor"]["status"]
+        == "observed_full_lot_markout_not_fill"
+    ]
+    eligible = [
+        p
+        for p in observed
+        if p["selected"]["cash_eligible"] and p["neighbor"]["cash_eligible"]
+    ]
+    result: dict[str, Any] = {
+        "timely": len(pairs),
+        "identity_scoped": sum(p["status"] == "compared_paths" for p in pairs),
+        "selected_priced": sum(
+            p["status"] == "compared_paths"
+            and p["selected"]["status"] == "observed_full_lot_markout_not_fill"
+            for p in pairs
+        ),
+        "neighbor_priced": sum(
+            p["status"] == "compared_paths"
+            and p["neighbor"]["status"] == "observed_full_lot_markout_not_fill"
+            for p in pairs
+        ),
+        "both_priced": len(observed),
+        "both_cash_eligible": len(eligible),
+        "neighbor_only_cash_eligible": sum(
+            not p["selected"]["cash_eligible"] and p["neighbor"]["cash_eligible"]
+            for p in observed
+        ),
+        "neighbor_cheaper": sum(
+            p["neighbor"]["entry_ask"] < p["selected"]["entry_ask"] for p in observed
+        ),
+    }
+    for bps in ("25", "50"):
+        original = [p["selected"]["costs"][bps] for p in eligible]
+        alternate = [p["neighbor"]["costs"][bps] for p in eligible]
+        result[f"net_{bps}bps"] = {
+            "selected_sum": round(math.fsum(original), 2),
+            "neighbor_sum": round(math.fsum(alternate), 2),
+            "selected_positive": sum(x > 0 for x in original),
+            "neighbor_positive": sum(x > 0 for x in alternate),
+            "neighbor_better": sum(b > a for a, b in zip(original, alternate)),
+        }
+    return result
 
 
 def source_quote_fresh(tick: Mapping[str, Any], at: float) -> bool:
@@ -413,6 +571,7 @@ def analyze_market_first(
         }
         if 0 <= delay <= MAX_DISCOVERY_DELAY:
             row.update(_quote_outcome(context, opportunity.side, first_seen))
+            row["strike_pair"] = _strike_pair(context, opportunity.side, first_seen)
             if "liquidity_sweep" in opportunity.families:
                 row["sweep_delay_quote_outcomes"] = _sweep_delay_quote_outcomes(
                     context, opportunity.side, first_seen, row
@@ -496,6 +655,15 @@ def analyze_market_first(
         "family_counts": family_counts,
         "quote_status_counts": dict(Counter(row["quote_status"] for row in rows)),
         "sweep_delay_audit": _sweep_delay_summary(rows),
+        "strike_pair_audit": {
+            "all": _strike_pair_summary(rows),
+            **{
+                family: _strike_pair_summary(
+                    [row for row in rows if family in row["families"]]
+                )
+                for family in FAMILY_NAMES
+            },
+        },
         "opportunities": rows,
         "actual_broker_fills_verified": False,
         "promotion_eligible": False,
