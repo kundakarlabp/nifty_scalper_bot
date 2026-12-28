@@ -11,6 +11,7 @@ assess_option_cost_risk accepts spot-referenced delta and observed spot/futures
 basis and emits conservative option IV/theta/time-stop and early-exit scenarios.
 RangeVWAPReclaimStrategy records first-seen futures excursions, shadow local
 range evidence and observed book sizes independently of live admission.
+Local regime records retain the same atomic decision proof when available.
 Rolling-center-only reclaims have separate research identities and never reserve
 a live session-VWAP opportunity. An explicit isolated replay may promote a
 center-disagreement-only rejection using the frozen local band and center;
@@ -1060,6 +1061,9 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                             "bar_timestamp": bar_stamp,
                             "regime": str(indicators.get("regime") or "UNKNOWN"),
                             "regime_raw": indicators.get("regime_raw"),
+                            "regime_research_proof": indicators.get(
+                                "regime_research_proof"
+                            ),
                             **shadow_context,
                             "regime_gate_allowed": indicators.get(
                                 "regime_gate_allowed"

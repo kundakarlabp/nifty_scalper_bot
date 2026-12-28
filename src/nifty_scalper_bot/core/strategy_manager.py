@@ -16,6 +16,7 @@ Runtime role:
   Age joint direction evidence by the older participating quote.
   Preserve the runner book for denied research without a quote pull.
   Share shadow metadata extraction across allowed and denied contexts.
+  Preserve the atomic regime-decision evidence in research-only observations.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
   decisions for trace-matched runner attribution without changing admission.
@@ -2959,15 +2960,48 @@ class StrategyManager(_BaseStrategyManager):
         return required
 
     @staticmethod
-    def _regime_shadow_context(raw: RegimeSnapshot | None) -> dict[str, t.Any]:
+    def _regime_shadow_context(
+        raw: RegimeSnapshot | None, gate_decision: RegimeDecision | None = None,
+    ) -> dict[str, t.Any]:
         adjustments = raw.adjustments if isinstance(raw, RegimeSnapshot) else {}
         has_v2 = "shadow_transition_candidate_v2" in adjustments
-        return {
+        context = {
             "regime_shadow_transition": adjustments.get("shadow_transition_candidate"),
             "regime_shadow_transition_v2": adjustments.get("shadow_transition_candidate_v2"),
             "regime_shadow_broader_side": adjustments.get("shadow_broader_trend_side") if has_v2 else None,
             "regime_shadow_bar_timestamp": adjustments.get("completed_bar_timestamp") if has_v2 else None,
+            "regime_research_proof": None,
         }
+        # Separate snapshot reads do not prove which evidence owned a gate decision.
+        if not isinstance(raw, RegimeSnapshot) or gate_decision is None or gate_decision.raw_snapshot is not raw:
+            return context
+        stable = gate_decision.stable_snapshot
+
+        def finite_number(value: object) -> float | None:
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return None
+            try:
+                result = float(value)
+            except OverflowError:
+                return None
+            return result if isfinite(result) else None
+
+        risk = finite_number(adjustments.get("volatility_risk_confidence"))
+        side = adjustments.get("futures_structure_side")
+        context["regime_research_proof"] = {
+            "source": "atomic_gate_decision",
+            "raw_regime": raw.regime if isinstance(raw.regime, str) else None,
+            "raw_reason": raw.reason if isinstance(raw.reason, str) else None,
+            "raw_symbol": raw.symbol if isinstance(raw.symbol, str) else None,
+            "raw_updated_at": finite_number(raw.updated_at),
+            "raw_completed_bar_timestamp": finite_number(adjustments.get("completed_bar_timestamp")),
+            "volatility_risk_confidence": risk if risk is not None and 0 <= risk <= 1 else None,
+            "futures_structure_side": side if isinstance(side, str) and side in ("CE", "PE") else None,
+            "stable_regime": stable.regime if isinstance(stable, RegimeSnapshot) and isinstance(stable.regime, str) else None,
+            "stable_updated_at": finite_number(stable.updated_at) if isinstance(stable, RegimeSnapshot) else None,
+            "gate_decided_at": finite_number(gate_decision.decided_at),
+        }
+        return context
 
     def _observe_denied_range_research(
         self, symbol: str, regime_manager: t.Any, *,
@@ -3007,7 +3041,7 @@ class StrategyManager(_BaseStrategyManager):
                 "regime_raw": raw_name,
                 "regime_gate_allowed": regime_gate_allowed,
                 "regime_transition_pending": normalize_regime(raw_name) is not normalize_regime(stable_name),
-                **self._regime_shadow_context(raw),
+                **self._regime_shadow_context(raw, gate_decision),
             }
             # Keep one runner observation, never combine it with a later book.
             if isinstance(runner_quote, t.Mapping):
@@ -3471,7 +3505,7 @@ class StrategyManager(_BaseStrategyManager):
             gate_decision.confirmed_completed_bars if gate_decision is not None else 0
         )
         indicators["regime_evidence_status"] = regime_decision_action
-        indicators.update(self._regime_shadow_context(raw_regime_snapshot))
+        indicators.update(self._regime_shadow_context(raw_regime_snapshot, gate_decision))
         indicators.setdefault("decision_at", datetime.now(timezone.utc).isoformat())
         indicators.setdefault("ltp", current_price)
         indicators.setdefault("price", current_price)
