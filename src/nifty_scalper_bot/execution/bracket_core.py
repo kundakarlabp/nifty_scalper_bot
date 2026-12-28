@@ -20,7 +20,10 @@ Runtime role:
   dispatcher with a verified active futures cache and frozen session-VWAP
   invalidation/target carried through the canonical TradePlan provenance.
 - _time_stop_action enforces the Range VWAP strategy-specific maximum hold
-  regardless of the optional global stalled-position time-stop setting.
+  regardless of the optional global stalled-position time-stop setting. The
+  watchdog also checks that absolute deadline without a new option tick,
+  using only a fresh canonical exit book and the existing exit dispatcher;
+  stale/missing books leave protection and quote recovery intact.
 - Reconciles later cumulative entry fills via _reconcile_active_entry_vwap
   without resetting the original trade clock, protective ratchet or exit state.
 - Broker order completion cannot close a residual position; emergency market
@@ -1064,7 +1067,7 @@ class BracketManager:
             )
 
     def _watchdog_exit_loop(self) -> None:
-        """Run watchdog checks and force exits on hard SL breach. Args: none; Returns: none; Raises: none."""
+        """Backstop hard SL and absolute Range VWAP deadlines with valid quotes."""
         while self._running:
             try:
                 pending: list[tuple[BracketState, dict[str, Any]]] = []
@@ -1151,6 +1154,46 @@ class BracketManager:
                                     action["quote_age_ms"] = round(
                                         max(0.0, time.time() - quote[2]) * 1000, 1
                                     )
+                            pending.append((bracket, action))
+                        elif (
+                            bracket.side == "BUY"
+                            and (bracket.trade_provenance or {}).get("setup_name")
+                            == "session_vwap_reentry_live"
+                        ):
+                            # The absolute Range deadline is independent of
+                            # incoming option ticks, unlike progress-based
+                            # time stops that need a current market observation.
+                            action = self._time_stop_action(bracket, ltp)
+                            if action is None or not str(
+                                action.get("reason", "")
+                            ).startswith("RANGE_VWAP_MAX_HOLD"):
+                                continue
+                            quote = self._exit_quotes.get(bracket.symbol)
+                            now = time.time()
+                            if quote is None or not (
+                                all(math.isfinite(v) for v in quote)
+                                and 0.0 < quote[0] <= quote[1]
+                                and 0.0 <= now - quote[2] <= self._exit_quote_max_age
+                            ):
+                                # Do not manufacture a priced exit from a
+                                # stale LTP. The existing protected-symbol
+                                # recovery watchdog requests fresh data.
+                                self._log_throttled(
+                                    "warning",
+                                    f"range_deadline_quote_{bracket.entry_order_id}",
+                                    5.0,
+                                    "RANGE_VWAP_DEADLINE_WAITING_FRESH_QUOTE symbol=%s",
+                                    bracket.symbol,
+                                )
+                                continue
+                            action.update(
+                                price=quote[0],
+                                bid=quote[0],
+                                ask=quote[1],
+                                quote_received_at=quote[2],
+                                quote_age_ms=round((now - quote[2]) * 1000, 1),
+                                trigger_price_source="bid",
+                            )
                             pending.append((bracket, action))
                 for bracket in reconcile_candidates:
                     self._reconcile_pending_entry(bracket)

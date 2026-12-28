@@ -195,3 +195,83 @@ def test_futures_exit_accepts_existing_datahub_facade_not_fake_mdm_methods() -> 
     fresh[0] = True
     active[0] = "NFO:NIFTY26DECFUT"
     assert manager._range_vwap_underlying_exit_action(bracket, 105.0) is None
+
+
+def _run_watchdog_once(monkeypatch, bracket, *, quote):
+    """Drive the real watchdog loop without a thread or broker calls."""
+    from threading import RLock
+
+    from nifty_scalper_bot.execution import bracket_core
+    from nifty_scalper_bot.execution.bracket_core import BracketExitLifecycle
+
+    manager = object.__new__(BracketManager)
+    manager._running = True
+    manager._lock = RLock()
+    manager._brackets = {bracket.entry_order_id: bracket}
+    manager._exit_quotes = {bracket.symbol: quote} if quote is not None else {}
+    manager._exit_quote_max_age = 3.0
+    manager._time_stop_seconds = 0
+    manager._time_stop_min_progress_r = 0.5
+    manager._log_throttled = lambda *a, **kw: None
+    manager._reconcile_pending_entry = lambda _bracket: None
+    manager._is_live_execution = lambda: True
+    actions = []
+    manager._fire_exits_batch = lambda pending: actions.extend(pending)
+    bracket.entry_confirmed = True
+    bracket.entry_status = "ACTIVE"
+    bracket.exit_state = BracketExitLifecycle.OPEN_ACTIVE.value
+    bracket.last_ltp = 104.0
+    monkeypatch.setattr(
+        bracket_core.time, "sleep", lambda _seconds: setattr(manager, "_running", False)
+    )
+    manager._watchdog_exit_loop()
+    return actions
+
+
+def test_range_deadline_watchdog_without_new_option_tick(monkeypatch):
+    bracket = _bracket(
+        setup="session_vwap_reentry_live", held_seconds=901, progress=12.0
+    )
+    # The last accepted BBO remains fresh, but no new option event occurs at
+    # the wall-clock deadline. A hard stop alone does not resolve this thesis.
+    actions = _run_watchdog_once(
+        monkeypatch, bracket, quote=(103.9, 104.1, time.time() - 0.25)
+    )
+    assert len(actions) == 1
+    assert actions[0][0] is bracket
+    assert actions[0][1]["type"] == "TIME_STOP"
+    assert "RANGE_VWAP_MAX_HOLD" in actions[0][1]["reason"]
+    assert actions[0][1]["qty"] == 65
+
+
+def test_range_deadline_watchdog_respects_quote_and_lifecycle(monkeypatch):
+    bracket = _bracket(
+        setup="session_vwap_reentry_live", held_seconds=901, progress=12.0
+    )
+    # A stale or future-dated BBO must not authorize a new clock-driven exit.
+    for quote in (
+        None,
+        (103.9, 104.1, time.time() - 4.0),
+        (103.9, 104.1, time.time() + 10.0),
+        (104.1, 103.9, time.time()),
+    ):
+        assert _run_watchdog_once(monkeypatch, bracket, quote=quote) == []
+    fresh = (103.9, 104.1, time.time())
+    early = _bracket(setup="session_vwap_reentry_live", held_seconds=899, progress=12.0)
+    assert _run_watchdog_once(monkeypatch, early, quote=fresh) == []
+    other = _bracket(setup="vwap_continuation", held_seconds=901, progress=12.0)
+    assert _run_watchdog_once(monkeypatch, other, quote=fresh) == []
+    bracket.exit_pending = True
+    pending = _run_watchdog_once(monkeypatch, bracket, quote=fresh)
+    assert len(pending) == 1
+    assert pending[0][1]["type"] == "RECONCILE"
+
+
+def test_range_deadline_watchdog_preserves_hard_stop_precedence(monkeypatch):
+    bracket = _bracket(
+        setup="session_vwap_reentry_live", held_seconds=901, progress=12.0
+    )
+    actions = _run_watchdog_once(monkeypatch, bracket, quote=(89.9, 90.1, time.time()))
+    assert len(actions) == 1
+    assert actions[0][1]["type"] == "SL"
+    assert actions[0][1]["reason"].startswith("WATCHDOG_HARD_SL")
