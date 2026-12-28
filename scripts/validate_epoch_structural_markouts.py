@@ -2,6 +2,8 @@
 """Purpose: Audit original captured replay epochs and same-epoch quote outcomes.
 
 Responsibilities: Verify writer sidecars and isolate original process epochs;
+optionally exclude explicitly unprovable upstream epochs from a pinned partial
+research report without changing strict default behavior or writer checks;
 reconcile every IST-day decision through candidate-inclusion and setup-ID
 denominators, report missing selected quote context by role, and measure exact-
 contract forward quote coverage without crossing a restart or basket change.
@@ -689,14 +691,17 @@ def audit_original_session(
     trade_db: Path,
     *,
     expected_uncompressed_sha256: str | None = None,
+    allow_partial_epochs: bool = False,
 ) -> dict[str, Any]:
-    """Strict original-epoch research; preserve every input file unchanged."""
+    """Strict or explicitly partial pinned research; preserve every source file."""
     if os.getenv("EXECUTION_MODE", "").strip().upper() != "SHADOW":
         raise ValueError("epoch_audit_requires_shadow")
     if not session.is_file():
         raise ValueError("epoch_audit_original_tape_missing")
     if not trade_db.is_file():
         raise ValueError("epoch_audit_canonical_trade_db_missing")
+    if allow_partial_epochs and not expected_uncompressed_sha256:
+        raise ValueError("epoch_audit_partial_requires_source_sha256")
     day = _day_from_filename(session)
     physical_sha = archive_fingerprint(session)
     semantic_sha = _semantic_sha256(session)
@@ -705,14 +710,35 @@ def audit_original_session(
     raw_decisions = load_candidate_decision_rows(trade_db)
     day_decisions = _session_decision_rows(raw_decisions, day)
     with tempfile.TemporaryDirectory(prefix="nifty-epoch-audit-") as work:
-        epochs = partition_replay_runs(session, Path(work) / "epochs")
+        unavailable: dict[str, dict[str, str | float]] = {}
+        epochs = partition_replay_runs(
+            session,
+            Path(work) / "epochs",
+            unavailable=unavailable if allow_partial_epochs else None,
+        )
         contexts = [_epoch_context(path, run_id) for run_id, path in epochs]
+        unavailable_epochs = [
+            {"run_id": run_id, **meta} for run_id, meta in unavailable.items()
+        ]
+        original_epoch_count = len(contexts) + len(unavailable_epochs)
+        excluded_indexes = {int(meta["epoch_index"]) for meta in unavailable_epochs}
+        available_indexes = [
+            index
+            for index in range(1, original_epoch_count + 1)
+            if index not in excluded_indexes
+        ]
+        for context, index in zip(contexts, available_indexes, strict=True):
+            context["epoch_index"] = index
         if not contexts:
             raise ValueError("epoch_audit_no_valid_epochs")
-        if any(
-            contexts[i]["end"] >= contexts[i + 1]["start"]
-            for i in range(len(contexts) - 1)
-        ):
+        spans = sorted(
+            [(c["start"], c["end"]) for c in contexts]
+            + [
+                (float(meta["first_observed_ts"]), float(meta["last_observed_ts"]))
+                for meta in unavailable_epochs
+            ]
+        )
+        if any(spans[i][1] >= spans[i + 1][0] for i in range(len(spans) - 1)):
             raise ValueError("epoch_audit_overlapping_epoch_windows")
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         unassigned: Counter[str] = Counter()
@@ -729,7 +755,17 @@ def audit_original_session(
                 unassigned["invalid_decision_timestamp"] += 1
                 continue
             if epoch is None:
-                unassigned["decision_outside_valid_recording_epochs"] += 1
+                reason = (
+                    "decision_in_unavailable_recording_epoch"
+                    if any(
+                        float(meta["first_observed_ts"])
+                        <= timestamp
+                        <= float(meta["last_observed_ts"])
+                        for meta in unavailable_epochs
+                    )
+                    else "decision_outside_valid_recording_epochs"
+                )
+                unassigned[reason] += 1
             else:
                 grouped[epoch["run_id"]].append(row)
         outcomes: list[dict[str, Any]] = []
@@ -770,6 +806,9 @@ def audit_original_session(
             epoch_meta.append(
                 {
                     "run_id": c["run_id"],
+                    "epoch_index": c["epoch_index"],
+                    "first_observed_ts": c["start"],
+                    "last_observed_ts": c["end"],
                     "start_ist": datetime.fromtimestamp(c["start"], _IST).isoformat(),
                     "end_ist": datetime.fromtimestamp(c["end"], _IST).isoformat(),
                     "event_count": c["event_count"],
@@ -816,12 +855,18 @@ def audit_original_session(
     return {
         "scope": "original_captured_epochs_exact_contract_observational_markout",
         "session_date_ist": day.isoformat(),
-        "status": "analysed_research_only",
+        "status": (
+            "analysed_partial_research_only"
+            if unavailable_epochs
+            else "analysed_research_only"
+        ),
         "source_bytes_sha256": physical_sha,
         "source_uncompressed_sha256": semantic_sha,
         "source_hash_pinned": expected_uncompressed_sha256 is not None,
         "original_writer_integrity_verified": True,
-        "original_epoch_count": len(epoch_meta),
+        "original_epoch_count": original_epoch_count,
+        "analysed_epoch_count": len(epoch_meta),
+        "unavailable_epochs": unavailable_epochs,
         "epochs": epoch_meta,
         "journal_total_decision_rows": len(raw_decisions),
         "journal_same_day_decision_rows": len(day_decisions),
@@ -865,6 +910,7 @@ def main() -> None:
     parser.add_argument("--trade-db", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expected-uncompressed-sha256")
+    parser.add_argument("--allow-partial-epochs", action="store_true")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("refusing to overwrite any previous report")
@@ -872,6 +918,7 @@ def main() -> None:
         args.session,
         args.trade_db,
         expected_uncompressed_sha256=args.expected_uncompressed_sha256,
+        allow_partial_epochs=args.allow_partial_epochs,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as handle:

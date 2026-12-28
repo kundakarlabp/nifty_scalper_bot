@@ -1374,6 +1374,60 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
         assert "PRIVATE" not in str(invalid_lines)
 
 
+def test_partial_epoch_audit_export_preserves_excluded_original_epoch():
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    digest = "a" * 64
+    exclusion = {
+        "run_id": "b" * 32,
+        "epoch_index": 1,
+        "error_code": "replay_capture_upstream_loss",
+        "first_observed_ts": 10.0,
+        "last_observed_ts": 20.0,
+    }
+    status = {
+        "id": "partial-epoch-test",
+        "mode": "epoch_audit",
+        "state": "partial",
+        "epoch_audit_partial": True,
+        "epoch_audit_completed": False,
+        "requested_work_completed": False,
+        "expected_uncompressed_sha256": digest,
+        "epoch_audit": {
+            "source_uncompressed_sha256": digest,
+            "original_epoch_count": 2,
+            "analysed_epoch_count": 1,
+            "original_writer_integrity_verified": True,
+            "unavailable_epochs": [exclusion],
+            "epochs": [
+                {
+                    "epoch_index": 2,
+                    "run_id": "c" * 32,
+                    "first_observed_ts": 21.0,
+                    "last_observed_ts": 30.0,
+                }
+            ],
+        },
+    }
+    lines = runtime_research_log_lines(status)
+    header, row = [json.loads(line.split(" ", 1)[1]) for line in lines]
+    assert header["epoch_audit_partial"] is True
+    assert header["epoch_audit_completed"] is False
+    assert header["requested_work_completed"] is False
+    assert header["promotion_eligible"] is False
+    assert header["original_epoch_count"] == 2
+    assert header["analysed_epoch_count"] == 1
+    assert header["unavailable_epochs"] == [exclusion]
+    assert row["epoch_index"] == 2
+    assert row["first_observed_ts"] == 21.0
+    status["expected_uncompressed_sha256"] = "d" * 64
+    header = json.loads(runtime_research_log_lines(status)[0].split(" ", 1)[1])
+    assert header["epoch_audit_partial"] is False
+    assert header["unavailable_epochs"] == []
+
+
 def test_original_epoch_audit_failed_status_does_not_invent_eligible_epoch():
     from nifty_scalper_bot.infra.market_research_report import (
         runtime_research_log_lines,

@@ -34,6 +34,11 @@ def test_epoch_request_requires_sha_day_and_offmarket_clock():
     assert request["session_date"] == _DAY
     assert request["expected_uncompressed_sha256"] == _SHA
     assert request["mode"] == "epoch_audit"
+    partial = validate_request(
+        {**_payload(), "allow_partial_epochs": True}, now=after_close
+    )
+    assert partial["allow_partial_epochs"] is True
+    assert not _same_request_definition(request, partial)
 
     for invalid in (
         {**_payload(), "days": 2},
@@ -42,6 +47,8 @@ def test_epoch_request_requires_sha_day_and_offmarket_clock():
         {**_payload(), "session_date": None},
         {**_payload(), "profile": "captured_baseline"},
         {**_payload(), "extra_untrusted_path": "/tmp/tape"},
+        {**_payload(), "allow_partial_epochs": "true"},
+        {"id": "invalid", "days": 1, "mode": "runtime", "allow_partial_epochs": True},
     ):
         with pytest.raises(ValueError):
             validate_request(invalid, now=after_close)
@@ -86,8 +93,9 @@ def test_deployed_manifest_validates_without_freezing_request_rotation():
         assert request["expected_uncompressed_sha256"] == _SHA
 
 
+@pytest.mark.parametrize("partial", [False, True])
 def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, partial
 ):
     from scripts import run_research_job as worker
 
@@ -101,12 +109,30 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
     journal.write_bytes(b"canonical-unmodified-journal")
     captured = []
 
-    def audit(session, trade_db, *, expected_uncompressed_sha256):
-        captured.append((session, trade_db, expected_uncompressed_sha256))
+    def audit(
+        session, trade_db, *, expected_uncompressed_sha256, allow_partial_epochs=False
+    ):
+        captured.append(
+            (session, trade_db, expected_uncompressed_sha256, allow_partial_epochs)
+        )
         return {
             "session_date_ist": _DAY,
             "source_uncompressed_sha256": _SHA,
-            "original_epoch_count": 2,
+            "original_epoch_count": 3 if partial else 2,
+            "analysed_epoch_count": 2,
+            "unavailable_epochs": (
+                [
+                    {
+                        "run_id": "f" * 32,
+                        "epoch_index": 2,
+                        "error_code": "replay_capture_upstream_loss",
+                        "first_observed_ts": 1.0,
+                        "last_observed_ts": 2.0,
+                    }
+                ]
+                if partial
+                else []
+            ),
             "original_writer_integrity_verified": True,
             "journal_same_day_decision_rows": 40,
             "journal_assigned_same_epoch_decision_rows": 39,
@@ -121,6 +147,7 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
             ],
             "epochs": [
                 {
+                    "epoch_index": 1,
                     "run_id": "b" * 32,
                     "archive_sha256": "c" * 64,
                     "selected_quote_context_available": True,
@@ -135,6 +162,7 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
                     "full_book_tick_reasons": {"recorded_full_book_token_verified": 22},
                 },
                 {
+                    "epoch_index": 3 if partial else 2,
                     "run_id": "d" * 32,
                     "archive_sha256": "e" * 64,
                     "selected_quote_context_available": False,
@@ -165,16 +193,20 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
         "scripts.validate_epoch_structural_markouts.audit_original_session",
         audit,
     )
-    result = worker.run_worker(_payload(), tmp_path / "no-credentials.env")
-    assert captured == [(tape, journal, _SHA)]
-    assert result["state"] == "completed"
-    assert result["requested_work_completed"] is True
-    assert result["epoch_audit_completed"] is True
+    payload = {**_payload(), "allow_partial_epochs": True} if partial else _payload()
+    result = worker.run_worker(payload, tmp_path / "no-credentials.env")
+    assert captured == [(tape, journal, _SHA, partial)]
+    assert result["state"] == ("partial" if partial else "completed")
+    assert result["requested_work_completed"] is (not partial)
+    assert result["epoch_audit_completed"] is (not partial)
+    assert result["epoch_audit_partial"] is partial
     assert result["backtest_completed"] is False
     assert result["promotion_eligible"] is False
-    assert result["epoch_audit"]["original_epoch_count"] == 2
+    assert result["epoch_audit"]["original_epoch_count"] == (3 if partial else 2)
+    assert result["epoch_audit"]["analysed_epoch_count"] == 2
+    assert len(result["epoch_audit"]["unavailable_epochs"]) == int(partial)
     epochs = result["epoch_audit"]["epochs"]
-    assert [epoch["epoch_index"] for epoch in epochs] == [1, 2]
+    assert [epoch["epoch_index"] for epoch in epochs] == ([1, 3] if partial else [1, 2])
     assert epochs[0]["selected_quote_context_available"] is True
     assert epochs[1]["selected_quote_context_available"] is False
     assert epochs[0]["archive_sha256"] == "c" * 64

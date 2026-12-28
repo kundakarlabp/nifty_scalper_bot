@@ -9,6 +9,7 @@ Responsibilities:
 - Audit an original SHA-pinned replay tape and journal using the same isolated
   off-market SHADOW worker; retain original ordered epoch identity and bounded
   quote-context proof for the existing remote status archive, never raw quotes.
+  Explicit partial epoch audits report original exclusions, never full completion.
 
 Modeled component research never proves live-pipeline parity or profitability.
 No order placement, automatic LIVE promotion or parallel research collector.
@@ -141,24 +142,29 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
             tape,
             source_db,
             expected_uncompressed_sha256=request["expected_uncompressed_sha256"],
+            allow_partial_epochs=request.get("allow_partial_epochs") is True,
         )
         output = ROOT / "data/research" / request["id"] / "epoch_audit.json"
         if output.exists():
             raise ValueError("epoch_audit_existing_result_refused")
         write_json(output, report)
+        partial = bool(report["unavailable_epochs"])
         return {
             **request,
-            "state": "completed",
+            "state": "partial" if partial else "completed",
             "stage": "finished",
-            "requested_work_completed": True,
+            "requested_work_completed": not partial,
             "backtest_completed": False,
             "runtime_replay_completed": False,
-            "epoch_audit_completed": True,
+            "epoch_audit_completed": not partial,
+            "epoch_audit_partial": partial,
             "epoch_audit_report": "epoch_audit.json",
             "epoch_audit": {
                 "session_date_ist": report["session_date_ist"],
                 "source_uncompressed_sha256": report["source_uncompressed_sha256"],
                 "original_epoch_count": report["original_epoch_count"],
+                "analysed_epoch_count": report["analysed_epoch_count"],
+                "unavailable_epochs": report["unavailable_epochs"],
                 "original_writer_integrity_verified": report[
                     "original_writer_integrity_verified"
                 ],
@@ -174,7 +180,9 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
                 "grouped_outcomes": report["grouped_outcomes"],
                 "epochs": [
                     {
-                        "epoch_index": epoch_index,
+                        "epoch_index": epoch["epoch_index"],
+                        "first_observed_ts": epoch.get("first_observed_ts"),
+                        "last_observed_ts": epoch.get("last_observed_ts"),
                         "run_id": epoch["run_id"],
                         "archive_sha256": epoch["archive_sha256"],
                         "event_count": epoch["event_count"],
@@ -197,7 +205,7 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
                             if key != "opportunities"
                         },
                     }
-                    for epoch_index, epoch in enumerate(report["epochs"], 1)
+                    for epoch in report["epochs"]
                 ],
                 "actual_broker_fills_verified": False,
                 "promotion_eligible": False,

@@ -2,7 +2,8 @@
 
 Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
-pinned SHADOW-only original-tape audits and runtime replay launches
+pinned SHADOW-only original-tape audits (including explicit partial epoch research)
+and runtime replay launches
 strictly outside market hours.
 run_recorded_replays accepts explicit offline archive and report directories or
 uses the existing host defaults. It supports captured-config, paired exits,
@@ -95,6 +96,7 @@ def validate_request(
         "profile",
         "expected_uncompressed_sha256",
         "epoch_indexes",
+        "allow_partial_epochs",
     }
     if set(payload) - allowed:
         raise ValueError("Unsupported research request field")
@@ -128,6 +130,11 @@ def validate_request(
     current_date = today or local_now.date()
     pinned = payload.get("session_date")
     source_digest = payload.get("expected_uncompressed_sha256")
+    allow_partial_epochs = payload.get("allow_partial_epochs", False)
+    if "allow_partial_epochs" in payload and (
+        type(allow_partial_epochs) is not bool or mode != "epoch_audit"
+    ):
+        raise ValueError("partial_epochs_only_valid_for_epoch_audit")
     if mode == "epoch_audit":
         if days != 1 or pinned is None or "profile" in payload:
             raise ValueError("epoch_audit_requires_one_pinned_day")
@@ -225,6 +232,8 @@ def validate_request(
         if not isinstance(source_digest, str):
             raise ValueError("epoch_audit_requires_source_sha256")
         request["expected_uncompressed_sha256"] = source_digest.lower()
+        if allow_partial_epochs:
+            request["allow_partial_epochs"] = True
     return request
 
 
@@ -311,6 +320,7 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
         "profile",
         "expected_uncompressed_sha256",
         "epoch_indexes",
+        "allow_partial_epochs",
     )
     if any(key in existing or key in request for key in special):
         if not all(existing.get(key) == request.get(key) for key in special):
