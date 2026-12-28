@@ -29,7 +29,10 @@ Missing evidence and all independent safety gates remain binding. Raw EVENT and
 VOLATILE thresholds are checked at the latest observation; execution routing
 uses current safety regimes and confirmed TREND/RANGE transitions. A fresh
 cached spot move beyond the existing event threshold vetoes new entries.
-A low ATR alone cannot license mean-reversion entries. Risk and broker gates
+A low ATR alone cannot license mean-reversion entries. The operator-opt-in
+VWAP retest pilot scopes an unresolved or pending raw TREND to one strategy;
+never upgrades the stable label or disables current safety revalidation.
+Risk and broker gates
 remain owned by their execution components.
 """
 
@@ -50,6 +53,7 @@ from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_reg
 from nifty_scalper_bot.config.strategy_taxonomy import (
     _isolated_broker_replay,
     futures_regime_enabled,
+    guarded_vwap_pilot_policy_enabled,
 )
 from nifty_scalper_bot.core.market_regime import (
     MarketRegimeDetector,
@@ -62,6 +66,7 @@ from nifty_scalper_bot.execution.readiness import (
 from nifty_scalper_bot.infra.metrics import METRICS
 from nifty_scalper_bot.instruments.active_contracts import (
     canonical_nifty_future_symbol,
+    canonical_nifty_option_symbol,
 )
 from nifty_scalper_bot.utils.env import coalesce_bool, coalesce_float, coalesce_int
 from nifty_scalper_bot.utils.logging import get_logger, log_throttled
@@ -1424,6 +1429,8 @@ class MarketRegimeManager:
                 )
                 return decision
             reasons: list[str] = []
+            guarded_vwap = False
+            guarded_live_scope = False
             allowed = True
             now = time.time()
             if strict and pending_volume_bar is not None:
@@ -1505,16 +1512,64 @@ class MarketRegimeManager:
                         allowed = False
                         reasons.append("regime_stale")
                 raw_regime = normalize_regime(raw_snapshot.regime)
-                # Only the existing adjacent-bar shadow proof may support this
-                # broker-free, option-side-specific continuation experiment.
+                # Only a bounded option-side retest evaluation may challenge
+                # pending direction; no safety or stale-data bypass is allowed.
                 side = str((context or {}).get("symbol") or "").upper()[-2:]
                 volatility_risk = raw_snapshot.adjustments.get(
                     "volatility_risk_confidence"
                 )
-                guarded_vwap = (
-                    strict
-                    and _isolated_broker_replay()
-                    and (context or {}).get("vwap_retest_probe") is True
+                live_retest = guarded_vwap_pilot_policy_enabled()
+                replay_retest = _isolated_broker_replay() and not live_retest
+                stable_regime = normalize_regime(
+                    getattr(stable_snapshot, "regime", None)
+                )
+                fresh_bar = raw_snapshot.adjustments.get("completed_bar_timestamp")
+                current_bar = (
+                    isinstance(fresh_bar, (int, float))
+                    and not isinstance(fresh_bar, bool)
+                    and math.isfinite(fresh_bar)
+                    and fresh_bar % 60 == 0
+                    and 60 <= now - fresh_bar < 120
+                    and fresh_bar + 60 <= raw_snapshot.updated_at <= now
+                )
+                risk_free = (
+                    isinstance(volatility_risk, (int, float))
+                    and not isinstance(volatility_risk, bool)
+                    and volatility_risk == 0.0
+                )
+                reference = raw_snapshot.adjustments.get("completed_reference_price")
+                shock_limit = raw_snapshot.adjustments.get("intrabar_event_move_points")
+                hazard_reference_ready = all(
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                    and value > 0
+                    for value in (reference, shock_limit)
+                )
+                live_scope = (
+                    live_retest
+                    and current_bar
+                    and hazard_reference_ready
+                    and raw_snapshot.adjustments.get("structural_selection_policy")
+                    == "futures_led"
+                    and canonical_nifty_option_symbol((context or {}).get("symbol"))
+                    is not None
+                    and stable_regime
+                    in {MarketRegime.RANGE, MarketRegime.UNKNOWN, MarketRegime.TREND}
+                    and stable_snapshot is not None
+                    and risk_free
+                )
+                unknown_retest = (
+                    (
+                        replay_retest
+                        or (
+                            live_scope
+                            and raw_snapshot.adjustments.get(
+                                "shadow_continuation_status"
+                            )
+                            == "futures_efficiency_only"
+                        )
+                    )
                     and raw_regime is MarketRegime.UNKNOWN
                     and (
                         (
@@ -1550,8 +1605,30 @@ class MarketRegimeManager:
                         MarketRegime.LOW_ACTIVITY,
                     }
                 )
+                raw_side = raw_snapshot.adjustments.get("futures_structure_side")
+                pending_trend_retest = (
+                    live_scope
+                    and raw_regime is MarketRegime.TREND
+                    and stable_regime in {MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                    and raw_side in (None, side)
+                    and isinstance(raw_snapshot.confidence, (int, float))
+                    and not isinstance(raw_snapshot.confidence, bool)
+                    and math.isfinite(raw_snapshot.confidence)
+                    and self.min_confidence <= raw_snapshot.confidence <= 1.0
+                )
+                guarded_vwap = bool(
+                    strict
+                    and (context or {}).get("vwap_retest_probe") is True
+                    and (unknown_retest or pending_trend_retest)
+                )
+                guarded_live_scope = guarded_vwap and live_scope
                 if guarded_vwap:
                     reasons.append("regime_guarded_vwap_retest_only")
+                    if pending_trend_retest:
+                        # Scoped evaluation only. The stable regime remains
+                        # unchanged and receives no fake completed confirmations.
+                        snapshot = raw_snapshot
+                        reasons.append("regime_guarded_pending_trend_retest")
                 # UNKNOWN still fails closed outside this scoped hypothesis.
                 if raw_regime is MarketRegime.UNKNOWN and not guarded_vwap:
                     allowed = False
@@ -1576,11 +1653,18 @@ class MarketRegimeManager:
                     ):
                         allowed = False
                         reasons.append("regime_completed_evidence_unavailable_or_stale")
-                    if raw_regime in {MarketRegime.TREND, MarketRegime.RANGE} and (
-                        stable_snapshot is None
-                        or normalize_regime(stable_snapshot.regime) is not raw_regime
-                        or stable_snapshot.adjustments.get("completed_bar_timestamp")
-                        != evidence_at
+                    if (
+                        not guarded_vwap
+                        and raw_regime in {MarketRegime.TREND, MarketRegime.RANGE}
+                        and (
+                            stable_snapshot is None
+                            or normalize_regime(stable_snapshot.regime)
+                            is not raw_regime
+                            or stable_snapshot.adjustments.get(
+                                "completed_bar_timestamp"
+                            )
+                            != evidence_at
+                        )
                     ):
                         allowed = False
                         reasons.append("regime_transition_unconfirmed")
@@ -1625,6 +1709,7 @@ class MarketRegimeManager:
             if strict and allowed and raw_snapshot is not None:
                 # Quote-only protection: never publish a directional snapshot,
                 # reset hysteresis or let a stale tick create a shock.
+                intrabar_quote_current = False
                 get_quote = getattr(self.datahub, "get_quote", None)
                 reference = raw_snapshot.adjustments.get("completed_reference_price")
                 limit = raw_snapshot.adjustments.get("intrabar_event_move_points")
@@ -1661,12 +1746,13 @@ class MarketRegimeManager:
                             and not isinstance(price, bool)
                             and math.isfinite(price)
                             and price > 0
-                            and abs(price - reference) >= limit
                         ):
-                            with self._lock:
-                                self._last_intrabar_shock_at = max(
-                                    self._last_intrabar_shock_at, tick_ms / 1000
-                                )
+                            intrabar_quote_current = True
+                            if abs(price - reference) >= limit:
+                                with self._lock:
+                                    self._last_intrabar_shock_at = max(
+                                        self._last_intrabar_shock_at, tick_ms / 1000
+                                    )
                     with self._lock:
                         # A price snapback or stale quote cannot clear a shock.
                         # Wait for a completed observation covering the event.
@@ -1674,6 +1760,9 @@ class MarketRegimeManager:
                     if shock_pending:
                         allowed = False
                         reasons.append("regime_block_intrabar_spot_shock")
+                if guarded_live_scope and not intrabar_quote_current:
+                    allowed = False
+                    reasons.append("regime_guarded_live_intrabar_quote_unavailable")
             if context:
                 reasons.extend(
                     [f"ctx_{key}" for key in context.keys() if isinstance(key, str)]
@@ -1689,6 +1778,7 @@ class MarketRegimeManager:
             if (
                 strict
                 and allowed
+                and not guarded_vwap
                 and raw_snapshot is not None
                 and normalize_regime(raw_snapshot.regime)
                 in {MarketRegime.TREND, MarketRegime.RANGE}

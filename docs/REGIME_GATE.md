@@ -55,7 +55,14 @@ for independent price hazards and the intrabar shock latch. Missing required
 futures evidence stays UNKNOWN. Structural V3 is enabled by default for LIVE: 25–29 verified futures bars can
 establish TREND without waiting for ADX; from 30 bars use the full window.
 A move of at least 3 ATR can use 0.30 efficiency instead of 0.35; the 2 ATR
-minimum, EMA direction and VWAP corroboration remain. This is an explicit
+minimum, EMA direction and VWAP corroboration remain. V3 also classifies a
+fully proven, positively traded quiet RANGE with zero independent spot and
+futures volatility reserve without requiring a second relative-volume floor;
+the genuine LOW_ACTIVITY classifier and strategy-level activity/quote/risk
+checks continue to bind. Zero or missing volume and reserved hazards are not
+promoted by this rule. Set `REGIME_FUTURES_QUIET_RANGE_ENABLED=false` to
+roll back only the quiet-range adjustment; older captured sessions default to
+the old floor when the flag is absent. This is an explicit
 owner-authorized live pilot, not demonstrated alpha. Set
 `REGIME_FUTURES_STRUCTURE_V3_ENABLED=false` for the prior futures policy.
 The existing adjacent completed-bar confirmation,
@@ -166,8 +173,9 @@ when the canonical gate denies entry, with an explicit decision timestamp and
 no synthetic execution quote. One active-basket snapshot binds the selected
 option and future; broker-owned lot metadata permits later full-lot tape labels
 without inventing model risk. Missing completed history is retried rather than
-consuming the current minute's research slot. The live gate continues to deny
-UNKNOWN. In the ADX interval between the existing chop and trend thresholds,
+consuming the current minute's research slot. The ordinary live gate denies
+UNKNOWN; only the separately scoped native retest pilot described below may evaluate
+exact risk-free efficiency-only evidence. In the ADX interval between the existing chop and trend thresholds,
 30 completed spot bars provide descriptive efficiency, ATR-normalised move
 and center crossings. Strong two-sided or directional evidence is recorded as
 an experimental RANGE/TREND candidate, not as a calibrated permission.
@@ -191,7 +199,7 @@ quote and original risk gates remain authoritative. Both canonical and
 strategy-level denials reuse the same atomic basket observation and actual lot.
 
 
-## Shadow structural continuation (no live admission change)
+## Legacy shadow structural continuation (ordinary admission unchanged)
 
 For a raw UNKNOWN observation in the intermediate ADX interval, the detector
 records a separate shadow status and CE/PE candidate when the existing
@@ -206,9 +214,48 @@ opposite evidence cannot supply another confirmation.
 `shadow_continuation_status`, `shadow_continuation_side` and
 `shadow_continuation_confirmed` are appended to the existing regime log.
 Missing essential inputs, incomplete structural evidence, ambiguous structure
-and EMA conflict remain distinct. The original regime and confidence,
-live eligibility, independent event/volatility veto, sizing, freshness and
-strategy/execution checks are unchanged. This is a research hypothesis:
+and EMA conflict remain distinct. The original regime and confidence and independent event/volatility veto,
+sizing, freshness and strategy/execution checks are unchanged. The native
+retest pilot below is a separate scoped evaluation, not general UNKNOWN admission. This is a research hypothesis:
 December 3–4 yielded two candidate minutes and one adjacent same-side pair
 before verifying EMA values or quote paths. Do not promote without valid
 paired executable-cost replay and independent holdout evidence.
+
+
+## Guarded native VWAP retest pilot (owner-authorized LIVE experiment)
+
+The narrowly scoped pilot is available in explicitly enabled LIVE mode only
+when the operator also explicitly sets `ENABLE_GUARDED_VWAP_LIVE=true`. The
+default is false; the structural classifier is independently enabled. This
+does not enable LIVE globally, arm the bot, submit a manual order, remove
+broker/risk ownership, or claim positive expectancy. Earlier conditional
+bracket evidence was negative. It is an experiment, not an empirically
+optimal setting.
+
+- The regime manager grants evaluation only to native VWAPPro and ordinary
+  non-trigger context votes when raw TREND is pending over stable RANGE/UNKNOWN,
+  or when raw UNKNOWN is exactly the existing adjacent confirmed futures
+  efficiency-only continuation with a matching side. V3 classification and
+  stable/raw identity remain distinct, no fabricated confirmed-bar count.
+- Require the latest exact completed futures-led minute, explicit zero
+  independent volatility reserve, positive shock reference/threshold and
+  contemporaneous spot quote. Missing or stale spot/futures evidence, pending
+  volume alignment, actual volatility/EVENT/LOW_ACTIVITY or latched intrabar
+  shock are still hard vetoes. No stable hazardous regime substitution.
+- VWAPPro must prove the existing native finalized retest/rebreak (not impulse
+  chasing), fresh joint underlying alignment, its session thesis, causal
+  volume and executable bid/ask. The live pilot additionally rejects an ask
+  above the confirmation high. The independent local-pullback opportunity
+  watch is still recorded, but does not reclassify sub-session-VWAP setups
+  as VWAPPro. Its separate local thesis is not yet an order-producing strategy.
+- Both manager and final runner retain proof subtype and completed-minute
+  identity. Pilot entry is exactly one broker-verified lot on the tested
+  strike, with no substitution of another strike's setup. The runner and final
+  order owner preserve the original rebreak bid floor, executable ask cap,
+  full-lot depth on both sides, fresh same-symbol book, limit-only entry and
+  no subsequent upward repricing. No widening of stop loss, target or global
+  risk budget; ordinary risk, affordability, protection and broker
+  reconciliation checks remain mandatory.
+- Captured effective pilot policy is serialized explicitly; older captured
+  sessions default to no live-pilot replay. Only the fully broker-isolated
+  captured replay environment can reproduce the corresponding decision setting.

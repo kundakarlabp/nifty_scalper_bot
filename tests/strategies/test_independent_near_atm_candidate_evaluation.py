@@ -363,18 +363,39 @@ def test_lone_near_atm_snapshot_is_not_rejected_for_not_being_selected() -> None
 
 
 def test_final_selected_contract_guard_and_bracket_binding_are_preserved() -> None:
+    import ast
     from pathlib import Path
 
     source = Path("src/nifty_scalper_bot/strategies/runner.py").read_text(
         encoding="utf-8"
     )
     handler = source[source.index("    def _handle_entry_signal_inner(") :]
-    assert "if contract_bound_bracket or contract_bound_flow_proof:" in handler
-    assert "Never transfer to another strike." in handler
-    assert "ranked_candidates = [" in handler
-    bracket_filter = handler.index(
-        "if contract_bound_bracket or contract_bound_flow_proof:"
+    function = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_handle_entry_signal_inner"
     )
+    guard = next(
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test)
+        == (
+            "contract_bound_bracket or contract_bound_flow_proof "
+            "or contract_bound_guarded_retest"
+        )
+    )
+    # All three contract-specific proofs must retain the originating strike.
+    assert len(guard.body) == 1
+    assert ast.unparse(guard.body[0]) == (
+        "ranked_candidates = [item for item in ranked_candidates "
+        "if normalize_symbol(item.symbol) == normalize_symbol(signal.symbol)]"
+    )
+    guard_source = ast.get_source_segment(source, guard)
+    assert guard_source is not None
+    assert "Never transfer to another strike." in guard_source
+    bracket_filter = handler.index(guard_source)
     capital_select = handler.index("self._select_capital_eligible_candidate(")
     final_guard = handler.index("self._candidate_contract_mismatch_details(")
     assert bracket_filter < capital_select < final_guard

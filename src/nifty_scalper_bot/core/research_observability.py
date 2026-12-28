@@ -448,16 +448,38 @@ def record_early_trend_setup_watch(
     passed the final risk, intrabar shock, affordability or broker checks.
     """
     proof = context.get("regime_research_proof")
-    if (
-        not isinstance(proof, Mapping)
-        or proof.get("source") != "atomic_gate_decision"
-        or proof.get("raw_regime") != "trend"
-        or proof.get("stable_regime") not in {"range", "unknown"}
-        or context.get("regime_gate_allowed") is not False
-        or context.get("regime_transition_pending") is not True
-        or {r for r in gate_reasons if not r.startswith("ctx_")}
-        != {"regime_transition_unconfirmed"}
-    ):
+    if not isinstance(proof, Mapping) or proof.get("source") != "atomic_gate_decision":
+        return None
+    reasons = {r for r in gate_reasons if not r.startswith("ctx_")}
+    early_trend = (
+        proof.get("raw_regime") == "trend"
+        and proof.get("stable_regime") in {"range", "unknown"}
+        and context.get("regime_transition_pending") is True
+        and (
+            context.get("regime_gate_allowed") is False
+            and reasons == {"regime_transition_unconfirmed"}
+            or context.get("regime_gate_allowed") is True
+            and reasons
+            == {
+                "regime_guarded_vwap_retest_only",
+                "regime_guarded_pending_trend_retest",
+            }
+        )
+    )
+    eligible_ambiguity = (
+        proof.get("raw_regime") == "unknown"
+        and proof.get("stable_regime") in {"range", "unknown", "trend"}
+        and context.get("watch_unknown_status") == "futures_efficiency_only"
+        and context.get("watch_unknown_confirmed") is True
+        and (
+            context.get("regime_gate_allowed") is False
+            and reasons
+            in ({"regime_unknown"}, {"regime_unknown", "confidence_below_floor"})
+            or context.get("regime_gate_allowed") is True
+            and reasons == {"regime_guarded_vwap_retest_only"}
+        )
+    )
+    if not (early_trend or eligible_ambiguity):
         return None
 
     def number(value: Any) -> float | None:
@@ -509,12 +531,17 @@ def record_early_trend_setup_watch(
     risk = number(proof.get("volatility_risk_confidence"))
     confidence = number(context.get("watch_direction_confidence"))
     context_age = number(context.get("watch_direction_age_seconds"))
-    raw_side = proof.get("futures_structure_side")
+    raw_side = (
+        context.get("watch_unknown_side")
+        if eligible_ambiguity
+        else proof.get("futures_structure_side")
+    )
     if risk != 0.0:
         status = "completed_hazard_unavailable_or_nonzero"
     elif (
         context.get("watch_direction_reason") != "spot_futures_agree"
         or context.get("watch_direction") != side
+        or (eligible_ambiguity and raw_side != side)
         or raw_side not in (None, side)
         or confidence is None
         or not 0.80 <= confidence <= 1.0
@@ -596,7 +623,12 @@ def record_early_trend_setup_watch(
         "bar_timestamp": bar,
         "status": status,
         "scope": "non_executable_watch",
+        "watch_kind": (
+            "efficiency_only_unknown" if eligible_ambiguity else "pending_raw_trend"
+        ),
         "risk_approved": False,
+        "scoped_strategy_evaluation_allowed": context.get("regime_gate_allowed")
+        is True,
         "regime_research_proof": {
             key: _research_scalar(proof.get(key))
             for key in (

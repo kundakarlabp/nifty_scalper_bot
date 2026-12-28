@@ -18,6 +18,8 @@ uses aligned rolling VWAP and structure; structural V3 allows earlier
 25-bar trends and a bounded displacement/efficiency trade-off. A completed
 inefficient, bounded, centre-crossing futures path is RANGE even when the
 five-minute rolling VWAP drifts; missing VWAP or slope still fails closed.
+V3 distinguishes a proven, traded quiet range with zero independent hazard
+from LOW_ACTIVITY rather than using relative volume as a second regime veto.
 Spot retains independent event, volatility and low-activity protection.
 In futures-led mode a below-threshold volatility score cannot preempt
 aligned structure. Preserve its sizing ceiling and independent veto, and
@@ -45,6 +47,7 @@ import nifty_scalper_bot.config.settings as app_settings
 from nifty_scalper_bot.config.regime_ontology import MarketRegime
 from nifty_scalper_bot.config.strategy_taxonomy import (
     futures_opening_25_replay_enabled,
+    futures_quiet_range_enabled,
     futures_regime_enabled,
     futures_structure_v3_enabled,
     range_vwap_local_replay_enabled,
@@ -726,6 +729,7 @@ class MarketRegimeDetector:
                                 params,
                                 evidence_at,
                                 require_structure=spot_below_threshold,
+                                allow_quiet_range=(volatility_risk == 0.0),
                                 diagnostics=adjustments,
                             )
                         )
@@ -1505,6 +1509,7 @@ class MarketRegimeDetector:
         *,
         diagnostics: Dict[str, object],
         require_structure: bool = False,
+        allow_quiet_range: bool = False,
     ) -> tuple[str, float, str, float, str | None]:
         """Classify aligned futures, keeping its own independent hazard veto."""
         price = self._extract_float(indicators, ("future_price",))
@@ -1556,22 +1561,36 @@ class MarketRegimeDetector:
                 # hazard while resolving an inconclusive spot observation.
                 return "volatile", risk, "futures_price_hazard", risk, None
             return regime, confidence, f"futures_{reason}", risk, None
-        # Low relative volume is not by itself evidence of a sideways tape:
-        # _classify already vetoes confirmed LOW_ACTIVITY. Requiring a second
-        # fixed participation threshold here suppresses directional structure
-        # even when completed futures VWAP, efficiency and trend align.
-        # Retain that participation threshold for RANGE admission.
+        # _classify already resolves genuinely LOW_ACTIVITY and price hazards.
+        # In V3, a positive traded-volume observation with a fully proven range
+        # and zero independent spot/futures reserve is a RANGE, even when its
+        # relative volume is below the calm floor. The classification is not
+        # entry permission: strategy-local reclaim volume, liquidity, risk and
+        # completed-bar confirmation still apply. Legacy policy and any
+        # reserved hazard keep the previous participation floor.
         candidate = self._futures_structure_candidate(
             indicators,
             params,
             evidence_at,
             diagnostics,
         )
+        quiet_range = (
+            candidate is not None
+            and candidate[0] == "range"
+            and futures_quiet_range_enabled()
+            and allow_quiet_range
+            and risk == 0.0
+            and 0 < volume < params.calm_volume_multiple
+        )
         if candidate is not None and (
-            candidate[0] == "trend" or volume >= params.calm_volume_multiple
+            candidate[0] == "trend"
+            or volume >= params.calm_volume_multiple
+            or quiet_range
         ):
             regime, side = candidate
             confidence = 0.72 if regime == "trend" else 0.63
+            if quiet_range:
+                diagnostics["futures_structure_status"] = "range_quiet_traded"
             return regime, confidence, "futures_vwap_structure", risk, side
         if candidate is not None and candidate[0] == "range":
             diagnostics["futures_structure_status"] = "range_volume_below_floor"

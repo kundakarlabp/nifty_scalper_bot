@@ -25,6 +25,8 @@ Safe-edit notes:
   guard/idempotency boundaries and do not introduce a second placement route.
 - order_executor.py is NOT the live path (it is a separate, non-live executor);
   do not confuse the two.
+- Guarded trend retests retain their one-lot, exact-symbol and ask cap at
+  broker preflight and protected limit selection.
 - Reference midpoints and live entry depth require finite, uncrossed bid/ask
   evidence; malformed depth quantities cannot bypass entry preflight.
 - Quote age uses the shared NSE timestamp contract, preferring attested event
@@ -109,6 +111,10 @@ from zoneinfo import ZoneInfo
 
 import nifty_scalper_bot.config.settings as app_settings
 from nifty_scalper_bot.config.paths import get_data_dir
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    guarded_vwap_pilot_policy_enabled,
+    normalize_strategy_name,
+)
 from nifty_scalper_bot.core.active_basket import active_contract_selection_from_basket
 from nifty_scalper_bot.core.signal_arbitrator import SignalArbitrator
 from nifty_scalper_bot.core.trading_switch import (
@@ -129,12 +135,12 @@ from nifty_scalper_bot.data.time_contract import (
 from nifty_scalper_bot.execution import exceptions as execution_exceptions
 from nifty_scalper_bot.execution.adaptive_trailing import AdaptiveTrailingController
 from nifty_scalper_bot.execution.broker_rejects import BrokerReject
-from nifty_scalper_bot.execution.execution_policy import ExecutionPolicy
 from nifty_scalper_bot.execution.entry_geometry import (
     entry_geometry_block_reason,
     entry_identity_block_reason,
     release_prebroker_entry_reservation,
 )
+from nifty_scalper_bot.execution.execution_policy import ExecutionPolicy
 from nifty_scalper_bot.execution.exit_router import plan_and_send_exit
 from nifty_scalper_bot.execution.margin_engine import (
     MarginDecision,
@@ -144,14 +150,13 @@ from nifty_scalper_bot.execution.margin_engine import (
     estimate_fallback_cash_required,
 )
 from nifty_scalper_bot.execution.options_policy import OptionsExecutionPolicy
-from nifty_scalper_bot.execution.position_snapshot import decode_position_snapshot
 from nifty_scalper_bot.execution.position_manager import (
     OrderIntent,
     PositionManager,
     _atomic_write_json,
     normalize_broker_order_status,
 )
-
+from nifty_scalper_bot.execution.position_snapshot import decode_position_snapshot
 from nifty_scalper_bot.execution.readiness import (
     quote_timestamp_quality_allows_hard_readiness,
 )
@@ -186,7 +191,6 @@ from nifty_scalper_bot.utils.pricing import (
     canonical_price_source,
     canonical_stop_limit_prices,
 )
-
 from nifty_scalper_bot.utils.rate_limiter import RateLimiter
 from nifty_scalper_bot.utils.reasons import canonical
 from nifty_scalper_bot.utils.serialization import to_json_safe
@@ -983,7 +987,10 @@ class OrderManager:
         """Return True only when actual live order execution is enabled."""
         return (
             cls._execution_mode_env() in {"LIVE", "LIVE_SIMULATION"}
-            and (cls._live_flag_enabled() or cls._execution_mode_env() == "LIVE_SIMULATION")
+            and (
+                cls._live_flag_enabled()
+                or cls._execution_mode_env() == "LIVE_SIMULATION"
+            )
             and not cls._shadow_mode_enabled()
             and not cls._paper_mode_enabled()
         )
@@ -999,7 +1006,10 @@ class OrderManager:
 
     def is_live_mode(self) -> bool:
         """Return True only when this manager is allowed to place live orders."""
-        return self.execution_mode in {"LIVE", "LIVE_SIMULATION"} and self._order_live_execution_enabled()
+        return (
+            self.execution_mode in {"LIVE", "LIVE_SIMULATION"}
+            and self._order_live_execution_enabled()
+        )
 
     def _paper_zero_balance_fallback_allowed(self) -> bool:
         """Allow synthetic zero-balance capital only for PAPER execution."""
@@ -1455,9 +1465,7 @@ class OrderManager:
         try:
             _atomic_write_json(path, payload)
         except Exception as exc:  # noqa: BLE001 - persistence must not break entries
-            self._logger.warning(
-                "CONSUMED_SIGNAL_IDS_PERSIST_FAILED error=%s", exc
-            )
+            self._logger.warning("CONSUMED_SIGNAL_IDS_PERSIST_FAILED error=%s", exc)
 
     def _remember_signal(self, signal_id: str) -> None:
         """Record signal id to preserve idempotency. Args: signal_id; Returns: None; Raises: None."""
@@ -3193,9 +3201,7 @@ class OrderManager:
                     symbol,
                     side,
                 )
-                _log_order_decision(
-                    allowed=False, block_reason="open_position_exists"
-                )
+                _log_order_decision(allowed=False, block_reason="open_position_exists")
                 return None
             if has_open_local and has_pending_entry:
                 self._logger.warning(
@@ -3277,10 +3283,11 @@ class OrderManager:
                     details={"quote": quote_diag},
                 )
                 return None
-        is_option_entry = (
-            normalized_intent in {"ENTRY", "SCALE_IN", "REVERSAL"}
-            and normalized_symbol.endswith(("CE", "PE"))
-        )
+        is_option_entry = normalized_intent in {
+            "ENTRY",
+            "SCALE_IN",
+            "REVERSAL",
+        } and normalized_symbol.endswith(("CE", "PE"))
         if is_option_entry:
             try:
                 lot_size = self._lot_size_for_symbol(normalized_symbol)
@@ -3318,10 +3325,10 @@ class OrderManager:
                 )
                 _log_order_decision(allowed=False, block_reason="invalid_lot_quantity")
                 return None
-        is_option_exit = (
-            normalized_intent in {"EXIT", "REDUCE"}
-            and normalized_symbol.endswith(("CE", "PE"))
-        )
+        is_option_exit = normalized_intent in {
+            "EXIT",
+            "REDUCE",
+        } and normalized_symbol.endswith(("CE", "PE"))
         if is_option_exit:
             exit_validation = self._validate_option_exit_quantity(
                 normalized_symbol,
@@ -5032,9 +5039,7 @@ class OrderManager:
     def _active_contract_for_trade_plan(self, plan: TradePlan) -> dict[str, Any] | None:
         symbol = normalize_symbol(plan.symbol)
         provenance = (
-            plan.trade_provenance
-            if isinstance(plan.trade_provenance, Mapping)
-            else {}
+            plan.trade_provenance if isinstance(plan.trade_provenance, Mapping) else {}
         )
         approved_replacement = normalize_symbol(
             str(provenance.get("runner_approved_replacement_symbol") or "")
@@ -5100,7 +5105,9 @@ class OrderManager:
             }
             option_symbols = {
                 normalize_symbol(str(item))
-                for item in (source.get("option_symbols") or source.get("symbols") or [])
+                for item in (
+                    source.get("option_symbols") or source.get("symbols") or []
+                )
             }
             if symbol not in selected and not (
                 symbol == approved_replacement and symbol in option_symbols
@@ -5394,12 +5401,15 @@ class OrderManager:
             quote_rejection = OrderManager._validate_live_entry_quote(self, plan, qd)
             if quote_rejection is not None:
                 return quote_rejection
+        if is_entry and "guarded_vwap_pilot" in plan.trade_provenance:
+            if not self._guarded_pilot_quote_valid(plan, qd, lot_size):
+                return OrderPreflightResult(
+                    False, "guarded_vwap_pilot_quote_or_cap_unverified", {}
+                )
         if is_entry and plan.max_signal_age_seconds > 0:
             decision_epoch = 0.0
             with suppress(TypeError, ValueError):
-                decision_epoch = float(
-                    plan.trade_provenance.get("decision_ts") or 0.0
-                )
+                decision_epoch = float(plan.trade_provenance.get("decision_ts") or 0.0)
             if decision_epoch > 0:
                 signal_age = time.time() - decision_epoch
                 if signal_age > plan.max_signal_age_seconds:
@@ -5486,7 +5496,9 @@ class OrderManager:
         requested_qty = int(plan.quantity or 0)
         if requested_qty <= 0:
             return None, self._reject_entry_sizing(
-                plan, "invalid_requested_quantity", {"requested_quantity": requested_qty}
+                plan,
+                "invalid_requested_quantity",
+                {"requested_quantity": requested_qty},
             )
 
         lot_size = int(plan.resolved_lot_size or 0)
@@ -5829,9 +5841,89 @@ class OrderManager:
         )
         return replace(plan, stop_loss=new_sl, take_profit=new_tp)
 
+    @staticmethod
+    def _guarded_pilot_quote_valid(
+        plan: TradePlan, qd: Mapping[str, Any], broker_lot: int
+    ) -> bool:
+        """Preserve one-lot, same-contract and current-book geometry."""
+        proof = plan.trade_provenance.get("guarded_vwap_pilot")
+        if (
+            not guarded_vwap_pilot_policy_enabled()
+            or not isinstance(proof, Mapping)
+            or normalize_strategy_name(plan.strategy_name) != "vwap_pro"
+            or proof.get("kind") not in {"pending_raw_trend", "efficiency_only_unknown"}
+            or not isinstance(proof.get("symbol"), str)
+            or normalize_symbol(proof["symbol"]) != normalize_symbol(plan.symbol)
+            or plan.side != "BUY"
+            or plan.allow_market_entry
+            or type(broker_lot) is not int
+            or broker_lot <= 0
+            or plan.quantity != broker_lot
+        ):
+            return False
+        values = (
+            proof.get("breakout_floor"),
+            proof.get("max_ask"),
+            qd.get("bid"),
+            qd.get("ask"),
+            qd.get("bid_qty"),
+            qd.get("ask_qty"),
+            qd.get("age_ms"),
+            qd.get("spread_pct"),
+            plan.entry_price,
+            proof.get("completed_bar_timestamp"),
+        )
+        if not all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            for value in values
+        ):
+            return False
+        floor, cap, bid, ask, bid_qty, ask_qty, age, spread, entry, bar_stamp = (
+            float(cast(int | float, value)) for value in values
+        )
+        return (
+            0 < floor < bid < ask <= cap
+            and 0 < entry <= cap
+            and min(bid_qty, ask_qty) >= broker_lot
+            and 0 <= age <= min(1500, plan.max_quote_age_ms)
+            and 0 <= spread <= plan.max_spread_pct
+            and bar_stamp > 0
+            and bar_stamp % 60 == 0
+            and 60 <= time.time() - bar_stamp < 120
+        )
+
     def _protected_limit_price(self, plan: TradePlan) -> float | None:
         quote = self._get_latest_quote_safe(plan.symbol)
         tick_size = 0.05
+        if (
+            plan.intent in {"ENTRY", "SCALE_IN", "REVERSAL"}
+            and "guarded_vwap_pilot" in plan.trade_provenance
+        ):
+            # Recheck the current book rather than carrying a valid runner
+            # snapshot through a later repricing or falling back to LTP.
+            if quote is None or quote.get("quote_identity_token_mismatch") is True:
+                return None
+            quote_symbols = _quote_identity_values(quote)
+            if normalize_symbol(plan.symbol) not in quote_symbols:
+                return None
+            token = quote.get("instrument_token") or quote.get("token")
+            if token is not None and plan.instrument_token is not None:
+                try:
+                    if int(token) != plan.instrument_token:
+                        return None
+                except (TypeError, ValueError, OverflowError):
+                    return None
+            qd = self._extract_quote_diagnostics(quote)
+            if not self._guarded_pilot_quote_valid(plan, qd, plan.resolved_lot_size):
+                return None
+            cap = float(plan.trade_provenance["guarded_vwap_pilot"]["max_ask"])
+            cap_tick = self._round_to_tick(cap, tick_size)
+            if cap_tick > cap + 1e-8:
+                return None
+            limit = min(self._round_to_tick(qd["ask"] + tick_size, tick_size), cap_tick)
+            return limit if limit + 1e-8 >= qd["ask"] else None
         if quote:
             qd = self._extract_quote_diagnostics(quote)
             if plan.side == "BUY":
@@ -7004,12 +7096,8 @@ class OrderManager:
                         },
                     )
                     return
-                exit_fields = _virtual_bracket_exit_fields(
-                    order.trade_provenance
-                )
-                resolved_lot_size = int(
-                    getattr(order, "resolved_lot_size", 0) or 0
-                )
+                exit_fields = _virtual_bracket_exit_fields(order.trade_provenance)
+                resolved_lot_size = int(getattr(order, "resolved_lot_size", 0) or 0)
                 if resolved_lot_size > 0:
                     exit_fields.setdefault("resolved_lot_size", resolved_lot_size)
                 self._bracket_manager.register_virtual_bracket(
@@ -7045,9 +7133,7 @@ class OrderManager:
                     provenance.get("tp1_skip_reason"),
                     extra={
                         "event": (
-                            "TP1_BRACKET_ARMED"
-                            if tp1_armed
-                            else "TP1_BRACKET_SKIPPED"
+                            "TP1_BRACKET_ARMED" if tp1_armed else "TP1_BRACKET_SKIPPED"
                         ),
                         "order_id": order.order_id,
                         "symbol": order.symbol,
@@ -15371,7 +15457,12 @@ class OrderManager:
         }
         self._logger.warning(
             "ORDER_BLOCKED: %s symbol=%s requested_exit_units=%s open_position_units=%s side=%s intent=%s",
-            reason, symbol, quantity, open_units, side, intent,
+            reason,
+            symbol,
+            quantity,
+            open_units,
+            side,
+            intent,
             extra={"event": reason, **details},
         )
         return details
@@ -16488,7 +16579,6 @@ class OrderManager:
                 product="MIS",
             )
         # ---------------------------------------------------
-
 
 
 __all__ = [

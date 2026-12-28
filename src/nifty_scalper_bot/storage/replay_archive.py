@@ -34,8 +34,10 @@ from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
 from nifty_scalper_bot.config.strategy_taxonomy import (
+    futures_quiet_range_enabled,
     futures_regime_enabled,
     futures_structure_v3_enabled,
+    guarded_vwap_live_enabled,
 )
 from nifty_scalper_bot.utils.serialization import to_json_safe
 
@@ -79,6 +81,12 @@ def capture_environment() -> dict[str, str]:
     )
     captured["REGIME_FUTURES_STRUCTURE_V3_ENABLED"] = (
         "true" if futures_structure_v3_enabled() else "false"
+    )
+    captured["REGIME_FUTURES_QUIET_RANGE_ENABLED"] = (
+        "true" if futures_quiet_range_enabled() else "false"
+    )
+    captured["ENABLE_GUARDED_VWAP_LIVE"] = (
+        "true" if guarded_vwap_live_enabled() else "false"
     )
     return captured
 
