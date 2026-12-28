@@ -99,6 +99,10 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
 ):
     from scripts import run_research_job as worker
 
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
     data_dir = tmp_path / "data"
     folder = data_dir / "replay_archive"
     folder.mkdir(parents=True)
@@ -136,6 +140,8 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
             "original_writer_integrity_verified": True,
             "journal_same_day_decision_rows": 40,
             "journal_assigned_same_epoch_decision_rows": 39,
+            "journal_excluded_before_canonicalization": 4,
+            "journal_canonicalized_decision_rows": 35,
             "independent_same_epoch_setups": 30,
             "grouped_outcomes": [
                 {
@@ -155,6 +161,14 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
                     "verified_basket_segments": 1,
                     "canonical_decision_rows": 20,
                     "independent_setups": 15,
+                    "canonical_inclusion_funnel": {
+                        "source_decision_rows": 20,
+                        "canonicalized_decision_rows": 18,
+                        "excluded_before_canonicalization": 2,
+                        "exclusion_reasons": {"missing_owned_setup_id": 2},
+                        "independent_setup_count": 15,
+                        "repeated_decisions_collapsed": 3,
+                    },
                     "event_count": 100,
                     "snapshot_count": 2,
                     "writer_integrity_verified": True,
@@ -170,6 +184,14 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
                     "verified_basket_segments": 1,
                     "canonical_decision_rows": 19,
                     "independent_setups": 15,
+                    "canonical_inclusion_funnel": {
+                        "source_decision_rows": 19,
+                        "canonicalized_decision_rows": 17,
+                        "excluded_before_canonicalization": 2,
+                        "exclusion_reasons": {"missing_owned_strategy": 2},
+                        "independent_setup_count": 15,
+                        "repeated_decisions_collapsed": 2,
+                    },
                     "event_count": 200,
                     "snapshot_count": 2,
                     "writer_integrity_verified": True,
@@ -212,6 +234,23 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
     assert epochs[0]["archive_sha256"] == "c" * 64
     assert result["epoch_audit"]["grouped_outcomes"][0]["strict_full_depth_valid"] == 4
     assert "outcomes" not in result["epoch_audit"]
+    # Exercise the actual worker projection, not a hand-built relay status.
+    header, *published_epochs = [
+        json.loads(line.split(" ", 1)[1]) for line in runtime_research_log_lines(result)
+    ]
+    assert header["journal_excluded_before_canonicalization"] == 4
+    assert header["journal_canonicalized_decision_rows"] == 35
+    assert header["epoch_audit_partial"] is partial
+    assert header["promotion_eligible"] is False
+    assert [
+        epoch["canonical_inclusion_funnel"]["exclusion_reasons"]
+        for epoch in published_epochs
+    ] == [{"missing_owned_setup_id": 2}, {"missing_owned_strategy": 2}]
+    assert [
+        epoch["canonical_inclusion_funnel"]["canonicalized_decision_rows"]
+        for epoch in published_epochs
+    ] == [18, 17]
+    assert "NFO:PRIVATE" not in str(published_epochs)
     private = json.loads(
         (data_dir / "research/original-epoch-test/epoch_audit.json").read_text()
     )

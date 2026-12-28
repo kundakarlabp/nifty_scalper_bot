@@ -23,6 +23,7 @@ Runtime role:
   Keep sustained SMC option-book confirmation on its originating contract.
   Test a preferred candidate's materialized risk before discarding alternatives;
   a cash-only readiness observation cannot establish entry affordability.
+  Retain original strategy-owned setup provenance on candidate selection blocks.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
@@ -20223,6 +20224,10 @@ class StrategyRunner:
                             ),
                             "candidate_capacity_decisions": (
                                 candidate_capacity_decisions
+                            ),
+                            "research_context": self._decision_research_context(
+                                metadata=metadata,
+                                stage="candidate_selection",
                             ),
                         },
                     )

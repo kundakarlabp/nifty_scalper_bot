@@ -848,6 +848,11 @@ def test_capacity_exhaustion_arms_existing_prebroker_risk_cooldown(monkeypatch) 
     )
 
     assert result.reason == "no_affordable_execution_candidate", result.details
+    research = result.details["research_context"]
+    assert research["strategy"] == "test"
+    assert research["setup_id"] == "smcv2:test:CE:capacity"
+    assert research["decision_stage"] == "candidate_selection"
+    assert not runner._order_manager.plans
     assert runner._execution_reject_cooldown_ts == {
         "NFO:CE:test:risk_capacity_unavailable": pytest.approx(time.time(), abs=2.0)
     }
