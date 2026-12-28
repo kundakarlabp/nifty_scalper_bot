@@ -82,6 +82,10 @@ def test_capture_environment_records_effective_futures_policy(
     monkeypatch.delenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", raising=False)
     assert capture_environment()["REGIME_FUTURES_LED_ENABLED"] == expected
     assert capture_environment()["REGIME_FUTURES_STRUCTURE_V3_ENABLED"] == expected
+    monkeypatch.delenv("REGIME_FUTURES_QUIET_RANGE_ENABLED", raising=False)
+    assert capture_environment()["REGIME_FUTURES_QUIET_RANGE_ENABLED"] == expected
+    monkeypatch.setenv("REGIME_FUTURES_QUIET_RANGE_ENABLED", "false")
+    assert capture_environment()["REGIME_FUTURES_QUIET_RANGE_ENABLED"] == "false"
     monkeypatch.setenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", "false")
     assert capture_environment()["REGIME_FUTURES_STRUCTURE_V3_ENABLED"] == "false"
 

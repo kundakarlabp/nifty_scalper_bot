@@ -598,3 +598,46 @@ def test_early_trend_watch_never_interprets_other_blockers_as_transition():
         )
         is None
     )
+
+
+def test_efficiency_only_unknown_has_independent_non_order_watch(monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture()
+    context["regime_transition_pending"] = False
+    context["regime_research_proof"].update(
+        raw_regime="unknown", stable_regime="unknown"
+    )
+    context.update(
+        watch_unknown_status="futures_efficiency_only",
+        watch_unknown_confirmed=True,
+        watch_unknown_side="CE",
+    )
+    record = research.record_early_trend_setup_watch(
+        owner,
+        symbol=symbol,
+        context=context,
+        gate_reasons=("regime_unknown", "confidence_below_floor"),
+        at=at,
+    )
+    assert record["watch_kind"] == "efficiency_only_unknown"
+    assert record["status"] == "qualified_local_entry_watch"
+    assert record["risk_approved"] is False
+    owner, symbol, at, _, context = _early_watch_fixture()
+    context["regime_research_proof"].update(
+        raw_regime="unknown", stable_regime="unknown"
+    )
+    context.update(
+        watch_unknown_status="structure_ambiguous", watch_unknown_confirmed=False
+    )
+    assert (
+        research.record_early_trend_setup_watch(
+            owner,
+            symbol=symbol,
+            context=context,
+            gate_reasons=("regime_unknown",),
+            at=at,
+        )
+        is None
+    )

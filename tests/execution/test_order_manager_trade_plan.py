@@ -954,7 +954,12 @@ def test_gate_to_created_order_to_partial_fill_uses_effective_quantity(
 
     install_entry_recovery(_IntegrationOrderManager)
 
-    mgr = _IntegrationOrderManager(_Broker(), PositionManager(), RateLimiter())
+    # Keep the real persistent consumed-signal ledger isolated between runs.
+    mgr = _IntegrationOrderManager(
+        _Broker(),
+        PositionManager(state_file=str(tmp_path / "positions.json")),
+        RateLimiter(),
+    )
     monkeypatch.setattr(mgr, "is_kill_switch_active", lambda: False)
     monkeypatch.setattr(
         mgr, "_validate_trade_plan", lambda plan: OrderPreflightResult(True, "ok", {})
@@ -1156,3 +1161,74 @@ def test_live_entry_nonfinite_depth_quantity_fails_closed() -> None:
         "received_at": time.time(),
     }
     assert _reject_reason(quote) == "entry_executable_depth_missing"
+
+
+def test_guarded_pilot_protected_limit_never_chases_or_falls_back(monkeypatch):
+    from nifty_scalper_bot.execution import order_manager_core as module
+
+    monkeypatch.setattr(module, "guarded_vwap_pilot_policy_enabled", lambda: True)
+    monkeypatch.setattr(module.time, "time", lambda: 1_800_000_125.0)
+    symbol = "NFO:NIFTY26NOV25700CE"
+    plan = TradePlan(
+        symbol=symbol,
+        side="BUY",
+        quantity=65,
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        resolved_lot_size=65,
+        instrument_token=42,
+        max_quote_age_ms=1500,
+        strategy_name="VWAPPro",
+        trade_provenance={
+            "guarded_vwap_pilot": {
+                "symbol": symbol,
+                "max_ask": 100.0,
+                "breakout_floor": 98.0,
+                "kind": "pending_raw_trend",
+                "completed_bar_timestamp": int(time.time() // 60) * 60 - 60,
+            }
+        },
+    )
+    qd = {
+        "bid": 99.5,
+        "ask": 100.0,
+        "bid_qty": 65,
+        "ask_qty": 65,
+        "age_ms": 100,
+        "spread_pct": 0.5,
+    }
+    quote = {"symbol": symbol, "instrument_token": 42}
+    manager = SimpleNamespace(
+        _get_latest_quote_safe=lambda _: quote,
+        _extract_quote_diagnostics=lambda _: qd,
+        _guarded_pilot_quote_valid=OrderManager._guarded_pilot_quote_valid,
+        _round_to_tick=lambda price, tick: round(round(price / tick) * tick, 2),
+    )
+    assert OrderManager._guarded_pilot_quote_valid(plan, qd, 65)
+    assert OrderManager._protected_limit_price(manager, plan) == 100.0
+    for patch in (
+        {"ask": 100.05},
+        {"bid": 98.0},
+        {"ask_qty": 64},
+        {"bid_qty": 64},
+        {"age_ms": 1501},
+        {"age_ms": None},
+        {"spread_pct": 7.0},
+    ):
+        original = dict(qd)
+        qd.update(patch)
+        assert OrderManager._protected_limit_price(manager, plan) is None
+        qd.clear()
+        qd.update(original)
+    quote["instrument_token"] = 43
+    assert OrderManager._protected_limit_price(manager, plan) is None
+    quote["instrument_token"] = 42
+    monkeypatch.setattr(module, "guarded_vwap_pilot_policy_enabled", lambda: False)
+    assert OrderManager._protected_limit_price(manager, plan) is None
+    # Original strategy provenance on a protective reduction must never
+    # subject it to the entry pilot's ask cap or authorization.
+    from dataclasses import replace
+
+    exit_plan = replace(plan, side="SELL", intent="EXIT")
+    assert OrderManager._protected_limit_price(manager, exit_plan) == 99.45

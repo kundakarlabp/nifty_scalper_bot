@@ -694,6 +694,16 @@ def run_runtime_session(
         "ALLOW_REAL_BROKER": "false",
         "ALLOW_NETWORK": "false",
         "BROKER_SIMULATION": "true",
+        "REGIME_GUARDED_VWAP_PILOT_REPLAY": (
+            "true"
+            if captured_futures
+            and str(configuration.get("ENABLE_GUARDED_VWAP_LIVE", "false"))
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"}
+            else "false"
+        ),
+        "ENABLE_GUARDED_VWAP_LIVE": "false",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
         "ENABLE_TREND_COMPRESSION_REPLAY": "true" if trend_compression else "false",
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",
@@ -704,6 +714,15 @@ def run_runtime_session(
         "REGIME_OPENING_ADX_WARMUP_REPLAY": ("true" if opening_adx_warmup else "false"),
         "REGIME_FUTURES_LED_REPLAY": "true" if effective_futures else "false",
         "REGIME_FUTURES_STRUCTURE_V3_ENABLED": "true" if captured_v3 else "false",
+        "REGIME_FUTURES_QUIET_RANGE_ENABLED": (
+            "true"
+            if captured_v3
+            and str(configuration.get("REGIME_FUTURES_QUIET_RANGE_ENABLED", "false"))
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"}
+            else "false"
+        ),
         "REGIME_FUTURES_OPENING_25_REPLAY": "true" if futures_opening_25 else "false",
         "VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY": (
             "true" if vwap_adaptive_continuation_distance else "false"

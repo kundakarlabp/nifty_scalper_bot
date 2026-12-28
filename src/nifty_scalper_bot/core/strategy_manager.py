@@ -88,6 +88,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     horizon_disagreement_research_enabled,
     range_vwap_entry_enabled,
     strategy_regime_eligible,
+    guarded_vwap_pilot_policy_enabled,
 )
 from nifty_scalper_bot.core.active_basket import active_contract_selection_from_basket
 from nifty_scalper_bot.core.adaptive_calibration import (
@@ -3045,6 +3046,10 @@ class StrategyManager(_BaseStrategyManager):
                 "regime_transition_pending": normalize_regime(raw_name) is not normalize_regime(stable_name),
                 **self._regime_shadow_context(raw, gate_decision),
             }
+            if isinstance(raw, RegimeSnapshot) and gate_decision is not None and gate_decision.raw_snapshot is raw:
+                context["watch_unknown_status"] = raw.adjustments.get("shadow_continuation_status")
+                context["watch_unknown_confirmed"] = raw.adjustments.get("shadow_continuation_confirmed") is True
+                context["watch_unknown_side"] = raw.adjustments.get("shadow_continuation_side")
             # Keep one runner observation, never combine it with a later book.
             if isinstance(runner_quote, t.Mapping):
                 age = _safe_float_value(runner_quote.get("data_age_seconds"))
@@ -3099,12 +3104,31 @@ class StrategyManager(_BaseStrategyManager):
                         context["lot_size"] = int(lot_size)
             if (
                 gate_decision is not None
-                and not gate_decision.allowed
                 and not gate_decision.bypassed
-                and blocked_reason == "canonical_regime_gate_block"
-                and normalize_regime(raw_name) is MarketRegime.TREND
-                and normalize_regime(stable_name) in {MarketRegime.RANGE, MarketRegime.UNKNOWN}
-                and {reason for reason in gate_decision.reasons if not reason.startswith("ctx_")} == {"regime_transition_unconfirmed"}
+                and (
+                    (not gate_decision.allowed and blocked_reason == "canonical_regime_gate_block")
+                    or (gate_decision.allowed and blocked_reason in {"scoped_pending_trend_evaluation", "scoped_unknown_retest_evaluation"})
+                )
+                and (
+                    (
+                        normalize_regime(raw_name) is MarketRegime.TREND
+                        and normalize_regime(stable_name) in {MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                        and {reason for reason in gate_decision.reasons if not reason.startswith("ctx_")} in (
+                            {"regime_transition_unconfirmed"},
+                            {"regime_guarded_vwap_retest_only", "regime_guarded_pending_trend_retest"},
+                        )
+                    )
+                    or (
+                        normalize_regime(raw_name) is MarketRegime.UNKNOWN
+                        and normalize_regime(stable_name) in {MarketRegime.TREND, MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                        and context.get("watch_unknown_status") == "futures_efficiency_only"
+                        and context.get("watch_unknown_confirmed") is True
+                        and {reason for reason in gate_decision.reasons if not reason.startswith("ctx_")} in (
+                            {"regime_unknown", "confidence_below_floor"},
+                            {"regime_unknown"}, {"regime_guarded_vwap_retest_only"},
+                        )
+                    )
+                )
             ):
                 try:
                     # Only classified, fresh, active-contract snapshots qualify.
@@ -3435,6 +3459,12 @@ class StrategyManager(_BaseStrategyManager):
                     reasons=reasons,
                     snapshot=regime_snapshot,
                 )
+                if allowed and "regime_guarded_vwap_retest_only" in reasons:
+                    self._observe_denied_range_research(
+                        symbol, regime_manager, gate_decision=gate_decision, runner_quote=indicators_raw,
+                        blocked_reason=("scoped_pending_trend_evaluation" if "regime_guarded_pending_trend_retest" in reasons else "scoped_unknown_retest_evaluation"),
+                        regime_gate_allowed=True,
+                    )
                 if not allowed:
                     # This method handles tradable options; context symbols
                     # returned through _generate_context_only above. Adaptive
@@ -3485,6 +3515,13 @@ class StrategyManager(_BaseStrategyManager):
             regime_snapshot.adjustments, t.Mapping
         ):
             adjustments = dict(regime_snapshot.adjustments)
+        if gate_decision is not None and guarded_vwap_pilot_policy_enabled() and "regime_guarded_vwap_retest_only" in regime_reasons:
+            stable_adjustments = getattr(gate_decision.stable_snapshot, "adjustments", {})
+            if isinstance(stable_adjustments, t.Mapping):
+                stable_scale = self._extract_regime_scale(dict(stable_adjustments))
+                cap = min(self._extract_regime_scale(adjustments), stable_scale)
+                adjustments["position_scale"] = cap
+                adjustments["sizing_multiplier"] = cap
         regime_scale = self._extract_regime_scale(adjustments)
         regime_name = (
             regime_snapshot.regime
@@ -4638,7 +4675,10 @@ class StrategyManager(_BaseStrategyManager):
                 continue
             if guarded_vwap and strategy_name == "VWAPPro" and (
                 (base_signal.metadata or {}).get("vwap_continuation_proof") != "retest_rebreak"
-                or (base_signal.metadata or {}).get("vwap_guarded_unknown_retest") is not True
+                or not (
+                    (base_signal.metadata or {}).get("vwap_guarded_unknown_retest") is True
+                    or (base_signal.metadata or {}).get("vwap_guarded_pending_trend_retest") is True
+                )
             ):
                 strategy_reasons[strategy_name] = "guarded_vwap_retest_unproven"
                 no_vote_reason_counts["guarded_vwap_retest_unproven"] = no_vote_reason_counts.get("guarded_vwap_retest_unproven", 0) + 1

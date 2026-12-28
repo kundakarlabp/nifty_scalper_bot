@@ -935,6 +935,10 @@ def test_opening_adx_warmup_preserves_current_session_evidence(
         ("trend_down_low_volume", "trend"),
         ("low_volume_unconfirmed_structure", "unknown"),
         ("low_volume_range", "unknown"),
+        ("live_quiet_range", "range"),
+        ("live_quiet_range_zero_volume", "unknown"),
+        ("live_quiet_range_low_activity", "low_activity"),
+        ("spot_soft_live_quiet_range", "unknown"),
         ("range", "range"),
         ("live", "trend"),
         ("live_rollback", "unknown"),
@@ -983,6 +987,10 @@ async def test_futures_regime_live_and_replay_preserve_safety(
         "live",
         "live_rollback",
         "live_trend_low_volume",
+        "live_quiet_range",
+        "live_quiet_range_zero_volume",
+        "live_quiet_range_low_activity",
+        "spot_soft_live_quiet_range",
         "opening_25_live",
         "opening_25_live_rollback",
         "live_adaptive",
@@ -1085,6 +1093,10 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                             "trend_down_low_volume",
                             "low_volume_unconfirmed_structure",
                             "low_volume_range",
+                            "live_quiet_range",
+                            "live_quiet_range_zero_volume",
+                            "live_quiet_range_low_activity",
+                            "spot_soft_live_quiet_range",
                         }
                         else 1.0
                     ),
@@ -1142,6 +1154,10 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                     "spot_trend_future_range",
                     "low_volume_range",
                     "spot_soft_range",
+                    "live_quiet_range",
+                    "live_quiet_range_zero_volume",
+                    "live_quiet_range_low_activity",
+                    "spot_soft_live_quiet_range",
                 }:
                     result.update(
                         local_30bar_directional_efficiency=0.15,
@@ -1149,6 +1165,10 @@ async def test_futures_regime_live_and_replay_preserve_safety(
                         local_30bar_center_crossings=5.0,
                         regime_vwap_slope_atr=0.01,
                     )
+                if case == "live_quiet_range_zero_volume":
+                    result["volume_spike_ratio"] = 0.0
+                if case == "live_quiet_range_low_activity":
+                    result["adx"] = 10.0
                 if case in {"misaligned", "spot_trend_future_missing"}:
                     result["completed_bar_timestamp"] -= 60
                 if case in {"missing_vwap", "opening_25_missing_vwap"}:

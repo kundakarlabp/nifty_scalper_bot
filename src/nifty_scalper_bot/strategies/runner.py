@@ -20,7 +20,8 @@ Runtime role:
   a fictitious directional bias; independent execution and cash-risk gates remain.
   Pass verified Trend and Range VWAP absolute levels to the selector for their
   own contract only; keep the verified VWAP materialization safety checks.
-  Keep sustained SMC option-book confirmation on its originating contract.
+  Keep sustained SMC and scoped live VWAP proof on their originating contract.
+  A guarded live retest requires one lot and cannot chase the verified ask.
   Test a preferred candidate's materialized risk before discarding alternatives;
   a cash-only readiness observation cannot establish entry affordability.
   Retain original strategy-owned setup provenance on candidate selection blocks.
@@ -156,7 +157,10 @@ from nifty_scalper_bot.config.env_utils import parse_float_env, parse_int_env
 from nifty_scalper_bot.config.env_utils import resolve_build_sha as _resolve_build_sha
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
 from nifty_scalper_bot.config.settings import get_settings
-from nifty_scalper_bot.config.strategy_taxonomy import normalize_strategy_name
+from nifty_scalper_bot.config.strategy_taxonomy import (
+    guarded_vwap_pilot_policy_enabled,
+    normalize_strategy_name,
+)
 from nifty_scalper_bot.core.active_basket import (
     ActiveContractSelection,
     active_contract_selection_from_basket,
@@ -191,6 +195,7 @@ from nifty_scalper_bot.data.pipeline import (
 # Signals route directly through OrderManager submit/place APIs; no execution hub layer.
 from nifty_scalper_bot.core.strategy_vote_policy import (
     verified_range_vwap_final_order_risk,
+    verified_guarded_vwap_live_order,
     verified_range_vwap_reversal,
 )
 from nifty_scalper_bot.execution.affordability import (
@@ -20034,6 +20039,10 @@ class StrategyRunner:
                     isinstance(confirmation, Mapping)
                     and confirmation.get("smc_sustained_flow_confirmed") is True
                 )
+                contract_bound_guarded_retest = (
+                    metadata.get("regime_guarded_vwap_retest_only") is True
+                    and metadata.get("vwap_guarded_live_symbol") is not None
+                )
                 verified_absolute_bracket = (
                     contract_bound_bracket
                     and metadata.get("bracket_anchor_mode") == "absolute_level"
@@ -20082,8 +20091,8 @@ class StrategyRunner:
                                 item for item in ranked_candidates
                                 if normalize_symbol(item.symbol) == selected_live
                             ]
-                    if contract_bound_bracket or contract_bound_flow_proof:
-                        # Structural, range and sustained SMC option-book proof
+                    if contract_bound_bracket or contract_bound_flow_proof or contract_bound_guarded_retest:
+                        # Structural, range, guarded retest and sustained SMC option-book proof
                         # belong to the qualified contract. Never transfer to another strike.
                         ranked_candidates = [
                             item
@@ -21357,6 +21366,15 @@ class StrategyRunner:
                     "trace_id": trace_id,
                 },
             )
+            guarded_pilot = (
+                guarded_vwap_pilot_policy_enabled()
+                and metadata.get("regime_guarded_vwap_retest_only") is True
+                and metadata.get("vwap_guarded_live_symbol") is not None
+            )
+            if guarded_pilot:
+                max_quote_age_ms = min(max_quote_age_ms, 1500)
+                min_depth_qty = max(min_depth_qty, int(lot_size))
+                allow_market_entry = False
             plan = TradePlan(
                 symbol=order_symbol,
                 side=signal.action,
@@ -21404,6 +21422,18 @@ class StrategyRunner:
                 requested_lots=_requested_lots,
                 resolved_lot_size=_resolved_lot_size,
                 trade_provenance={
+                    **(
+                        {"guarded_vwap_pilot": {
+                            "symbol": metadata.get("vwap_guarded_live_symbol"),
+                            "max_ask": metadata.get("vwap_guarded_live_max_ask"),
+                            "breakout_floor": metadata.get("vwap_guarded_live_breakout_floor"),
+                            "kind": "pending_raw_trend" if metadata.get("vwap_guarded_pending_trend_retest") is True else "efficiency_only_unknown",
+                            "completed_bar_timestamp": metadata.get("regime_completed_bar_timestamp"),
+                            "raw_regime": metadata.get("regime_raw"),
+                            "stable_regime": metadata.get("regime_stable"),
+                        }}
+                        if guarded_pilot else {}
+                    ),
                     "strategy_name": strategy_name,
                     "strategy_key": metadata.get("strategy_key"),
                     "strategy_role": metadata.get("strategy_role"),
@@ -21542,15 +21572,45 @@ class StrategyRunner:
                 str(execution_mode).upper() == "LIVE" or regime_manager is not None
             ):
                 gate_reasons = ()
+                guarded_retest_probe = (
+                    metadata.get("regime_guarded_vwap_retest_only") is True
+                    and (
+                        metadata.get("vwap_guarded_unknown_retest") is True
+                        or metadata.get("vwap_guarded_pending_trend_retest") is True
+                    )
+                    and metadata.get("vwap_continuation_proof") == "retest_rebreak"
+                    and normalize_strategy_name(strategy_name) == "vwap_pro"
+                )
+                if (
+                    str(execution_mode).upper() == "LIVE"
+                    and (metadata.get("regime_guarded_vwap_retest_only") is True or metadata.get("vwap_guarded_live_symbol") is not None)
+                    and not guarded_retest_probe
+                ):
+                    return _reject_after_dedup(
+                        reason="guarded_vwap_live_scope_proof_missing",
+                        details={"stage": "before_submit", "broker_attempted": False},
+                    )
+                if guarded_retest_probe and (
+                    str(execution_mode).upper() == "LIVE" or guarded_vwap_pilot_policy_enabled()
+                ):
+                    # The experimental proof is owned by one exact option.
+                    # Do not rotate contracts, increase exposure or chase an ask
+                    # after the verified native retest.
+                    if not verified_guarded_vwap_live_order(
+                        metadata, strategy=strategy_name, final_symbol=order_symbol,
+                        broker_quantity=int(qty), broker_lot_size=int(lot_size),
+                        entry_price=price, quote_bid=selected_snapshot.get("bid"),
+                        quote_ask=selected_snapshot.get("ask"),
+                    ):
+                        return _reject_after_dedup(
+                            reason="guarded_vwap_live_contract_price_or_size_unverified",
+                            details={"stage": "before_submit", "broker_attempted": False},
+                        )
                 try:
                     regime_allowed = regime_manager is not None and regime_manager.can_trade(
                         context={
                             "component": "runner_before_submit", "symbol": order_symbol,
-                            "vwap_retest_probe": (
-                                metadata.get("regime_guarded_vwap_retest_only") is True
-                                and metadata.get("vwap_guarded_unknown_retest") is True
-                                and metadata.get("vwap_continuation_proof") == "retest_rebreak"
-                            ),
+                            "vwap_retest_probe": guarded_retest_probe,
                         },
                         record_decision=False,
                         expected_regime=metadata.get("regime_effective") or "UNKNOWN",

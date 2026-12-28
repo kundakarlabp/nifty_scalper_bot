@@ -615,3 +615,54 @@ def test_isolated_range_replay_uses_trigger_without_live_authority(monkeypatch) 
         with monkeypatch.context() as scoped:
             scoped.setenv(key, unsafe)
             assert canonical_strategy_role("RangeVWAPReclaim") == "context", key
+
+
+def test_guarded_live_final_order_binds_original_option_price_and_one_lot(monkeypatch):
+    from nifty_scalper_bot.core.strategy_vote_policy import (
+        verified_guarded_vwap_live_order,
+    )
+
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    for flag in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        monkeypatch.setenv(flag, "false")
+    symbol = "NFO:NIFTY26NOV25700CE"
+    metadata = {
+        "regime_guarded_vwap_retest_only": True,
+        "vwap_guarded_pending_trend_retest": True,
+        "vwap_continuation_proof": "retest_rebreak",
+        "vwap_guarded_live_symbol": symbol,
+        "vwap_guarded_live_max_ask": 100.0,
+        "vwap_guarded_live_breakout_floor": 98.0,
+    }
+    current = dict(
+        strategy="VWAPPro",
+        final_symbol=symbol,
+        broker_quantity=65,
+        broker_lot_size=65,
+        entry_price=99.9,
+        quote_bid=99.5,
+        quote_ask=99.9,
+    )
+    assert verified_guarded_vwap_live_order(metadata, **current)
+    for updates in (
+        {"strategy": "SMC"},
+        {"final_symbol": "NFO:NIFTY26NOV25750CE"},
+        {"broker_quantity": 130},
+        {"broker_quantity": True},
+        {"entry_price": 100.1},
+        {"quote_ask": 100.1},
+        {"quote_bid": 98.0},
+        {"quote_bid": float("nan")},
+    ):
+        assert not verified_guarded_vwap_live_order(metadata, **{**current, **updates})
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
+    assert not verified_guarded_vwap_live_order(metadata, **current)

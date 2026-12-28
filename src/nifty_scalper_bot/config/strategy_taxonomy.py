@@ -10,6 +10,9 @@ Guarded live pilots route confirmed local ranges in TREND and ORB in RANGE,
 with explicit rollback switches and no change to strategy-owned proofs.
 Isolated broker-free replay follows the same ORB RANGE rollback policy and
 may explicitly replay the guarded LIVE directional VOLATILE VWAP route.
+Quiet-range structure has a separate captured rollback policy.
+The owner-authorized LIVE pilot is limited to guarded VWAP retests and
+has an explicit rollback.
 Both routes require manager approval, stable regime and fresh spot/futures agreement.
 Trend compression is a TREND-only, isolated broker-free replay trigger.
 Reliable session-bias versus EMA-structure disagreement may be evaluated only
@@ -115,6 +118,18 @@ def _live_strategy_mode() -> bool:
     )
 
 
+def guarded_vwap_live_enabled() -> bool:
+    """Owner-authorized scoped retest pilot in an already enabled LIVE mode."""
+    return (
+        _live_strategy_mode()
+        and _enabled("ENABLE_GUARDED_VWAP_LIVE")
+        and not _enabled("REPLAY_ISOLATED_PROCESS")
+        and not _enabled("BROKER_SIMULATION")
+        and os.getenv("ALLOW_REAL_BROKER", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+
 def range_vwap_live_enabled() -> bool:
     """Explicit real-broker pilot; paper, shadow and ambiguous modes fail closed."""
     return _live_strategy_mode() and _enabled("ENABLE_RANGE_VWAP_LIVE")
@@ -139,6 +154,14 @@ def _isolated_broker_replay() -> bool:
                 "SHADOW_MODE",
             )
         )
+    )
+
+
+def guarded_vwap_pilot_policy_enabled() -> bool:
+    """Replay a captured pilot only in the fully isolated environment."""
+    return guarded_vwap_live_enabled() or (
+        _isolated_broker_replay()
+        and os.getenv("REGIME_GUARDED_VWAP_PILOT_REPLAY") == "true"
     )
 
 
@@ -174,6 +197,19 @@ def futures_structure_v3_enabled() -> bool:
     default = "false" if _isolated_broker_replay() else "true"
     value = os.getenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", default)
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def futures_quiet_range_enabled() -> bool:
+    """Separate a proven quiet range from the legacy participation floor."""
+    if not futures_structure_v3_enabled():
+        return False
+    default = "false" if _isolated_broker_replay() else "true"
+    return os.getenv("REGIME_FUTURES_QUIET_RANGE_ENABLED", default).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def futures_opening_25_replay_enabled() -> bool:
@@ -321,6 +357,8 @@ __all__ = [
     "normalize_strategy_name",
     "range_vwap_entry_enabled",
     "range_vwap_live_enabled",
+    "guarded_vwap_live_enabled",
+    "guarded_vwap_pilot_policy_enabled",
     "range_vwap_local_replay_enabled",
     "range_vwap_local_trend_enabled",
     "horizon_disagreement_research_enabled",

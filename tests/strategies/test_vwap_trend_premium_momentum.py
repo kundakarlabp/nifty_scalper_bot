@@ -15,6 +15,11 @@ from nifty_scalper_bot.strategies.elite_strategies.vwap_pro import VWAPProStrate
 @pytest.fixture(autouse=True)
 def _baseline_vwap_research_profile(monkeypatch):
     """Older momentum/retest fixtures stay isolated from the default-on gate."""
+    from nifty_scalper_bot.config.entry_policy import resolve_entry_policy
+
+    # Load the settings singleton before tests set mode flags. Its first
+    # environment normalization must not overwrite the broker-isolation fixture.
+    resolve_entry_policy()
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "false")
     monkeypatch.setenv("VWAP_ADAPTIVE_CONTINUATION_DISTANCE_REPLAY", "false")
     monkeypatch.setenv("VWAP_LOCAL_ANCHOR_REPLAY", "false")
@@ -2122,9 +2127,19 @@ def test_guarded_unknown_vwap_only_accepts_executable_retest(monkeypatch, side):
         {"is_complete": False},
         {"execution_mode": "LIVE"},
     ):
+        for key, value in _ISOLATED_REPLAY_FLAGS.items():
+            monkeypatch.setenv(key, value)
+        for key in ("PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE"):
+            monkeypatch.setenv(key, "false")
         _, rejected = _evaluate(monkeypatch, **{**kwargs, **changes})
         assert rejected is None
 
+    # Settings initialization may project mode flags in an isolated test run.
+    # Re-pin the explicit replay authorization before the next independent fixture.
+    for key, value in _ISOLATED_REPLAY_FLAGS.items():
+        monkeypatch.setenv(key, value)
+    for key in ("PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE"):
+        monkeypatch.setenv(key, "false")
     # A 0.28 ATR bullish body still clears the completed prior high.
     small = {**kwargs, "enabled": True, "open": 101.6}
     _, held = _evaluate(monkeypatch, **small)
@@ -2138,6 +2153,10 @@ def test_guarded_unknown_vwap_only_accepts_executable_retest(monkeypatch, side):
         {"is_complete": False},
         {"regime": "TREND", "regime_guarded_vwap_retest_only": False},
     ):
+        for key, value in _ISOLATED_REPLAY_FLAGS.items():
+            monkeypatch.setenv(key, value)
+        for key in ("PAPER__ENABLED", "PAPER_MODE", "SHADOW_MODE"):
+            monkeypatch.setenv(key, "false")
         _, rejected = _evaluate(monkeypatch, **{**small, **changes})
         assert rejected is None
 
@@ -2211,3 +2230,73 @@ def test_older_missed_touch_requires_complete_asof_proof_in_existing_window(
     assert strategy.last_no_vote_reason == "vwap_continuation_thesis_expired"
     scope = (f"NFO:NIFTY2691523400{side}", "2026-09-10")
     assert strategy._thesis_anchor_by_scope[scope] == old_anchor
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("regime", ["TREND", "UNKNOWN"])
+def test_guarded_live_retest_requires_native_proof_and_caps_one_lot(
+    monkeypatch, side, regime
+):
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    for flag in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        monkeypatch.setenv(flag, "false")
+    kwargs = {
+        "side": side,
+        "enabled": False,
+        "execution_mode": "LIVE",
+        "regime": regime,
+        "regime_raw": regime,
+        "regime_stable": "RANGE",
+        "regime_transition_pending": True,
+        "regime_gate_allowed": True,
+        "regime_guarded_vwap_retest_only": True,
+        "context_fresh": True,
+        "direction_transition": False,
+        "direction_resolution_reason": "spot_futures_agree",
+        "tradable_quote": True,
+        "quote_depth_valid": True,
+        "low": 100.0,
+        "prior_high": 102.0,
+        "bid": 102.9,
+        "ask": 103.1,
+    }
+    _, signal = _evaluate(monkeypatch, **kwargs)
+    assert signal is not None
+    assert signal.quantity == 1
+    assert signal.metadata["vwap_continuation_proof"] == "retest_rebreak"
+    assert signal.metadata["vwap_guarded_live_symbol"] == signal.symbol
+    assert signal.metadata["vwap_guarded_live_max_ask"] == 103.1
+    assert signal.metadata["vwap_guarded_pending_trend_retest"] is (regime == "TREND")
+    assert signal.metadata["vwap_guarded_unknown_retest"] is (regime == "UNKNOWN")
+    for change in (
+        {"context_fresh": False},
+        {"direction_transition": True},
+        {"prior_low": 100.5, "prior_open": 101.0},
+        {"bid": 102.0, "ask": 102.1},
+        {"bid": 104.0, "ask": 104.1},
+        {"quote_depth_valid": False},
+    ):
+        monkeypatch.setenv("ENABLE_LIVE", "true")
+        monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+        for flag in (
+            "PAPER__ENABLED",
+            "PAPER_MODE",
+            "SHADOW_MODE",
+            "BROKER_SIMULATION",
+            "REPLAY_ISOLATED_PROCESS",
+        ):
+            monkeypatch.setenv(flag, "false")
+        _, rejected = _evaluate(monkeypatch, **{**kwargs, **change})
+        assert rejected is None
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
+    _, disabled = _evaluate(monkeypatch, **kwargs)
+    assert disabled is None

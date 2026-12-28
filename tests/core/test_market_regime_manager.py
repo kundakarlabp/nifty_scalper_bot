@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from nifty_scalper_bot.core.market_regime import RegimeSnapshot
 from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager
 from nifty_scalper_bot.data.market_regime import MarketRegimeDetector
@@ -432,3 +434,104 @@ def test_live_futures_continuation_diagnostic_does_not_admit_unknown(
         assert (
             bool(observed.adjustments.get("shadow_continuation_confirmed")) == confirmed
         )
+
+
+@pytest.mark.parametrize("raw_kind", ["trend", "unknown"])
+def test_live_guarded_retest_is_scoped_current_and_preserves_stable_state(
+    monkeypatch, raw_kind
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    for flag in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        monkeypatch.setenv(flag, "false")
+    now = 1_800_000_125.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    quote = {"symbol": "NSE:NIFTY", "ltp": 25000.0, "timestamp_ms": now * 1000}
+    manager = MarketRegimeManager(
+        MarketRegimeDetector(),
+        datahub=SimpleNamespace(get_quote=lambda _s, **_kw: quote),
+        regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
+        transition_confirmations=2,
+    )
+
+    def observation(stamp, regime="range", **updates):
+        is_unknown = regime == "unknown"
+        return RegimeSnapshot(
+            "NSE:NIFTY",
+            regime,
+            0.0 if is_unknown else 0.8,
+            (
+                "futures_range_evidence_unverified"
+                if is_unknown
+                else "futures_vwap_structure"
+            ),
+            stamp + 60,
+            {
+                "completed_bar_timestamp": stamp,
+                "completed_reference_price": 25000.0,
+                "intrabar_event_move_points": 35.0,
+                "structural_selection_policy": "futures_led",
+                "futures_structure_status": (
+                    "structure_ambiguous" if is_unknown else regime
+                ),
+                "futures_trend_failures": ("efficiency",) if is_unknown else (),
+                "future_verified_completed_bars": 95,
+                "future_local_30bar_displacement_atr": 2.4,
+                "shadow_continuation_status": "directional_structure_ambiguous",
+                "shadow_continuation_side": None,
+                "futures_structure_side": "CE" if regime == "trend" else None,
+                "volatility_risk_confidence": 0.0,
+                **updates,
+            },
+        )
+
+    manager.ingest_snapshot(observation(now - 245))
+    manager.ingest_snapshot(observation(now - 185))
+    if raw_kind == "unknown":
+        manager.ingest_snapshot(observation(now - 125, "unknown"))
+    else:
+        manager.ingest_snapshot(observation(now - 125))
+    manager.ingest_snapshot(observation(now - 65, raw_kind))
+    context = {"symbol": "NFO:NIFTY2691523400CE", "vwap_retest_probe": True}
+    stable = manager.get_latest_snapshot()
+    decision = manager.evaluate_trade(context=context)
+    assert decision.allowed, decision.reasons
+    assert decision.regime == raw_kind
+    assert decision.confirmed_completed_bars == 0
+    assert manager.get_latest_snapshot() is stable
+    assert "regime_guarded_vwap_retest_only" in decision.reasons
+    assert not manager.can_trade()
+    assert not manager.can_trade(context={**context, "symbol": "NFO:NIFTY2691523400PE"})
+    assert manager.can_trade(
+        context=context,
+        expected_regime=raw_kind,
+        expected_completed_bar_timestamp=now - 65,
+    )
+    assert not manager.can_trade(
+        context=context,
+        expected_regime=raw_kind,
+        expected_completed_bar_timestamp=now - 125,
+    )
+    monkeypatch.delenv("ENABLE_GUARDED_VWAP_LIVE")
+    assert not manager.can_trade(context=context)
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
+    assert not manager.can_trade(context=context)
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    quote["timestamp_ms"] = (now - 5) * 1000
+    assert not manager.can_trade(context=context)
+    quote.update(timestamp_ms=now * 1000, ltp=25040.0)
+    assert not manager.can_trade(context=context)
+    assert "regime_block_intrabar_spot_shock" in manager.get_filter_reasons()
+    quote["ltp"] = 25000.0
+    assert not manager.can_trade(context=context)

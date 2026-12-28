@@ -11,6 +11,7 @@ separately attested structural and option-flow contract in the LIVE pilot or
 isolated replay.
 The stronger nested/conditional/local-replay reversal payoff floor survives final
 repricing; local-center evidence is accepted only in an isolated replay.
+Guarded live VWAP retests bind the exact option, one lot and original price cap.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from typing import Any, Mapping, Sequence
 from nifty_scalper_bot.config.strategy_taxonomy import (
     canonical_signal_family,
     futures_structure_v3_enabled,
+    guarded_vwap_pilot_policy_enabled,
     is_context_only_strategy,
     normalize_strategy_name,
     range_vwap_entry_enabled,
@@ -29,6 +31,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_local_trend_enabled,
 )
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
+from nifty_scalper_bot.utils.symbols import normalize_symbol
 
 _CLOSE_ACTIONS = frozenset({"CLOSE_LONG", "CLOSE_SHORT"})
 
@@ -172,6 +175,60 @@ def range_legacy_context_mismatch_only(
         and ofi_3s >= 0.10
         and ofi_1s >= 0
     )
+
+
+def verified_guarded_vwap_live_order(
+    metadata: Mapping[str, Any],
+    *,
+    strategy: str,
+    final_symbol: str,
+    broker_quantity: int,
+    broker_lot_size: int,
+    entry_price: object,
+    quote_bid: object,
+    quote_ask: object,
+) -> bool:
+    """Bind a scoped pilot to its native retest, one lot and original ask cap."""
+    if (
+        not guarded_vwap_pilot_policy_enabled()
+        or normalize_strategy_name(strategy) != "vwap_pro"
+        or metadata.get("regime_guarded_vwap_retest_only") is not True
+        or not (
+            metadata.get("vwap_guarded_unknown_retest") is True
+            or metadata.get("vwap_guarded_pending_trend_retest") is True
+        )
+        or metadata.get("vwap_continuation_proof") != "retest_rebreak"
+    ):
+        return False
+    armed_symbol = metadata.get("vwap_guarded_live_symbol")
+    if (
+        not isinstance(armed_symbol, str)
+        or not final_symbol
+        or normalize_symbol(armed_symbol) != normalize_symbol(final_symbol)
+        or type(broker_quantity) is not int
+        or type(broker_lot_size) is not int
+        or not 0 < broker_quantity == broker_lot_size
+    ):
+        return False
+    values = (
+        metadata.get("vwap_guarded_live_breakout_floor"),
+        metadata.get("vwap_guarded_live_max_ask"),
+        quote_bid,
+        quote_ask,
+        entry_price,
+    )
+    if not all(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and isfinite(value)
+        and value > 0
+        for value in values
+    ):
+        return False
+    from typing import cast
+
+    floor, cap, bid, ask, price = (float(cast(float, value)) for value in values)
+    return floor < bid < ask <= cap and price <= cap
 
 
 def verified_range_vwap_final_order_risk(
@@ -377,4 +434,5 @@ __all__ = [
     "vote_role",
     "verified_range_vwap_reversal",
     "verified_range_vwap_final_order_risk",
+    "verified_guarded_vwap_live_order",
 ]

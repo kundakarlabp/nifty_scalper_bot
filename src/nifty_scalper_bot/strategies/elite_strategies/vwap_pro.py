@@ -55,7 +55,8 @@ independent completed pullback, causal volume and executable rebreak proof.
 LIVE still requires session VWAP slope alignment. Isolated replay may evaluate
 a reliable session-bias versus current-structure disagreement without treating
 that lag as missing slope data.
-The scoped broker-free ambiguity trial requires canonical permission, joint
+The scoped transition/ambiguity pilot and broker-free trial require
+canonical permission, joint
 fresh direction, a genuine retest/rebreak and verified executable ask.
 """
 from __future__ import annotations
@@ -68,6 +69,7 @@ from typing import Any, Mapping
 from nifty_scalper_bot.config.regime_ontology import MarketRegime, normalize_regime
 from nifty_scalper_bot.config.strategy_taxonomy import (
     _isolated_broker_replay,
+    guarded_vwap_pilot_policy_enabled,
     horizon_disagreement_research_enabled,
     strategy_regime_eligible,
 )
@@ -223,6 +225,8 @@ class VWAPProStrategy(EliteStrategy):
             )
         )
         self._uses_live_entry_policy = execution_mode == "LIVE" or isolated_replay
+        self._guarded_vwap_replay = _isolated_broker_replay()
+        self._guarded_vwap_pilot = guarded_vwap_pilot_policy_enabled()
         # LIVE near-neutral-slope candidate (independent opt-out switch).
         # Default-on is limited to the strict trend/premium/volume evidence
         # path, not a global relaxation of the ordinary VWAP setup.
@@ -324,13 +328,14 @@ class VWAPProStrategy(EliteStrategy):
         # Read-only operating evidence: report effective settings, including
         # deployment-local overrides, without changing candidate admission.
         LOGGER.info(
-            "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG min_conf=%.2f max_age_s=%.2f trend_momentum_enabled=%s live_neutral_slope_enabled=%s strict_continuation=%s live_rebreak_quote_required=%s",
+            "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG min_conf=%.2f max_age_s=%.2f trend_momentum_enabled=%s live_neutral_slope_enabled=%s strict_continuation=%s live_rebreak_quote_required=%s guarded_retest_pilot=%s",
             self._early_trend_min_context_conf,
             self._early_trend_max_context_age,
             self._trend_momentum_enabled,
             self._live_neutral_slope_enabled,
             self._strict_continuation_enabled,
             self._strict_continuation_enabled and self._uses_live_entry_policy,
+            self._guarded_vwap_pilot,
             extra={"event": "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG"},
         )
 
@@ -756,9 +761,19 @@ class VWAPProStrategy(EliteStrategy):
             trend_momentum_regime = normalize_regime(
                 indicators.get("regime") or indicators.get("market_regime")
             )
-            guarded_unknown = bool(
-                _isolated_broker_replay()
-                and trend_momentum_regime is MarketRegime.UNKNOWN
+            pilot_pending = bool(
+                self._guarded_vwap_pilot
+                and trend_momentum_regime is MarketRegime.TREND
+                and indicators.get("regime_transition_pending") is True
+                and normalize_regime(indicators.get("regime_stable")) in {MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                and normalize_regime(indicators.get("regime_raw")) is MarketRegime.TREND
+            )
+            guarded_retest = bool(
+                (
+                    (self._guarded_vwap_replay or self._guarded_vwap_pilot)
+                    and trend_momentum_regime is MarketRegime.UNKNOWN
+                    or pilot_pending
+                )
                 and indicators.get("regime_guarded_vwap_retest_only") is True
                 and indicators.get("regime_gate_allowed") is True
                 and self._strict_continuation_enabled
@@ -773,7 +788,8 @@ class VWAPProStrategy(EliteStrategy):
                 and indicators.get("quote_depth_valid") is True
                 and rebreak_quote_valid
             )
-            if indicators.get("regime_guarded_vwap_retest_only") is True and not guarded_unknown:
+            guarded_unknown = guarded_retest and trend_momentum_regime is MarketRegime.UNKNOWN
+            if indicators.get("regime_guarded_vwap_retest_only") is True and not guarded_retest:
                 self._no_vote("vwap_guarded_unknown_evidence_unconfirmed")
                 return None
             if guarded_unknown:
@@ -1344,7 +1360,7 @@ class VWAPProStrategy(EliteStrategy):
                 # Defer only the body-size floor. The guarded path below
                 # cannot emit without a completed retest and executable rebreak.
                 if not momentum_continuation_confirmed and not (
-                    guarded_unknown and continuation_hold_confirmed
+                    guarded_retest and continuation_hold_confirmed
                     and slope_support and not retest_extension_candidate
                 ):
                     self._no_vote("trend_momentum_premium_not_confirmed")
@@ -1944,10 +1960,14 @@ class VWAPProStrategy(EliteStrategy):
                     self._no_vote("vwap_continuation_quality_unconfirmed")
                     return None
 
-            if guarded_unknown and (
+            if guarded_retest and (
                 setup_type != "vwap_continuation"
                 or continuation_proof != "retest_rebreak"
                 or verified_continuation_ask is None
+                or (
+                    self._guarded_vwap_pilot
+                    and (confirmed_bar is None or verified_continuation_ask > float(confirmed_bar["high"]))
+                )
             ):
                 self._no_vote("vwap_guarded_unknown_retest_required")
                 return None
@@ -2164,6 +2184,10 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_continuation_allowed_distance_fraction": continuation_allowed_distance,
                 "vwap_continuation_proof": continuation_proof,
                 "vwap_guarded_unknown_retest": guarded_unknown,
+                "vwap_guarded_pending_trend_retest": bool(guarded_retest and pilot_pending),
+                "vwap_guarded_live_symbol": symbol if guarded_retest and self._guarded_vwap_pilot else None,
+                "vwap_guarded_live_max_ask": verified_continuation_ask if guarded_retest and self._guarded_vwap_pilot else None,
+                "vwap_guarded_live_breakout_floor": max(prior_high, vwap) if guarded_retest and self._guarded_vwap_pilot else None,
                 "vwap_local_anchor_replay": self._research_local_anchor,
                 "vwap_local_anchor_admitted": local_anchor_admitted,
                 "vwap_original_thesis_anchor": original_thesis_anchor,
@@ -2321,7 +2345,7 @@ class VWAPProStrategy(EliteStrategy):
                 entry_price=current_price,
                 stop_loss=structural_stop,
                 target=structural_target,
-                quantity=self._cfg.quantity or 1,
+                quantity=1 if guarded_retest and self._guarded_vwap_pilot else self._cfg.quantity or 1,
                 strategy_name="VWAPPro",
                 metadata=metadata,
             )
