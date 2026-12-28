@@ -8,8 +8,9 @@ anchored to that same bar. Diagnostics preserve canonical failed futures
 predicates, volume alignment, bar-open/
 evaluation epochs, structural selection policy and multi-horizon evidence.
 Missing and recovered volume evidence have independent log throttles.
-Shadow continuation uses the existing bounded history to prove adjacent same-side
-candidates; this diagnostic never changes the raw or stable entry regime.
+Shadow continuation reports exact futures predicates and reserved volatility
+risk in both live and replay; bounded history confirms adjacent risk-free
+same-side candidates without changing raw or stable entry regimes.
 The live futures-led policy consumes same-minute futures price and volume;
 spot remains the independent safety reference.
 A bounded close-alignment window defers provisional classification and entry
@@ -563,14 +564,15 @@ class MarketRegimeManager:
                     "futures_range_evidence_unverified",
                     "futures_structure_unconfirmed",
                 }
-                and _isolated_broker_replay()
             ):
+                # Observe the same futures evidence in live and replay. The
+                # broker-free execution exception remains in evaluate_trade.
                 # Use the classifier's exact failed predicates. Only a noisy
                 # path with intact displacement, EMA and VWAP direction qualifies.
                 move = evidence.get("future_local_30bar_displacement_atr")
                 bars = evidence.get("future_verified_completed_bars")
                 risk = evidence.get("volatility_risk_confidence")
-                candidate = (
+                efficiency_only = (
                     evidence.get("structural_selection_policy") == "futures_led"
                     and evidence.get("futures_structure_status")
                     == "structure_ambiguous"
@@ -581,14 +583,24 @@ class MarketRegimeManager:
                     and isinstance(move, (int, float))
                     and math.isfinite(move)
                     and abs(move) >= 2.0
-                    and not isinstance(risk, bool)
-                    and risk == 0.0
                 )
+                valid_risk = (
+                    isinstance(risk, (int, float))
+                    and not isinstance(risk, bool)
+                    and math.isfinite(risk)
+                    and 0 <= risk <= 1
+                )
+                candidate = efficiency_only and valid_risk and risk == 0.0
                 evidence["shadow_continuation_status"] = (
                     "futures_efficiency_only"
                     if candidate
-                    else "directional_structure_ambiguous"
+                    else (
+                        "futures_efficiency_only_risk_reserved"
+                        if efficiency_only and valid_risk
+                        else "directional_structure_ambiguous"
+                    )
                 )
+                evidence["shadow_continuation_confirmed"] = False
                 evidence["shadow_continuation_side"] = (
                     ("CE" if move > 0 else "PE")
                     if candidate and isinstance(move, (int, float))
@@ -1173,7 +1185,7 @@ class MarketRegimeManager:
                     "future_local_efficiency=%s future_local_displacement_atr=%s "
                     "future_local_center_crossings=%s "
                     "futures_structure_status=%s futures_trend_failures=%s "
-                    "futures_range_failures=%s"
+                    "futures_range_failures=%s volatility_risk_confidence=%s"
                 ),
                 self._indicator_symbol,
                 snapshot.regime,
@@ -1228,6 +1240,7 @@ class MarketRegimeManager:
                 snapshot.adjustments.get("futures_structure_status"),
                 snapshot.adjustments.get("futures_trend_failures"),
                 snapshot.adjustments.get("futures_range_failures"),
+                snapshot.adjustments.get("volatility_risk_confidence"),
                 interval_sec=60.0,
                 extra={
                     "event": "REGIME_INPUT_VERIFICATION",
@@ -1235,6 +1248,9 @@ class MarketRegimeManager:
                     "regime": snapshot.regime,
                     "regime_reason": snapshot.reason,
                     "volume_alignment": volume_alignment,
+                    "volatility_risk_confidence": snapshot.adjustments.get(
+                        "volatility_risk_confidence"
+                    ),
                     "futures_structure_status": snapshot.adjustments.get(
                         "futures_structure_status"
                     ),
