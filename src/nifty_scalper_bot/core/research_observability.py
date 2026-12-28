@@ -2,8 +2,9 @@
 
 Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, and ORB
 decision-time scalar evidence and selected-option volume parity in journald.
-For aligned TREND VWAP distance or slope rejections, retain a completed-candle
-pair and causal volume baseline, without generating or changing a strategy vote.
+For a pending raw TREND, independently qualify a bounded, non-order local
+pullback watch. For aligned TREND VWAP distance or slope rejections, retain
+a completed-candle pair and causal volume baseline, without a strategy vote.
 Canonical bar callback: observe_completed_selected_pair checks paired selected
 closed minutes before calling sample_selected_option_parity; no strategy vote.
 Boundaries: ReplayArchive remains the only high-frequency full-depth quote tape;
@@ -24,6 +25,7 @@ from nifty_scalper_bot.core.option_volume_diagnostics import (
     _minute_key,
     describe_option_volume_evidence,
 )
+from nifty_scalper_bot.strategies.entry_evidence import canonical_max_spread_pct
 from nifty_scalper_bot.utils.logging import get_logger
 from nifty_scalper_bot.utils.symbols import normalize_symbol
 
@@ -314,7 +316,12 @@ def sample_selected_option_parity(
 
 
 def _vwap_rebreak_evidence(
-    owner: Any, symbol: str, bar_time: Any, now: datetime
+    owner: Any,
+    symbol: str,
+    bar_time: Any,
+    now: datetime,
+    *,
+    require_local_contiguous: bool = False,
 ) -> dict[str, Any]:
     """Sample the same bounded completed-history window used by VWAPPro."""
     from nifty_scalper_bot.data.normalizers import is_observed_completed_row
@@ -379,6 +386,26 @@ def _vwap_rebreak_evidence(
         _, current = observed[-1]
         if anchor - prior_ts != timedelta(minutes=1):
             return {"status": "prior_bar_not_adjacent"}
+        if require_local_contiguous:
+            # A quiet or missing recent minute cannot be replaced by an older
+            # traded observation when qualifying the early local watch.
+            recent = observed[-6:]
+            if (
+                len(recent) < 6
+                or any(values[4] <= 0 for _, values in recent)
+                or any(
+                    right[0] - left[0] != timedelta(minutes=1)
+                    for left, right in zip(recent, recent[1:])
+                )
+            ):
+                return {"status": "local_history_not_contiguous_traded"}
+            first = len(observed) - 6
+            while first > 0 and (
+                observed[first][0] - observed[first - 1][0] == timedelta(minutes=1)
+                and observed[first - 1][1][4] > 0
+            ):
+                first -= 1
+            observed = observed[first:]
         volumes = [values[4] for _, values in observed[:-1] if values[4] > 0]
         evidence: dict[str, Any] = {
             "status": "observed",
@@ -394,7 +421,7 @@ def _vwap_rebreak_evidence(
                 if math.isfinite(ratio):
                     evidence["completed_rvol"] = ratio
         at_vwap = getattr(engine, "get_session_vwap_at", None)
-        if callable(at_vwap):
+        if callable(at_vwap) and not require_local_contiguous:
             prior_vwap = _research_scalar(at_vwap(symbol, prior_ts))
             if (
                 isinstance(prior_vwap, (int, float))
@@ -405,6 +432,196 @@ def _vwap_rebreak_evidence(
         return evidence
     except Exception:  # noqa: BLE001 - passive diagnostic must not interrupt a vote
         return {"status": "history_unavailable"}
+
+
+def record_early_trend_setup_watch(
+    owner: Any,
+    *,
+    symbol: str,
+    context: Mapping[str, Any],
+    gate_reasons: tuple[str, ...],
+    at: datetime,
+) -> dict[str, Any] | None:
+    """Evaluate a real-time, non-executable local pullback during TREND confirmation.
+
+    The canonical admission decision is untouched. A qualified watch has not
+    passed the final risk, intrabar shock, affordability or broker checks.
+    """
+    proof = context.get("regime_research_proof")
+    if (
+        not isinstance(proof, Mapping)
+        or proof.get("source") != "atomic_gate_decision"
+        or proof.get("raw_regime") != "trend"
+        or proof.get("stable_regime") not in {"range", "unknown"}
+        or context.get("regime_gate_allowed") is not False
+        or context.get("regime_transition_pending") is not True
+        or {r for r in gate_reasons if not r.startswith("ctx_")}
+        != {"regime_transition_unconfirmed"}
+    ):
+        return None
+
+    def number(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            result = float(value)
+        except OverflowError:
+            return None
+        return result if math.isfinite(result) else None
+
+    if at.tzinfo is None or at.utcoffset() is None:
+        return None
+    bar = number(proof.get("raw_completed_bar_timestamp"))
+    decided = number(proof.get("gate_decided_at"))
+    updated = number(proof.get("raw_updated_at"))
+    if (
+        bar is None
+        or bar <= 0
+        or bar % 60 != 0
+        or decided is None
+        or updated is None
+        or not bar + 60 <= updated <= decided <= at.timestamp()
+        or not 60 <= at.timestamp() - bar < 120
+        or at.timestamp() - decided > 2.0
+    ):
+        return None
+    contract = normalize_symbol(symbol)
+    side = contract[-2:]
+    if side not in {"CE", "PE"} or contract != normalize_symbol(
+        str(context.get("selected_ce" if side == "CE" else "selected_pe") or "")
+    ):
+        return None
+    minute = at.astimezone(timezone.utc).replace(second=0, microsecond=0).isoformat()
+    lock = getattr(owner, "_signal_observability_lock", None)
+    if lock is None:
+        return None
+    with lock:
+        if getattr(owner, "_research_rejections_minute", None) != minute:
+            owner._research_rejections_minute = minute
+            owner._research_rejections_seen = set()
+        identity = ("EarlyTrendSetupWatch", contract)
+        if identity in owner._research_rejections_seen:
+            return None
+        owner._research_rejections_seen.add(identity)
+
+    book = {}
+    candidate = {}
+    risk = number(proof.get("volatility_risk_confidence"))
+    confidence = number(context.get("watch_direction_confidence"))
+    context_age = number(context.get("watch_direction_age_seconds"))
+    raw_side = proof.get("futures_structure_side")
+    if risk != 0.0:
+        status = "completed_hazard_unavailable_or_nonzero"
+    elif (
+        context.get("watch_direction_reason") != "spot_futures_agree"
+        or context.get("watch_direction") != side
+        or raw_side not in (None, side)
+        or confidence is None
+        or not 0.80 <= confidence <= 1.0
+        or context_age is None
+        or not 0 <= context_age <= 2.0
+    ):
+        status = "independent_direction_unconfirmed"
+    else:
+        anchor = datetime.fromtimestamp(bar, tz=timezone.utc)
+        evidence = _vwap_rebreak_evidence(
+            owner, contract, anchor, at, require_local_contiguous=True
+        )
+        prior = evidence.get("prior_ohlcv")
+        signal = evidence.get("signal_ohlcv")
+        ratio = number(evidence.get("completed_rvol"))
+        if evidence.get("status") != "observed" or not prior or not signal:
+            status = "own_completed_premium_unavailable"
+        else:
+            po, ph, pl, pc, pv = prior
+            so, sh, sl, sc, sv = signal
+            # A local pullback and confirmed rebreak, not a session-VWAP entry
+            # or momentum-only impulse. Reuse the existing close-location and
+            # completed RVOL conventions; do not optimise them here.
+            if not (
+                pv > 0
+                and sv > 0
+                and pc < po
+                and pl <= sl <= pc
+                and sc > max(so, ph)
+                and sh > sl
+                and (sc - sl) / (sh - sl) >= 0.70
+            ):
+                status = "local_pullback_rebreak_unconfirmed"
+            elif ratio is None or ratio < 1.0:
+                status = "completed_option_participation_unconfirmed"
+            else:
+                bid = number(context.get("bid"))
+                ask = number(context.get("ask"))
+                age = number(context.get("data_age_seconds"))
+                bid_qty = number(context.get("bid_qty"))
+                ask_qty = number(context.get("ask_qty"))
+                lot = number(context.get("lot_size"))
+                if (
+                    context.get("quote_source") != "runner_context"
+                    or context.get("tradable_quote") is not True
+                    or context.get("quote_depth_valid") is not True
+                    or bid is None
+                    or ask is None
+                    or not 0 < bid < ask
+                    or age is None
+                    or not 0 <= age <= 1.5
+                    or lot is None
+                    or lot <= 0
+                    or not lot.is_integer()
+                    or bid_qty is None
+                    or ask_qty is None
+                    or min(bid_qty, ask_qty) < lot
+                    or (ask - bid) / bid * 100 > canonical_max_spread_pct()
+                ):
+                    status = "full_lot_executable_book_unconfirmed"
+                else:
+                    book = {"bid": bid, "ask": ask, "lot_size": lot}
+                    if not ph < bid < ask <= sh:
+                        status = "local_breakout_lost_or_ask_chasing"
+                    else:
+                        status = "qualified_local_entry_watch"
+                        candidate = {
+                            "local_breakout": ph,
+                            "local_invalidation": pl,
+                            "completed_signal_high": sh,
+                            "completed_rvol": ratio,
+                            "gross_distance_to_invalidation": ask - pl,
+                        }
+
+    record = {
+        "v": 1,
+        "decision_at": at.isoformat(),
+        "symbol": contract,
+        "bar_timestamp": bar,
+        "status": status,
+        "scope": "non_executable_watch",
+        "risk_approved": False,
+        "regime_research_proof": {
+            key: _research_scalar(proof.get(key))
+            for key in (
+                "source",
+                "raw_regime",
+                "raw_reason",
+                "raw_symbol",
+                "raw_updated_at",
+                "raw_completed_bar_timestamp",
+                "volatility_risk_confidence",
+                "futures_structure_side",
+                "stable_regime",
+                "stable_updated_at",
+                "gate_decided_at",
+            )
+        },
+        "book": book,
+        "candidate": candidate,
+    }
+    LOGGER.info(
+        "EARLY_TREND_SETUP_WATCH %s",
+        json.dumps(record, separators=(",", ":"), allow_nan=False),
+        extra={"event": "EARLY_TREND_SETUP_WATCH", "symbol": contract},
+    )
+    return record
 
 
 def record_strategy_rejection_sample(

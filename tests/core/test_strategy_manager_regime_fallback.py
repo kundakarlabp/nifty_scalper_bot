@@ -698,3 +698,98 @@ def test_manager_releases_only_range_votes_it_did_not_forward(monkeypatch) -> No
     strategy.generate_signal = lambda *_: None
     assert manager.generate_signal(symbol, 100.0) is None
     assert calls == []
+
+
+def test_denied_transition_uses_independent_current_direction_for_watch(monkeypatch):
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.core import strategy_manager as module
+    from nifty_scalper_bot.core.market_regime import RegimeSnapshot
+    from nifty_scalper_bot.core.market_regime_manager import RegimeDecision
+
+    symbol = "NFO:NIFTY26NOV25700CE"
+    now = time.time()
+    bar = int(now // 60) * 60 - 60
+    manager = StrategyManager(
+        [], _EmptyIndicatorEngine(), None, market_regime_manager=_DeniedRegime()
+    )
+    manager._data_hub = SimpleNamespace(
+        get_active_contract_basket=lambda: {
+            "selected_ce": symbol,
+            "selected_pe": "NFO:NIFTY26NOV25700PE",
+            "futures_symbol": "NFO:NIFTY26NOVFUT",
+        },
+        get_option_contract_metadata=lambda _: {
+            "name": "NIFTY",
+            "instrument_type": "CE",
+            "lot_size": 65,
+        },
+    )
+    manager._latest_context_snapshots = {
+        role: {
+            "symbol": identity,
+            "last_tick_ts_ms": (now - 0.3) * 1000,
+            "context_market_time_valid": True,
+            "direction_bias": "CE",
+            "underlying_direction_confidence": 0.85,
+        }
+        for role, identity in (
+            ("spot_context", "NSE:NIFTY"),
+            ("futures_context", "NFO:NIFTY26NOVFUT"),
+        )
+    }
+    raw = RegimeSnapshot(
+        "NSE:NIFTY",
+        "trend",
+        0.85,
+        "futures_adx_momentum_alignment",
+        now - 0.1,
+        {"completed_bar_timestamp": bar, "volatility_risk_confidence": 0.0},
+    )
+    stable = RegimeSnapshot("NSE:NIFTY", "range", 0.9, "range", now - 60)
+    gate = RegimeDecision(
+        False,
+        ("regime_transition_unconfirmed",),
+        False,
+        now,
+        stable_snapshot=stable,
+        raw_snapshot=raw,
+    )
+    samples = []
+    range_samples = []
+    monkeypatch.setattr(
+        module,
+        "record_early_trend_setup_watch",
+        lambda _owner, **kwargs: samples.append(kwargs),
+    )
+    manager._strategies = [
+        SimpleNamespace(
+            name="RangeVWAPReclaim",
+            observe_research_excursion=lambda sym, ctx, **kwargs: range_samples.append(
+                ctx
+            ),
+        )
+    ]
+    book = {
+        "bid": 99.0,
+        "ask": 100.0,
+        "bid_qty": 65,
+        "ask_qty": 65,
+        "data_age_seconds": 0.1,
+        "tradable_quote": True,
+        "quote_depth_valid": True,
+    }
+    manager._observe_denied_range_research(
+        symbol, manager._regime_manager, runner_quote=book, gate_decision=gate
+    )
+    assert samples[0]["context"]["watch_direction_reason"] == "spot_futures_agree"
+    assert samples[0]["context"]["watch_direction"] == "CE"
+    assert samples[0]["context"]["regime_gate_allowed"] is False
+    assert len(range_samples) == 1
+    # A stale/pre-rotation futures identity cannot attest an early watch.
+    manager._latest_context_snapshots["futures_context"]["symbol"] = "NFO:NIFTY26DECFUT"
+    manager._observe_denied_range_research(
+        symbol, manager._regime_manager, runner_quote=book, gate_decision=gate
+    )
+    assert samples[-1]["context"]["watch_direction_reason"] != "spot_futures_agree"
+    assert len(range_samples) == 2
