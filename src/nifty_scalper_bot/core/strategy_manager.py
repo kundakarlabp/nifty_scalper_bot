@@ -17,6 +17,7 @@ Runtime role:
   Preserve the runner book for denied research without a quote pull.
   Share shadow metadata extraction across allowed and denied contexts.
   Preserve the atomic regime-decision evidence in research-only observations.
+  Evaluate a local premium watch during raw TREND confirmation without order permission.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
   decisions for trace-matched runner attribution without changing admission.
@@ -97,6 +98,7 @@ from nifty_scalper_bot.core.market_regime import RegimeSnapshot
 from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager, RegimeDecision
 from nifty_scalper_bot.core.option_volume_diagnostics import describe_option_volume_evidence
 from nifty_scalper_bot.core.research_observability import (
+    record_early_trend_setup_watch,
     record_strategy_rejection_sample,
 )
 from nifty_scalper_bot.core.strategy_live_safety import apply_patches as _apply_strategy_live_safety
@@ -3095,6 +3097,62 @@ class StrategyManager(_BaseStrategyManager):
                         and not isinstance(raw_lot, bool)
                     ):
                         context["lot_size"] = int(lot_size)
+            if (
+                gate_decision is not None
+                and not gate_decision.allowed
+                and not gate_decision.bypassed
+                and blocked_reason == "canonical_regime_gate_block"
+                and normalize_regime(raw_name) is MarketRegime.TREND
+                and normalize_regime(stable_name) in {MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                and {reason for reason in gate_decision.reasons if not reason.startswith("ctx_")} == {"regime_transition_unconfirmed"}
+            ):
+                try:
+                    # Only classified, fresh, active-contract snapshots qualify.
+                    # The canonical direction arbiter remains the single authority;
+                    # do not derive a new direction from option prices or raw ADX.
+                    at = context["decision_at"]
+                    snapshots = getattr(self, "_latest_context_snapshots", {})
+                    observations = []
+                    pending_reversal = False
+                    for role, expected_symbol in (("spot_context", "NSE:NIFTY"), ("futures_context", future)):
+                        ctx = snapshots.get(role, {})
+                        if not isinstance(ctx, t.Mapping):
+                            ctx = {}
+                        valid_identity = (
+                            normalize_symbol(str(ctx.get("symbol") or "")) == expected_symbol
+                        )
+                        tick_ms = _safe_float_value(ctx.get("last_tick_ts_ms"))
+                        fresh = (
+                            valid_identity and tick_ms is not None
+                            and isfinite(tick_ms) and tick_ms > 10_000_000_000
+                            and 0 <= at.timestamp() - tick_ms / 1000 <= 2.0
+                            and _context_snapshot_fresh(ctx, max_age_seconds=2.0, now_ts=at.timestamp())
+                        )
+                        pending_reversal |= bool(fresh and ctx.get("direction_reversal_candidate"))
+                        direction = str(ctx.get("direction_bias") or ctx.get("underlying_direction_bias") or "").upper()
+                        confidence = _safe_float_value(ctx.get("underlying_direction_confidence"))
+                        age_s = self._context_tick_age_seconds(ctx) if fresh else None
+                        if (
+                            fresh and direction in {"CE", "PE"}
+                            and confidence is not None and isfinite(confidence)
+                            and 0 <= confidence <= 1
+                            and age_s is not None and isfinite(age_s) and 0 <= age_s <= 2
+                        ):
+                            observations.append(UnderlyingDirectionObservation(direction, confidence, age_s, role))
+                        else:
+                            observations.append(None)
+                    resolved = arbitrate_underlying_direction(*observations, pending_reversal=pending_reversal)
+                    context.update({
+                        "watch_direction_reason": resolved.reason,
+                        "watch_direction": resolved.executable_bias,
+                        "watch_direction_confidence": resolved.observation.confidence if resolved.observation is not None else None,
+                        "watch_direction_age_seconds": resolved.context_age_seconds,
+                    })
+                    record_early_trend_setup_watch(self, symbol=symbol, context=context, gate_reasons=gate_decision.reasons, at=at)
+                except Exception as exc:
+                    log_throttled(log, f"early_trend_watch_failed:{symbol}",
+                        "EARLY_TREND_WATCH_FAILED symbol=%s error_type=%s", symbol, type(exc).__name__,
+                        interval_sec=60.0, level=logging.WARNING)
             for strategy in self._strategies:
                 if getattr(strategy, "name", "") != "RangeVWAPReclaim":
                     continue

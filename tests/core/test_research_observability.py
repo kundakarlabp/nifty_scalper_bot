@@ -418,3 +418,183 @@ def test_vwap_rebreak_evidence_omits_rvol_when_baseline_is_short() -> None:
     evidence = sample["vwap_rebreak_evidence"]
     assert evidence["baseline_count"] == 1
     assert "completed_rvol" not in evidence
+
+
+def _early_watch_fixture(side="CE"):
+    symbol = CE if side == "CE" else PE
+    bar = STAMP + timedelta(minutes=6)
+    at = bar + timedelta(minutes=1, seconds=1)
+    rows = [_bar(100, STAMP + timedelta(minutes=i)) for i in range(7)]
+    rows[-2].update(open=11.0, high=11.2, low=9.5, close=10.0)
+    rows[-1].update(open=10.0, high=12.5, low=9.8, close=12.2, volume=150)
+    owner = _owner({symbol: rows}, {})
+    context = {
+        "selected_ce": CE,
+        "selected_pe": PE,
+        "regime_gate_allowed": False,
+        "regime_transition_pending": True,
+        "regime_research_proof": {
+            "source": "atomic_gate_decision",
+            "raw_regime": "trend",
+            "stable_regime": "range",
+            "raw_completed_bar_timestamp": bar.timestamp(),
+            "raw_updated_at": at.timestamp() - 0.8,
+            "gate_decided_at": at.timestamp() - 0.1,
+            "volatility_risk_confidence": 0.0,
+            "futures_structure_side": None,
+        },
+        "watch_direction_reason": "spot_futures_agree",
+        "watch_direction": side,
+        "watch_direction_confidence": 0.85,
+        "watch_direction_age_seconds": 1.0,
+        "quote_source": "runner_context",
+        "tradable_quote": True,
+        "quote_depth_valid": True,
+        "bid": 11.8,
+        "ask": 12.0,
+        "bid_qty": 130,
+        "ask_qty": 130,
+        "lot_size": 65,
+        "data_age_seconds": 0.2,
+    }
+    return owner, symbol, at, rows, context
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_early_trend_qualifies_local_setup_without_strategy_or_order_permission(
+    side, monkeypatch, caplog
+):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture(side)
+    with caplog.at_level(logging.INFO):
+        record = research.record_early_trend_setup_watch(
+            owner,
+            symbol=symbol,
+            context=context,
+            gate_reasons=("regime_transition_unconfirmed", "ctx_symbol"),
+            at=at,
+        )
+        assert (
+            research.record_early_trend_setup_watch(
+                owner,
+                symbol=symbol,
+                context=context,
+                gate_reasons=("regime_transition_unconfirmed",),
+                at=at,
+            )
+            is None
+        )
+    assert record["status"] == "qualified_local_entry_watch"
+    assert record["scope"] == "non_executable_watch"
+    assert record["risk_approved"] is False
+    assert record["candidate"]["local_breakout"] == 11.2
+    assert record["candidate"]["local_invalidation"] == 9.5
+    assert record["candidate"]["completed_rvol"] == 1.5
+    assert caplog.text.count("EARLY_TREND_SETUP_WATCH") == 1
+
+
+@pytest.mark.parametrize(
+    "patch,status",
+    [
+        ({"watch_direction": "PE"}, "independent_direction_unconfirmed"),
+        ({"watch_direction_age_seconds": 2.1}, "independent_direction_unconfirmed"),
+        (
+            {"watch_direction_reason": "single_fresh_underlying_source"},
+            "independent_direction_unconfirmed",
+        ),
+        ({"ask": 13.0, "bid": 12.8}, "local_breakout_lost_or_ask_chasing"),
+        ({"bid": 11.1, "ask": 11.2}, "local_breakout_lost_or_ask_chasing"),
+        ({"ask_qty": 64}, "full_lot_executable_book_unconfirmed"),
+        ({"data_age_seconds": True}, "full_lot_executable_book_unconfirmed"),
+    ],
+)
+def test_early_trend_watch_rejects_unqualified_direction_and_quote(
+    patch, status, monkeypatch
+):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture()
+    record = research.record_early_trend_setup_watch(
+        owner,
+        symbol=symbol,
+        context={**context, **patch},
+        gate_reasons=("regime_transition_unconfirmed",),
+        at=at,
+    )
+    assert record["status"] == status
+    assert record["risk_approved"] is False
+    assert record["candidate"] == {}
+
+
+@pytest.mark.parametrize("reserve", [None, True, "0", float("nan"), 0.01])
+def test_early_trend_watch_does_not_infer_zero_hazard(reserve):
+    from nifty_scalper_bot.core import research_observability as research
+
+    owner, symbol, at, _, context = _early_watch_fixture()
+    context["regime_research_proof"]["volatility_risk_confidence"] = reserve
+    record = research.record_early_trend_setup_watch(
+        owner,
+        symbol=symbol,
+        context=context,
+        gate_reasons=("regime_transition_unconfirmed",),
+        at=at,
+    )
+    assert record["status"] == "completed_hazard_unavailable_or_nonzero"
+    assert record["candidate"] == {}
+
+
+@pytest.mark.parametrize("change", ["forming", "gap", "no_rebreak", "low_rvol"])
+def test_early_trend_watch_requires_contiguous_own_traded_bars(change, monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, rows, context = _early_watch_fixture()
+    if change == "forming":
+        rows[-1]["is_complete"] = False
+    elif change == "gap":
+        del rows[-3]
+    elif change == "no_rebreak":
+        rows[-1]["close"] = 11.1
+    else:
+        rows[-1]["volume"] = 50
+    record = research.record_early_trend_setup_watch(
+        owner,
+        symbol=symbol,
+        context=context,
+        gate_reasons=("regime_transition_unconfirmed",),
+        at=at,
+    )
+    assert record["status"] != "qualified_local_entry_watch"
+    assert record["candidate"] == {}
+
+
+def test_early_trend_watch_never_interprets_other_blockers_as_transition():
+    from nifty_scalper_bot.core import research_observability as research
+
+    owner, symbol, at, _, context = _early_watch_fixture()
+    assert (
+        research.record_early_trend_setup_watch(
+            owner,
+            symbol=symbol,
+            context=context,
+            gate_reasons=(
+                "regime_transition_unconfirmed",
+                "regime_volume_alignment_pending",
+            ),
+            at=at,
+        )
+        is None
+    )
+    assert (
+        research.record_early_trend_setup_watch(
+            owner,
+            symbol=symbol,
+            context=context,
+            gate_reasons=("regime_transition_unconfirmed",),
+            at=at + timedelta(minutes=1),
+        )
+        is None
+    )
