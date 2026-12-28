@@ -17,13 +17,13 @@ def _context(pct: float, *, balance_valid: bool = True):
     )
 
 
-def test_effective_risk_reports_canonical_five_percent_without_reconfiguring() -> None:
-    ctx = _context(5.0)
+def test_effective_risk_reports_canonical_eight_percent_without_reconfiguring() -> None:
+    ctx = _context(8.0)
     before = ctx.risk_manager.settings.per_trade_risk_pct
     result = _effective_risk_policy_status(ctx)
     assert result["known"] is True
-    assert result["per_trade_risk_pct"] == 5.0
-    assert result["per_trade_budget_rupees"] == 808.17
+    assert result["per_trade_risk_pct"] == 8.0
+    assert result["per_trade_budget_rupees"] == 1293.08
     assert result["max_day_loss_rupees"] == 808.17
     assert result["source"] == "github_policy_or_equal_override"
     assert result["authority"] == "RiskManager"

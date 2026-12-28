@@ -179,16 +179,16 @@ def test_affordability_exposes_cost_adjusted_daily_loss_accounting() -> None:
 @pytest.mark.parametrize(
     "day_loss, affordable", [(0.0, False), (500.0, False), (741.465, False)]
 )
-def test_live_risk_envelope_reserves_stop_limit_buffer_within_daily_cap(
+def test_historical_five_percent_envelope_reserves_stop_limit_buffer(
     day_loss, affordable
 ):
     balance = 14_829.30
     manager = _order_manager(
-        max_day_loss=balance * float(LIVE_DAILY_LOSS_PCT) / 100.0,
+        max_day_loss=balance * 0.05,
         day_loss=day_loss,
     )
     manager._risk_manager.account_balance = balance
-    manager._risk_manager.settings.per_trade_risk_pct = float(LIVE_PER_TRADE_RISK_PCT)
+    manager._risk_manager.settings.per_trade_risk_pct = 5.0
     decision = evaluate_minimum_lot_affordability(
         symbol="NFO:NIFTY2692223300CE",
         quote={"bid": 119.55, "ask": 119.80},
@@ -203,6 +203,42 @@ def test_live_risk_envelope_reserves_stop_limit_buffer_within_daily_cap(
     assert (
         decision.plan_stop_limit_cost_inclusive_risk
         > decision.effective_one_lot_risk_budget
+    )
+    assert decision.affordable is affordable
+
+
+@pytest.mark.parametrize(
+    "day_loss, expected_budget, affordable",
+    [
+        (0.0, 1135.48, True),
+        (300.0, 1119.35, True),
+        (800.0, 619.35, False),
+        (1419.35, 0.0, False),
+    ],
+)
+def test_requested_policy_still_binds_risk_and_remaining_day_budget(
+    day_loss, expected_budget, affordable
+) -> None:
+    balance = 14_193.50
+    manager = _order_manager(
+        max_day_loss=balance * float(LIVE_DAILY_LOSS_PCT) / 100.0,
+        day_loss=day_loss,
+    )
+    manager._risk_manager.account_balance = balance
+    manager._risk_manager.settings.per_trade_risk_pct = float(LIVE_PER_TRADE_RISK_PCT)
+    decision = evaluate_minimum_lot_affordability(
+        symbol="NFO:NIFTY2692223300PE",
+        quote={"bid": 76.2, "ask": 76.4},
+        order_manager=manager,
+        fallback_balance=balance,
+        plan_entry_price=76.4,
+        plan_stop_loss=68.8,
+    )
+    assert decision.per_trade_risk_budget == pytest.approx(1135.48)
+    assert decision.max_daily_loss == pytest.approx(1419.35)
+    assert decision.effective_one_lot_risk_budget == pytest.approx(expected_budget)
+    assert (
+        decision.plan_stop_limit_cost_inclusive_risk > decision.plan_cost_inclusive_risk
     )
     assert decision.affordable is affordable
 
