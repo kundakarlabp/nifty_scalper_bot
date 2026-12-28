@@ -150,8 +150,9 @@ def test_desired_only_subscription_is_not_ready(monkeypatch):
         "bid": 99,
         "ask": 101,
         "depth_available": True,
+        "tick_age_ms": 100,
     }
-    runner._is_option_symbol_tick_fresh = lambda sym, max_age_s=60.0: True
+    runner._is_tradable_symbol = lambda sym: True
     runner._selected_option_has_real_depth = lambda sym: True
     runner._required_bars_for_symbol = lambda sym: 50
     snap = runner._option_side_readiness_snapshot()
@@ -181,8 +182,9 @@ def test_current_generation_fresh_tick_can_prove_subscription(monkeypatch):
         "bid": 99,
         "ask": 101,
         "depth_available": True,
+        "tick_age_ms": 100,
     }
-    runner._is_option_symbol_tick_fresh = lambda sym, max_age_s=60.0: True
+    runner._is_tradable_symbol = lambda sym: True
     runner._selected_option_has_real_depth = lambda sym: True
     runner._required_bars_for_symbol = lambda sym: 50
     assert runner._option_side_readiness_snapshot()["CE"].subscribed is True
@@ -674,8 +676,9 @@ def test_readiness_snapshot_handles_none_mdm_mappings_fail_closed():
         "bid": 99,
         "ask": 101,
         "depth_available": True,
+        "tick_age_ms": 100,
     }
-    runner._is_option_symbol_tick_fresh = lambda sym, max_age_s=60.0: True
+    runner._is_tradable_symbol = lambda sym: True
     runner._selected_option_has_real_depth = lambda sym: True
     runner._required_bars_for_symbol = lambda sym: 50
     snap = runner._option_side_readiness_snapshot()
@@ -1431,3 +1434,87 @@ def test_verified_neutral_range_manager_vote_reaches_final_cash_risk_check(
     else:
         assert not result.accepted
         assert runner._order_manager.plans == []
+
+
+@pytest.mark.parametrize(
+    ("first_age_ms", "second_age_ms", "expected"),
+    [(100, 61000, True), (61000, 100, False)],
+)
+def test_candidate_readiness_uses_same_quote_for_price_and_age(
+    monkeypatch, first_age_ms, second_age_ms, expected
+):
+    """A changed quote must not lend its age to a different BBO."""
+    runner = _runner()
+    symbol = "NFO:NIFTY26D2926000CE"
+    runner._active_selected_pe = None
+    runner._current_active_contract_selection = lambda: SimpleNamespace(
+        selected_ce=symbol, selected_pe=None
+    )
+    runner._market_data = SimpleNamespace(
+        _token_by_symbol={symbol: 123},
+        _desired_tokens={123},
+        _confirmed_subscriptions={123},
+    )
+    runner._indicator_engine = SimpleNamespace(get_history=lambda _: [1] * 5)
+    runner._required_bars_for_symbol = lambda _: 5
+    monkeypatch.setenv("REQUIRE_FULL_DEPTH_FOR_EXECUTION", "false")
+    monkeypatch.setenv("SPREAD_MAX_PCT", "12.5")
+    seen = []
+    quotes = iter(
+        [
+            {"ltp": 100, "bid": 99, "ask": 101, "tick_age_ms": first_age_ms},
+            {"ltp": 100, "bid": 95, "ask": 105, "tick_age_ms": second_age_ms},
+        ]
+    )
+
+    def read_quote(candidate):
+        seen.append(candidate)
+        return next(quotes)
+
+    runner._get_cached_quote_for_live_entry = read_quote
+    ready = runner._option_side_readiness_snapshot()["CE"]
+    assert ready.quote_fresh is expected
+    assert ready.executable is expected
+    assert seen == [symbol]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"tick_age_ms": 100, "tradable_quote": False},
+        {"tick_age_ms": 100, "hard_readiness_eligible": False},
+        {"timestamp_ms": 9999999999999, "tick_age_ms": 100},
+        {"tick_age_ms": -100},
+        {},
+    ],
+)
+def test_candidate_readiness_does_not_borrow_time_or_override_negative_quote(
+    monkeypatch, invalid
+):
+    runner = _runner()
+    symbol = "NFO:NIFTY26D2926000CE"
+    runner._active_selected_pe = None
+    runner._current_active_contract_selection = lambda: SimpleNamespace(
+        selected_ce=symbol, selected_pe=None
+    )
+    runner._market_data = SimpleNamespace(
+        _token_by_symbol={symbol: 123},
+        _desired_tokens={123},
+        _confirmed_subscriptions={123},
+        time_since_last_tick=lambda _: 0.1,
+    )
+    runner._data_hub = None
+    runner._indicator_engine = SimpleNamespace(get_history=lambda _: [1] * 5)
+    runner._required_bars_for_symbol = lambda _: 5
+    monkeypatch.setenv("REQUIRE_FULL_DEPTH_FOR_EXECUTION", "false")
+    monkeypatch.setenv("SPREAD_MAX_PCT", "12.5")
+    runner._get_cached_quote_for_live_entry = lambda _: {
+        "ltp": 100,
+        "bid": 99,
+        "ask": 101,
+        **invalid,
+    }
+    ready = runner._option_side_readiness_snapshot()["CE"]
+    assert not ready.quote_fresh
+    assert not ready.executable
+    assert "quote_missing" in ready.blockers

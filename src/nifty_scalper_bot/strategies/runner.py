@@ -68,6 +68,8 @@ Runtime role:
   identity stays unchanged. Dropped or transferred contracts fail closed.
 - Final candidate readiness applies to the exact selected or near-ATM option,
   not just current ATM pointers; an unverified alternative cannot skip it.
+  Readiness uses one cached quote for BBO, spread, age and tradability proof;
+  an unrelated tick clock or subsequent quote cannot certify an older BBO.
 - Rechecks the canonical regime gate immediately before live entry submission;
   the broker-free guarded VWAP probe must carry the completed retest proof.
 - Gap repair imports complete, valid observed cached bars only; never invents
@@ -11051,21 +11053,24 @@ class StrategyRunner:
                 isinstance(quote, Mapping)
                 and (quote.get("depth_available") or quote.get("depth"))
             )
-            if sym and quote and self._is_option_symbol_tick_fresh(sym, max_age_s=60.0):
-                bid, ask, spread, _source = resolve_quote_bid_ask_spread(quote)
+            if sym and quote and self._is_tradable_symbol(sym):
+                # Price, spread and age must describe the same quote version.
+                # Do not borrow freshness from a subsequent cache read or a
+                # symbol-level tick clock that cannot attest this exact BBO.
+                quote_proof = evaluate_execution_quote(
+                    sym,
+                    quote,
+                    live_mode=True,
+                    max_tick_age_ms=60_000.0,
+                    max_spread_pct=max_boot_spread,
+                    require_depth=False,
+                    min_real_ticks_last_60s=0,
+                )
                 ltp = (
                     _extract_float(quote, "ltp", "last_price", "last_traded_price")
                     or 0.0
                 )
-                quote_fresh = bool(
-                    ltp > 0
-                    and bid is not None
-                    and ask is not None
-                    and bid > 0
-                    and ask > bid
-                    and spread is not None
-                    and spread <= max_boot_spread
-                )
+                quote_fresh = bool(ltp > 0 and quote_proof.allowed)
             if require_depth:
                 depth_ready = bool(sym and self._selected_option_has_real_depth(sym))
             requested = bool(token is not None and token in desired_tokens)
