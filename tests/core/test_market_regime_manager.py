@@ -379,3 +379,56 @@ def test_guarded_unknown_vwap_requires_isolated_adjacent_structural_evidence(
     assert not check_futures(volatility_risk_confidence=0.1)
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     assert not check_futures()
+
+
+def test_live_futures_continuation_diagnostic_does_not_admit_unknown(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    now = 1_800_000_125.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    context = {"symbol": "NFO:NIFTY2691523400CE", "vwap_retest_probe": True}
+    for risk, expected, confirmed in (
+        (0.0, "futures_efficiency_only", True),
+        (0.70, "futures_efficiency_only_risk_reserved", False),
+        (None, "directional_structure_ambiguous", False),
+    ):
+        manager = MarketRegimeManager(
+            MarketRegimeDetector(),
+            regime_settings={"require_completed_evidence": True},
+            transition_confirmations=2,
+        )
+        for age in (125, 65):
+            stamp = now - age
+            sample = RegimeSnapshot(
+                symbol="NIFTY",
+                regime="unknown",
+                confidence=0.0,
+                reason=(
+                    "futures_range_evidence_unverified"
+                    if risk == 0.0
+                    else "futures_structure_unconfirmed"
+                ),
+                updated_at=stamp + 60,
+                adjustments={
+                    "completed_bar_timestamp": stamp,
+                    "structural_selection_policy": "futures_led",
+                    "futures_structure_status": "structure_ambiguous",
+                    "futures_trend_failures": ("efficiency",),
+                    "future_verified_completed_bars": 63,
+                    "future_local_30bar_displacement_atr": 2.835,
+                    "shadow_continuation_status": "directional_structure_ambiguous",
+                    "shadow_continuation_side": None,
+                    "volatility_risk_confidence": risk,
+                },
+            )
+            manager.ingest_snapshot(sample)
+            assert not manager.can_trade(context=context)
+        observed = manager.get_raw_snapshot()
+        assert observed is not None
+        assert observed.regime == "unknown"
+        assert observed.adjustments["shadow_continuation_status"] == expected
+        assert (
+            bool(observed.adjustments.get("shadow_continuation_confirmed")) == confirmed
+        )
