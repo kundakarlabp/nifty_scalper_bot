@@ -214,6 +214,71 @@ def test_dropped_capture_and_wrong_sha_fail_closed(tmp_path, monkeypatch):
         audit.audit_original_session(session, db)
 
 
+def test_partial_epoch_audit_excludes_lost_run_and_retains_original_index(
+    tmp_path, monkeypatch
+):
+    session, runs, times = _two_run_source(tmp_path)
+    db = tmp_path / "trades.db"
+    db.touch()
+    zero = {"dropped": 0, "coalesced": 0, "legacy_queue_dropped": 0}
+    for index, run in enumerate(runs):
+        path = session.parent / f"{run}.integrity.json"
+        meta = json.loads(path.read_text())
+        meta["upstream_start"] = zero
+        meta["upstream_latest"] = {**zero, "coalesced": 1 - index}
+        path.write_text(json.dumps(meta))
+    before = hashlib.sha256(session.read_bytes()).hexdigest()
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setattr(
+        audit,
+        "load_candidate_decision_rows",
+        lambda _db: [_row(times[0], _CE1), _row(times[1], _CE2)],
+    )
+    with pytest.raises(ValueError, match="replay_capture_upstream_loss"):
+        audit.audit_original_session(session, db, expected_uncompressed_sha256=before)
+    with pytest.raises(ValueError, match="epoch_audit_partial_requires_source_sha256"):
+        audit.audit_original_session(session, db, allow_partial_epochs=True)
+    result = audit.audit_original_session(
+        session, db, expected_uncompressed_sha256=before, allow_partial_epochs=True
+    )
+    assert result["status"] == "analysed_partial_research_only"
+    assert result["original_epoch_count"] == 2
+    assert result["analysed_epoch_count"] == 1
+    assert result["epochs"][0]["epoch_index"] == 2
+    assert result["epochs"][0]["run_id"] == runs[1]
+    assert result["unavailable_epochs"][0]["epoch_index"] == 1
+    assert result["unavailable_epochs"][0]["run_id"] == runs[0]
+    assert (
+        result["unavailable_epochs"][0]["error_code"] == "replay_capture_upstream_loss"
+    )
+    assert result["journal_unassigned_same_day_decision_rows"] == {
+        "decision_in_unavailable_recording_epoch": 1,
+    }
+    assert result["journal_assigned_same_epoch_decision_rows"] == 1
+    assert all(o["run_id"] == runs[1] for o in result["outcomes"])
+    assert result["promotion_eligible"] is False
+    assert hashlib.sha256(session.read_bytes()).hexdigest() == before
+    second_sidecar = session.parent / f"{runs[1]}.integrity.json"
+    second_metadata = json.loads(second_sidecar.read_text())
+    original_second_metadata = dict(second_metadata)
+    second_metadata.pop("upstream_latest")
+    second_sidecar.write_text(json.dumps(second_metadata))
+    with pytest.raises(ValueError, match="epoch_audit_no_valid_epochs"):
+        audit.audit_original_session(
+            session, db, expected_uncompressed_sha256=before, allow_partial_epochs=True
+        )
+    second_sidecar.write_text(json.dumps(original_second_metadata))
+    # Writer corruption remains a whole-source failure in partial mode.
+    bad_sidecar = session.parent / f"{runs[0]}.integrity.json"
+    metadata = json.loads(bad_sidecar.read_text())
+    metadata["dropped"] = 1
+    bad_sidecar.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="replay_capture_incomplete"):
+        audit.audit_original_session(
+            session, db, expected_uncompressed_sha256=before, allow_partial_epochs=True
+        )
+
+
 def test_research_only_without_local_evidence(tmp_path, monkeypatch):
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     with pytest.raises(ValueError, match="epoch_audit_requires_shadow"):

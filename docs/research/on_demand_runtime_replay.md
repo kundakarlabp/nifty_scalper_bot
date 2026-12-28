@@ -430,3 +430,17 @@ From 30 bars both runs use the identical 30-bar policy. No prior-day indicator
 seed or new live setting is introduced. Report distinct candidate structural
 trend bar timestamps, actual strategy evaluations, fills, fees and drawdown;
 fixture tests do not establish profitability.
+
+### Source-pinned partial original-epoch audit
+
+The existing `epoch_audit` manifest optionally accepts the boolean
+`"allow_partial_epochs": true` for a completed, uncompressed-SHA-pinned day.
+The strict default is unchanged. This research-only option uses the existing
+gap-aware partitioner to exclude any run with upstream loss or unverified
+accounting, while keeping original epoch numbers and explicit exclusion
+reasons/time spans. Writer corruption, missing writer sidecars, source changes,
+overlapping epochs, or absence of any valid epoch still fail closed. Same-day
+decisions in excluded epochs are accounted for separately, not reassigned.
+The worker exports a `partial` state, actual analysed and original epoch
+counts, and bounded exclusion metadata; full completion and promotion flags
+remain false. No missing market observations are reconstructed.

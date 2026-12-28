@@ -19,7 +19,8 @@ Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
 retained readiness/evaluation counters, original-epoch audit status, bounded
-full-book rejection counts and tape digests, and recovered timely-only episode
+full-book rejection counts and tape digests, explicitly unavailable original
+epoch identities/spans in partial audits, and recovered timely-only episode
 rows with reconciled full-epoch quote markout sums and bounded paired sweep
 entry-delay aggregates. Export bounded selected-versus-fixed-OTM strike
 aggregates for common cash-eligible quote paths, not risk eligibility, raw
@@ -1684,6 +1685,27 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             and expected == source
         )
         header = fields(status, ("id", "start", "end", "state", "error_code"))
+        raw_unavailable = audit.get("unavailable_epochs")
+        unavailable_epochs = (
+            [
+                fields(
+                    row,
+                    (
+                        "run_id",
+                        "epoch_index",
+                        "error_code",
+                        "first_observed_ts",
+                        "last_observed_ts",
+                    ),
+                )
+                for row in raw_unavailable[:16]
+                if isinstance(row, Mapping)
+            ]
+            if isinstance(raw_unavailable, list)
+            and hash_verified
+            and audit.get("original_writer_integrity_verified") is True
+            else []
+        )
         header.update(
             fields(
                 audit,
@@ -1691,6 +1713,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     "session_date_ist",
                     "source_uncompressed_sha256",
                     "original_epoch_count",
+                    "analysed_epoch_count",
                     "original_writer_integrity_verified",
                     "journal_same_day_decision_rows",
                     "journal_assigned_same_epoch_decision_rows",
@@ -1702,9 +1725,19 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 status.get("state") == "completed"
                 and status.get("epoch_audit_completed") is True
                 and hash_verified
+                and not raw_unavailable
             ),
+            epoch_audit_partial=(
+                status.get("state") == "partial"
+                and status.get("epoch_audit_partial") is True
+                and hash_verified
+                and bool(unavailable_epochs)
+            ),
+            unavailable_epochs=unavailable_epochs,
             source_hash_verified=hash_verified,
-            requested_work_completed=status.get("requested_work_completed") is True,
+            requested_work_completed=status.get("requested_work_completed") is True
+            and status.get("state") == "completed"
+            and not raw_unavailable,
             runtime_replay_completed=False,
             actual_broker_fills_verified=False,
             promotion_eligible=False,
@@ -1721,6 +1754,8 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 epoch,
                 (
                     "epoch_index",
+                    "first_observed_ts",
+                    "last_observed_ts",
                     "run_id",
                     "archive_sha256",
                     "event_count",

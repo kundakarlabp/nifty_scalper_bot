@@ -1,7 +1,8 @@
 {
-  "id": "research-20261224-strike-pair-20261227",
+  "id": "research-20261228-partial-epoch-pair-20261228",
   "days": 1,
   "mode": "epoch_audit",
-  "session_date": "2026-12-24",
-  "expected_uncompressed_sha256": "5a2440f88c85cca242f44890b39a880e25ab9f8ef5d9f3f21ff7c4d1c7954a86"
+  "session_date": "2026-12-28",
+  "expected_uncompressed_sha256": "17a87da6a9f2d8afcf06ed2bedd6dc980e6ed803c07a643b028068905e4c0373",
+  "allow_partial_epochs": true
 }
