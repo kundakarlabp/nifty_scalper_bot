@@ -442,6 +442,35 @@ def test_canonical_regime_denial_still_observes_selected_contract() -> None:
     assert kwargs["blocked_reason"] == "canonical_regime_gate_block"
     assert "bid" not in context
     assert context["lot_size"] == 65
+    assert context["regime_research_proof"] is None
+    from nifty_scalper_bot.core.market_regime import RegimeSnapshot
+    from nifty_scalper_bot.core.market_regime_manager import RegimeDecision
+
+    raw = RegimeSnapshot(
+        "NSE:NIFTY",
+        "trend",
+        0.8,
+        "futures_adx_momentum_alignment",
+        120.0,
+        {"completed_bar_timestamp": 60.0, "volatility_risk_confidence": 0.0},
+    )
+    stable = RegimeSnapshot("NSE:NIFTY", "range", 0.9, "range", 60.0)
+    gate = RegimeDecision(
+        False,
+        ("regime_transition_pending",),
+        False,
+        121.0,
+        stable_snapshot=stable,
+        raw_snapshot=raw,
+    )
+    manager._observe_denied_range_research(
+        symbol, manager._regime_manager, gate_decision=gate
+    )
+    _, sample, _ = observed.pop()
+    assert sample["regime_transition_pending"] is True
+    assert sample["regime_research_proof"]["volatility_risk_confidence"] == 0.0
+    assert sample["regime_research_proof"]["raw_completed_bar_timestamp"] == 60.0
+    assert sample["regime_research_proof"]["futures_structure_side"] is None
     book = {
         "bid": 99.0,
         "ask": 100.0,
@@ -486,6 +515,60 @@ def test_canonical_regime_denial_still_observes_selected_contract() -> None:
     assert context["regime_gate_allowed"] is True
     assert context["lot_size"] == 65
     assert kwargs["blocked_reason"] == "strategy_regime_ineligible"
+
+
+def test_research_observation_requires_atomic_gate_snapshot() -> None:
+    from nifty_scalper_bot.core.market_regime import RegimeSnapshot
+    from nifty_scalper_bot.core.market_regime_manager import RegimeDecision
+
+    raw = RegimeSnapshot(
+        "NSE:NIFTY",
+        "trend",
+        0.8,
+        "futures_adx_momentum_alignment",
+        120.0,
+        {
+            "completed_bar_timestamp": 60.0,
+            "volatility_risk_confidence": 0.0,
+            "futures_structure_side": "CE",
+        },
+    )
+    stable = RegimeSnapshot("NSE:NIFTY", "range", 0.9, "range", 60.0)
+    gate = RegimeDecision(
+        False,
+        ("regime_transition_pending",),
+        False,
+        121.0,
+        raw_snapshot=raw,
+        stable_snapshot=stable,
+    )
+    proof = StrategyManager._regime_shadow_context(raw, gate)["regime_research_proof"]
+    assert proof == {
+        "source": "atomic_gate_decision",
+        "raw_regime": "trend",
+        "raw_reason": "futures_adx_momentum_alignment",
+        "raw_symbol": "NSE:NIFTY",
+        "raw_updated_at": 120.0,
+        "raw_completed_bar_timestamp": 60.0,
+        "volatility_risk_confidence": 0.0,
+        "futures_structure_side": "CE",
+        "stable_regime": "range",
+        "stable_updated_at": 60.0,
+        "gate_decided_at": 121.0,
+    }
+    assert StrategyManager._regime_shadow_context(raw)["regime_research_proof"] is None
+    assert (
+        StrategyManager._regime_shadow_context(stable, gate)["regime_research_proof"]
+        is None
+    )
+    for bad in (None, True, "0", float("nan"), float("inf"), -1.0, 2.0):
+        raw.adjustments["volatility_risk_confidence"] = bad
+        raw.adjustments["futures_structure_side"] = "unknown"
+        proof = StrategyManager._regime_shadow_context(raw, gate)[
+            "regime_research_proof"
+        ]
+        assert proof["volatility_risk_confidence"] is None
+        assert proof["futures_structure_side"] is None
 
 
 def test_denied_range_observation_uses_authoritative_basket_lot() -> None:

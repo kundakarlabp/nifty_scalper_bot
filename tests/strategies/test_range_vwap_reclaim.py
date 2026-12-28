@@ -626,6 +626,27 @@ def test_local_regime_is_logged_without_session_excursion(caplog) -> None:
     data[-2] = dict(data[-3], timestamp=data[-2]["timestamp"])
     strategy = RangeVWAPReclaimStrategy(RangeVWAPReclaimStrategyConfig(), History(data))
     context = indicators(regime="TREND", regime_raw="trend", regime_gate_allowed=True)
+    from nifty_scalper_bot.core.market_regime import RegimeSnapshot
+    from nifty_scalper_bot.core.market_regime_manager import RegimeDecision
+    from nifty_scalper_bot.core.strategy_manager import StrategyManager
+
+    raw = RegimeSnapshot(
+        "NSE:NIFTY",
+        "trend",
+        0.8,
+        "futures_adx_momentum_alignment",
+        decision_at().timestamp(),
+        {"completed_bar_timestamp": 123.0, "volatility_risk_confidence": 0.0},
+    )
+    gate = RegimeDecision(
+        True,
+        (),
+        False,
+        decision_at().timestamp(),
+        raw_snapshot=raw,
+        stable_snapshot=raw,
+    )
+    context.update(StrategyManager._regime_shadow_context(raw, gate))
     with caplog.at_level("INFO"):
         strategy.observe_research_excursion(
             OPTION, context, blocked_reason="strategy_regime_ineligible"
@@ -642,6 +663,7 @@ def test_local_regime_is_logged_without_session_excursion(caplog) -> None:
     assert proof["qualified"] is False
     assert record["session_vwap_setup_qualified"] is False
     assert record["session_vwap_setup_reason"] == proof["reason"]
+    assert record["regime_research_proof"] == context["regime_research_proof"]
 
 
 def test_qualified_excursion_reuses_first_futures_identity_not_option_bar() -> None:
