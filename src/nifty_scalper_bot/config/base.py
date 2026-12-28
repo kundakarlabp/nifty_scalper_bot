@@ -1,4 +1,13 @@
-"""Typed configuration models for the Nifty scalper bot."""
+"""Purpose: Define typed broker, risk and application configuration models.
+
+Responsibilities:
+- Validate broker endpoint types and supported configuration values.
+- Use canonical risk defaults for the typed risk configuration.
+- Group configuration models for the settings loader.
+
+Boundaries: Models validate inputs; they never submit or authorize orders.
+Safety: Runtime risk and execution owners enforce limits independently.
+"""
 
 from __future__ import annotations
 
