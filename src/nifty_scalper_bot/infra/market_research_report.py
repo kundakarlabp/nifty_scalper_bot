@@ -1751,6 +1751,7 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
         canonical = audit.get("journal_canonicalized_decision_rows")
         if (
             hash_verified
+            and audit.get("original_writer_integrity_verified") is True
             and type(assigned) is int
             and assigned >= 0
             and type(excluded) is int

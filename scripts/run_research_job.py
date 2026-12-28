@@ -8,7 +8,8 @@ Responsibilities:
 - Report source, missing-data and exit limitations without trading-policy edits.
 - Audit an original SHA-pinned replay tape and journal using the same isolated
   off-market SHADOW worker; retain original ordered epoch identity and bounded
-  quote-context proof for the existing remote status archive, never raw quotes.
+  quote-context proof and canonical decision inclusion counts for the existing
+  remote status archive, never raw quotes.
   Explicit partial epoch audits report original exclusions, never full completion.
 
 Modeled component research never proves live-pipeline parity or profitability.
@@ -174,6 +175,12 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
                 "journal_assigned_same_epoch_decision_rows": report[
                     "journal_assigned_same_epoch_decision_rows"
                 ],
+                "journal_excluded_before_canonicalization": report[
+                    "journal_excluded_before_canonicalization"
+                ],
+                "journal_canonicalized_decision_rows": report[
+                    "journal_canonicalized_decision_rows"
+                ],
                 "independent_same_epoch_setups": report[
                     "independent_same_epoch_setups"
                 ],
@@ -193,6 +200,9 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
                         "basket_segments": epoch["basket_segments"],
                         "verified_basket_segments": epoch["verified_basket_segments"],
                         "canonical_decision_rows": epoch["canonical_decision_rows"],
+                        "canonical_inclusion_funnel": epoch[
+                            "canonical_inclusion_funnel"
+                        ],
                         "independent_setups": epoch["independent_setups"],
                         "writer_integrity_verified": epoch["writer_integrity_verified"],
                         "full_book_token_verified_ticks": epoch[
