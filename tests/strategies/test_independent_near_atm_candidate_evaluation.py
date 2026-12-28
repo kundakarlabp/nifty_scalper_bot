@@ -369,10 +369,12 @@ def test_final_selected_contract_guard_and_bracket_binding_are_preserved() -> No
         encoding="utf-8"
     )
     handler = source[source.index("    def _handle_entry_signal_inner(") :]
-    assert "if contract_bound_bracket:" in handler
+    assert "if contract_bound_bracket or contract_bound_flow_proof:" in handler
     assert "Never transfer to another strike." in handler
     assert "ranked_candidates = [" in handler
-    bracket_filter = handler.index("if contract_bound_bracket:")
+    bracket_filter = handler.index(
+        "if contract_bound_bracket or contract_bound_flow_proof:"
+    )
     capital_select = handler.index("self._select_capital_eligible_candidate(")
     final_guard = handler.index("self._candidate_contract_mismatch_details(")
     assert bracket_filter < capital_select < final_guard
@@ -685,8 +687,10 @@ def test_selected_alternative_still_fails_final_token_revalidation(monkeypatch) 
     )
 
 
-def test_contract_bound_bracket_cannot_transfer_off_signal_contract(
+@pytest.mark.parametrize("proof", ["vwap_bracket", "smc_sustained_flow"])
+def test_contract_bound_proof_cannot_transfer_off_signal_contract(
     monkeypatch,
+    proof,
 ) -> None:
     selected = "NFO:NIFTY26JUN24000CE"
     alternative = "NFO:NIFTY26JUN23950CE"
@@ -727,10 +731,23 @@ def test_contract_bound_bracket_cannot_transfer_off_signal_contract(
         metadata={
             **signal.metadata,
             "atm_strike": 24000,
-            "vwap_structural_invalidation": True,
-            "bracket_anchor_mode": "absolute_level",
-            "setup_invalidation_premium": signal.stop_loss,
-            "setup_target_premium": signal.take_profit,
+            **(
+                {
+                    "vwap_structural_invalidation": True,
+                    "bracket_anchor_mode": "absolute_level",
+                    "setup_invalidation_premium": signal.stop_loss,
+                    "setup_target_premium": signal.take_profit,
+                }
+                if proof == "vwap_bracket"
+                else {
+                    "strategy": "SMC",
+                    "strategy_name": "SMC",
+                    "confirmation_contract": {
+                        **signal.metadata["confirmation_contract"],
+                        "smc_sustained_flow_confirmed": True,
+                    },
+                }
+            ),
             "candidate_snapshots": [
                 {
                     "symbol": selected,

@@ -20,6 +20,9 @@ Runtime role:
   a fictitious directional bias; independent execution and cash-risk gates remain.
   Pass verified Trend and Range VWAP absolute levels to the selector for their
   own contract only; keep the verified VWAP materialization safety checks.
+  Keep sustained SMC option-book confirmation on its originating contract.
+  Test a preferred candidate's materialized risk before discarding alternatives;
+  a cash-only readiness observation cannot establish entry affordability.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
@@ -5055,21 +5058,11 @@ class StrategyRunner:
             ordered_candidates.sort(
                 key=lambda ranked: normalize_symbol(str(ranked.symbol)) != preferred
             )
-        # Default LIVE does not rank alternatives while the preferred/ATM
-        # contract is still independently eligible. Fallback ranking starts
-        # only after that preferred contract fails a binding check, unless
-        # the operator explicitly enables universe ranking.
-        if (
-            is_live_mode
-            and preferred
-            and not _env_flag("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", False)
-            and self._selected_atm_binding_eligible(preferred)
-        ):
-            ordered_candidates = [
-                ranked
-                for ranked in ordered_candidates
-                if normalize_symbol(str(ranked.symbol)) == preferred
-            ]
+        # Preliminary quote/history/cash readiness is not plan affordability.
+        # Keep the preferred candidate first and stop immediately when its
+        # actual plan passes. If its materialized risk or another binding
+        # check fails, evaluate the remaining ranked contracts independently.
+        # Upstream contract-bound strategy proof still restricts the basket.
 
         # Refresh realised P&L once for the entire materialised candidate batch.
         # Reusing this RiskManager snapshot prevents both stale prefilters and
@@ -20035,6 +20028,11 @@ class StrategyRunner:
                     metadata.get("vwap_structural_invalidation") is True
                     or metadata.get("range_option_flow_verified") is True
                 )
+                confirmation = metadata.get("confirmation_contract")
+                contract_bound_flow_proof = (
+                    isinstance(confirmation, Mapping)
+                    and confirmation.get("smc_sustained_flow_confirmed") is True
+                )
                 verified_absolute_bracket = (
                     contract_bound_bracket
                     and metadata.get("bracket_anchor_mode") == "absolute_level"
@@ -20083,9 +20081,9 @@ class StrategyRunner:
                                 item for item in ranked_candidates
                                 if normalize_symbol(item.symbol) == selected_live
                             ]
-                    if contract_bound_bracket:
-                        # Structural and range proof belong to the qualified
-                        # option contract. Never transfer to another strike.
+                    if contract_bound_bracket or contract_bound_flow_proof:
+                        # Structural, range and sustained SMC option-book proof
+                        # belong to the qualified contract. Never transfer to another strike.
                         ranked_candidates = [
                             item
                             for item in ranked_candidates

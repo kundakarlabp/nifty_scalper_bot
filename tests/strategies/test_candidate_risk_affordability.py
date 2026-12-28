@@ -121,9 +121,10 @@ def test_candidate_capacity_keeps_preferred_cash_affordable_contract_without_pla
     assert decisions[preferred.symbol]["affordable"] is True
 
 
-def test_candidate_capacity_uses_materialized_stop_and_selects_risk_safe_fallback() -> (
-    None
-):
+@pytest.mark.parametrize("preliminary_atm_eligible", [False, True])
+def test_candidate_capacity_uses_materialized_stop_and_selects_risk_safe_fallback(
+    preliminary_atm_eligible,
+) -> None:
     runner = object.__new__(StrategyRunner)
     runner._logger = _Logger()
     runner._order_manager = _order_manager(balance=15_000.0)
@@ -132,6 +133,7 @@ def test_candidate_capacity_uses_materialized_stop_and_selects_risk_safe_fallbac
     )
     runner._risk_manager = SimpleNamespace(available_balance=15_000.0)
     runner._is_symbol_execution_ready = lambda _symbol: True
+    runner._selected_atm_binding_eligible = lambda _symbol: preliminary_atm_eligible
     runner._ensure_symbol_execution_ready_for_order = lambda _symbol, trace_id=None: (
         True
     )
