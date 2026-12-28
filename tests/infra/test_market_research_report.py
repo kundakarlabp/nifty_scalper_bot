@@ -1227,6 +1227,8 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
             "original_writer_integrity_verified": True,
             "journal_same_day_decision_rows": 2,
             "journal_assigned_same_epoch_decision_rows": 2,
+            "journal_excluded_before_canonicalization": 1,
+            "journal_canonicalized_decision_rows": 1,
             "independent_same_epoch_setups": 1,
             "epochs": [
                 {
@@ -1242,6 +1244,16 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
                         "non_full_ws_source": 35,
                     },
                     "archive_sha256": digest,
+                    "canonical_decision_rows": 2,
+                    "independent_setups": 1,
+                    "canonical_inclusion_funnel": {
+                        "source_decision_rows": 2,
+                        "canonicalized_decision_rows": 1,
+                        "excluded_before_canonicalization": 1,
+                        "exclusion_reasons": {"missing_owned_setup_id": 1},
+                        "independent_setup_count": 1,
+                        "repeated_decisions_collapsed": 0,
+                    },
                     "market_first": {
                         "quote_horizon_seconds": 300,
                         "verified_future_snapshots": 2,
@@ -1329,6 +1341,11 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
     assert epoch["epoch_index"] == 1
     assert epoch["selected_quote_context_available"] is True
     assert epoch["full_book_token_verified_ticks"] == 100
+    assert header["journal_excluded_before_canonicalization"] == 1
+    assert header["journal_canonicalized_decision_rows"] == 1
+    assert epoch["canonical_inclusion_funnel"]["exclusion_reasons"] == {
+        "missing_owned_setup_id": 1
+    }
     assert epoch["market_first"]["detected"] == 2
     assert epoch["market_first"]["verified_future_snapshots"] == 2
     assert epoch["market_first"]["fresh_full_lot_ticks"] == 50
@@ -1358,6 +1375,19 @@ def test_original_epoch_audit_exports_bounded_nonpromotable_status():
     assert all(row["promotion_eligible"] is False for row in (header, epoch))
     assert "PRIVATE" not in str(lines)
     assert "raw_quote" not in str(lines)
+    funnel = status["epoch_audit"]["epochs"][0]["canonical_inclusion_funnel"]
+    for reasons in (
+        {"PRIVATE": 1},
+        {"missing_owned_setup_id": 2},
+        {"missing_owned_setup_id": True},
+        {"missing_owned_setup_id": -1},
+    ):
+        funnel["exclusion_reasons"] = reasons
+        malformed = runtime_research_log_lines(status)
+        assert "canonical_inclusion_funnel" not in json.loads(
+            malformed[1].split(" ", 1)[1]
+        )
+    funnel["exclusion_reasons"] = {"missing_owned_setup_id": 1}
     for invalid_counts in (
         {"PRIVATE": 35},
         {"recorded_full_book_token_verified": 99},

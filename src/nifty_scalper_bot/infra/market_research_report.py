@@ -19,7 +19,8 @@ Ownership: SQLite journal and the replay archive remain sole evidence owners;
 this reader persists an atomic local report and bounded Supabase journal lines.
 Runtime worker summaries expose allowlisted paired and three-policy OFI metrics,
 retained readiness/evaluation counters, original-epoch audit status, bounded
-full-book rejection counts and tape digests, explicitly unavailable original
+full-book rejection counts, canonical decision exclusions and tape digests,
+explicitly unavailable original
 epoch identities/spans in partial audits, and recovered timely-only episode
 rows with reconciled full-epoch quote markout sums and bounded paired sweep
 entry-delay aggregates. Export bounded selected-versus-fixed-OTM strike
@@ -1745,6 +1746,23 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             sessions_truncated=isinstance(raw_epochs, list) and len(raw_epochs) > 16,
             grouped_outcomes=groups,
         )
+        assigned = audit.get("journal_assigned_same_epoch_decision_rows")
+        excluded = audit.get("journal_excluded_before_canonicalization")
+        canonical = audit.get("journal_canonicalized_decision_rows")
+        if (
+            hash_verified
+            and type(assigned) is int
+            and assigned >= 0
+            and type(excluded) is int
+            and excluded >= 0
+            and type(canonical) is int
+            and canonical >= 0
+            and assigned == excluded + canonical
+        ):
+            header.update(
+                journal_excluded_before_canonicalization=excluded,
+                journal_canonicalized_decision_rows=canonical,
+            )
         lines = [
             "RESEARCH_RUNTIME_STATUS "
             + json.dumps(header, separators=(",", ":"), allow_nan=False)
@@ -1769,6 +1787,53 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                     "independent_setups",
                 ),
             )
+            # Preserve only the worker's reconciled canonicalization funnel.
+            funnel = epoch.get("canonical_inclusion_funnel")
+            if (
+                isinstance(funnel, Mapping)
+                and hash_verified
+                and epoch.get("writer_integrity_verified") is True
+            ):
+                keys = (
+                    "source_decision_rows",
+                    "canonicalized_decision_rows",
+                    "excluded_before_canonicalization",
+                    "independent_setup_count",
+                    "repeated_decisions_collapsed",
+                )
+                values = {
+                    key: n
+                    for key in keys
+                    if type(n := funnel.get(key)) is int and n >= 0
+                }
+                reasons = funnel.get("exclusion_reasons")
+                allowed = {
+                    "not_candidate_decision_event",
+                    "missing_owned_setup_id",
+                    "missing_owned_strategy",
+                    "invalid_option_side",
+                }
+                if (
+                    len(values) == len(keys)
+                    and isinstance(reasons, Mapping)
+                    and reasons.keys() <= allowed
+                    and all(type(n) is int and n >= 0 for n in reasons.values())
+                    and values["source_decision_rows"]
+                    == row.get("canonical_decision_rows")
+                    == values["canonicalized_decision_rows"]
+                    + values["excluded_before_canonicalization"]
+                    and values["excluded_before_canonicalization"]
+                    == sum(reasons.values())
+                    and values["independent_setup_count"]
+                    == row.get("independent_setups")
+                    and values["canonicalized_decision_rows"]
+                    == values["independent_setup_count"]
+                    + values["repeated_decisions_collapsed"]
+                ):
+                    row["canonical_inclusion_funnel"] = {
+                        **values,
+                        "exclusion_reasons": dict(reasons),
+                    }
             # The worker already retains this partition of selected-option
             # ticks. Export only its fixed vocabulary and reconciled counts.
             counts = epoch.get("full_book_tick_reasons")
