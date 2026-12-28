@@ -1,10 +1,21 @@
-"""Typed configuration models for the Nifty scalper bot."""
+"""Purpose: Define typed broker, risk and application configuration models.
+
+Responsibilities:
+- Validate broker endpoint types and supported configuration values.
+- Use canonical risk defaults for the typed risk configuration.
+- Group configuration models for the settings loader.
+
+Boundaries: Models validate inputs; they never submit or authorize orders.
+Safety: Runtime risk and execution owners enforce limits independently.
+"""
 
 from __future__ import annotations
 
 from typing import Literal
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
+
+from nifty_scalper_bot.config import defaults
 
 
 class BrokerConfig(BaseModel):
@@ -35,7 +46,9 @@ class RiskConfig(BaseModel):
     max_order_notional: float = Field(default=200_000.0, gt=0)
     allow_short: bool = True
     max_drawdown_pct: float = Field(default=10.0, ge=0.0)
-    max_daily_loss_pct: float = Field(default=5.0, ge=0.0)
+    max_daily_loss_pct: float = Field(
+        default=defaults.DEFAULT_RISK_MAX_DAILY_LOSS_PCT, ge=0.0
+    )
     max_position_size_pct: float = Field(default=20.0, ge=0.0, le=100.0)
     max_total_exposure_pct: float = Field(default=80.0, ge=0.0, le=100.0)
     max_concurrent_positions: int = Field(default=1, ge=1)

@@ -221,19 +221,21 @@ Do not infer it from a button, commit, or queued deploy marker.
 
 ## LIVE risk ceiling and operator overrides
 
-GitHub's `config/defaults.py` retains the existing **5% per-trade** and
-**5% daily-loss** risk ceilings; this rollout does not increase or recommend
-either limit. The canonical `config/env_utils.py` normalizer now respects
-explicit *lower* operator limits instead of silently overwriting them with 5%.
-Conflicting aliases resolve to the strictest finite positive value, while
-attempted increases above GitHub's ceiling are capped. Invalid, zero, negative,
-NaN or infinite LIVE limits fail closed before broker-live authorization.
+The proposed owner-authorized risk profile (28 December 2026) is **8% per
+trade** and **10% daily loss**, with no default fixed INR ceiling. The
+canonical `config/defaults.py` and `config/env_utils.py` reconcile old 2%/5%
+policy aliases and the retired INR 773 absolute ceiling. Distinct stricter
+operator overrides remain effective; invalid percentage or absolute aliases
+fail closed. Zero absolute cap disables only the fixed rupee ceiling, not
+the percentage circuit, costs, stop-limit reserve or remaining-day budget.
 
-The effective per-trade and daily values are logged as
-`LIVE_RISK_ENVELOPE_CONFIG`, with no account balance, token or other secrets.
-This is a safety correction, not a strategy or trading-exposure optimization.
-Any later decision to revise the default 5% profile needs a separate risk
-evaluation; do not silently alter active positions or protective orders.
+The effective per-trade, daily percentage and absolute values are logged as
+`LIVE_RISK_ENVELOPE_CONFIG`. This configuration change requires explicit
+operator cutover, exact-head validation and broker-safe deployment. Do not
+alter active positions or protective orders, reset the daily circuit or
+rebase a traded day's frozen budget. Verify the runtime snapshot after an
+operator-controlled activation; repository defaults alone are not runtime
+evidence.
 
 ## One protected production environment source
 

@@ -171,3 +171,18 @@ def test_already_tripped_circuit_can_only_be_tightened() -> None:
     RiskManager._sync_daily_cap_from_verified_balance(manager, 15_699.0)
     assert manager._breaker_tripped is True
     assert manager._switches.max_day_loss == pytest.approx(773.0)
+
+
+def test_new_percentage_policy_does_not_rebase_an_exposed_day() -> None:
+    evidence = PositionEvidence()
+    manager = _owner(evidence, starting_cap=709.675)
+    manager.settings = RiskSettings()
+    assert manager.settings.daily_loss_pct == 10.0
+    assert manager.settings.per_trade_risk_pct == 8.0
+    assert manager.settings.max_daily_loss_absolute == 0.0
+    RiskManager._sync_daily_cap_from_verified_balance(manager, 14_193.50)
+    assert manager._switches.max_day_loss == pytest.approx(1419.35)
+    evidence.entries = 1
+    manager._completed_trade_costs_today = 65.0
+    RiskManager._sync_daily_cap_from_verified_balance(manager, 25_000.0)
+    assert manager._switches.max_day_loss == pytest.approx(1419.35)

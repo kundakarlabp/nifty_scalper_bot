@@ -14,16 +14,19 @@ from __future__ import annotations
 DEFAULT_BROKER_BASE_URL = "https://api.example.com"
 DEFAULT_BROKER_WEBSOCKET_URL = "wss://ws.example.com/stream"
 
-# Single GitHub-owned, user-authorized LIVE risk envelope: 5% per trade
-# and 5% daily loss, with independent cost-inclusive stop and risk controls.
-DEFAULT_LIVE_PER_TRADE_RISK_PCT = "5.0"
-DEFAULT_LIVE_DAILY_LOSS_PCT = "5.0"
+# Single GitHub-owned, user-authorized LIVE risk envelope: 8% per trade
+# and 10% daily loss, without a default fixed INR ceiling. Existing
+# cost-inclusive stop and risk controls remain in force.
+DEFAULT_LIVE_PER_TRADE_RISK_PCT = "8.0"
+DEFAULT_LIVE_DAILY_LOSS_PCT = "10.0"
 
 DEFAULT_RISK_MAX_DAILY_TRADES = 20
 DEFAULT_RISK_MAX_ORDER_NOTIONAL = 200_000.0
-DEFAULT_RISK_ALLOW_SHORT = False  # Options buying bot — never write/short options (requires margin)
+DEFAULT_RISK_ALLOW_SHORT = (
+    False  # Options buying bot — never write/short options (requires margin)
+)
 DEFAULT_RISK_MAX_DRAWDOWN_PCT = 10.0
-DEFAULT_RISK_MAX_DAILY_LOSS_PCT = 5.0
+DEFAULT_RISK_MAX_DAILY_LOSS_PCT = float(DEFAULT_LIVE_DAILY_LOSS_PCT)
 DEFAULT_RISK_MAX_POSITION_SIZE_PCT = 20.0
 DEFAULT_RISK_MAX_TOTAL_EXPOSURE_PCT = 80.0
 DEFAULT_RISK_MAX_CONCURRENT_POSITIONS = 1

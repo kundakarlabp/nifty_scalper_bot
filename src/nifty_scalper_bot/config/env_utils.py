@@ -3,7 +3,8 @@
 Responsibilities:
 - normalise_live_env_defaults enforces explicit LIVE authorization and risk caps.
 - _bounded_live_risk_pct reconciles restrictive operator aliases and migrates
-  the superseded 2% LIVE envelope to the authorized 5% GitHub policy.
+  retired 2%/5% LIVE limits to the authorized 8%/10% GitHub policy.
+- _live_absolute_loss_cap retires the previous INR 773 default.
 - supabase_telemetry_enabled controls monitoring; parse_float_env and
   resolve_build_sha provide safe configuration and release identity.
 
@@ -131,11 +132,11 @@ def supabase_telemetry_enabled(key: str) -> bool:
 
 
 def _bounded_live_risk_pct(
-    keys: tuple[str, ...], ceiling: str, *, superseded_pct: float | None = None
+    keys: tuple[str, ...], ceiling: str, *, superseded_pcts: tuple[float, ...] = ()
 ) -> str:
-    """Use the strictest valid cap, migrating the explicitly retired LIVE 2%.
+    """Use the strictest valid cap, migrating only retired LIVE policy values.
 
-    The user-authorized 5% policy supersedes legacy 2% risk aliases. Other
+    The user-authorized 8%/10% policy supersedes legacy 2%/5% aliases. Other
     explicitly stricter caps still win, and values above GitHub's ceiling
     cannot widen risk. All aliases are inspected and invalid values fail closed.
     """
@@ -150,7 +151,7 @@ def _bounded_live_risk_pct(
             raise ValueError(f"invalid_live_risk_limit:{key}") from exc
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"invalid_live_risk_limit:{key}")
-        if superseded_pct is not None and value == superseded_pct:
+        if value in superseded_pcts:
             LOGGER.warning(
                 "LIVE_RISK_LEGACY_CAP_MIGRATED key=%s old_pct=%s new_pct=%s",
                 key,
@@ -160,6 +161,30 @@ def _bounded_live_risk_pct(
             continue
         selected = min(selected, value)
     return str(selected)
+
+
+def _live_absolute_loss_cap() -> str:
+    """Retire the old INR 773 cap; preserve explicitly tighter custom caps.
+
+    Zero means no fixed INR ceiling, not a disabled percentage circuit.
+    Invalid aliases fail closed just as the percentage aliases do.
+    """
+    caps: list[float] = []
+    for key in ("RISK__MAX_DAY_LOSS", "RISK_MAX_DAY_LOSS"):
+        raw = os.getenv(key)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            value = float(_strip_inline_comment(raw))
+        except ValueError as exc:
+            raise ValueError(f"invalid_live_risk_limit:{key}") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid_live_risk_limit:{key}")
+        if value == 773.0:
+            LOGGER.warning("LIVE_RISK_LEGACY_ABSOLUTE_CAP_RETIRED key=%s", key)
+        elif value > 0:
+            caps.append(value)
+    return str(min(caps, default=0.0))
 
 
 def normalise_live_env_defaults() -> None:
@@ -174,12 +199,17 @@ def normalise_live_env_defaults() -> None:
     invalid_live_risk: ValueError | None = None
     per_trade_limit = LIVE_PER_TRADE_RISK_PCT
     daily_limit = LIVE_DAILY_LOSS_PCT
+    absolute_loss_cap = "0.0"
     if live_requested:
         try:
             per_trade_limit = _bounded_live_risk_pct(
-                ("RISK__PER_TRADE_RISK_PCT", "RISK_PER_TRADE_PCT"),
+                (
+                    "RISK__PER_TRADE_RISK_PCT",
+                    "RISK_PER_TRADE_PCT",
+                    "PER_TRADE_RISK_PCT",
+                ),
                 LIVE_PER_TRADE_RISK_PCT,
-                superseded_pct=2.0,
+                superseded_pcts=(2.0, 5.0),
             )
             daily_limit = _bounded_live_risk_pct(
                 (
@@ -189,8 +219,9 @@ def normalise_live_env_defaults() -> None:
                     "DAILY_PNL_CAP_PCT",
                 ),
                 LIVE_DAILY_LOSS_PCT,
-                superseded_pct=2.0,
+                superseded_pcts=(2.0, 5.0),
             )
+            absolute_loss_cap = _live_absolute_loss_cap()
         except ValueError as exc:
             invalid_live_risk = exc
             live_requested = False
@@ -255,19 +286,24 @@ def normalise_live_env_defaults() -> None:
             truthy(os.getenv("ORDERFLOW_OFI_ADAPTIVE_HOLDOFF_ENABLED")),
         )
 
-        # Apply the current user-authorized 5% LIVE envelope. The canonical
+        # Apply the current user-authorized 8%/10% LIVE envelope. The canonical
         # values live in config/defaults.py; aliases are normalized for older
-        # consumers, with superseded 2% operator settings migrated above.
+        # consumers, with superseded 2%/5% operator settings migrated above.
         os.environ["RISK__PER_TRADE_RISK_PCT"] = per_trade_limit
         os.environ["RISK_PER_TRADE_PCT"] = per_trade_limit
+        os.environ["PER_TRADE_RISK_PCT"] = per_trade_limit
         os.environ["RISK_DAILY_LOSS_PCT"] = daily_limit
         os.environ["RISK_DAILY_PNL_CAP_PCT"] = daily_limit
         os.environ["RISK_MAX_DAILY_LOSS_PCT"] = daily_limit
         os.environ["DAILY_PNL_CAP_PCT"] = daily_limit
+        os.environ["RISK__MAX_DAY_LOSS"] = absolute_loss_cap
+        os.environ["RISK_MAX_DAY_LOSS"] = absolute_loss_cap
         LOGGER.warning(
-            "LIVE_RISK_ENVELOPE_CONFIG per_trade_pct=%s daily_loss_pct=%s",
+            "LIVE_RISK_ENVELOPE_CONFIG per_trade_pct=%s daily_loss_pct=%s "
+            "absolute_loss_cap=%s",
             per_trade_limit,
             daily_limit,
+            absolute_loss_cap,
         )
 
 
