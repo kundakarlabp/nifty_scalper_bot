@@ -715,3 +715,132 @@ def test_efficiency_only_unknown_has_independent_non_order_watch(monkeypatch):
         )
         is None
     )
+
+
+def test_early_watch_recovers_after_first_unready_sample(monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture()
+    reasons = ("regime_transition_unconfirmed",)
+    first = research.record_early_trend_setup_watch(
+        owner,
+        symbol=symbol,
+        context={**context, "watch_direction_reason": "single_fresh_underlying_source"},
+        gate_reasons=reasons,
+        at=at,
+    )
+    assert first["status"] == "independent_direction_unconfirmed"
+    later = at + timedelta(seconds=5)
+    context["regime_research_proof"]["gate_decided_at"] = later.timestamp() - 0.1
+    recovered = research.record_early_trend_setup_watch(
+        owner,
+        symbol=symbol,
+        context=context,
+        gate_reasons=reasons,
+        at=later,
+    )
+    assert recovered["status"] == "qualified_local_entry_watch"
+    assert recovered["risk_approved"] is False
+    assert (
+        research.record_early_trend_setup_watch(
+            owner, symbol=symbol, context=context, gate_reasons=reasons, at=later
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "patch,status",
+    [
+        ({}, "qualified_local_horizon_entry_watch"),
+        ({"watch_local_direction": "PE"}, "independent_direction_unconfirmed"),
+        ({"_research_direction_sources": {}}, "independent_direction_unconfirmed"),
+        (
+            {"watch_local_direction_age_seconds": 2.1},
+            "independent_direction_unconfirmed",
+        ),
+        (
+            {"watch_direction_reason": "fresh_spot_futures_disagreement"},
+            "independent_direction_unconfirmed",
+        ),
+        ({"ask": 13.0, "bid": 12.8}, "local_breakout_lost_or_ask_chasing"),
+    ],
+)
+def test_local_horizon_watch_does_not_authorize_trading(patch, status, monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture()
+    context.update(
+        watch_direction_reason="single_fresh_underlying_source",
+        watch_direction="CE",
+        watch_local_direction="CE",
+        watch_local_direction_age_seconds=1.0,
+        _research_direction_sources={
+            "spot_context": {
+                "snapshot": {
+                    "symbol": "NSE:NIFTY",
+                    "last_tick_ts_ms": (at.timestamp() - 0.5) * 1000,
+                    "context_snapshot_version": 10,
+                    "direction_bias": "CE",
+                    "underlying_direction_confidence": 0.85,
+                    "direction_context_reasons": [
+                        "close_above_ema50",
+                        "current_structure_ce",
+                        "unknown_private",
+                    ],
+                },
+                "fresh": True,
+                "observation_bias": "CE",
+                "age_seconds": 0.5,
+            },
+            "futures_context": {
+                "snapshot": {
+                    "symbol": "NFO:NIFTY26NOVFUT",
+                    "last_tick_ts_ms": (at.timestamp() - 1.0) * 1000,
+                    "context_snapshot_version": 11,
+                    "direction_context_reasons": [
+                        "close_above_ema50",
+                        "current_structure_ce",
+                        "close_below_vwap",
+                        "price_location_conflict",
+                    ],
+                },
+                "fresh": True,
+                "observation_bias": None,
+                "age_seconds": 1.0,
+            },
+        },
+    )
+    record = research.record_early_trend_setup_watch(
+        owner,
+        symbol=symbol,
+        context={**context, **patch},
+        gate_reasons=("regime_transition_unconfirmed",),
+        at=at,
+    )
+    assert record["status"] == status
+    assert record["scope"] == "non_executable_watch"
+    assert record["risk_approved"] is False
+    if status == "qualified_local_horizon_entry_watch":
+        sources = record["direction_sources"]
+        assert sources["spot_context"]["observation_bias"] == "CE"
+        assert sources["spot_context"]["underlying_direction_confidence"] == 0.85
+        assert sources["spot_context"]["context_snapshot_version"] == 10
+        assert sources["futures_context"]["symbol"] == "NFO:NIFTY26NOVFUT"
+        assert sources["futures_context"]["observation_bias"] is None
+        assert sources["futures_context"]["fresh"] is True
+        assert sources["futures_context"]["age_seconds"] == 1.0
+        assert (
+            sources["futures_context"]["last_tick_ts_ms"]
+            == (at.timestamp() - 1.0) * 1000
+        )
+        assert (
+            "price_location_conflict"
+            in sources["futures_context"]["direction_context_reasons"]
+        )
+        assert (
+            "unknown_private"
+            not in sources["spot_context"]["direction_context_reasons"]
+        )

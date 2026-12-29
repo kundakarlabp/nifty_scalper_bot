@@ -18,6 +18,8 @@ Runtime role:
   Share shadow metadata extraction across allowed and denied contexts.
   Preserve the atomic regime-decision evidence in research-only observations.
   Evaluate a local premium watch during raw TREND confirmation without order permission.
+  Preserve a separately labelled same-horizon direction watch when the
+  session location conflicts; it never authorizes an executable bias.
   Read-only range observations share one selected-basket path across
   canonical and strategy-level regime denials. Persist early canonical veto
   decisions for trace-matched runner attribution without changing admission.
@@ -3138,6 +3140,8 @@ class StrategyManager(_BaseStrategyManager):
                     at = context["decision_at"]
                     snapshots = getattr(self, "_latest_context_snapshots", {})
                     observations = []
+                    local_watch_snapshots = []
+                    watch_sources = {}
                     pending_reversal = False
                     for role, expected_symbol in (("spot_context", "NSE:NIFTY"), ("futures_context", future)):
                         ctx = snapshots.get(role, {})
@@ -3157,6 +3161,8 @@ class StrategyManager(_BaseStrategyManager):
                         direction = str(ctx.get("direction_bias") or ctx.get("underlying_direction_bias") or "").upper()
                         confidence = _safe_float_value(ctx.get("underlying_direction_confidence"))
                         age_s = self._context_tick_age_seconds(ctx) if fresh else None
+                        if fresh and age_s is not None and isfinite(age_s) and 0 <= age_s <= 2:
+                            local_watch_snapshots.append((ctx, direction, age_s))
                         if (
                             fresh and direction in {"CE", "PE"}
                             and confidence is not None and isfinite(confidence)
@@ -3166,13 +3172,52 @@ class StrategyManager(_BaseStrategyManager):
                             observations.append(UnderlyingDirectionObservation(direction, confidence, age_s, role))
                         else:
                             observations.append(None)
+                        watch_sources[role] = {
+                            "snapshot": dict(ctx),
+                            "fresh": fresh,
+                            "observation_bias": observations[-1].bias if observations[-1] is not None else None,
+                            "age_seconds": age_s,
+                        }
                     resolved = arbitrate_underlying_direction(*observations, pending_reversal=pending_reversal)
                     context.update({
                         "watch_direction_reason": resolved.reason,
                         "watch_direction": resolved.executable_bias,
                         "watch_direction_confidence": resolved.observation.confidence if resolved.observation is not None else None,
                         "watch_direction_age_seconds": resolved.context_age_seconds,
+                        "_research_direction_sources": watch_sources,
                     })
+                    # Separate same-horizon evidence from session location.
+                    # Only a single missing canonical source with an explicit
+                    # session-VWAP location conflict is a local research case.
+                    # Never replace the canonical bias or synthesize confidence.
+                    local_side = resolved.executable_bias
+                    if (
+                        resolved.reason == "single_fresh_underlying_source"
+                        and local_side in {"CE", "PE"}
+                        and len(local_watch_snapshots) == 2
+                        and not pending_reversal
+                    ):
+                        local_location = "close_above_ema50" if local_side == "CE" else "close_below_ema50"
+                        opposite_session = "close_below_vwap" if local_side == "CE" else "close_above_vwap"
+                        local_structure = "current_structure_ce" if local_side == "CE" else "current_structure_pe"
+                        valid_local_pair = True
+                        for ctx, canonical_side, _age in local_watch_snapshots:
+                            raw_reasons = ctx.get("direction_context_reasons")
+                            codes = set(r for r in raw_reasons if isinstance(r, str)) if isinstance(raw_reasons, (tuple, list)) else set()
+                            valid_local_pair &= (
+                                ctx.get("current_structure") == local_side
+                                and {local_location, local_structure} <= codes
+                                and (
+                                    canonical_side == local_side
+                                    or (
+                                        canonical_side not in {"CE", "PE"}
+                                        and {"price_location_conflict", opposite_session} <= codes
+                                    )
+                                )
+                            )
+                        if valid_local_pair:
+                            context["watch_local_direction"] = local_side
+                            context["watch_local_direction_age_seconds"] = max(age for _, _, age in local_watch_snapshots)
                     record_early_trend_setup_watch(self, symbol=symbol, context=context, gate_reasons=gate_decision.reasons, at=at)
                 except Exception as exc:
                     log_throttled(log, f"early_trend_watch_failed:{symbol}",

@@ -5,7 +5,9 @@ decision-time scalar evidence, the exact bounded direction arbitration pair
 and its producer-owned reason codes,
 and selected-option volume parity in journald.
 For a pending raw TREND, independently qualify a bounded, non-order local
-pullback watch. For aligned TREND VWAP distance or slope rejections, retain
+pullback watch, including a separately labelled local-horizon conflict and
+one recovery observation after an initially unready sample. For aligned TREND
+VWAP distance or slope rejections, retain
 a completed-candle pair and causal volume baseline, without a strategy vote.
 Canonical bar callback: observe_completed_selected_pair checks paired selected
 closed minutes before calling sample_selected_option_parity; no strategy vote.
@@ -636,9 +638,17 @@ def record_early_trend_setup_watch(
             owner._research_rejections_minute = minute
             owner._research_rejections_seen = set()
         identity = ("EarlyTrendSetupWatch", contract)
-        if identity in owner._research_rejections_seen:
+        qualified_identity = ("EarlyTrendSetupWatchQualified", contract)
+        # The first observation may precede a synchronized context or quote.
+        # Retry at most once per five-second bucket, not each incoming tick;
+        # publish only the first observation and a later qualified recovery.
+        attempt = (f"EarlyTrendSetupWatchAttempt:{at.second // 5}", contract)
+        seen = owner._research_rejections_seen
+        if qualified_identity in seen or attempt in seen:
             return None
-        owner._research_rejections_seen.add(identity)
+        first_observation = identity not in seen
+        seen.add(identity)
+        seen.add(attempt)
 
     book = {}
     candidate = {}
@@ -650,17 +660,42 @@ def record_early_trend_setup_watch(
         if eligible_ambiguity
         else proof.get("futures_structure_side")
     )
+    local_age = number(context.get("watch_local_direction_age_seconds"))
+    sources = _direction_sources(context)
+    local_source_evidence = set(sources) == {"spot_context", "futures_context"} and all(
+        source.get("fresh") is True
+        and isinstance(source.get("symbol"), str)
+        and bool(source["symbol"])
+        and (tick := number(source.get("last_tick_ts_ms"))) is not None
+        and 0 <= at.timestamp() - tick / 1000 <= 2.0
+        and (source_age := number(source.get("age_seconds"))) is not None
+        and 0 <= source_age <= 2.0
+        for source in sources.values()
+    )
+    canonical_direction = (
+        context.get("watch_direction_reason") == "spot_futures_agree"
+        and context.get("watch_direction") == side
+        and confidence is not None
+        and 0.80 <= confidence <= 1.0
+        and context_age is not None
+        and 0 <= context_age <= 2.0
+    )
+    local_horizon_direction = (
+        local_source_evidence
+        and context.get("watch_direction_reason") == "single_fresh_underlying_source"
+        and context.get("watch_direction") == side
+        and context.get("watch_local_direction") == side
+        and confidence is not None
+        and 0.80 <= confidence <= 1.0
+        and local_age is not None
+        and 0 <= local_age <= 2.0
+    )
     if risk != 0.0:
         status = "completed_hazard_unavailable_or_nonzero"
     elif (
-        context.get("watch_direction_reason") != "spot_futures_agree"
-        or context.get("watch_direction") != side
+        not (canonical_direction or local_horizon_direction)
         or (eligible_ambiguity and raw_side != side)
         or raw_side not in (None, side)
-        or confidence is None
-        or not 0.80 <= confidence <= 1.0
-        or context_age is None
-        or not 0 <= context_age <= 2.0
     ):
         status = "independent_direction_unconfirmed"
     else:
@@ -721,7 +756,11 @@ def record_early_trend_setup_watch(
                     if not ph < bid < ask <= sh:
                         status = "local_breakout_lost_or_ask_chasing"
                     else:
-                        status = "qualified_local_entry_watch"
+                        status = (
+                            "qualified_local_horizon_entry_watch"
+                            if local_horizon_direction
+                            else "qualified_local_entry_watch"
+                        )
                         candidate = {
                             "local_breakout": ph,
                             "local_invalidation": pl,
@@ -730,6 +769,20 @@ def record_early_trend_setup_watch(
                             "gross_distance_to_invalidation": ask - pl,
                         }
 
+    qualified = status in {
+        "qualified_local_entry_watch",
+        "qualified_local_horizon_entry_watch",
+    }
+    with lock:
+        if getattr(owner, "_research_rejections_minute", None) != minute:
+            return None
+        seen = owner._research_rejections_seen
+        if qualified_identity in seen:
+            return None
+        if qualified:
+            seen.add(qualified_identity)
+        elif not first_observation:
+            return None
     record = {
         "v": 1,
         "decision_at": at.isoformat(),
@@ -737,6 +790,12 @@ def record_early_trend_setup_watch(
         "bar_timestamp": bar,
         "status": status,
         "scope": "non_executable_watch",
+        "observation_stage": "initial" if first_observation else "qualified_recovery",
+        "direction_evidence_kind": (
+            "local_horizon_conflict"
+            if local_horizon_direction
+            else "canonical_agreement" if canonical_direction else "unconfirmed"
+        ),
         "watch_kind": (
             "efficiency_only_unknown" if eligible_ambiguity else "pending_raw_trend"
         ),
@@ -761,7 +820,20 @@ def record_early_trend_setup_watch(
         },
         "book": book,
         "candidate": candidate,
+        "direction_resolution": {
+            key: _research_scalar(context.get(key))
+            for key in (
+                "watch_direction_reason",
+                "watch_direction",
+                "watch_direction_confidence",
+                "watch_direction_age_seconds",
+                "watch_local_direction",
+                "watch_local_direction_age_seconds",
+            )
+        },
     }
+    if sources:
+        record["direction_sources"] = sources
     LOGGER.info(
         "EARLY_TREND_SETUP_WATCH %s",
         json.dumps(record, separators=(",", ":"), allow_nan=False),
