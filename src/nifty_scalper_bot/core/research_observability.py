@@ -1,7 +1,8 @@
 """Bounded, read-only evidence for selected CE/PE parity and strategy no-votes.
 
 Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, and ORB
-decision-time scalar evidence and selected-option volume parity in journald.
+decision-time scalar evidence, the exact bounded direction arbitration pair,
+and selected-option volume parity in journald.
 For a pending raw TREND, independently qualify a bounded, non-order local
 pullback watch. For aligned TREND VWAP distance or slope rejections, retain
 a completed-candle pair and causal volume baseline, without a strategy vote.
@@ -104,6 +105,64 @@ def _research_scalar(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.isoformat()
     return None
+
+
+_DIRECTION_SOURCE_KEYS = (
+    "symbol",
+    "context_snapshot_version",
+    "timestamp",
+    "last_tick_ts_ms",
+    "context_market_time_valid",
+    "ltp",
+    "close",
+    "vwap",
+    "vwap_source",
+    "ema_fast",
+    "ema_slow",
+    "ema_50",
+    "atr",
+    "vwap_slope",
+    "session_bias",
+    "current_structure",
+    "horizon_disagreement",
+    "direction_bias",
+    "underlying_direction_confidence",
+    "direction_reversal_candidate",
+    "direction_reversal_observations",
+)
+
+
+def _direction_sources(indicators: Mapping[str, Any]) -> dict[str, Any]:
+    """Project the manager's exact arbitration pair; never re-read mutable caches."""
+    sources = indicators.get("_research_direction_sources")
+    if not isinstance(sources, Mapping):
+        return {}
+    result: dict[str, Any] = {}
+    for role in ("spot_context", "futures_context"):
+        item = sources.get(role)
+        if not isinstance(item, Mapping):
+            continue
+        snapshot = item.get("snapshot")
+        if not isinstance(snapshot, Mapping):
+            continue
+        evidence = {
+            key: scalar
+            for key in _DIRECTION_SOURCE_KEYS
+            if key in snapshot
+            if (scalar := _research_scalar(snapshot[key])) is not None
+        }
+        evidence["fresh"] = item.get("fresh") is True
+        observation_bias = item.get("observation_bias")
+        evidence["observation_bias"] = (
+            observation_bias
+            if isinstance(observation_bias, str) and observation_bias in {"CE", "PE"}
+            else None
+        )
+        age = _research_scalar(item.get("age_seconds"))
+        if isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 0:
+            evidence["age_seconds"] = age
+        result[role] = evidence
+    return result
 
 
 def _completed(rows: Any) -> list[Mapping[str, Any]]:
@@ -714,6 +773,9 @@ def record_strategy_rejection_sample(
             else str(bar_time)[:45] if bar_time else None
         ),
     }
+    sources = _direction_sources(indicators)
+    if sources:
+        record["direction_sources"] = sources
     if (
         strategy == "VWAPPro"
         and reason in {"distance_outside_band", "futures_slope_not_aligned"}

@@ -39,6 +39,7 @@ Preserve per-strategy rejection evidence through the combiner and sample
   structure is not a new hard blocker when location and session bias agree.
 - Context snapshots retain actual same-contract market time and quote VWAP.
   Log the source evidence and unresolved reasons on direction state changes.
+  Attach the same arbitration pair to sampled research rejections.
 
 Direction-authority invariant:
 - OPTION PREMIUM DATA MUST NEVER AUTHORIZE UNDERLYING DIRECTION.
@@ -4007,6 +4008,21 @@ class StrategyManager(_BaseStrategyManager):
                 futures_observation,
                 pending_reversal=pending_reversal,
             )
+            # Research-only: bind the exact source pair used above, not a
+            # possibly older runner-supplied context or a later cache read.
+            # The sampler retains only allowlisted scalar evidence.
+            indicators["_research_direction_sources"] = {
+                role: {
+                    "snapshot": ctx,
+                    "fresh": fresh,
+                    "age_seconds": observation.age_seconds if observation is not None else tick_age,
+                    "observation_bias": observation.bias if observation is not None else None,
+                }
+                for role, ctx, fresh, tick_age, observation in (
+                    ("spot_context", spot_ctx, spot_fresh, spot_tick_age_s, spot_observation),
+                    ("futures_context", fut_ctx, fut_fresh, fut_tick_age_s, futures_observation),
+                )
+            }
             indicators["context_snapshot_version"] = max(
                 int(spot_ctx.get("context_snapshot_version") or 0),
                 int(fut_ctx.get("context_snapshot_version") or 0),

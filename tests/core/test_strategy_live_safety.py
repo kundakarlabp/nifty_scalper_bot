@@ -598,6 +598,13 @@ def test_live_fresh_spot_futures_disagreement_remains_fail_closed(
         strategy.last_indicators["direction_resolution_reason"]
         == "fresh_spot_futures_disagreement"
     )
+    proof = strategy.last_indicators["_research_direction_sources"]
+    assert proof["spot_context"]["snapshot"]["context_snapshot_version"] == 10
+    assert proof["futures_context"]["snapshot"]["context_snapshot_version"] == 11
+    assert proof["spot_context"]["observation_bias"] == "CE"
+    assert proof["futures_context"]["observation_bias"] == "PE"
+    assert proof["spot_context"]["fresh"] is True
+    assert proof["futures_context"]["fresh"] is True
 
 
 def test_fresh_flat_range_is_neutral_not_spot_futures_transition(monkeypatch) -> None:

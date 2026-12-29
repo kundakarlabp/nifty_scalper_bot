@@ -224,6 +224,67 @@ def test_rejection_stores_trend_evidence_without_depth_or_secrets(caplog) -> Non
     assert "never_archive_in_journal" not in caplog.text
 
 
+def test_rejection_keeps_exact_direction_source_proof_not_runner_copy(caplog) -> None:
+    owner = _owner({}, {})
+    with caplog.at_level(logging.INFO):
+        row = record_strategy_rejection_sample(
+            owner,
+            strategy="VWAPPro",
+            symbol=PE,
+            reason="strategy_regime_ineligible",
+            indicators={
+                "spot_context": {"ltp": 999.0},
+                "_research_direction_sources": {
+                    "spot_context": {
+                        "snapshot": {
+                            "symbol": "NSE:NIFTY",
+                            "context_snapshot_version": 331,
+                            "ltp": 25373.25,
+                            "close": 25373.25,
+                            "ema_fast": 25394.81,
+                            "ema_slow": 25393.68,
+                            "ema_50": 25378.58,
+                            "current_structure": "CE",
+                            "atr": 12.45,
+                            "api_secret": "NEVER_ARCHIVE_DIRECTION_SECRET",
+                        },
+                        "fresh": True,
+                        "age_seconds": 0.65,
+                        "observation_bias": None,
+                    },
+                    "futures_context": {
+                        "snapshot": {
+                            "symbol": "NFO:NIFTY26DECFUT",
+                            "context_snapshot_version": 332,
+                            "ltp": 25395.0,
+                            "close": 25383.1,
+                            "vwap": 25381.11,
+                            "session_bias": "CE",
+                            "ema_fast": float("nan"),
+                            "depth": {"secret": "NEVER_ARCHIVE_FULL_BOOK"},
+                        },
+                        "fresh": True,
+                        "age_seconds": 0.75,
+                        "observation_bias": "CE",
+                    },
+                },
+            },
+            at=STAMP,
+        )
+    assert row is not None
+    proof = row["direction_sources"]
+    assert proof["spot_context"]["ltp"] == 25373.25
+    assert proof["spot_context"]["fresh"] is True
+    assert proof["spot_context"]["observation_bias"] is None
+    assert proof["futures_context"]["observation_bias"] == "CE"
+    assert proof["futures_context"]["context_snapshot_version"] == 332
+    assert proof["futures_context"]["age_seconds"] == 0.75
+    assert "ema_fast" not in proof["futures_context"]
+    assert "api_secret" not in proof["spot_context"]
+    assert "depth" not in proof["futures_context"]
+    assert "NEVER_ARCHIVE_" not in caplog.text
+
+
 def test_passive_parity_waits_for_both_canonical_closes_without_strategy_vote() -> None:
     next_minute = STAMP + timedelta(minutes=1)
     indicator = {
