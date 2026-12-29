@@ -661,6 +661,17 @@ def record_early_trend_setup_watch(
         else proof.get("futures_structure_side")
     )
     local_age = number(context.get("watch_local_direction_age_seconds"))
+    sources = _direction_sources(context)
+    local_source_evidence = set(sources) == {"spot_context", "futures_context"} and all(
+        source.get("fresh") is True
+        and isinstance(source.get("symbol"), str)
+        and bool(source["symbol"])
+        and (tick := number(source.get("last_tick_ts_ms"))) is not None
+        and 0 <= at.timestamp() - tick / 1000 <= 2.0
+        and (source_age := number(source.get("age_seconds"))) is not None
+        and 0 <= source_age <= 2.0
+        for source in sources.values()
+    )
     canonical_direction = (
         context.get("watch_direction_reason") == "spot_futures_agree"
         and context.get("watch_direction") == side
@@ -670,7 +681,8 @@ def record_early_trend_setup_watch(
         and 0 <= context_age <= 2.0
     )
     local_horizon_direction = (
-        context.get("watch_direction_reason") == "single_fresh_underlying_source"
+        local_source_evidence
+        and context.get("watch_direction_reason") == "single_fresh_underlying_source"
         and context.get("watch_direction") == side
         and context.get("watch_local_direction") == side
         and confidence is not None
@@ -808,7 +820,20 @@ def record_early_trend_setup_watch(
         },
         "book": book,
         "candidate": candidate,
+        "direction_resolution": {
+            key: _research_scalar(context.get(key))
+            for key in (
+                "watch_direction_reason",
+                "watch_direction",
+                "watch_direction_confidence",
+                "watch_direction_age_seconds",
+                "watch_local_direction",
+                "watch_local_direction_age_seconds",
+            )
+        },
     }
+    if sources:
+        record["direction_sources"] = sources
     LOGGER.info(
         "EARLY_TREND_SETUP_WATCH %s",
         json.dumps(record, separators=(",", ":"), allow_nan=False),

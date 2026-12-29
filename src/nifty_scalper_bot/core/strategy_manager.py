@@ -3141,6 +3141,7 @@ class StrategyManager(_BaseStrategyManager):
                     snapshots = getattr(self, "_latest_context_snapshots", {})
                     observations = []
                     local_watch_snapshots = []
+                    watch_sources = {}
                     pending_reversal = False
                     for role, expected_symbol in (("spot_context", "NSE:NIFTY"), ("futures_context", future)):
                         ctx = snapshots.get(role, {})
@@ -3171,12 +3172,19 @@ class StrategyManager(_BaseStrategyManager):
                             observations.append(UnderlyingDirectionObservation(direction, confidence, age_s, role))
                         else:
                             observations.append(None)
+                        watch_sources[role] = {
+                            "snapshot": dict(ctx),
+                            "fresh": fresh,
+                            "observation_bias": observations[-1].bias if observations[-1] is not None else None,
+                            "age_seconds": age_s,
+                        }
                     resolved = arbitrate_underlying_direction(*observations, pending_reversal=pending_reversal)
                     context.update({
                         "watch_direction_reason": resolved.reason,
                         "watch_direction": resolved.executable_bias,
                         "watch_direction_confidence": resolved.observation.confidence if resolved.observation is not None else None,
                         "watch_direction_age_seconds": resolved.context_age_seconds,
+                        "_research_direction_sources": watch_sources,
                     })
                     # Separate same-horizon evidence from session location.
                     # Only a single missing canonical source with an explicit

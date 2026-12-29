@@ -814,6 +814,15 @@ def test_denied_transition_uses_independent_current_direction_for_watch(monkeypa
     assert 0 <= watch["watch_local_direction_age_seconds"] <= 2
     assert watch["regime_gate_allowed"] is False
     assert futures["direction_bias"] is None
+    sources = watch["_research_direction_sources"]
+    assert sources["spot_context"]["observation_bias"] == "CE"
+    assert sources["futures_context"]["observation_bias"] is None
+    assert sources["futures_context"]["snapshot"]["symbol"] == "NFO:NIFTY26NOVFUT"
+    assert (
+        "price_location_conflict"
+        in sources["futures_context"]["snapshot"]["direction_context_reasons"]
+    )
+    assert sources["futures_context"]["fresh"] is True
 
     # An opposing local structure cannot be treated as a horizon conflict.
     futures["current_structure"] = "PE"

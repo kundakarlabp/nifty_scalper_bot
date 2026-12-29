@@ -755,6 +755,7 @@ def test_early_watch_recovers_after_first_unready_sample(monkeypatch):
     [
         ({}, "qualified_local_horizon_entry_watch"),
         ({"watch_local_direction": "PE"}, "independent_direction_unconfirmed"),
+        ({"_research_direction_sources": {}}, "independent_direction_unconfirmed"),
         (
             {"watch_local_direction_age_seconds": 2.1},
             "independent_direction_unconfirmed",
@@ -776,6 +777,41 @@ def test_local_horizon_watch_does_not_authorize_trading(patch, status, monkeypat
         watch_direction="CE",
         watch_local_direction="CE",
         watch_local_direction_age_seconds=1.0,
+        _research_direction_sources={
+            "spot_context": {
+                "snapshot": {
+                    "symbol": "NSE:NIFTY",
+                    "last_tick_ts_ms": (at.timestamp() - 0.5) * 1000,
+                    "context_snapshot_version": 10,
+                    "direction_bias": "CE",
+                    "underlying_direction_confidence": 0.85,
+                    "direction_context_reasons": [
+                        "close_above_ema50",
+                        "current_structure_ce",
+                        "unknown_private",
+                    ],
+                },
+                "fresh": True,
+                "observation_bias": "CE",
+                "age_seconds": 0.5,
+            },
+            "futures_context": {
+                "snapshot": {
+                    "symbol": "NFO:NIFTY26NOVFUT",
+                    "last_tick_ts_ms": (at.timestamp() - 1.0) * 1000,
+                    "context_snapshot_version": 11,
+                    "direction_context_reasons": [
+                        "close_above_ema50",
+                        "current_structure_ce",
+                        "close_below_vwap",
+                        "price_location_conflict",
+                    ],
+                },
+                "fresh": True,
+                "observation_bias": None,
+                "age_seconds": 1.0,
+            },
+        },
     )
     record = research.record_early_trend_setup_watch(
         owner,
@@ -787,3 +823,24 @@ def test_local_horizon_watch_does_not_authorize_trading(patch, status, monkeypat
     assert record["status"] == status
     assert record["scope"] == "non_executable_watch"
     assert record["risk_approved"] is False
+    if status == "qualified_local_horizon_entry_watch":
+        sources = record["direction_sources"]
+        assert sources["spot_context"]["observation_bias"] == "CE"
+        assert sources["spot_context"]["underlying_direction_confidence"] == 0.85
+        assert sources["spot_context"]["context_snapshot_version"] == 10
+        assert sources["futures_context"]["symbol"] == "NFO:NIFTY26NOVFUT"
+        assert sources["futures_context"]["observation_bias"] is None
+        assert sources["futures_context"]["fresh"] is True
+        assert sources["futures_context"]["age_seconds"] == 1.0
+        assert (
+            sources["futures_context"]["last_tick_ts_ms"]
+            == (at.timestamp() - 1.0) * 1000
+        )
+        assert (
+            "price_location_conflict"
+            in sources["futures_context"]["direction_context_reasons"]
+        )
+        assert (
+            "unknown_private"
+            not in sources["spot_context"]["direction_context_reasons"]
+        )
