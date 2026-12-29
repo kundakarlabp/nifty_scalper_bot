@@ -6,7 +6,8 @@ pinned SHADOW-only original-tape audits (including explicit partial epoch resear
 and runtime replay launches
 strictly outside market hours. A bounded manifest queue advances one exact
 pinned request per poll through the same single-flight worker; terminal child
-results are retained and published separately.
+results are retained and published separately. Archive maintenance uses the same
+nonblocking launch lock and checks transient worker state before source changes.
 run_recorded_replays accepts explicit offline archive and report directories or
 uses the existing host defaults. It supports captured-config, paired exits,
 local-range and directional VOLATILE VWAP, adaptive continuation distance,
@@ -40,7 +41,8 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -541,6 +543,33 @@ def _systemd_unit_state() -> str | None:
         return "inactive"
     state = properties.get("ActiveState")
     return state or None
+
+
+@contextmanager
+def archive_maintenance_guard(root: Path) -> Iterator[bool]:
+    """Exclude direct/systemd workers and new launches during tape maintenance."""
+    import fcntl
+
+    directory = root / "data/research"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        lock = (directory / "worker.lock").open("a")
+    except OSError:
+        yield False
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        if _launcher_mode() == "systemd" and _systemd_unit_state() not in {
+            "inactive",
+            "failed",
+        }:
+            yield False
+            return
+        yield True
 
 
 def _configured_epoch_data_dir(root: Path, env_file: str) -> Path:

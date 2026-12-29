@@ -217,3 +217,59 @@ def test_trade_replication_disabled_status_is_explicit(
     assert status["enabled"] is False
     assert status["task_state"] == "disabled"
     assert status["last_error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "window,idle,expected_calls", [(False, True, 0), (True, False, 0), (True, True, 2)]
+)
+async def test_replay_compactor_coordinates_both_streams_with_research(
+    monkeypatch,
+    tmp_path,
+    window,
+    idle,
+    expected_calls,
+):
+    from contextlib import contextmanager
+
+    from nifty_scalper_bot.config import paths
+    from nifty_scalper_bot.infra import scheduled_tasks
+    from nifty_scalper_bot.ops import research_jobs
+    from nifty_scalper_bot.storage import replay_compaction
+
+    monkeypatch.setenv("REPLAY_ARCHIVE_COMPACTION_ENABLED", "true")
+    monkeypatch.delenv("REPLAY_GDRIVE_REMOTE", raising=False)
+    monkeypatch.setattr(paths, "get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(replay_compaction, "compaction_window_open", lambda: window)
+    calls = []
+    guarded = False
+
+    @contextmanager
+    def guard(_root):
+        nonlocal guarded
+        guarded = idle
+        try:
+            yield idle
+        finally:
+            guarded = False
+
+    def compact(directory, *, raw_ingress=False):
+        assert guarded
+        calls.append((directory, raw_ingress))
+        return []
+
+    async def run_once(task_fn, **_kwargs):
+        await task_fn()
+
+    monkeypatch.setattr(research_jobs, "archive_maintenance_guard", guard)
+    monkeypatch.setattr(replay_compaction, "compact_prior_sessions", compact)
+    monkeypatch.setattr(scheduled_tasks, "run_periodic_task", run_once)
+    task = scheduled_tasks.start_replay_compaction_task()
+    assert task is not None
+    await task
+    assert len(calls) == expected_calls
+    if expected_calls:
+        assert calls == [
+            (tmp_path / "replay_archive", False),
+            (tmp_path / "replay_raw_ingress", True),
+        ]

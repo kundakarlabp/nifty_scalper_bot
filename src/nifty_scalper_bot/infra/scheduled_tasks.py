@@ -3,7 +3,8 @@
 Responsibilities: Schedule trade replication, archived market logs, heartbeats,
 order-history rotation, verified replay compression and optional Drive backups.
 The market-day archive can call an optional read-only broker summary.
-The start_replay_compaction_task worker invokes archival strictly off-market.
+The start_replay_compaction_task worker invokes archival strictly off-market,
+excludes active research workers, and compacts verified raw receipt tapes too.
 Safety: Maintenance cannot alter strategy decisions, broker orders or risk;
 Drive credentials remain outside the application and uploads never run in-market.
 """
@@ -153,25 +154,44 @@ def start_replay_compaction_task() -> asyncio.Task[Any] | None:
 
     def compact() -> list[dict[str, object]]:
         from nifty_scalper_bot.config.paths import get_data_dir
+        from nifty_scalper_bot.ops.research_jobs import archive_maintenance_guard
         from nifty_scalper_bot.storage.replay_compaction import (
             compact_prior_sessions,
+            compaction_window_open,
         )
 
-        reports = cast(
-            list[dict[str, object]],
-            compact_prior_sessions(get_data_dir() / "replay_archive"),
-        )
+        if not compaction_window_open():
+            return []
+        root = Path(__file__).resolve().parents[3]
+        with archive_maintenance_guard(root) as idle:
+            if not idle:
+                # The existing periodic task retries after the pinned worker exits.
+                return []
+            data_dir = get_data_dir()
+            reports = cast(
+                list[dict[str, object]],
+                compact_prior_sessions(data_dir / "replay_archive"),
+            )
+            if compaction_window_open():
+                reports.extend(
+                    compact_prior_sessions(
+                        data_dir / "replay_raw_ingress", raw_ingress=True
+                    )
+                )
         for item in reports:
             if item.get("archive_integrity_verified"):
                 LOGGER.info(
-                    "REPLAY_ARCHIVE_COMPACTED day=%s bytes=%s upstream_issues=%s",
+                    "REPLAY_ARCHIVE_COMPACTED stream=%s day=%s bytes=%s "
+                    "upstream_issues=%s",
+                    item.get("capture_stream", "normalized"),
                     item["session_date"],
                     item["compressed_bytes"],
                     len(cast(dict[str, str], item["upstream_issues"])),
                 )
             else:
                 LOGGER.warning(
-                    "REPLAY_ARCHIVE_COMPACTION_SKIPPED day=%s reason=%s",
+                    "REPLAY_ARCHIVE_COMPACTION_SKIPPED stream=%s day=%s reason=%s",
+                    item.get("capture_stream", "normalized"),
                     item["session_date"],
                     item.get("error_type", "invalid_archive"),
                 )
