@@ -717,6 +717,74 @@ def test_efficiency_only_unknown_has_independent_non_order_watch(monkeypatch):
     )
 
 
+def test_unconfirmed_efficiency_only_is_separate_non_order_cohort(monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture()
+    context["regime_research_proof"].update(
+        raw_regime="unknown", stable_regime="unknown"
+    )
+    context.update(
+        watch_unknown_status="futures_efficiency_only",
+        watch_unknown_confirmed=False,
+        watch_unknown_side="CE",
+    )
+    reasons = ("regime_unknown",)
+    first = research.record_early_trend_setup_watch(
+        owner, symbol=symbol, context=context, gate_reasons=reasons, at=at
+    )
+    assert first is not None
+    assert first["watch_kind"] == "unconfirmed_efficiency_only_unknown"
+    assert first["status"] == "qualified_local_entry_watch"
+    assert first["risk_approved"] is False
+    assert first["scoped_strategy_evaluation_allowed"] is False
+    assert (
+        research.record_early_trend_setup_watch(
+            owner, symbol=symbol, context=context, gate_reasons=reasons, at=at
+        )
+        is None
+    )
+    # A separate confirmed observation must not be consumed by the provisional cohort.
+    context["watch_unknown_confirmed"] = True
+    confirmed = research.record_early_trend_setup_watch(
+        owner, symbol=symbol, context=context, gate_reasons=reasons, at=at
+    )
+    assert confirmed is not None
+    assert confirmed["watch_kind"] == "efficiency_only_unknown"
+
+
+@pytest.mark.parametrize(
+    "reasons,allowed",
+    [
+        (("regime_guarded_vwap_retest_only",), True),
+        (("regime_unknown", "intrabar_shock"), False),
+    ],
+)
+def test_unconfirmed_efficiency_watch_never_claims_scoped_permission(
+    monkeypatch, reasons, allowed
+):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture()
+    context["regime_research_proof"].update(
+        raw_regime="unknown", stable_regime="unknown"
+    )
+    context.update(
+        watch_unknown_status="futures_efficiency_only",
+        watch_unknown_confirmed=False,
+        watch_unknown_side="CE",
+        regime_gate_allowed=allowed,
+    )
+    assert (
+        research.record_early_trend_setup_watch(
+            owner, symbol=symbol, context=context, gate_reasons=reasons, at=at
+        )
+        is None
+    )
+
+
 def test_early_watch_recovers_after_first_unready_sample(monkeypatch):
     from nifty_scalper_bot.core import research_observability as research
 

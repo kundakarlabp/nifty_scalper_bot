@@ -888,20 +888,30 @@ def record_early_trend_setup_watch(
             }
         )
     )
-    eligible_ambiguity = (
+    efficiency_only = (
         proof.get("raw_regime") == "unknown"
         and proof.get("stable_regime") in {"range", "unknown", "trend"}
         and context.get("watch_unknown_status") == "futures_efficiency_only"
+    )
+    denied_unknown = context.get("regime_gate_allowed") is False and reasons in (
+        {"regime_unknown"},
+        {"regime_unknown", "confidence_below_floor"},
+    )
+    provisional_ambiguity = (
+        efficiency_only
+        and context.get("watch_unknown_confirmed") is False
+        and denied_unknown
+    )
+    eligible_ambiguity = (
+        efficiency_only
         and context.get("watch_unknown_confirmed") is True
         and (
-            context.get("regime_gate_allowed") is False
-            and reasons
-            in ({"regime_unknown"}, {"regime_unknown", "confidence_below_floor"})
+            denied_unknown
             or context.get("regime_gate_allowed") is True
             and reasons == {"regime_guarded_vwap_retest_only"}
         )
     )
-    if not (early_trend or eligible_ambiguity):
+    if not (early_trend or eligible_ambiguity or provisional_ambiguity):
         return None
 
     def number(value: Any) -> float | None:
@@ -943,12 +953,19 @@ def record_early_trend_setup_watch(
         if getattr(owner, "_research_rejections_minute", None) != minute:
             owner._research_rejections_minute = minute
             owner._research_rejections_seen = set()
-        identity = ("EarlyTrendSetupWatch", contract)
-        qualified_identity = ("EarlyTrendSetupWatchQualified", contract)
+        # Keep the unconfirmed cohort distinct, so it cannot consume an
+        # observation of the existing confirmed or pending-TREND route.
+        watch_key = (
+            "EarlyTrendSetupWatchProvisional"
+            if provisional_ambiguity
+            else "EarlyTrendSetupWatch"
+        )
+        identity = (watch_key, contract)
+        qualified_identity = (f"{watch_key}Qualified", contract)
         # The first observation may precede a synchronized context or quote.
         # Retry at most once per five-second bucket, not each incoming tick;
         # publish only the first observation and a later qualified recovery.
-        attempt = (f"EarlyTrendSetupWatchAttempt:{at.second // 5}", contract)
+        attempt = (f"{watch_key}Attempt:{at.second // 5}", contract)
         seen = owner._research_rejections_seen
         if qualified_identity in seen or attempt in seen:
             return None
@@ -963,7 +980,7 @@ def record_early_trend_setup_watch(
     context_age = number(context.get("watch_direction_age_seconds"))
     raw_side = (
         context.get("watch_unknown_side")
-        if eligible_ambiguity
+        if eligible_ambiguity or provisional_ambiguity
         else proof.get("futures_structure_side")
     )
     local_age = number(context.get("watch_local_direction_age_seconds"))
@@ -1000,7 +1017,7 @@ def record_early_trend_setup_watch(
         status = "completed_hazard_unavailable_or_nonzero"
     elif (
         not (canonical_direction or local_horizon_direction)
-        or (eligible_ambiguity and raw_side != side)
+        or ((eligible_ambiguity or provisional_ambiguity) and raw_side != side)
         or raw_side not in (None, side)
     ):
         status = "independent_direction_unconfirmed"
@@ -1103,7 +1120,11 @@ def record_early_trend_setup_watch(
             else "canonical_agreement" if canonical_direction else "unconfirmed"
         ),
         "watch_kind": (
-            "efficiency_only_unknown" if eligible_ambiguity else "pending_raw_trend"
+            "unconfirmed_efficiency_only_unknown"
+            if provisional_ambiguity
+            else (
+                "efficiency_only_unknown" if eligible_ambiguity else "pending_raw_trend"
+            )
         ),
         "risk_approved": False,
         "scoped_strategy_evaluation_allowed": context.get("regime_gate_allowed")
