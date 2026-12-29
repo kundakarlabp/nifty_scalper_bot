@@ -230,7 +230,12 @@ default is false; the structural classifier is independently enabled. This
 does not enable LIVE globally, arm the bot, submit a manual order, remove
 broker/risk ownership, or claim positive expectancy. Earlier conditional
 bracket evidence was negative. It is an experiment, not an empirically
-optimal setting.
+optimal setting. The authenticated private Telegram operator can inspect
+configured versus effective state with `/guarded_vwap` and request a change
+with `/guarded_vwap on` or `/guarded_vwap off`, then personally enter the
+short-lived `/confirm guarded_vwap <code>` returned by the bot. Only the
+scoped flag is persisted; activation is deferred to the existing validated,
+broker-flat restart. No confirmation or restart is issued automatically.
 
 - The regime manager grants evaluation only to native VWAPPro and ordinary
   non-trigger context votes when raw TREND is pending over stable RANGE/UNKNOWN,

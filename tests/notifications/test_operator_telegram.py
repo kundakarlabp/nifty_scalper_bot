@@ -242,6 +242,7 @@ EXPECTED_OPERATOR_COMMANDS = (
     "pause",
     "resume",
     "shadow",
+    "guarded_vwap",
     "emergency",
     "flatten",
     "flat",
@@ -692,3 +693,137 @@ async def test_execution_requires_cached_entry_verdict_and_keeps_pnl_separate():
         "precheck": "pnl_baseline_uninitialized",
     }
     assert "Execution: BLOCKED" in await reply()
+
+
+@pytest.mark.asyncio
+async def test_guarded_vwap_confirmation_persists_only_flag_and_queues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from nifty_scalper_bot import superlite_admin_core
+    from nifty_scalper_bot.ops import service_control
+
+    env = tmp_path / "niftybot.env"
+    env.write_text("ENABLE_LIVE=true\nEXECUTION_MODE=LIVE\nKEEP_ME=unchanged\n")
+    monkeypatch.setattr(superlite_admin_core, "ENV_PATH", env)
+    monkeypatch.setattr(superlite_admin_core, "ENV_CACHE", {"at": 0.0, "data": {}})
+    monkeypatch.setenv("DEPLOYMENT_PLATFORM", "aws_lightsail")
+    monkeypatch.delenv("ENABLE_GUARDED_VWAP_LIVE", raising=False)
+    queued: list[str] = []
+    monkeypatch.setattr(
+        service_control,
+        "queue_validated_restart",
+        lambda: (
+            queued.append("restart")
+            or service_control.ControlResult(True, "restart_bot", "queued")
+        ),
+    )
+    app = FakeApp()
+    service = SimpleNamespace(chat_id=12345)
+    register_operator_commands(app, service)  # type: ignore[arg-type]
+
+    def message(
+        text: str, *, user: int = 12345, chat_type: str = "private"
+    ) -> DummyUpdate:
+        update = DummyUpdate(text=text)
+        update.effective_chat.type = chat_type
+        update.effective_user = SimpleNamespace(id=user)
+        return update
+
+    async def invoke(command: str, update: DummyUpdate) -> str:
+        await _handler(app, command).callback(update, DummyContext())  # type: ignore[arg-type]
+        return update.effective_message.replies[-1]
+
+    original = env.read_text()
+    invalid = await invoke("guarded_vwap", message("/guarded_vwap maybe"))
+    assert "Usage:" in invalid
+    assert env.read_text() == original and not queued
+    group = await invoke("guarded_vwap", message("/guarded_vwap on", chat_type="group"))
+    assert "private" in group and not queued
+    request = await invoke("guarded_vwap", message("/guarded_vwap on"))
+    code = re.search(r"/confirm guarded_vwap (\d{4})", request)
+    assert code is not None
+    assert env.read_text() == original and not queued
+    wrong_user = await invoke(
+        "confirm", message(f"/confirm guarded_vwap {code[1]}", user=987)
+    )
+    assert "private" in wrong_user and not queued
+    bad_code = "0000"
+    assert "mismatch" in await invoke(
+        "confirm", message(f"/confirm guarded_vwap {bad_code}")
+    )
+    assert env.read_text() == original and not queued
+    reply = await invoke("confirm", message(f"/confirm guarded_vwap {code[1]}"))
+    assert "queued" in reply and "not yet" in reply
+    assert env.read_text() == original + "ENABLE_GUARDED_VWAP_LIVE=true\n"
+    assert queued == ["restart"]
+    assert "No pending" in await invoke(
+        "confirm", message(f"/confirm guarded_vwap {code[1]}")
+    )
+    assert queued == ["restart"]
+    status = await invoke("guarded_vwap", message("/guarded_vwap"))
+    assert "configured=true" in status and "effective=false" in status
+    request = await invoke("guarded_vwap", message("/guarded_vwap off"))
+    code = re.search(r"/confirm guarded_vwap (\d{4})", request)
+    assert code is not None
+    service._telegram_pending_confirmations["guarded_vwap"]["deadline"] = 0
+    reply = await invoke("confirm", message(f"/confirm guarded_vwap {code[1]}"))
+    assert "expired" in reply and queued == ["restart"]
+    assert env.read_text().endswith("ENABLE_GUARDED_VWAP_LIVE=true\n")
+    request = await invoke("guarded_vwap", message("/guarded_vwap off"))
+    code = re.search(r"/confirm guarded_vwap (\d{4})", request)
+    assert code is not None
+    await invoke("confirm", message(f"/confirm guarded_vwap {code[1]}"))
+    assert env.read_text().endswith("ENABLE_GUARDED_VWAP_LIVE=false\n")
+    assert queued == ["restart", "restart"]
+
+
+@pytest.mark.asyncio
+async def test_guarded_vwap_config_failure_is_not_activation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from nifty_scalper_bot import superlite_admin_core
+    from nifty_scalper_bot.ops import service_control
+
+    env = tmp_path / "niftybot.env"
+    monkeypatch.setattr(superlite_admin_core, "ENV_PATH", env)
+    monkeypatch.setattr(superlite_admin_core, "ENV_CACHE", {"at": 0.0, "data": {}})
+    monkeypatch.setenv("DEPLOYMENT_PLATFORM", "aws_lightsail")
+    app = FakeApp()
+    service = SimpleNamespace(chat_id=12345)
+    register_operator_commands(app, service)  # type: ignore[arg-type]
+
+    async def invoke(text: str) -> str:
+        update = DummyUpdate(text=text)
+        update.effective_chat.type = "private"
+        update.effective_user = SimpleNamespace(id=12345)
+        await _handler(app, text.split()[0][1:]).callback(update, DummyContext())  # type: ignore[arg-type]
+        return update.effective_message.replies[-1]
+
+    assert "unavailable" in await invoke("/guarded_vwap on")
+    assert not env.exists()
+    env.write_text("ENABLE_LIVE=true\n")
+    queued: list[str] = []
+
+    def failed_write(updates: dict[str, str]) -> None:
+        raise OSError("private file path")
+
+    def failed_restart() -> service_control.ControlResult:
+        queued.append("attempt")
+        return service_control.ControlResult(False, "restart_bot", "trigger failed")
+
+    monkeypatch.setattr(service_control, "queue_validated_restart", failed_restart)
+    with monkeypatch.context() as patch:
+        patch.setattr(superlite_admin_core, "write_env", failed_write)
+        code = re.search(
+            r"/confirm guarded_vwap (\d{4})", await invoke("/guarded_vwap on")
+        )
+        assert code is not None
+        reply = await invoke(f"/confirm guarded_vwap {code[1]}")
+        assert "not saved" in reply and "private file path" not in reply
+        assert not queued
+    code = re.search(r"/confirm guarded_vwap (\d{4})", await invoke("/guarded_vwap on"))
+    assert code is not None
+    reply = await invoke(f"/confirm guarded_vwap {code[1]}")
+    assert "restart not confirmed" in reply
+    assert env.read_text().endswith("ENABLE_GUARDED_VWAP_LIVE=true\n")
+    assert queued == ["attempt"]
