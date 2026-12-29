@@ -786,10 +786,47 @@ def test_denied_transition_uses_independent_current_direction_for_watch(monkeypa
     assert samples[0]["context"]["watch_direction"] == "CE"
     assert samples[0]["context"]["regime_gate_allowed"] is False
     assert len(range_samples) == 1
+
+    # Both local price/EMA structures align, but the futures session VWAP
+    # remains overhead. Preserve this as research evidence only.
+    spot = manager._latest_context_snapshots["spot_context"]
+    futures = manager._latest_context_snapshots["futures_context"]
+    spot.update(
+        current_structure="CE",
+        direction_context_reasons=["close_above_ema50", "current_structure_ce"],
+    )
+    futures.update(
+        current_structure="CE",
+        direction_bias=None,
+        direction_context_reasons=[
+            "close_above_ema50",
+            "current_structure_ce",
+            "close_below_vwap",
+            "price_location_conflict",
+        ],
+    )
+    manager._observe_denied_range_research(
+        symbol, manager._regime_manager, runner_quote=book, gate_decision=gate
+    )
+    watch = samples[-1]["context"]
+    assert watch["watch_direction_reason"] == "single_fresh_underlying_source"
+    assert watch["watch_local_direction"] == "CE"
+    assert 0 <= watch["watch_local_direction_age_seconds"] <= 2
+    assert watch["regime_gate_allowed"] is False
+    assert futures["direction_bias"] is None
+
+    # An opposing local structure cannot be treated as a horizon conflict.
+    futures["current_structure"] = "PE"
+    manager._observe_denied_range_research(
+        symbol, manager._regime_manager, runner_quote=book, gate_decision=gate
+    )
+    assert "watch_local_direction" not in samples[-1]["context"]
+    futures["current_structure"] = "CE"
     # A stale/pre-rotation futures identity cannot attest an early watch.
     manager._latest_context_snapshots["futures_context"]["symbol"] = "NFO:NIFTY26DECFUT"
     manager._observe_denied_range_research(
         symbol, manager._regime_manager, runner_quote=book, gate_decision=gate
     )
     assert samples[-1]["context"]["watch_direction_reason"] != "spot_futures_agree"
-    assert len(range_samples) == 2
+    assert "watch_local_direction" not in samples[-1]["context"]
+    assert len(range_samples) == 4
