@@ -11,6 +11,8 @@ Independently classify recorded five-level WS FULL observations using the
 shared recorded WS and broker CSV catalog provenance, selected phase and depth.
 Also pass original completed histories and exact-token WS receive-time minutes
 to the independent market-first benchmark, distinct from journal candidates.
+Optional predeclared session-local quote anchors reuse the same strict full-lot
+paths for timing and adverse/favourable excursion evidence, never trade votes.
 These stricter quote markouts are NOT exchange fill or live execution evidence.
 Boundaries: Offline SHADOW-only, no broker or network calls and no live changes.
 Safety: Missing quote paths, incomplete segment fidelity and absent fills never
@@ -33,6 +35,8 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from scripts.reporting.market_first_epoch import (
+    _quote_outcome,
+    _strike_pair,
     analyze_market_first,
     captured_lots,
     captured_otm_neighbors,
@@ -59,7 +63,10 @@ from nifty_scalper_bot.infra.market_research_report import (
     _session_decision_rows,
 )
 from nifty_scalper_bot.journal.trade_ledger import load_candidate_decision_rows
-from nifty_scalper_bot.ops.research_jobs import partition_replay_runs
+from nifty_scalper_bot.ops.research_jobs import (
+    normalize_quote_anchors,
+    partition_replay_runs,
+)
 from nifty_scalper_bot.storage.replay_archive import archive_fingerprint, iter_session
 from nifty_scalper_bot.utils.symbols import normalize_symbol
 
@@ -686,12 +693,58 @@ def _report_grouped(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return report
 
 
+def audit_quote_anchors(
+    contexts: list[dict[str, Any]], day: date, anchors: list[dict[str, str]]
+) -> list[dict[str, Any]]:
+    """Price fixed observed clocks without hindsight selection or broker orders."""
+    rows: list[dict[str, Any]] = []
+    for anchor in normalize_quote_anchors(anchors):
+        at = (
+            datetime.fromisoformat(f"{day.isoformat()}T{anchor['time']}")
+            .replace(tzinfo=_IST)
+            .timestamp()
+        )
+        side = anchor["side"]
+        context = _epoch_for_decision(contexts, at)
+        row: dict[str, Any] = {**anchor, "status": "valid_epoch_unavailable"}
+        if context is not None:
+            row.update(status="epoch_observed", epoch_index=context["epoch_index"])
+            selection = next(
+                (s for s in reversed(context["selections"]) if s[0] <= at), None
+            )
+            if selection is not None:
+                row["symbol"] = selection[1 if side == "CE" else 2]
+            row["horizons"] = {}
+            for seconds in (60, 180, 300, 600):
+                outcome = _quote_outcome(context, side, at, horizon_seconds=seconds)
+                mark = outcome.get("markout")
+                result: dict[str, Any] = {"status": outcome["quote_status"]}
+                if mark is not None:
+                    result.update(
+                        entry_ask=mark["entry_ask"],
+                        terminal_bid=mark["terminal_bid"],
+                        mfe_pct=mark["mfe_markout_pct"],
+                        mae_pct=mark["mae_markout_pct"],
+                        entry_age_s=mark["entry_quote_age_seconds"],
+                        terminal_age_s=mark["terminal_quote_age_seconds"],
+                        forward_quotes=mark["forward_quote_count"],
+                        lot=outcome["lot"],
+                        net_25bps=outcome["costs"]["25"]["net_rupees"],
+                        net_50bps=outcome["costs"]["50"]["net_rupees"],
+                    )
+                row["horizons"][str(seconds)] = result
+            row["strike_pair_5m"] = _strike_pair(context, side, at)
+        rows.append(row)
+    return rows
+
+
 def audit_original_session(
     session: Path,
     trade_db: Path,
     *,
     expected_uncompressed_sha256: str | None = None,
     allow_partial_epochs: bool = False,
+    quote_anchors: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Strict or explicitly partial pinned research; preserve every source file."""
     if os.getenv("EXECUTION_MODE", "").strip().upper() != "SHADOW":
@@ -702,6 +755,10 @@ def audit_original_session(
         raise ValueError("epoch_audit_canonical_trade_db_missing")
     if allow_partial_epochs and not expected_uncompressed_sha256:
         raise ValueError("epoch_audit_partial_requires_source_sha256")
+    if quote_anchors is not None:
+        if not expected_uncompressed_sha256:
+            raise ValueError("quote_anchor_audit_requires_source_sha256")
+        quote_anchors = normalize_quote_anchors(quote_anchors)
     day = _day_from_filename(session)
     physical_sha = archive_fingerprint(session)
     semantic_sha = _semantic_sha256(session)
@@ -841,6 +898,11 @@ def audit_original_session(
                     "market_first": analyze_market_first(c, opportunities),
                 }
             )
+        anchored = (
+            audit_quote_anchors(contexts, day, quote_anchors)
+            if quote_anchors is not None
+            else None
+        )
     if archive_fingerprint(session) != physical_sha:
         raise ValueError("epoch_audit_source_mutated_during_research")
     counts = Counter(
@@ -887,6 +949,7 @@ def audit_original_session(
         "independent_same_epoch_setups": setup_total,
         "independent_setup_counts_by_strategy": dict(sorted(counts.items())),
         "grouped_outcomes": _report_grouped(outcomes),
+        **({"quote_anchor_audit": anchored} if anchored is not None else {}),
         "outcomes": outcomes,
         "comparison": {
             "status": "BLOCKED_NO_MATCHED_FAILED_BREAKOUT_TRADE_EVIDENCE",

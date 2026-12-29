@@ -13,7 +13,8 @@ Responsibilities:
   Explicit partial epoch audits report original exclusions, never full completion.
   Manifest queues use the existing one-at-a-time launcher. Optional separate
   raw pre-queue receipt inventory verifies source availability, not fills or
-  normalized replay integrity.
+  normalized replay integrity. Predeclared quote anchors preserve exact
+  full-lot markouts and excursion evidence on the same pinned archive.
 
 Modeled component research never proves live-pipeline parity or profitability.
 No order placement, automatic LIVE promotion or parallel research collector.
@@ -196,6 +197,11 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
             source_db,
             expected_uncompressed_sha256=request["expected_uncompressed_sha256"],
             allow_partial_epochs=request.get("allow_partial_epochs") is True,
+            **(
+                {"quote_anchors": request["quote_anchors"]}
+                if "quote_anchors" in request
+                else {}
+            ),
         )
         output = ROOT / "data/research" / request["id"] / "epoch_audit.json"
         if output.exists():
@@ -243,6 +249,11 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
                     "independent_same_epoch_setups"
                 ],
                 "grouped_outcomes": report["grouped_outcomes"],
+                **(
+                    {"quote_anchor_audit": report["quote_anchor_audit"]}
+                    if "quote_anchor_audit" in report
+                    else {}
+                ),
                 "epochs": [
                     {
                         "epoch_index": epoch["epoch_index"],

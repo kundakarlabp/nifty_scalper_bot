@@ -1023,3 +1023,34 @@ def test_recorded_neighbor_requires_original_subscription_token_and_generation(
             ((start + timedelta(seconds=8, milliseconds=500)).timestamp(), 99.0, 101.0)
         ],
     }
+
+
+def test_fixed_quote_anchor_uses_known_book_and_reports_epoch_gap():
+    from datetime import date
+
+    day = date(2026, 11, 3)
+    at = datetime.fromisoformat("2026-11-03T10:15:00+05:30").timestamp()
+    quotes = [(at + i, 100.0 + i / 100, 100.1 + i / 100) for i in range(0, 601, 2)]
+    context = {
+        "start": at - 10,
+        "end": at + 600,
+        "epoch_index": 1,
+        "selections": [(at, _CE1, _PE, 0)],
+        "market_first_lots": {_CE1: 65},
+        "market_first_full_lot_quotes": {(0, _CE1): quotes},
+    }
+    anchors = [{"time": "10:15:00", "side": "CE"}, {"time": "14:15:00", "side": "PE"}]
+    result = audit.audit_quote_anchors([context], day, anchors)
+    first = result[0]
+    assert first["symbol"] == _CE1
+    assert first["horizons"]["60"]["entry_ask"] == 100.1
+    assert first["horizons"]["300"]["terminal_bid"] == 103.0
+    assert first["horizons"]["600"]["terminal_bid"] == 106.0
+    assert first["horizons"]["600"]["mfe_pct"] > first["horizons"]["600"]["mae_pct"]
+    assert result[1]["status"] == "valid_epoch_unavailable"
+    assert "horizons" not in result[1]
+    rotated = {**context, "selections": [(at, _CE1, _PE, 0), (at + 120, _CE2, _PE, 1)]}
+    result = audit.audit_quote_anchors([rotated], day, anchors)[0]["horizons"]
+    assert result["60"]["status"] == "observed_full_lot_markout_not_fill"
+    assert result["300"]["status"] == "selection_rotated"
+    assert "entry_ask" not in result["300"]

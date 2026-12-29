@@ -24,8 +24,8 @@ explicitly unavailable original
 epoch identities/spans in partial audits, and recovered timely-only episode
 rows with reconciled full-epoch quote markout sums and bounded paired sweep
 entry-delay aggregates. Export bounded selected-versus-fixed-OTM strike
-aggregates for common cash-eligible quote paths, not risk eligibility, raw
-tapes or fills.
+aggregates for common cash-eligible quote paths and bounded predeclared
+quote-anchor markouts, not risk eligibility, raw tapes or fills.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -1625,6 +1625,199 @@ def _bounded_strike_pair_audit(market: Mapping[str, Any]) -> dict[str, Any] | No
     return safe
 
 
+def _bounded_quote_anchor_audit(
+    status: Mapping[str, Any], audit: Mapping[str, Any]
+) -> list[dict[str, Any]] | None:
+    """Relay only the immutable requested clocks and verified bounded outcomes."""
+    anchors = status.get("quote_anchors")
+    rows = audit.get("quote_anchor_audit")
+    if (
+        not isinstance(anchors, list)
+        or not isinstance(rows, list)
+        or not 1 <= len(anchors) == len(rows) <= 24
+    ):
+        return None
+    reasons = {
+        "horizon_crosses_epoch_end",
+        "selection_unavailable",
+        "selection_rotated",
+        "catalog_lot_unverified",
+        "no_tradable_exact_contract_quotes",
+        "no_point_in_time_entry_ask",
+        "insufficient_forward_quotes",
+        "stale_terminal_bid",
+        "full_lot_quote_path_gapped",
+        "assumed_cash_exceeded",
+        "observed_full_lot_markout_not_fill",
+    }
+
+    def number(value: Any) -> bool:
+        return type(value) in (float, int) and math.isfinite(value)
+
+    def symbol_ok(value: Any, side: str) -> bool:
+        return (
+            isinstance(value, str)
+            and re.fullmatch(r"NFO:NIFTY[A-Z0-9]{5,32}" + side, value) is not None
+        )
+
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    epochs = audit.get("epochs")
+    if not isinstance(epochs, list):
+        return None
+    for anchor, row in zip(anchors, rows):
+        if not isinstance(anchor, Mapping) or not isinstance(row, Mapping):
+            return None
+        clock, side = anchor.get("time"), anchor.get("side")
+        if (
+            not isinstance(clock, str)
+            or re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", clock)
+            is None
+            or not "09:15:00" <= clock < "15:30:00"
+            or side not in ("CE", "PE")
+            or not isinstance(side, str)
+            or (clock, side) in seen
+            or row.get("time") != clock
+            or row.get("side") != side
+        ):
+            return None
+        seen.add((clock, side))
+        safe: dict[str, Any] = {
+            "time": clock,
+            "side": side,
+            "status": row.get("status"),
+        }
+        try:
+            at = (
+                datetime.fromisoformat(f"{audit['session_date_ist']}T{clock}")
+                .replace(tzinfo=_IST)
+                .timestamp()
+            )
+        except (KeyError, ValueError, TypeError):
+            return None
+        covering = [
+            e
+            for e in epochs
+            if isinstance(e, Mapping)
+            and number(e.get("first_observed_ts"))
+            and number(e.get("last_observed_ts"))
+            and e["first_observed_ts"] <= at <= e["last_observed_ts"]
+            and e.get("writer_integrity_verified") is True
+        ]
+        if row.get("status") == "valid_epoch_unavailable":
+            if covering:
+                return None
+            result.append(safe)
+            continue
+        if row.get("status") != "epoch_observed":
+            return None
+        epoch_index = row.get("epoch_index")
+        if (
+            type(epoch_index) is not int
+            or len(covering) != 1
+            or covering[0].get("epoch_index") != epoch_index
+        ):
+            return None
+        safe["epoch_index"] = epoch_index
+        if row.get("symbol") is not None:
+            if not symbol_ok(row["symbol"], side):
+                return None
+            safe["symbol"] = row["symbol"]
+        horizons = row.get("horizons")
+        if not isinstance(horizons, Mapping) or set(horizons) != {
+            "60",
+            "180",
+            "300",
+            "600",
+        }:
+            return None
+        safe["horizons"] = {}
+        for duration, outcome in horizons.items():
+            if (
+                not isinstance(outcome, Mapping)
+                or not isinstance(outcome.get("status"), str)
+                or outcome["status"] not in reasons
+            ):
+                return None
+            item: dict[str, Any] = {"status": outcome["status"]}
+            if outcome["status"] == "observed_full_lot_markout_not_fill":
+                keys = (
+                    "entry_ask",
+                    "terminal_bid",
+                    "mfe_pct",
+                    "mae_pct",
+                    "entry_age_s",
+                    "terminal_age_s",
+                    "forward_quotes",
+                    "lot",
+                    "net_25bps",
+                    "net_50bps",
+                )
+                if (
+                    "symbol" not in safe
+                    or not all(number(outcome.get(k)) for k in keys)
+                    or min(outcome["entry_ask"], outcome["terminal_bid"]) <= 0
+                    or outcome["mae_pct"] > outcome["mfe_pct"]
+                    or not 0 <= outcome["entry_age_s"] <= 3
+                    or not 0 <= outcome["terminal_age_s"] <= 5
+                    or type(outcome["lot"]) is not int
+                    or not 0 < outcome["lot"] < 10000
+                    or type(outcome["forward_quotes"]) is not int
+                    or outcome["forward_quotes"] < 3
+                ):
+                    return None
+                item.update({k: outcome[k] for k in keys})
+            safe["horizons"][duration] = item
+        pair = row.get("strike_pair_5m")
+        pair_status = pair.get("status") if isinstance(pair, Mapping) else None
+        if isinstance(pair_status, str) and pair_status in {
+            "horizon_crosses_epoch_end",
+            "neighbor_identity_unavailable",
+            "neighbor_scope_changed",
+            "catalog_lot_unverified",
+        }:
+            safe["strike_pair_5m"] = {"status": pair_status}
+        if isinstance(pair, Mapping) and pair_status == "compared_paths":
+            neighbor = pair.get("neighbor_symbol")
+            if pair.get("selected_symbol") == safe.get("symbol") and symbol_ok(
+                neighbor, side
+            ):
+                paired: dict[str, Any] = {
+                    "status": "compared_paths",
+                    "neighbor_symbol": neighbor,
+                }
+                for role in ("selected", "neighbor"):
+                    leg = pair.get(role)
+                    if (
+                        not isinstance(leg, Mapping)
+                        or not isinstance(leg.get("status"), str)
+                        or leg["status"] not in reasons
+                    ):
+                        break
+                    projection: dict[str, Any] = {"status": leg["status"]}
+                    if leg["status"] == "observed_full_lot_markout_not_fill":
+                        costs = leg.get("costs")
+                        if not (
+                            type(leg.get("cash_eligible")) is bool
+                            and number(leg.get("entry_ask"))
+                            and leg["entry_ask"] > 0
+                            and isinstance(costs, Mapping)
+                            and all(number(costs.get(bps)) for bps in ("25", "50"))
+                        ):
+                            break
+                        projection.update(
+                            entry_ask=leg["entry_ask"],
+                            cash_eligible=leg["cash_eligible"],
+                            net_25bps=costs["25"],
+                            net_50bps=costs["50"],
+                        )
+                    paired[role] = projection
+                if "selected" in paired and "neighbor" in paired:
+                    safe["strike_pair_5m"] = paired
+        result.append(safe)
+    return result
+
+
 def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
     """Export bounded runtime comparison or original-epoch audit evidence."""
     mode = status.get("mode")
@@ -1806,6 +1999,10 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 journal_excluded_before_canonicalization=excluded,
                 journal_canonicalized_decision_rows=canonical,
             )
+        if hash_verified and audit.get("original_writer_integrity_verified") is True:
+            anchored = _bounded_quote_anchor_audit(status, audit)
+            if anchored is not None:
+                header["quote_anchor_audit"] = anchored
         lines = [
             "RESEARCH_RUNTIME_STATUS "
             + json.dumps(header, separators=(",", ":"), allow_nan=False)
