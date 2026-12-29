@@ -12,6 +12,8 @@ Partitioning and storage may inventory upstream gaps without admitting their
 runs to replay.
 verify_raw_ingress_session checks exact per-contract/generation receipt sequences
 and observed-versus-persisted per-day counts before certifying a wire tape.
+Same-day canonical writer sidecars detect omitted process runs; unrelated
+non-writer files are ignored and unsettled writers cannot certify replay.
 """
 
 from __future__ import annotations
@@ -380,6 +382,21 @@ def iter_session(
         if path.name.endswith(".jsonl.gz")
         else path.stem
     )
+    # A completely omitted run has no in-file sequence gap. Reconcile every
+    # same-day writer sidecar, not just those whose rows survived.
+    for sidecar in path.parent.glob("*.integrity.json"):
+        run = sidecar.name.removesuffix(".integrity.json")
+        if run in sequences:
+            continue
+        if not re.fullmatch(r"[a-f0-9]{32}", run):
+            # Only writer-generated UUID filenames are owned sidecars.
+            continue
+        integrity = json.loads(sidecar.read_text())
+        written_by_day = integrity.get("written_by_day")
+        if not isinstance(written_by_day, dict):
+            raise ValueError("replay_capture_sidecar_invalid")
+        if written_by_day.get(session_day, 0):
+            raise ValueError("replay_capture_recording_run_missing")
     for run in sequences:
         integrity_path = path.parent / f"{run}.integrity.json"
         if not integrity_path.is_file():
@@ -388,6 +405,7 @@ def iter_session(
         if (
             integrity.get("dropped")
             or integrity.get("failed")
+            or integrity.get("pending", 0) != 0
             or integrity.get("written_by_day", {}).get(session_day) != counts[run]
         ):
             raise ValueError("replay_capture_incomplete")
@@ -502,6 +520,33 @@ def verify_raw_ingress_session(path: Path) -> dict[str, Any]:
         last_sequence[run, identity] = sequence
         bucket[identity] = bucket.get(identity, 0) + 1
 
+    # An entire omitted run leaves no sequence discontinuity in the remaining
+    # rows. Reconcile every sidecar with positive same-day written/receipt
+    # evidence, including an attempted run whose writer persisted no rows.
+    day_prefix = f"day_receipt:{day}|"
+    for sidecar in path.parent.glob("*.integrity.json"):
+        run = sidecar.name.removesuffix(".integrity.json")
+        if run in seen:
+            continue
+        if not re.fullmatch(r"[a-f0-9]{32}", run):
+            continue
+        integrity = json.loads(sidecar.read_text())
+        written = integrity.get("written_by_day")
+        initial = integrity.get("upstream_start")
+        latest = integrity.get("upstream_latest")
+        if (
+            not isinstance(written, dict)
+            or not isinstance(initial, dict)
+            or not isinstance(latest, dict)
+        ):
+            raise ValueError("raw_ingress_sidecar_invalid")
+        if written.get(day, 0) or any(
+            key.startswith(day_prefix)
+            and type(value) is int
+            and value > initial.get(key, 0)
+            for key, value in latest.items()
+        ):
+            raise ValueError("raw_ingress_recording_run_missing")
     for run, by_identity in seen.items():
         integrity = json.loads((path.parent / f"{run}.integrity.json").read_text())
         starting = integrity.get("upstream_start")
