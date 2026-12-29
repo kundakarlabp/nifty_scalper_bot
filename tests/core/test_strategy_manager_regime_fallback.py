@@ -840,6 +840,42 @@ def test_denied_transition_uses_independent_current_direction_for_watch(monkeypa
     assert "watch_local_direction" not in samples[-1]["context"]
     assert len(range_samples) == 4
 
+    # A classifier-owned first ambiguous bar is observed without scoped
+    # permission, but missing confirmation evidence must not be fabricated.
+    unknown = RegimeSnapshot(
+        "NSE:NIFTY",
+        "unknown",
+        0.5,
+        "futures_structure_unconfirmed",
+        now - 0.1,
+        {
+            "completed_bar_timestamp": bar,
+            "volatility_risk_confidence": 0.0,
+            "shadow_continuation_status": "futures_efficiency_only",
+            "shadow_continuation_confirmed": False,
+            "shadow_continuation_side": "CE",
+        },
+    )
+    denied = RegimeDecision(
+        False,
+        ("regime_unknown",),
+        False,
+        now,
+        stable_snapshot=stable,
+        raw_snapshot=unknown,
+    )
+    manager._observe_denied_range_research(
+        symbol, manager._regime_manager, runner_quote=book, gate_decision=denied
+    )
+    assert len(samples) == 5
+    assert samples[-1]["context"]["watch_unknown_confirmed"] is False
+    assert samples[-1]["context"]["regime_gate_allowed"] is False
+    del unknown.adjustments["shadow_continuation_confirmed"]
+    manager._observe_denied_range_research(
+        symbol, manager._regime_manager, runner_quote=book, gate_decision=denied
+    )
+    assert len(samples) == 5
+
 
 def test_allowed_range_evaluation_freezes_exact_cached_book_and_broker_lot(monkeypatch):
     from types import SimpleNamespace

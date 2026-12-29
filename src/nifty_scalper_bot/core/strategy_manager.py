@@ -3053,7 +3053,7 @@ class StrategyManager(_BaseStrategyManager):
             }
             if isinstance(raw, RegimeSnapshot) and gate_decision is not None and gate_decision.raw_snapshot is raw:
                 context["watch_unknown_status"] = raw.adjustments.get("shadow_continuation_status")
-                context["watch_unknown_confirmed"] = raw.adjustments.get("shadow_continuation_confirmed") is True
+                context["watch_unknown_confirmed"] = raw.adjustments.get("shadow_continuation_confirmed")
                 context["watch_unknown_side"] = raw.adjustments.get("shadow_continuation_side")
             # Keep one runner observation, never combine it with a later book.
             if isinstance(runner_quote, t.Mapping):
@@ -3127,10 +3127,21 @@ class StrategyManager(_BaseStrategyManager):
                         normalize_regime(raw_name) is MarketRegime.UNKNOWN
                         and normalize_regime(stable_name) in {MarketRegime.TREND, MarketRegime.RANGE, MarketRegime.UNKNOWN}
                         and context.get("watch_unknown_status") == "futures_efficiency_only"
-                        and context.get("watch_unknown_confirmed") is True
-                        and {reason for reason in gate_decision.reasons if not reason.startswith("ctx_")} in (
-                            {"regime_unknown", "confidence_below_floor"},
-                            {"regime_unknown"}, {"regime_guarded_vwap_retest_only"},
+                        and (
+                            (
+                                context.get("watch_unknown_confirmed") is True
+                                and {reason for reason in gate_decision.reasons if not reason.startswith("ctx_")} in (
+                                    {"regime_unknown", "confidence_below_floor"},
+                                    {"regime_unknown"}, {"regime_guarded_vwap_retest_only"},
+                                )
+                            )
+                            or (
+                                context.get("watch_unknown_confirmed") is False
+                                and not gate_decision.allowed
+                                and {reason for reason in gate_decision.reasons if not reason.startswith("ctx_")} in (
+                                    {"regime_unknown", "confidence_below_floor"}, {"regime_unknown"},
+                                )
+                            )
                         )
                     )
                 )
