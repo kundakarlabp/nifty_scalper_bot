@@ -739,6 +739,8 @@ async def test_guarded_vwap_confirmation_persists_only_flag_and_queues(
     assert env.read_text() == original and not queued
     group = await invoke("guarded_vwap", message("/guarded_vwap on", chat_type="group"))
     assert "private" in group and not queued
+    status = await invoke("guarded_vwap", message("/guarded_vwap"))
+    assert "configured=true" in status
     request = await invoke("guarded_vwap", message("/guarded_vwap on"))
     code = re.search(r"/confirm guarded_vwap (\d{4})", request)
     assert code is not None

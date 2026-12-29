@@ -523,7 +523,10 @@ def test_live_guarded_retest_is_scoped_current_and_preserves_stable_state(
         expected_completed_bar_timestamp=now - 125,
     )
     monkeypatch.delenv("ENABLE_GUARDED_VWAP_LIVE")
-    assert not manager.can_trade(context=context)
+    assert manager.can_trade(context=context)
+    for invalid in ("", "invalid"):
+        monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", invalid)
+        assert not manager.can_trade(context=context)
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
     assert not manager.can_trade(context=context)
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
