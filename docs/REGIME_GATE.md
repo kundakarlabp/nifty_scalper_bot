@@ -224,10 +224,10 @@ paired executable-cost replay and independent holdout evidence.
 
 ## Guarded native VWAP retest pilot (owner-authorized LIVE experiment)
 
-The narrowly scoped pilot is available in explicitly enabled LIVE mode only
-when the operator also explicitly sets `ENABLE_GUARDED_VWAP_LIVE=true`. The
-default is false; the structural classifier is independently enabled. This
-does not enable LIVE globally, arm the bot, submit a manual order, remove
+Guarded retests default on in explicitly enabled real-broker LIVE mode.
+Set `ENABLE_GUARDED_VWAP_LIVE=false` to roll back. Blank or unrecognized
+values also disable the pilot. The structural classifier remains independent.
+This does not enable LIVE globally, arm the bot, submit a manual order, remove
 broker/risk ownership, or claim positive expectancy. Earlier conditional
 bracket evidence was negative. It is an experiment, not an empirically
 optimal setting. The authenticated private Telegram operator can inspect

@@ -119,10 +119,11 @@ def _live_strategy_mode() -> bool:
 
 
 def guarded_vwap_live_enabled() -> bool:
-    """Owner-authorized scoped retest pilot in an already enabled LIVE mode."""
+    """Default to guarded retests only in LIVE. Explicit invalid values veto."""
     return (
         _live_strategy_mode()
-        and _enabled("ENABLE_GUARDED_VWAP_LIVE")
+        and os.getenv("ENABLE_GUARDED_VWAP_LIVE", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
         and not _enabled("REPLAY_ISOLATED_PROCESS")
         and not _enabled("BROKER_SIMULATION")
         and os.getenv("ALLOW_REAL_BROKER", "true").strip().lower()

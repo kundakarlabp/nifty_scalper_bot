@@ -2238,7 +2238,7 @@ def test_guarded_live_retest_requires_native_proof_and_caps_one_lot(
     monkeypatch, side, regime
 ):
     monkeypatch.setenv("ENABLE_LIVE", "true")
-    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.delenv("ENABLE_GUARDED_VWAP_LIVE", raising=False)
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
     for flag in (

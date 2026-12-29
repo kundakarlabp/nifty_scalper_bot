@@ -624,7 +624,7 @@ def test_guarded_live_final_order_binds_original_option_price_and_one_lot(monkey
 
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     monkeypatch.setenv("ENABLE_LIVE", "true")
-    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.delenv("ENABLE_GUARDED_VWAP_LIVE", raising=False)
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     for flag in (
         "PAPER__ENABLED",

@@ -1628,7 +1628,7 @@ async def cmd_guarded_vwap(
         if not configured:
             await safe_reply(update, "Guarded VWAP: cannot read configuration.")
             return
-        value = configured.get(key, "false").strip().lower()
+        value = configured.get(key, "true").strip().lower()
         requested = value in {"1", "true", "yes", "on"}
         await safe_reply(
             update,
