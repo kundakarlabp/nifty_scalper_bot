@@ -11,6 +11,9 @@ Responsibilities:
   quote-context proof and canonical decision inclusion counts for the existing
   remote status archive, never raw quotes.
   Explicit partial epoch audits report original exclusions, never full completion.
+  Manifest queues use the existing one-at-a-time launcher. Optional separate
+  raw pre-queue receipt inventory verifies source availability, not fills or
+  normalized replay integrity.
 
 Modeled component research never proves live-pipeline parity or profitability.
 No order placement, automatic LIVE promotion or parallel research collector.
@@ -21,8 +24,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
+import zlib
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -34,7 +39,7 @@ sys.path.insert(0, str(ROOT))
 
 from nifty_scalper_bot.ops.research_jobs import (  # noqa: E402
     run_recorded_replays,
-    start_job,
+    start_manifest_job,
     write_json,
 )
 
@@ -103,6 +108,53 @@ def load_active_basket() -> dict[str, Any]:
     raise ValueError("active_option_basket_unavailable")
 
 
+def _raw_ingress_proof(data_dir: Path, day: str) -> dict[str, Any]:
+    """Verify the existing separate raw stream, exporting counters only."""
+    from nifty_scalper_bot.storage.replay_archive import verify_raw_ingress_session
+
+    folder = data_dir / "replay_raw_ingress"
+    path = next(
+        (
+            p
+            for p in (folder / f"{day}.jsonl.gz", folder / f"{day}.jsonl")
+            if p.is_file() and not p.is_symlink()
+        ),
+        None,
+    )
+    if path is None:
+        return {"status": "unavailable", "reason": "raw_ingress_archive_missing"}
+    try:
+        before = path.stat()
+        proof = verify_raw_ingress_session(path)
+        after = path.stat()
+        if any(
+            getattr(before, key) != getattr(after, key)
+            for key in ("st_ino", "st_size", "st_mtime_ns")
+        ):
+            return {"status": "unavailable", "reason": "raw_ingress_archive_changed"}
+        digest = proof.get("sha256")
+        count = proof.get("wire_events")
+        scopes = proof.get("counts_by_run_and_contract_epoch")
+        if (
+            proof.get("verified") is not True
+            or type(digest) is not str
+            or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+            or type(count) is not int
+            or count <= 0
+            or not isinstance(scopes, dict)
+            or not 1 <= len(scopes) <= count
+        ):
+            return {"status": "unavailable", "reason": "raw_ingress_proof_invalid"}
+        return {
+            "status": "verified",
+            "sha256": digest,
+            "wire_events": count,
+            "recording_runs": len(scopes),
+        }
+    except (OSError, EOFError, ValueError, TypeError, KeyError, zlib.error):
+        return {"status": "unavailable", "reason": "raw_ingress_verification_failed"}
+
+
 def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
     """Use fixed bounded offline research without entering broker order paths."""
     if request.get("mode") == "epoch_audit":
@@ -150,8 +202,14 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
             raise ValueError("epoch_audit_existing_result_refused")
         write_json(output, report)
         partial = bool(report["unavailable_epochs"])
+        raw_evidence = (
+            {"raw_ingress": _raw_ingress_proof(data_dir, day)}
+            if request.get("verify_raw_ingress") is True
+            else {}
+        )
         return {
             **request,
+            **raw_evidence,
             "state": "partial" if partial else "completed",
             "stage": "finished",
             "requested_work_completed": not partial,
@@ -524,7 +582,11 @@ def main() -> int:
         path = ROOT / "deploy/research_request.json"
         if not path.is_file():
             return 0
-        print(json.dumps(start_job(ROOT, json.loads(path.read_text()), wait=True)))
+        print(
+            json.dumps(
+                start_manifest_job(ROOT, json.loads(path.read_text()), wait=True)
+            )
+        )
         return 0
     # Validate before using an identifier as a path, even for the fixed CLI.
     from nifty_scalper_bot.ops.research_jobs import validate_request

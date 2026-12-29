@@ -7,7 +7,8 @@ Responsibilities:
   trading-session research window or inferring continuous readiness.
 - Archive bounded runtime replay aggregates without copying private tapes;
   update a finalized archive only when its sanitized runtime results change;
-  publish status-only summaries after off-market restarts without rewriting logs.
+  publish each bounded queued audit summary independently after off-market
+  restarts without rewriting logs.
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
@@ -136,6 +137,7 @@ class DailyLogArchiver:
         self._research_retry_date: date | None = None
         self._finalized_payload: dict[str, Any] | None = None
         self._finalized_runtime_lines: tuple[str, ...] = ()
+        self._published_runtime_groups: set[tuple[str, ...]] = set()
 
     def _runtime_lines(self) -> tuple[str, ...]:
         """Read bounded worker status independently of session tape analysis."""
@@ -145,17 +147,90 @@ class DailyLogArchiver:
             from nifty_scalper_bot.infra.market_research_report import (
                 runtime_research_log_lines,
             )
-            from nifty_scalper_bot.ops.research_jobs import read_status
+            from nifty_scalper_bot.ops.research_jobs import (
+                read_manifest_epoch_statuses,
+                read_status,
+            )
 
-            status = read_status(Path(__file__).resolve().parents[3])
-            if isinstance(status, Mapping):
-                return tuple(runtime_research_log_lines(status))
+            root = Path(__file__).resolve().parents[3]
+            statuses = read_manifest_epoch_statuses(root)
+            latest = read_status(root)
+            if isinstance(latest, Mapping) and all(
+                item.get("id") != latest.get("id") for item in statuses
+            ):
+                statuses.append(latest)
+            return tuple(
+                line
+                for status in statuses
+                for line in runtime_research_log_lines(status)
+            )
         except Exception as exc:  # noqa: BLE001 - archive must survive
             LOGGER.warning(
                 "RESEARCH_RUNTIME_STATUS_UNAVAILABLE error_type=%s",
                 type(exc).__name__,
             )
         return ()
+
+    @staticmethod
+    def _runtime_report_groups(lines: tuple[str, ...]) -> list[tuple[str, ...]]:
+        """Keep each report's existing status header and scoped session rows."""
+        groups: list[list[str]] = []
+        for line in lines:
+            if line.startswith("RESEARCH_RUNTIME_STATUS "):
+                groups.append([line])
+            elif groups and line.startswith("RESEARCH_RUNTIME_SESSION "):
+                groups[-1].append(line)
+            else:
+                raise ValueError("invalid_runtime_research_marker")
+        return [tuple(group) for group in groups]
+
+    @classmethod
+    def _split_runtime_reports(
+        cls, lines: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], list[tuple[str, ...]]]:
+        """Dated reports belong to their source archive; undated reports stay local."""
+        legacy: list[str] = []
+        scoped: list[tuple[str, ...]] = []
+        for group in cls._runtime_report_groups(lines):
+            header = json.loads(group[0].split(" ", 1)[1])
+            if all(
+                isinstance(header.get(key), str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", header[key])
+                for key in ("start", "end")
+            ):
+                scoped.append(group)
+            else:
+                legacy.extend(group)
+        return tuple(legacy), scoped
+
+    def _publish_runtime_groups(self, groups: list[tuple[str, ...]]) -> bool:
+        """Relay each scope independently, retaining failed groups for retry."""
+        self._published_runtime_groups.intersection_update(groups)
+        published = False
+        first_error: Exception | None = None
+        for group in groups:
+            if group in self._published_runtime_groups:
+                continue
+            try:
+                response = self._transport(
+                    self._endpoint_url,
+                    {"runtime_research_lines": list(group)},
+                    self._timeout_seconds,
+                )
+                if response.get("ok") is not True:
+                    raise RuntimeError("runtime research summary rejected")
+            except Exception as exc:  # noqa: BLE001 - one date must not starve others
+                LOGGER.warning(
+                    "RESEARCH_RUNTIME_RELAY_FAILED error_type=%s", type(exc).__name__
+                )
+                if first_error is None:
+                    first_error = exc
+                continue
+            self._published_runtime_groups.add(group)
+            published = True
+        if first_error is not None and not published:
+            raise first_error
+        return published
 
     def _send_archive(
         self,
@@ -178,6 +253,13 @@ class DailyLogArchiver:
         response = self._transport(self._endpoint_url, updated, self._timeout_seconds)
         if response.get("ok") is not True:
             raise RuntimeError(f"daily log archive rejected: {response}")
+        # The receiver replaces the session summary on a full archive write.
+        # Invalidate only cached scoped reports that could have been stored there.
+        day = str(payload["trading_date"])
+        for group in tuple(self._published_runtime_groups):
+            header = json.loads(group[0].split(" ", 1)[1])
+            if header["start"] <= day <= header["end"]:
+                self._published_runtime_groups.discard(group)
         return {
             "archived": True,
             "line_count": updated["line_count"],
@@ -186,38 +268,24 @@ class DailyLogArchiver:
 
     def _refresh_finalized_runtime(self, current: datetime) -> dict[str, Any]:
         """Do not reread journald or rescan the tape for a new worker result."""
+        legacy, scoped = self._split_runtime_reports(self._runtime_lines())
+        result = None
         if self._finalized_payload is not None:
-            lines = self._runtime_lines()
-            if lines and lines != self._finalized_runtime_lines:
-                result = self._send_archive(self._finalized_payload, current, lines)
-                self._finalized_runtime_lines = lines
-                return result
-        return {"archived": False, "reason": "already_finalized"}
+            if legacy and legacy != self._finalized_runtime_lines:
+                result = self._send_archive(self._finalized_payload, current, legacy)
+                self._finalized_runtime_lines = legacy
+        if self._publish_runtime_groups(scoped):
+            return result or {"archived": True, "research_only": True}
+        return result or {"archived": False, "reason": "already_finalized"}
 
     def archive_once(self, now: datetime | None = None) -> dict[str, Any]:
         current = (now or datetime.now(timezone.utc)).astimezone(_IST)
         if current.weekday() >= 5 or current.time() < _OPEN:
             if self._finalized_payload is not None:
                 return self._refresh_finalized_runtime(current)
-            lines = self._runtime_lines()
-            if lines and lines != self._finalized_runtime_lines:
-                # No frozen session payload survives a process restart. Send
-                # only the bounded replay report, never a replacement journal.
-                header = json.loads(lines[0].split(" ", 1)[1])
-                if all(
-                    isinstance(header.get(key), str)
-                    and re.fullmatch(r"\d{4}-\d{2}-\d{2}", header[key])
-                    for key in ("start", "end")
-                ):
-                    response = self._transport(
-                        self._endpoint_url,
-                        {"runtime_research_lines": list(lines)},
-                        self._timeout_seconds,
-                    )
-                    if response.get("ok") is not True:
-                        raise RuntimeError("runtime research summary rejected")
-                    self._finalized_runtime_lines = lines
-                    return {"archived": True, "research_only": True}
+            _, scoped = self._split_runtime_reports(self._runtime_lines())
+            if self._publish_runtime_groups(scoped):
+                return {"archived": True, "research_only": True}
             return {"archived": False, "reason": "outside_session"}
 
         session_date = current.date()
@@ -266,7 +334,9 @@ class DailyLogArchiver:
                     type(exc).__name__,
                 )
 
-        replay_lines = self._runtime_lines()
+        replay_lines, scoped_reports = self._split_runtime_reports(
+            self._runtime_lines()
+        )
 
         # Keep replay and integrity sidecars out of the remote payload.
         # Run only after the final options session and writer settle window;
@@ -355,6 +425,14 @@ class DailyLogArchiver:
                 # replaces it; worker status itself remains bounded.
                 self._finalized_payload = payload
                 self._finalized_runtime_lines = replay_lines
+            # Publish after finalizing the session so the receiver can find it.
+            # A failed historical date cannot undo a successful session upload.
+            try:
+                self._publish_runtime_groups(scoped_reports)
+            except Exception as exc:  # noqa: BLE001 - retry on next archive poll
+                LOGGER.warning(
+                    "RESEARCH_RUNTIME_RELAY_DEFERRED error_type=%s", type(exc).__name__
+                )
         return result
 
     def _read_startup_journal(self, start: datetime, end: datetime) -> str:

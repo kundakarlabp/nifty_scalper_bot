@@ -39,6 +39,9 @@ def test_epoch_request_requires_sha_day_and_offmarket_clock():
     )
     assert partial["allow_partial_epochs"] is True
     assert not _same_request_definition(request, partial)
+    raw = validate_request({**_payload(), "verify_raw_ingress": True}, now=after_close)
+    assert raw["verify_raw_ingress"] is True
+    assert not _same_request_definition(request, raw)
 
     for invalid in (
         {**_payload(), "days": 2},
@@ -48,6 +51,8 @@ def test_epoch_request_requires_sha_day_and_offmarket_clock():
         {**_payload(), "profile": "captured_baseline"},
         {**_payload(), "extra_untrusted_path": "/tmp/tape"},
         {**_payload(), "allow_partial_epochs": "true"},
+        {**_payload(), "verify_raw_ingress": "true"},
+        {"id": "invalid", "days": 1, "mode": "runtime", "verify_raw_ingress": True},
         {"id": "invalid", "days": 1, "mode": "runtime", "allow_partial_epochs": True},
     ):
         with pytest.raises(ValueError):
@@ -82,20 +87,26 @@ def test_epoch_request_rejects_digest_substitution_and_other_modes():
 def test_deployed_manifest_validates_without_freezing_request_rotation():
     root = Path(__file__).resolve().parents[2]
     manifest = json.loads((root / "deploy/research_request.json").read_text())
-    day = manifest.get("session_date", "2026-11-27")
-    request = validate_request(
-        manifest, now=datetime.fromisoformat(f"{day}T18:00:00+05:30")
-    )
-    assert request["id"] == manifest["id"]
-    if manifest["id"] == "research-20261111-exact-full-depth-epoch-01":
-        assert request["mode"] == "epoch_audit"
-        assert request["session_date"] == _DAY
-        assert request["expected_uncompressed_sha256"] == _SHA
+    from nifty_scalper_bot.ops.research_jobs import _manifest_epoch_queue
+
+    queue = _manifest_epoch_queue(manifest)
+    for item in queue if queue is not None else [manifest]:
+        day = item.get("session_date", "2026-11-27")
+        request = validate_request(
+            item, now=datetime.fromisoformat(f"{day}T18:00:00+05:30")
+        )
+        assert request["id"] == item["id"]
+        if item["id"] == "research-20261111-exact-full-depth-epoch-01":
+            assert request["mode"] == "epoch_audit"
+            assert request["session_date"] == _DAY
+            assert request["expected_uncompressed_sha256"] == _SHA
 
 
-@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize(
+    ("partial", "raw_unavailable"), [(False, False), (True, False), (True, True)]
+)
 def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
-    tmp_path, monkeypatch, partial
+    tmp_path, monkeypatch, partial, raw_unavailable
 ):
     from scripts import run_research_job as worker
 
@@ -216,6 +227,33 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
         audit,
     )
     payload = {**_payload(), "allow_partial_epochs": True} if partial else _payload()
+    if partial:
+        payload["verify_raw_ingress"] = True
+        raw_dir = data_dir / "replay_raw_ingress"
+        raw_dir.mkdir()
+        raw_tape = raw_dir / f"{_DAY}.jsonl"
+        raw_tape.write_bytes(b"raw-original")
+        if raw_unavailable:
+            import gzip
+
+            (raw_dir / f"{_DAY}.jsonl.gz").write_bytes(gzip.compress(b"")[:-8])
+
+        def verify(path):
+            assert path == raw_tape
+            return {
+                "verified": True,
+                "sha256": "a" * 64,
+                "wire_events": 123,
+                "counts_by_run_and_contract_epoch": {
+                    "private-run": {"NFO:PRIVATE": 123}
+                },
+            }
+
+        if not raw_unavailable:
+            monkeypatch.setattr(
+                "nifty_scalper_bot.storage.replay_archive.verify_raw_ingress_session",
+                verify,
+            )
     result = worker.run_worker(payload, tmp_path / "no-credentials.env")
     assert captured == [(tape, journal, _SHA, partial)]
     assert result["state"] == ("partial" if partial else "completed")
@@ -242,6 +280,22 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
     assert header["journal_canonicalized_decision_rows"] == 35
     assert header["epoch_audit_partial"] is partial
     assert header["promotion_eligible"] is False
+    if raw_unavailable:
+        assert header["raw_ingress"] == {
+            "status": "unavailable",
+            "reason": "raw_ingress_verification_failed",
+        }
+    elif partial:
+        assert header["raw_ingress"] == {
+            "status": "verified",
+            "sha256": "a" * 64,
+            "wire_events": 123,
+            "recording_runs": 1,
+        }
+        assert "NFO:PRIVATE" not in str(header["raw_ingress"])
+        assert raw_tape.read_bytes() == b"raw-original"
+    else:
+        assert "raw_ingress" not in header
     assert [
         epoch["canonical_inclusion_funnel"]["exclusion_reasons"]
         for epoch in published_epochs
@@ -335,3 +389,40 @@ def test_canonical_data_dir_rejects_unsupported_indirections(tmp_path, monkeypat
         _configured_epoch_data_dir(tmp_path, str(env_file))
         == (tmp_path / "data").resolve()
     )
+
+
+def test_raw_proof_missing_or_invalid_is_explicit_and_does_not_invent_data(
+    tmp_path, monkeypatch
+):
+    from scripts import run_research_job as worker
+
+    assert worker._raw_ingress_proof(tmp_path, _DAY) == {
+        "status": "unavailable",
+        "reason": "raw_ingress_archive_missing",
+    }
+    folder = tmp_path / "replay_raw_ingress"
+    folder.mkdir()
+    (folder / f"{_DAY}.jsonl").write_bytes(b"not-verified")
+    monkeypatch.setattr(
+        "nifty_scalper_bot.storage.replay_archive.verify_raw_ingress_session",
+        lambda _path: {"verified": False, "wire_events": 0},
+    )
+    assert worker._raw_ingress_proof(tmp_path, _DAY) == {
+        "status": "unavailable",
+        "reason": "raw_ingress_proof_invalid",
+    }
+
+
+def test_raw_proof_truncated_gzip_is_unavailable(tmp_path):
+    import gzip
+
+    from scripts import run_research_job as worker
+
+    folder = tmp_path / "replay_raw_ingress"
+    folder.mkdir()
+    # Empty valid gzip payload minus the complete trailer: EOFError during read.
+    (folder / f"{_DAY}.jsonl.gz").write_bytes(gzip.compress(b"")[:-8])
+    assert worker._raw_ingress_proof(tmp_path, _DAY) == {
+        "status": "unavailable",
+        "reason": "raw_ingress_verification_failed",
+    }
