@@ -2,7 +2,8 @@
 
 Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, and ORB
 decision-time scalar evidence, the exact bounded direction arbitration pair
-and its producer-owned reason codes,
+and its producer-owned reason codes, signed local RANGE-breakout direction/book
+observations without permission to enter,
 and selected-option volume parity in journald.
 For a pending raw TREND, independently qualify a bounded, non-order local
 pullback watch, including a separately labelled local-horizon conflict and
@@ -220,6 +221,311 @@ def _direction_sources(indicators: Mapping[str, Any]) -> dict[str, Any]:
             evidence["age_seconds"] = age
         result[role] = evidence
     return result
+
+
+def project_range_watch_quote(
+    quote: Mapping[str, Any], contract_metadata: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Freeze one cached book before manager enrichment mixes scalar sources."""
+    fields = {
+        key: _research_scalar(quote.get(key))
+        for key in (
+            "symbol",
+            "source",
+            "timestamp",
+            "timestamp_ms",
+            "source_timestamp_valid",
+            "timestamp_quality",
+            "timestamp_source",
+            "quote_identity_token_mismatch",
+            "hard_readiness_eligible",
+            "instrument_token",
+            "quote_update_version",
+            "tradable_quote",
+            "bid",
+            "ask",
+            "bid_ask_source",
+        )
+    }
+    # Resolve the lot from the broker instrument row for this exact quote.
+    # No inherited option indicator lot, default, or cross-strike assumption.
+    from nifty_scalper_bot.instruments.active_contracts import (
+        canonical_nifty_option_symbol,
+    )
+
+    if isinstance(contract_metadata, Mapping):
+        contract = canonical_nifty_option_symbol(quote.get("symbol"))
+        meta_symbol = canonical_nifty_option_symbol(
+            contract_metadata.get("tradingsymbol") or contract_metadata.get("symbol")
+        )
+        raw_lot = contract_metadata.get("lot_size")
+        meta_token = contract_metadata.get("instrument_token")
+        quote_token = quote.get("instrument_token")
+        try:
+            lot, token = float(str(raw_lot)), float(str(meta_token))
+            if (
+                contract is not None
+                and contract == meta_symbol
+                and str(contract_metadata.get("name") or "").upper() == "NIFTY"
+                and str(contract_metadata.get("instrument_type") or "").upper()
+                == contract[-2:]
+                and not isinstance(raw_lot, bool)
+                and not isinstance(meta_token, bool)
+                and not isinstance(quote_token, bool)
+                and math.isfinite(lot)
+                and 0 < lot < 10000
+                and lot.is_integer()
+                and math.isfinite(token)
+                and token > 0
+                and token.is_integer()
+                and token == float(str(quote_token))
+            ):
+                fields["lot_size"] = int(lot)
+                fields["lot_source"] = "instrument_manager"
+        except (ValueError, TypeError, OverflowError):
+            pass
+    depth = quote.get("depth")
+    if isinstance(depth, Mapping):
+        for name in ("buy", "sell"):
+            levels = depth.get(name)
+            if (
+                isinstance(levels, (list, tuple))
+                and levels
+                and isinstance(levels[0], Mapping)
+            ):
+                fields[name] = {
+                    key: _research_scalar(levels[0].get(key))
+                    for key in ("price", "quantity")
+                }
+    return fields
+
+
+def range_breakout_watch_record(
+    *,
+    symbol: str,
+    context: Mapping[str, Any],
+    structural: Mapping[str, Any],
+    at: datetime,
+) -> dict[str, Any] | None:
+    """Return only an observed direction/full-lot book, never an entry setup.
+
+    The producer's signed local breakout remains a reversal veto. No new
+    history/cache reads, no override of regime admission or premium proof.
+    """
+    from nifty_scalper_bot.instruments.active_contracts import (
+        canonical_nifty_future_symbol,
+        canonical_nifty_option_symbol,
+    )
+
+    def number(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            result = float(value)
+            return result if math.isfinite(result) else None
+        except OverflowError:
+            return None
+
+    if at.tzinfo is None or at.utcoffset() is None:
+        return None
+    contract = canonical_nifty_option_symbol(symbol)
+    future = canonical_nifty_future_symbol(context.get("active_futures_symbol"))
+    breakout = structural.get("local_breakout_evidence")
+    proof = context.get("regime_research_proof")
+    if not (
+        contract
+        and future
+        and isinstance(breakout, Mapping)
+        and isinstance(proof, Mapping)
+        and structural.get("source") == "contiguous_session_futures_1m"
+        and structural.get("local_range_breakout") is True
+        and structural.get("local_range_state") == "BREAKOUT"
+    ):
+        return None
+    side = contract[-2:]
+    if not (
+        side in {"CE", "PE"}
+        and breakout.get("side") == side
+        and contract
+        == canonical_nifty_option_symbol(
+            context.get("selected_ce" if side == "CE" else "selected_pe")
+        )
+        and proof.get("source") == "atomic_gate_decision"
+        and proof.get("raw_regime") == proof.get("stable_regime") == "range"
+        and proof.get("raw_symbol") == "NSE:NIFTY"
+        and context.get("regime_gate_allowed") is True
+        and context.get("regime_transition_pending") is False
+        and number(proof.get("volatility_risk_confidence")) == 0.0
+    ):
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(structural.get("bar_timestamp")))
+        if stamp.tzinfo is None or stamp.utcoffset() is None:
+            return None
+        bar = stamp.timestamp()
+    except (ValueError, OverflowError, TypeError, OSError):
+        return None
+    decided = number(proof.get("gate_decided_at"))
+    updated = number(proof.get("raw_updated_at"))
+    now = at.timestamp()
+    if not (
+        bar > 0
+        and bar % 60 == 0
+        and bar == number(proof.get("raw_completed_bar_timestamp"))
+        and updated is not None
+        and decided is not None
+        and bar + 60 <= updated <= decided <= now
+        and 60 <= now - bar < 120
+        and 0 <= now - decided <= 2.0
+    ):
+        return None
+    sources = _direction_sources(context)
+    confidence = number(context.get("underlying_direction_confidence"))
+    age = number(context.get("context_age_seconds"))
+    if not (
+        context.get("direction_transition") is False
+        and context.get("direction_resolution_reason") == "spot_futures_agree"
+        and context.get("underlying_direction_bias") == side
+        and context.get("underlying_direction_state")
+        == ("CONFIRMED_BULL" if side == "CE" else "CONFIRMED_BEAR")
+        and context.get("context_fresh") is True
+        and confidence is not None
+        and 0.8 <= confidence <= 1.0
+        and age is not None
+        and 0 <= age <= 2.0
+        and set(sources) == {"spot_context", "futures_context"}
+    ):
+        return None
+    for role, expected in (("spot_context", "NSE:NIFTY"), ("futures_context", future)):
+        source = sources[role]
+        tick = number(source.get("last_tick_ts_ms"))
+        source_age = number(source.get("age_seconds"))
+        if not (
+            normalize_symbol(str(source.get("symbol") or "")) == expected
+            and source.get("fresh") is True
+            and source.get("observation_bias") == side
+            and tick is not None
+            and 0 <= now - tick / 1000 <= 2.0
+            and source_age is not None
+            and 0 <= source_age <= 2.0
+        ):
+            return None
+    # Use only the original cached WS observation, not indicator fields
+    # overwritten independently by DataHub/runner/candle enrichments.
+    quote = context.get("_research_range_quote")
+    lot = number(quote.get("lot_size")) if isinstance(quote, Mapping) else None
+    if not (
+        isinstance(quote, Mapping)
+        and canonical_nifty_option_symbol(quote.get("symbol")) == contract
+        and quote.get("source") in {"ws", "ws_full", "websocket"}
+        and quote.get("source_timestamp_valid") is True
+        and quote.get("quote_identity_token_mismatch") is not True
+        and quote.get("hard_readiness_eligible") is not False
+        and quote.get("tradable_quote") is True
+        and quote.get("lot_source") == "instrument_manager"
+        and lot is not None
+        and lot > 0
+        and lot.is_integer()
+    ):
+        return None
+    from nifty_scalper_bot.execution.readiness import (
+        quote_timestamp_quality_allows_hard_readiness,
+    )
+
+    if not quote_timestamp_quality_allows_hard_readiness(dict(quote)):
+        return None
+    tick_ms = number(quote.get("timestamp_ms"))
+    if tick_ms is None:
+        try:
+            tick_stamp = datetime.fromisoformat(str(quote.get("timestamp")))
+            if tick_stamp.tzinfo is None or tick_stamp.utcoffset() is None:
+                return None
+            tick_ms = tick_stamp.timestamp() * 1000
+        except (ValueError, TypeError, OverflowError, OSError):
+            return None
+    token = number(quote.get("instrument_token"))
+    version = number(quote.get("quote_update_version"))
+    buy, sell = quote.get("buy"), quote.get("sell")
+    if not (
+        0 <= now - tick_ms / 1000 <= 1.5
+        and token is not None
+        and token > 0
+        and token.is_integer()
+        and version is not None
+        and version > 0
+        and version.is_integer()
+        and isinstance(buy, Mapping)
+        and isinstance(sell, Mapping)
+    ):
+        return None
+    bid, ask = number(quote.get("bid")), number(quote.get("ask"))
+    bid_qty, ask_qty = number(buy.get("quantity")), number(sell.get("quantity"))
+    if not (
+        bid is not None
+        and ask is not None
+        and 0 < bid < ask
+        and bid == number(buy.get("price"))
+        and ask == number(sell.get("price"))
+        and bid_qty is not None
+        and ask_qty is not None
+        and min(bid_qty, ask_qty) >= lot
+        and (ask - bid) / bid * 100 <= canonical_max_spread_pct()
+    ):
+        return None
+    return {
+        "v": 1,
+        "decision_at": at.isoformat(),
+        "bar_timestamp": stamp.isoformat(),
+        "futures_symbol": future,
+        "symbol": contract,
+        "side": side,
+        "scope": "non_executable_watch",
+        "status": "direction_full_lot_book_observed_not_entry",
+        "risk_approved": False,
+        "breakout_evidence": dict(breakout),
+        "regime_research_proof": {
+            key: _research_scalar(proof.get(key))
+            for key in (
+                "source",
+                "raw_regime",
+                "stable_regime",
+                "raw_symbol",
+                "raw_reason",
+                "raw_completed_bar_timestamp",
+                "raw_updated_at",
+                "stable_updated_at",
+                "gate_decided_at",
+                "volatility_risk_confidence",
+            )
+        },
+        "direction_sources": sources,
+        "direction_confidence": confidence,
+        "book": {
+            "bid": bid,
+            "ask": ask,
+            "bid_qty": bid_qty,
+            "ask_qty": ask_qty,
+            "lot_size": int(lot),
+            "lot_source": "instrument_manager",
+            "quote_update_version": int(version),
+            "instrument_token": int(token),
+            "timestamp_ms": tick_ms,
+            "source": quote["source"],
+            "age_seconds": now - tick_ms / 1000,
+        },
+        # These are observations, not proof of an independently qualified entry.
+        "premium_context": {
+            key: _research_scalar(context.get(key))
+            for key in (
+                "close",
+                "session_vwap",
+                "exchange_vwap",
+                "vwap",
+                "premium_reclaim",
+                "futures_completed_bar_volume_ratio",
+            )
+        },
+    }
 
 
 def _completed(rows: Any) -> list[Mapping[str, Any]]:

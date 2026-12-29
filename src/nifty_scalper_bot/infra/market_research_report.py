@@ -12,6 +12,8 @@ cost/MAE labels and option volume
 parity evidence. Range admission cohorts distinguish observed markouts from
 risk-verified outcomes and are mirrored in bounded archive telemetry.
 Independent rolling-VWAP reclaims are separate from session-VWAP excursions.
+Join signed local breakout observations to later same-bar non-entry watches;
+missing or unmatched observations are not executable setups.
 Range markouts consume causal catalog lots scoped to the observed contract phase.
 Trend VWAP samples require matched full-lot books within one selection phase
 and apply 25 bps per side. Preserve completed rebreak evidence for review.
@@ -530,6 +532,131 @@ def _local_regime_minutes(
         ),
         "reference": "prior_dated_reports_same_ist_minute_atr_bps_median",
         "live_policy_changed": False,
+    }
+
+
+def _join_range_breakout_watches(
+    minutes: list[dict[str, Any]], watches: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Retain the earliest exact same-bar/side watch, not a trade or markout."""
+
+    def time_key(value: Any) -> datetime | None:
+        try:
+            result = datetime.fromisoformat(str(value))
+            return (
+                result
+                if result.tzinfo is not None and result.utcoffset() is not None
+                else None
+            )
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    def num(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            result = float(value)
+            return result if math.isfinite(result) else None
+        except OverflowError:
+            return None
+
+    signed: dict[tuple[str, datetime], dict[str, Any]] = {}
+    unsigned = 0
+    for row in minutes:
+        if row.get("local_range_breakout") is not True:
+            continue
+        evidence = row.get("local_breakout_evidence")
+        bar = time_key(row.get("bar_timestamp"))
+        if (
+            not isinstance(evidence, Mapping)
+            or evidence.get("side") not in {"CE", "PE"}
+            or bar is None
+        ):
+            unsigned += 1
+            continue
+        signed[(str(row.get("futures_symbol")), bar)] = row
+
+    earliest: dict[tuple[str, datetime], tuple[datetime, dict[str, Any]]] = {}
+    unmatched = 0
+    duplicates = 0
+    for watch in watches:
+        bar = time_key(watch.get("bar_timestamp"))
+        at = time_key(watch.get("decision_at"))
+        key = (str(watch.get("futures_symbol")), bar) if bar is not None else None
+        local_row = signed.get(key) if key is not None else None
+        first = (
+            time_key(local_row.get("decision_at")) if local_row is not None else None
+        )
+        side = watch.get("side")
+        symbol = normalize_symbol(str(watch.get("symbol") or ""))
+        proof = watch.get("regime_research_proof")
+        book = watch.get("book")
+        if (
+            local_row is None
+            or key is None
+            or bar is None
+            or at is None
+            or first is None
+            or not first <= at
+            or not 60 <= (at - bar).total_seconds() < 120
+            or watch.get("status") != "direction_full_lot_book_observed_not_entry"
+            or watch.get("scope") != "non_executable_watch"
+            or watch.get("risk_approved") is not False
+            or watch.get("breakout_evidence")
+            != local_row.get("local_breakout_evidence")
+            or not isinstance(side, str)
+            or side not in {"CE", "PE"}
+            or side != local_row["local_breakout_evidence"]["side"]
+            or not symbol.startswith("NFO:")
+            or not symbol.endswith(side)
+            or not isinstance(proof, Mapping)
+            or proof.get("source") != "atomic_gate_decision"
+            or proof.get("raw_regime") != "range"
+            or proof.get("stable_regime") != "range"
+            or num(proof.get("volatility_risk_confidence")) != 0.0
+            or num(proof.get("raw_completed_bar_timestamp")) != bar.timestamp()
+            or not isinstance(book, Mapping)
+        ):
+            unmatched += 1
+            continue
+        bid, ask, lot = (
+            num(book.get("bid")),
+            num(book.get("ask")),
+            num(book.get("lot_size")),
+        )
+        bid_qty, ask_qty = num(book.get("bid_qty")), num(book.get("ask_qty"))
+        tick = num(book.get("timestamp_ms"))
+        if not (
+            bid is not None
+            and ask is not None
+            and 0 < bid < ask
+            and lot is not None
+            and lot > 0
+            and lot.is_integer()
+            and bid_qty is not None
+            and ask_qty is not None
+            and min(bid_qty, ask_qty) >= lot
+            and tick is not None
+            and 0 <= at.timestamp() - tick / 1000 <= 1.5
+            and book.get("source") in {"ws", "ws_full", "websocket"}
+            and book.get("lot_source") == "instrument_manager"
+        ):
+            unmatched += 1
+            continue
+        if key in earliest:
+            duplicates += 1
+            if earliest[key][0] <= at:
+                continue
+        earliest[key] = (at, watch)
+    for key, (_, watch) in earliest.items():
+        signed[key]["range_breakout_watch"] = watch
+    return {
+        "signed_local_breakout_minutes": len(signed),
+        "unsigned_local_breakout_minutes": unsigned,
+        "range_breakout_watch_matched_minutes": len(earliest),
+        "range_breakout_watch_unmatched_records": unmatched,
+        "range_breakout_watch_duplicate_records": duplicates,
+        "range_breakout_watch_scope": "direction_and_book_observations_not_entries",
     }
 
 
@@ -1336,6 +1463,12 @@ def build_session_research_report(
         _parse_records(journal, "RANGE_VWAP_LOCAL_REGIME", session_date),
         session_date=session_date,
         report_directory=output_path.parent,
+    )
+    local_summary.update(
+        _join_range_breakout_watches(
+            local_minutes,
+            _parse_records(journal, "RANGE_VWAP_BREAKOUT_WATCH", session_date),
+        )
     )
     if not replay_path.is_file() and replay_path.name.endswith(".jsonl"):
         compressed_path = replay_path.with_name(replay_path.name + ".gz")

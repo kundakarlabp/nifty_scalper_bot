@@ -14,7 +14,8 @@ Runtime role:
   Broker-free guarded UNKNOWN evaluation is scoped to VWAPPro retest proof;
   context votes, canonical raw labels and the final execution recheck survive.
   Age joint direction evidence by the older participating quote.
-  Preserve the runner book for denied research without a quote pull.
+  Preserve the runner book for denied research without a quote pull. Freeze
+  the same cached option book separately for range-breakout research.
   Share shadow metadata extraction across allowed and denied contexts.
   Preserve the atomic regime-decision evidence in research-only observations.
   Evaluate a local premium watch during raw TREND confirmation without order permission.
@@ -102,6 +103,7 @@ from nifty_scalper_bot.core.market_regime import RegimeSnapshot
 from nifty_scalper_bot.core.market_regime_manager import MarketRegimeManager, RegimeDecision
 from nifty_scalper_bot.core.option_volume_diagnostics import describe_option_volume_evidence
 from nifty_scalper_bot.core.research_observability import (
+    project_range_watch_quote,
     record_early_trend_setup_watch,
     record_strategy_rejection_sample,
 )
@@ -3655,12 +3657,27 @@ class StrategyManager(_BaseStrategyManager):
         indicators["_regime_adjustments"] = adjustments
         self._augment_futures_metrics(indicators)
         opt_quote = None
+        indicators.pop("_research_range_quote", None)
         # ✅ FIX S3: Inject exchange VWAP for options
         if self._data_hub is not None:
             try:
                 opt_quote = _get_cached_quote_for_eval(self._data_hub, symbol)
                 if opt_quote:
                     if isinstance(opt_quote, t.Mapping):
+                        if (symbol_role == "tradable_option" and regime_allowed
+                            and normalize_regime(raw_regime_name) is MarketRegime.RANGE
+                            and normalize_regime(stable_regime_name) is MarketRegime.RANGE
+                            and not regime_transition_pending):
+                            # Research-only exact book; never consume mixed strategy
+                            # fields as if they came from the same tick.
+                            # The broker-dump row is a local resolver lookup, not a broker
+                            # call. Research must not interrupt ordinary quote enrichment.
+                            try:
+                                metadata_getter = getattr(self._data_hub, "get_option_contract_metadata", None)
+                                contract_metadata = metadata_getter(symbol) if callable(metadata_getter) else None
+                                indicators["_research_range_quote"] = project_range_watch_quote(opt_quote, contract_metadata)
+                            except Exception:
+                                pass
                         # The cached DataHub quote is the freshest accepted
                         # microstructure snapshot. It must override closed-bar
                         # fallbacks (especially tick_direction), otherwise a new

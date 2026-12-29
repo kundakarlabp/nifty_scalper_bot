@@ -1741,3 +1741,166 @@ def test_range_emit_rolls_back_reservation_when_persist_guard_fails(
     monkeypatch.setattr(owner, "save_state", real_save_state)
     recovered_signal = strategy._evaluate_signal(OPTION, indicators(), 100.0)
     assert recovered_signal is not None, strategy.last_no_vote_reason
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_signed_local_breakout_preserves_range_veto_and_prior_boundary(side):
+    data = bars()
+    close = 25280.0 if side == "CE" else 25220.0
+    data[-1].update(open=close, high=close + 2, low=close - 2, close=close)
+    result = assess_range_vwap_reclaim(
+        data, decision_at=decision_at(), config=RangeVWAPReclaimStrategyConfig()
+    )
+    assert result["local_range_breakout"] is True
+    assert result["local_range_confirmed"] is False
+    assert result["local_range_state"] == "BREAKOUT"
+    evidence = result["local_breakout_evidence"]
+    assert evidence["side"] == side
+    assert evidence["current_close"] == close
+    assert evidence["prior_close"] == data[-2]["close"]
+    prior = data[:-1][-30:]
+    key = "prior_30_high" if side == "CE" else "prior_30_low"
+    expected = (
+        max(row["high"] for row in prior)
+        if side == "CE"
+        else min(row["low"] for row in prior)
+    )
+    assert evidence["boundaries"][key] == expected
+    assert key in evidence["mechanisms"]
+    assert evidence["atr"] > 0
+    ordinary = assess_range_vwap_reclaim(
+        bars(), decision_at=decision_at(), config=RangeVWAPReclaimStrategyConfig()
+    )
+    assert ordinary["local_breakout_evidence"] is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_signed_two_close_breakout_uses_existing_frozen_local_band(side):
+    data = bars()
+    delta = 1 if side == "CE" else -1
+    prior = 25250.0 + 8 * delta
+    close = prior + delta
+    data[-2].update(open=prior, high=prior + 2, low=prior - 2, close=prior)
+    data[-1].update(open=close, high=close + 2, low=close - 2, close=close)
+    result = assess_range_vwap_reclaim(
+        data, decision_at=decision_at(), config=RangeVWAPReclaimStrategyConfig()
+    )
+    evidence = result["local_breakout_evidence"]
+    key = "two_closes_above_band" if side == "CE" else "two_closes_below_band"
+    assert evidence["mechanisms"] == [key]
+    assert evidence["side"] == side
+    if side == "CE":
+        assert evidence["boundaries"][key] < prior < close
+    else:
+        assert evidence["boundaries"][key] > prior > close
+    assert result["local_range_confirmed"] is False
+
+
+def test_breakout_watch_recovers_on_later_same_bar_confirmation_without_vote(
+    monkeypatch, caplog
+):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    data = bars()
+    data[-1].update(open=25279.0, high=25282.0, low=25278.0, close=25280.0)
+    strategy = RangeVWAPReclaimStrategy(RangeVWAPReclaimStrategyConfig(), History(data))
+    stamp = datetime.fromisoformat(data[-1]["timestamp"])
+    first = decision_at()
+    later = first + timedelta(seconds=41)
+    ctx = indicators(
+        regime="range",
+        regime_raw="range",
+        regime_stable="range",
+        regime_gate_allowed=True,
+        regime_transition_pending=False,
+        selected_ce=OPTION,
+        direction_transition=True,
+    )
+
+    def evidence_at(at):
+        return {
+            "decision_at": at.isoformat(),
+            "regime_research_proof": {
+                "source": "atomic_gate_decision",
+                "raw_regime": "range",
+                "stable_regime": "range",
+                "raw_symbol": "NSE:NIFTY",
+                "raw_completed_bar_timestamp": stamp.timestamp(),
+                "raw_updated_at": first.timestamp() - 0.5,
+                "gate_decided_at": at.timestamp() - 0.1,
+                "volatility_risk_confidence": 0.0,
+            },
+            "_research_direction_sources": {
+                role: {
+                    "snapshot": {
+                        "symbol": contract,
+                        "last_tick_ts_ms": (at.timestamp() - 0.3) * 1000,
+                        "context_snapshot_version": 1,
+                    },
+                    "fresh": True,
+                    "age_seconds": 0.3,
+                    "observation_bias": "CE",
+                }
+                for role, contract in (
+                    ("spot_context", "NSE:NIFTY"),
+                    ("futures_context", FUTURE),
+                )
+            },
+            "_research_range_quote": research.project_range_watch_quote(
+                {
+                    "symbol": OPTION,
+                    "source": "ws",
+                    "source_timestamp_valid": True,
+                    "timestamp_ms": (at.timestamp() - 0.2) * 1000,
+                    "instrument_token": 123,
+                    "quote_update_version": 123,
+                    "tradable_quote": True,
+                    "bid": 99.8,
+                    "ask": 100.0,
+                    "depth": {
+                        "buy": [{"price": 99.8, "quantity": 65}],
+                        "sell": [{"price": 100.0, "quantity": 65}],
+                    },
+                },
+                {
+                    "tradingsymbol": OPTION.split(":")[-1],
+                    "name": "NIFTY",
+                    "instrument_type": "CE",
+                    "instrument_token": 123,
+                    "lot_size": 65,
+                },
+            ),
+        }
+
+    ctx.update(evidence_at(first))
+    with caplog.at_level("INFO"):
+        assert strategy._evaluate_signal(OPTION, ctx, 100.0) is None
+        assert strategy.last_no_vote_reason == "range_local_breakout_invalidated"
+        assert "RANGE_VWAP_BREAKOUT_WATCH " not in caplog.text
+        ctx.update(
+            evidence_at(later),
+            direction_transition=False,
+            direction_resolution_reason="spot_futures_agree",
+            underlying_direction_bias="CE",
+            underlying_direction_state="CONFIRMED_BULL",
+            underlying_direction_confidence=0.85,
+            context_fresh=True,
+        )
+        for _ in range(2):
+            assert strategy._evaluate_signal(OPTION, ctx, 100.0) is None
+            assert strategy.last_no_vote_reason == "range_local_breakout_invalidated"
+    first_rows = [r for r in caplog.records if "RANGE_VWAP_LOCAL_REGIME " in r.message]
+    watches = [r for r in caplog.records if "RANGE_VWAP_BREAKOUT_WATCH " in r.message]
+    assert len(first_rows) == len(watches) == 1
+    assert (
+        json.loads(first_rows[0].message.split("RANGE_VWAP_LOCAL_REGIME ", 1)[1])[
+            "local_breakout_evidence"
+        ]["side"]
+        == "CE"
+    )
+    recovered = json.loads(watches[0].message.split("RANGE_VWAP_BREAKOUT_WATCH ", 1)[1])
+    assert recovered["decision_at"] == later.isoformat()
+    assert recovered["risk_approved"] is False
+    assert recovered["scope"] == "non_executable_watch"
