@@ -1117,3 +1117,187 @@ def test_range_book_projection_never_inherits_lot_from_unverified_contract(metad
 
     quote = {"symbol": CE, "instrument_token": 123, "lot_size": 65}
     assert "lot_size" not in project_range_watch_quote(quote, metadata)
+
+
+def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(caplog):
+    from nifty_scalper_bot.core import research_observability as research
+
+    owner = _owner({}, {})
+    context = {
+        "selected_ce": CE,
+        "regime_gate_allowed": False,
+        "regime_research_proof": {
+            "source": "atomic_gate_decision",
+            "raw_regime": "unknown",
+            "futures_structure_status": "structure_ambiguous",
+            "futures_trend_failures": ("efficiency",),
+            "futures_range_failures": ("displacement", "center_crossings"),
+            "volatility_risk_confidence": 0.0,
+        },
+        "bid": 99.0,
+        "ask": 100.0,
+        "lot_size": 65,
+    }
+    with caplog.at_level(logging.INFO):
+        record = research.record_regime_denial_sample(
+            owner,
+            symbol=CE,
+            context=context,
+            gate_reasons=("regime_unknown", "confidence_below_floor", "ctx_secret"),
+            at=STAMP,
+        )
+    assert record is not None
+    assert record["gate_reasons"] == ["regime_unknown", "confidence_below_floor"]
+    assert record["stages"] == {
+        "regime_gate": "failed",
+        "strategy_route": "not_evaluated",
+        "native_strategy_vote": "not_evaluated",
+        "risk": "not_evaluated",
+        "execution": "not_evaluated",
+    }
+    predicates = record["regime_research_proof"]["structural_predicates"]
+    assert predicates["trend"]["efficiency"] == "failed"
+    assert predicates["trend"]["displacement"] == "passed"
+    assert predicates["range"]["center_crossings"] == "failed"
+    assert "ctx_secret" not in caplog.text
+    assert (
+        research.record_regime_denial_sample(
+            owner,
+            symbol=CE,
+            context=context,
+            gate_reasons=("regime_unknown",),
+            at=STAMP,
+        )
+        is None
+    )
+    assert (
+        research.record_regime_denial_sample(
+            owner,
+            symbol=PE,
+            context=context,
+            gate_reasons=("regime_unknown",),
+            at=STAMP,
+        )
+        is None
+    )
+
+    # Zero reserved risk on missing inputs does not imply any passed predicate.
+    context["regime_research_proof"] = {
+        "source": "atomic_gate_decision",
+        "raw_regime": "unknown",
+        "futures_structure_status": "paired_evidence_unavailable",
+        "volatility_risk_confidence": 0.0,
+    }
+    missing = research.record_regime_denial_sample(
+        owner,
+        symbol=CE,
+        context=context,
+        gate_reasons=("regime_unknown",),
+        at=STAMP + timedelta(minutes=1),
+    )
+    assert missing is not None
+    assert (
+        missing["regime_research_proof"]["futures_structure_status"]
+        == "paired_evidence_unavailable"
+    )
+    assert all(
+        value == "not_evaluated"
+        for group in missing["regime_research_proof"]["structural_predicates"].values()
+        for value in group.values()
+    )
+    assert missing["stages"]["risk"] == "not_evaluated"
+
+
+def test_rejection_retains_simultaneous_pre_route_denials_and_no_native_vote():
+    owner = _owner({}, {})
+    record = record_strategy_rejection_sample(
+        owner,
+        strategy="VWAPPro",
+        symbol=CE,
+        reason="strategy_regime_ineligible",
+        indicators={
+            "_research_stage_results": {
+                "regime_route": "failed",
+                "direction_route": "failed",
+                "native_strategy_vote": "not_evaluated",
+                "risk": "not_evaluated",
+                "execution": "not_evaluated",
+                "arbitrary": "passed",
+            },
+            "regime_research_proof": {
+                "source": "atomic_gate_decision",
+                "futures_structure_status": "structure_ambiguous",
+                "futures_trend_failures": ("efficiency",),
+                "futures_range_failures": ("invalid_predicate",),
+            },
+        },
+        at=STAMP,
+    )
+    assert record is not None
+    assert (
+        record["stages"]["regime_route"]
+        == record["stages"]["direction_route"]
+        == "failed"
+    )
+    assert record["stages"]["native_strategy_vote"] == "not_evaluated"
+    assert "arbitrary" not in record["stages"]
+    assert (
+        record["regime_research_proof"]["structural_predicates"]["trend"]["efficiency"]
+        == "failed"
+    )
+    assert all(
+        v == "not_evaluated"
+        for v in record["regime_research_proof"]["structural_predicates"][
+            "range"
+        ].values()
+    )
+
+
+def test_valid_structural_ambiguity_can_qualify_independent_watch(monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    owner, symbol, at, _, context = _early_watch_fixture()
+    context["regime_research_proof"].update(
+        raw_regime="unknown",
+        raw_symbol="NSE:NIFTY",
+        raw_reason="futures_structure_unconfirmed",
+        structural_selection_policy="futures_led",
+        futures_structure_status="structure_ambiguous",
+        futures_trend_failures=("efficiency", "displacement"),
+        futures_range_failures=("center_crossings",),
+    )
+    context["watch_unknown_status"] = "directional_structure_ambiguous"
+    reasons = ("regime_unknown", "confidence_below_floor")
+    assert research.structural_ambiguity_watch_eligible(context, reasons)
+    record = research.record_early_trend_setup_watch(
+        owner, symbol=symbol, context=context, gate_reasons=reasons, at=at
+    )
+    assert record is not None
+    assert record["watch_kind"] == "structural_ambiguity_unknown"
+    assert record["status"] == "qualified_local_entry_watch"
+    assert record["risk_approved"] is False
+    assert record["scoped_strategy_evaluation_allowed"] is False
+    assert (
+        record["regime_research_proof"]["structural_predicates"]["trend"][
+            "displacement"
+        ]
+        == "failed"
+    )
+    for status in (
+        "spot_reference_missing",
+        "paired_evidence_unavailable",
+        "structure_evidence_unavailable",
+        "structure_price_hazard",
+    ):
+        context["regime_research_proof"]["futures_structure_status"] = status
+        assert not research.structural_ambiguity_watch_eligible(context, reasons)
+    context["regime_research_proof"]["futures_structure_status"] = "structure_ambiguous"
+    context["regime_research_proof"]["volatility_risk_confidence"] = 0.2
+    assert not research.structural_ambiguity_watch_eligible(context, reasons)
+    context["regime_research_proof"]["volatility_risk_confidence"] = 0.0
+    assert not research.structural_ambiguity_watch_eligible(
+        context, ("regime_unknown", "regime_block_intrabar_spot_shock")
+    )
+    context["regime_research_proof"].pop("futures_range_failures")
+    assert not research.structural_ambiguity_watch_eligible(context, reasons)

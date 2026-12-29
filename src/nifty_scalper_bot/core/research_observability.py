@@ -4,7 +4,8 @@ Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, a
 decision-time scalar evidence, the exact bounded direction arbitration pair
 and its producer-owned reason codes, signed local RANGE-breakout direction/book
 observations without permission to enter,
-and selected-option volume parity in journald.
+and selected-option volume parity in journald. Preserve atomic gate denials
+and owner-evaluated structural predicates, distinguishing unevaluated stages.
 For a pending raw TREND, independently qualify a bounded, non-order local
 pullback watch, including a separately labelled local-horizon conflict and
 one recovery observation after an initially unready sample. For aligned TREND
@@ -109,6 +110,225 @@ def _research_scalar(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.isoformat()
     return None
+
+
+_REGIME_STRUCTURE_PREDICATES = {
+    "trend": ("efficiency", "displacement", "vwap_direction", "ema_direction"),
+    "range": ("window", "efficiency", "displacement", "center_crossings"),
+}
+_REGIME_STRUCTURE_STATUS = frozenset(
+    {
+        "spot_reference_missing",
+        "paired_evidence_unavailable",
+        "safety_regime_preempts_structure",
+        "range_quiet_traded",
+        "range_volume_below_floor",
+        "structure_evidence_unavailable",
+        "structure_price_hazard",
+        "trend",
+        "range",
+        "structure_ambiguous",
+    }
+)
+_REGIME_GATE_REASON_CODES = frozenset(
+    {
+        "regime_volume_alignment_refresh_overdue",
+        "regime_volume_alignment_pending",
+        "regime_unavailable_bypassed",
+        "regime_unavailable",
+        "regime_timestamp_invalid",
+        "regime_stale_bypassed",
+        "regime_stale",
+        "regime_guarded_vwap_retest_only",
+        "regime_guarded_pending_trend_retest",
+        "regime_unknown",
+        "confidence_invalid",
+        "confidence_below_floor",
+        "regime_completed_evidence_unavailable_or_stale",
+        "regime_transition_unconfirmed",
+        "regime_evidence_changed_before_entry",
+        "regime_changed_before_entry",
+        "regime_low_activity",
+        "regime_block_event",
+        "regime_block_volatile",
+        "regime_block_independent_volatile",
+        "regime_block_intrabar_spot_shock",
+        "regime_guarded_live_intrabar_quote_unavailable",
+    }
+)
+
+
+def _regime_gate_reasons(values: Any) -> list[str]:
+    if not isinstance(values, (tuple, list)):
+        return []
+    return list(
+        dict.fromkeys(
+            value
+            for value in values
+            if isinstance(value, str) and value in _REGIME_GATE_REASON_CODES
+        )
+    )
+
+
+def _project_regime_proof(proof: Any) -> dict[str, Any]:
+    """Project classifier-owned evidence, never infer success from missing checks."""
+    if not isinstance(proof, Mapping) or proof.get("source") != "atomic_gate_decision":
+        return {}
+    record = {
+        key: _research_scalar(proof.get(key))
+        for key in (
+            "source",
+            "raw_regime",
+            "raw_reason",
+            "raw_symbol",
+            "raw_updated_at",
+            "raw_completed_bar_timestamp",
+            "volatility_risk_confidence",
+            "futures_structure_side",
+            "stable_regime",
+            "stable_updated_at",
+            "gate_decided_at",
+        )
+    }
+    status = proof.get("futures_structure_status")
+    record["futures_structure_status"] = (
+        status
+        if isinstance(status, str) and status in _REGIME_STRUCTURE_STATUS
+        else None
+    )
+    record["structural_selection_policy"] = (
+        "futures_led"
+        if proof.get("structural_selection_policy") == "futures_led"
+        else None
+    )
+    record["structural_predicates"] = {}
+    for family, allowed in _REGIME_STRUCTURE_PREDICATES.items():
+        failures = proof.get(f"futures_{family}_failures")
+        failed_set = (
+            set(failures)
+            if isinstance(failures, (list, tuple))
+            and all(isinstance(item, str) and item in allowed for item in failures)
+            else None
+        )
+        record["structural_predicates"][family] = {
+            name: (
+                ("failed" if name in failed_set else "passed")
+                if failed_set is not None
+                else "not_evaluated"
+            )
+            for name in allowed
+        }
+    return record
+
+
+def structural_ambiguity_watch_eligible(
+    context: Mapping[str, Any], gate_reasons: tuple[str, ...]
+) -> bool:
+    """Recognize only completed, explicitly assessed structural ambiguity.
+
+    This is eligibility for independent observation, never trading permission.
+    """
+    proof = context.get("regime_research_proof")
+    if not isinstance(proof, Mapping):
+        return False
+    risk = proof.get("volatility_risk_confidence")
+    reasons = {r for r in gate_reasons if not r.startswith("ctx_")}
+    return (
+        proof.get("source") == "atomic_gate_decision"
+        and proof.get("raw_symbol") == "NSE:NIFTY"
+        and proof.get("raw_regime") == "unknown"
+        and proof.get("stable_regime") in {"range", "unknown", "trend"}
+        and proof.get("raw_reason") == "futures_structure_unconfirmed"
+        and proof.get("structural_selection_policy") == "futures_led"
+        and proof.get("futures_structure_status") == "structure_ambiguous"
+        and context.get("watch_unknown_status") != "futures_efficiency_only"
+        and isinstance(risk, (int, float))
+        and not isinstance(risk, bool)
+        and risk == 0.0
+        and context.get("regime_gate_allowed") is False
+        and reasons
+        in ({"regime_unknown"}, {"regime_unknown", "confidence_below_floor"})
+        and all(
+            isinstance(
+                failures := proof.get(f"futures_{family}_failures"), (tuple, list)
+            )
+            and bool(failures)
+            and all(isinstance(item, str) and item in allowed for item in failures)
+            for family, allowed in _REGIME_STRUCTURE_PREDICATES.items()
+        )
+    )
+
+
+def record_regime_denial_sample(
+    owner: Any,
+    *,
+    symbol: str,
+    context: Mapping[str, Any],
+    gate_reasons: tuple[str, ...],
+    at: datetime,
+) -> dict[str, Any] | None:
+    """Capture one selected-contract denied gate, never a strategy invocation."""
+    if context.get("regime_gate_allowed") is not False or at.tzinfo is None:
+        return None
+    contract = normalize_symbol(symbol)
+    if not contract.startswith("NFO:") or contract[-2:] not in {"CE", "PE"}:
+        return None
+    if contract != normalize_symbol(
+        str(
+            context.get("selected_ce" if contract[-2:] == "CE" else "selected_pe") or ""
+        )
+    ):
+        return None
+    lock = getattr(owner, "_signal_observability_lock", None)
+    if lock is None:
+        return None
+    proof = _project_regime_proof(context.get("regime_research_proof"))
+    status = proof.get("futures_structure_status") or "unavailable"
+    minute = at.astimezone(timezone.utc).replace(second=0, microsecond=0).isoformat()
+    with lock:
+        if getattr(owner, "_research_rejections_minute", None) != minute:
+            owner._research_rejections_minute = minute
+            owner._research_rejections_seen = set()
+        identity = (f"RegimeDenial:{status}", contract)
+        if identity in owner._research_rejections_seen:
+            return None
+        owner._research_rejections_seen.add(identity)
+    record = {
+        "v": 1,
+        "decision_at": at.isoformat(),
+        "symbol": contract,
+        "scope": "regime_gate_denial_not_strategy_vote",
+        "gate_reasons": _regime_gate_reasons(gate_reasons),
+        "regime_research_proof": proof,
+        "stages": {
+            "regime_gate": "failed",
+            "strategy_route": "not_evaluated",
+            "native_strategy_vote": "not_evaluated",
+            "risk": "not_evaluated",
+            "execution": "not_evaluated",
+        },
+        "quote_context": {
+            key: _research_scalar(context.get(key))
+            for key in (
+                "bid",
+                "ask",
+                "bid_qty",
+                "ask_qty",
+                "lot_size",
+                "quote_source",
+                "data_age_seconds",
+                "tradable_quote",
+                "quote_depth_valid",
+            )
+            if key in context
+        },
+    }
+    LOGGER.info(
+        "RESEARCH_REGIME_DENIAL %s",
+        json.dumps(record, separators=(",", ":"), allow_nan=False),
+        extra={"event": "RESEARCH_REGIME_DENIAL", "symbol": contract},
+    )
+    return record
 
 
 _DIRECTION_SOURCE_KEYS = (
@@ -911,7 +1131,13 @@ def record_early_trend_setup_watch(
             and reasons == {"regime_guarded_vwap_retest_only"}
         )
     )
-    if not (early_trend or eligible_ambiguity or provisional_ambiguity):
+    structural_ambiguity = structural_ambiguity_watch_eligible(context, gate_reasons)
+    if not (
+        early_trend
+        or eligible_ambiguity
+        or provisional_ambiguity
+        or structural_ambiguity
+    ):
         return None
 
     def number(value: Any) -> float | None:
@@ -956,9 +1182,13 @@ def record_early_trend_setup_watch(
         # Keep the unconfirmed cohort distinct, so it cannot consume an
         # observation of the existing confirmed or pending-TREND route.
         watch_key = (
-            "EarlyTrendSetupWatchProvisional"
-            if provisional_ambiguity
-            else "EarlyTrendSetupWatch"
+            "EarlyTrendSetupWatchStructuralAmbiguity"
+            if structural_ambiguity
+            else (
+                "EarlyTrendSetupWatchProvisional"
+                if provisional_ambiguity
+                else "EarlyTrendSetupWatch"
+            )
         )
         identity = (watch_key, contract)
         qualified_identity = (f"{watch_key}Qualified", contract)
@@ -1120,31 +1350,22 @@ def record_early_trend_setup_watch(
             else "canonical_agreement" if canonical_direction else "unconfirmed"
         ),
         "watch_kind": (
-            "unconfirmed_efficiency_only_unknown"
-            if provisional_ambiguity
+            "structural_ambiguity_unknown"
+            if structural_ambiguity
             else (
-                "efficiency_only_unknown" if eligible_ambiguity else "pending_raw_trend"
+                "unconfirmed_efficiency_only_unknown"
+                if provisional_ambiguity
+                else (
+                    "efficiency_only_unknown"
+                    if eligible_ambiguity
+                    else "pending_raw_trend"
+                )
             )
         ),
         "risk_approved": False,
         "scoped_strategy_evaluation_allowed": context.get("regime_gate_allowed")
         is True,
-        "regime_research_proof": {
-            key: _research_scalar(proof.get(key))
-            for key in (
-                "source",
-                "raw_regime",
-                "raw_reason",
-                "raw_symbol",
-                "raw_updated_at",
-                "raw_completed_bar_timestamp",
-                "volatility_risk_confidence",
-                "futures_structure_side",
-                "stable_regime",
-                "stable_updated_at",
-                "gate_decided_at",
-            )
-        },
+        "regime_research_proof": _project_regime_proof(proof),
         "book": book,
         "candidate": candidate,
         "direction_resolution": {
@@ -1230,6 +1451,24 @@ def record_strategy_rejection_sample(
     sources = _direction_sources(indicators)
     if sources:
         record["direction_sources"] = sources
+    proof = _project_regime_proof(indicators.get("regime_research_proof"))
+    if proof:
+        record["regime_research_proof"] = proof
+    stage_results = indicators.get("_research_stage_results")
+    if isinstance(stage_results, Mapping):
+        record["stages"] = {
+            key: value
+            for key in (
+                "regime_route",
+                "direction_route",
+                "native_strategy_vote",
+                "risk",
+                "execution",
+            )
+            if isinstance(value := stage_results.get(key), str)
+            and value
+            in {"passed", "failed", "not_evaluated", "not_applicable", "no_vote"}
+        }
     if (
         strategy == "VWAPPro"
         and reason in {"distance_outside_band", "futures_slope_not_aligned"}

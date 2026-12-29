@@ -17,7 +17,8 @@ Runtime role:
   Preserve the runner book for denied research without a quote pull. Freeze
   the same cached option book separately for range-breakout research.
   Share shadow metadata extraction across allowed and denied contexts.
-  Preserve the atomic regime-decision evidence in research-only observations.
+  Preserve atomic gate denials and simultaneous routing checks in research-only
+  observations, with unevaluated stages explicit; never synthesize permission.
   Evaluate a local premium watch during raw TREND confirmation without order permission.
   Preserve a separately labelled same-horizon direction watch when the
   session location conflicts; it never authorizes an executable bias.
@@ -105,6 +106,8 @@ from nifty_scalper_bot.core.option_volume_diagnostics import describe_option_vol
 from nifty_scalper_bot.core.research_observability import (
     project_range_watch_quote,
     record_early_trend_setup_watch,
+    record_regime_denial_sample,
+    structural_ambiguity_watch_eligible,
     record_strategy_rejection_sample,
 )
 from nifty_scalper_bot.core.strategy_live_safety import apply_patches as _apply_strategy_live_safety
@@ -3008,6 +3011,11 @@ class StrategyManager(_BaseStrategyManager):
             "stable_regime": stable.regime if isinstance(stable, RegimeSnapshot) and isinstance(stable.regime, str) else None,
             "stable_updated_at": finite_number(stable.updated_at) if isinstance(stable, RegimeSnapshot) else None,
             "gate_decided_at": finite_number(gate_decision.decided_at),
+            **{
+                key: adjustments[key]
+                for key in ("structural_selection_policy", "futures_structure_status", "futures_trend_failures", "futures_range_failures")
+                if key in adjustments
+            },
         }
         return context
 
@@ -3108,6 +3116,18 @@ class StrategyManager(_BaseStrategyManager):
                     ):
                         context["lot_size"] = int(lot_size)
             if (
+                gate_decision is not None and not gate_decision.bypassed
+                and not gate_decision.allowed
+                and blocked_reason == "canonical_regime_gate_block"
+            ):
+                try:
+                    record_regime_denial_sample(
+                        self, symbol=symbol, context=context,
+                        gate_reasons=gate_decision.reasons, at=context["decision_at"],
+                    )
+                except Exception:
+                    pass  # Evidence sampling must not prevent the existing watches.
+            if (
                 gate_decision is not None
                 and not gate_decision.bypassed
                 and (
@@ -3144,6 +3164,7 @@ class StrategyManager(_BaseStrategyManager):
                             )
                         )
                     )
+                    or structural_ambiguity_watch_eligible(context, gate_decision.reasons)
                 )
             ):
                 try:
@@ -4463,7 +4484,12 @@ class StrategyManager(_BaseStrategyManager):
                 no_vote_reason_counts[reason] = no_vote_reason_counts.get(reason, 0) + 1
                 self._record_strategy_no_vote_observability(
                     strategy_name, reason, symbol=symbol if symbol_is_option else None,
-                    indicators=indicators,
+                    indicators={**indicators, "_research_stage_results": {
+                        "regime_route": "failed" if regime_blocked else "passed" if eligibility_regimes or guarded_vwap else "not_evaluated",
+                        "direction_route": "failed" if direction_blocked else "passed" if strategy_name in {"SMC", "VWAPPro", "ORBPro", "TrendCompressionBreakout"} and symbol_is_option else "not_applicable",
+                        "native_strategy_vote": "not_evaluated",
+                        "risk": "not_evaluated", "execution": "not_evaluated",
+                    }},
                 )
                 if strategy_name == "RangeVWAPReclaim" and symbol_is_option:
                     # Use the same atomic selected-basket research boundary as
@@ -4660,7 +4686,12 @@ class StrategyManager(_BaseStrategyManager):
                 reason = str(getattr(strategy, "last_no_vote_reason", "none") or "none")
                 self._record_strategy_no_vote_observability(
                     strategy_name, reason, symbol=symbol if symbol_is_option else None,
-                    indicators=indicators,
+                    indicators={**indicators, "_research_stage_results": {
+                        "regime_route": "passed" if eligibility_regimes or guarded_vwap else "not_evaluated",
+                        "direction_route": "passed" if strategy_name in {"SMC", "VWAPPro", "ORBPro", "TrendCompressionBreakout"} and symbol_is_option else "not_applicable",
+                        "native_strategy_vote": "no_vote",
+                        "risk": "not_evaluated", "execution": "not_evaluated",
+                    }},
                 )
                 no_vote_reason_counts[reason] = no_vote_reason_counts.get(reason, 0) + 1
                 strategy_reasons[strategy.name] = reason
