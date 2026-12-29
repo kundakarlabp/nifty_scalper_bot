@@ -236,13 +236,15 @@ def test_stale_open_protective_exit_is_cancelled_then_replaced_once() -> None:
     assert bracket.exit_state == BracketExitLifecycle.EXIT_ORDER_SUBMITTED.value
     assert bracket.exit_attempt_count == 2
 
-    # A fresh replacement order is reconciled, not duplicated.
+    # Drive the actual replacement clock, not CI wall time: the test
+    # fixture deliberately uses a 10 ms stale-order timeout.
     manager._process_exit_state(
         bracket,
         {"qty": 65, "reason": "HARD_SL_BREACH"},
-        now=time.time(),
+        now=manager._exit_order_open_since["rescue-1"],
     )
     assert len(order_manager.place_calls) == 1
+    assert broker.cancel_calls == ["old-exit"]
 
 
 def test_live_rescue_requires_product_identity_before_replacement(monkeypatch):
@@ -1516,7 +1518,7 @@ def test_unknown_position_truth_does_not_close_or_duplicate_exit(monkeypatch, fa
 
 
 def test_repeated_exit_triggers_are_idempotent_while_pending():
-    manager, order_manager, _broker = _manager()
+    manager, order_manager, broker = _manager()
     bracket = manager.get_bracket("entry-1")
     assert bracket is not None
     bracket.entry_confirmed = True
@@ -1526,16 +1528,32 @@ def test_repeated_exit_triggers_are_idempotent_while_pending():
     bracket.previous_ltp = 150.0
     bracket.sl_trigger_price = 149.0
 
+    # Simulate repeated triggers before the 10 ms timeout. Real test
+    # execution can exceed that interval and legitimately rescue an exit.
+    now = time.time()
     for _ in range(4):
         manager._process_exit_state(
             bracket,
             {"qty": 65, "reason": "HARD_SL_BREACH"},
-            now=time.time(),
+            now=now,
         )
 
     assert len(order_manager.place_calls) == 1
+    assert broker.cancel_calls == []
     assert bracket.exit_order_id == "rescue-1"
     assert bracket.remaining_quantity == 65
+
+    # Once stale, cancel the first order before submitting its replacement.
+    manager._process_exit_state(
+        bracket,
+        {"qty": 65, "reason": "HARD_SL_BREACH"},
+        now=now + manager._exit_open_order_timeout_seconds + 0.001,
+    )
+    assert broker.cancel_calls == ["rescue-1"]
+    assert broker.statuses["rescue-1"] == "CANCELLED"
+    assert len(order_manager.place_calls) == 2
+    assert bracket.exit_order_id == "rescue-2"
+    assert broker.statuses["rescue-2"] == "OPEN"
 
 
 def test_bracket_flat_nonterminal_timing_round_trips_without_monotonic(tmp_path):
