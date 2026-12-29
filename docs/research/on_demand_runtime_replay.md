@@ -448,7 +448,7 @@ remain false. No missing market observations are reconstructed.
 ### Fixed queue for original-epoch audit days
 
 The release manifest may contain only `{"epoch_audit_queue": [...]}` with
-one to five distinct, explicit `epoch_audit` requests. Every child needs its
+one to six distinct, explicit `epoch_audit` requests. Every child needs its
 own immutable request ID, completed IST date, expected uncompressed SHA-256,
 and explicit partial-epoch policy where relevant. All children validate before
 the first launch. The existing off-market guard, systemd single-flight lock,
