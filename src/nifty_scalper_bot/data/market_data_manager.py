@@ -6045,9 +6045,7 @@ class MarketDataManager:
         needed = max(
             1,
             int(
-                required_bars
-                if required_bars is not None
-                else self._min_required_bars
+                required_bars if required_bars is not None else self._min_required_bars
             ),
         )
         try:
@@ -7324,6 +7322,7 @@ class MarketDataManager:
     async def push_tick(self, raw_tick: dict[str, Any]) -> None:
         """Queue one raw websocket tick through the supported bounded ingress path."""
         payload = dict(raw_tick)
+        payload.pop("_replay_raw_receipt", None)
         raw_receive_mono = time.monotonic()
         if (
             str(payload.get("source") or "ws").lower()
@@ -7331,7 +7330,9 @@ class MarketDataManager:
             and payload.get("timestamp_source") != "rest_poll"
         ):
             self._record_raw_ws_receive(payload, raw_receive_mono)
-            self._capture_raw_ws_ingress(payload)
+            receipt = self._capture_raw_ws_ingress(payload)
+            if receipt is not None:
+                payload["_replay_raw_receipt"] = receipt
         payload.setdefault("_enqueued_monotonic", raw_receive_mono)
         loop = self._main_loop
         if loop is None or not loop.is_running():
@@ -7361,6 +7362,7 @@ class MarketDataManager:
             tick_payload = dict(tick)
         except Exception:  # pragma: no cover — defensive
             return
+        tick_payload.pop("_replay_raw_receipt", None)
         raw_receive_mono = time.monotonic()
         if (
             str(tick_payload.get("source") or "ws").lower()
@@ -7368,7 +7370,9 @@ class MarketDataManager:
             and tick_payload.get("timestamp_source") != "rest_poll"
         ):
             self._record_raw_ws_receive(tick_payload, raw_receive_mono)
-            self._capture_raw_ws_ingress(tick_payload)
+            receipt = self._capture_raw_ws_ingress(tick_payload)
+            if receipt is not None:
+                tick_payload["_replay_raw_receipt"] = receipt
         tick_payload.setdefault("_enqueued_monotonic", raw_receive_mono)
         # Ingress receipt is not a substitute for a missing market timestamp.
         tick_payload.setdefault("_mdm_received_at", time.time())
@@ -7439,24 +7443,24 @@ class MarketDataManager:
             self._raw_ingress_enabled = False
         archive.close()
 
-    def _capture_raw_ws_ingress(self, raw: Mapping[str, Any]) -> None:
-        """Capture before coalescing; never initialize storage or wait for a lock."""
+    def _capture_raw_ws_ingress(self, raw: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Capture before coalescing; a receipt pointer is not persistence proof."""
         if not getattr(self, "_raw_ingress_enabled", False):
-            return
+            return None
         try:
             if get_market_session_state(datetime.now(timezone.utc)) not in {
                 "preopen",
                 "open",
             }:
-                return
+                return None
             if not self._raw_ingress_lock.acquire(blocking=False):
                 self._raw_ingress_capture_errors += 1
-                return
+                return None
             try:
                 archive = self._raw_ingress_archive
                 if archive is None:
                     self._raw_ingress_capture_errors += 1
-                    return
+                    return None
                 observed = datetime.now(timezone.utc)
                 day = observed.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
                 if self._raw_ingress_day != day:
@@ -7486,24 +7490,27 @@ class MarketDataManager:
                 identity = f"{day}|{symbol}|{token}|{generation}"
                 sequence = self._raw_ingress_count_by_day.get(identity, 0) + 1
                 self._raw_ingress_count_by_day[identity] = sequence
+                receipt = {
+                    "symbol": symbol,
+                    "token": token,
+                    "generation": generation,
+                    "sequence": sequence,
+                }
                 archive.record(
                     "tick",
                     {
                         "capture_stream": "raw_ws_ingress",
-                        "receipt": {
-                            "symbol": symbol,
-                            "token": token,
-                            "generation": generation,
-                            "sequence": sequence,
-                        },
+                        "receipt": receipt,
                         "wire": dict(raw),
                     },
                     observed,
                 )
+                return {"run_id": archive.run_id, **receipt}
             finally:
                 self._raw_ingress_lock.release()
         except Exception:  # noqa: BLE001 - invalidate research, never the tick
             self._raw_ingress_capture_errors += 1
+            return None
 
     def get_raw_ingress_capture_stats(self) -> dict[str, Any]:
         """Return detached diagnostic counters without changing trading state."""
@@ -8569,9 +8576,7 @@ class MarketDataManager:
                 pending = self._pending_count_locked()
                 task = self._tick_drain_task
                 active_drains = self._tick_active_drains
-            if pending <= 0 and active_drains <= 0 and (
-                task is None or task.done()
-            ):
+            if pending <= 0 and active_drains <= 0 and (task is None or task.done()):
                 return
             if task is not None and not task.done():
                 remaining = max(0.0, deadline - time.monotonic())
@@ -9707,9 +9712,7 @@ class MarketDataManager:
                 )
             if raw is None:
                 return
-            volume_delta_normalized = bool(
-                raw.pop("_volume_delta_normalized", False)
-            )
+            volume_delta_normalized = bool(raw.pop("_volume_delta_normalized", False))
             enqueued_mono = raw.get("_enqueued_monotonic")
             if isinstance(enqueued_mono, (int, float)):
                 self._event_loop_lag_seconds = max(
@@ -9911,6 +9914,17 @@ class MarketDataManager:
             )
             if normalized_live is None:
                 return
+            # Preserve a receipt identity only across an exact token/generation
+            # match. A subscription rotation must never relabel old raw data.
+            receipt = raw.get("_replay_raw_receipt")
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("symbol") == normalized_live.get("symbol")
+                and receipt.get("token") == normalized_live.get("instrument_token")
+                and receipt.get("generation")
+                == normalized_live.get("_mdm_subscription_generation")
+            ):
+                normalized_live["_replay_raw_receipt"] = receipt
             stage_started = time.perf_counter()
             self._ingest_normalized_tick(normalized_live)
             duration_ms = (time.perf_counter() - stage_started) * 1000.0
@@ -9936,12 +9950,16 @@ class MarketDataManager:
                 _tradable_transition = _cur_tradable and not _prev.get(
                     "tradable_quote", False
                 )
-                _depth_transition = _cur_depth and not _prev.get("depth_available", False)
+                _depth_transition = _cur_depth and not _prev.get(
+                    "depth_available", False
+                )
                 _proof_state[symbol] = {
                     "tradable_quote": _cur_tradable,
                     "depth_available": _cur_depth,
                 }
-                _should_emit_proof = _is_first or _tradable_transition or _depth_transition
+                _should_emit_proof = (
+                    _is_first or _tradable_transition or _depth_transition
+                )
                 if not _should_emit_proof and str(
                     os.getenv("LOG_QUOTE_PROOF_DEBUG", "false")
                 ).lower() in {"1", "true", "yes"}:
@@ -9991,7 +10009,9 @@ class MarketDataManager:
                     "high": float(
                         candle["high"] if isinstance(candle, dict) else candle.high
                     ),
-                    "low": float(candle["low"] if isinstance(candle, dict) else candle.low),
+                    "low": float(
+                        candle["low"] if isinstance(candle, dict) else candle.low
+                    ),
                     "close": float(
                         candle["close"] if isinstance(candle, dict) else candle.close
                     ),
@@ -10710,7 +10730,12 @@ class MarketDataManager:
     def _is_selected_option_tick_symbol(self, symbol: str) -> bool:
         """Return whether *symbol* is the active selected CE or PE."""
         candidates: set[str] = set()
-        for attr in ("_selected_ce_symbol", "_selected_pe_symbol", "selected_ce_symbol", "selected_pe_symbol"):
+        for attr in (
+            "_selected_ce_symbol",
+            "_selected_pe_symbol",
+            "selected_ce_symbol",
+            "selected_pe_symbol",
+        ):
             value = getattr(self, attr, None)
             if value:
                 candidates.add(str(value))
@@ -10903,6 +10928,7 @@ class MarketDataManager:
     def _emit_tick(self, symbol: str, tick: dict[str, Any], *, source: str) -> None:
         source = str(source or "unknown").lower()
         tick.pop("_volume_delta_normalized", None)
+        raw_receipt = tick.pop("_replay_raw_receipt", None)
         accepted_current_generation_tick = False
         if source == "ws":
             now_mono = time.monotonic()
@@ -11077,9 +11103,9 @@ class MarketDataManager:
         except Exception:
             canonical_emit_symbol = symbol
         if self._is_selected_option_tick_symbol(canonical_emit_symbol):
-            self._mdm_selected_tick_count = int(
-                getattr(self, "_mdm_selected_tick_count", 0) or 0
-            ) + 1
+            self._mdm_selected_tick_count = (
+                int(getattr(self, "_mdm_selected_tick_count", 0) or 0) + 1
+            )
             self._last_mdm_selected_tick_at = time.monotonic()
         callbacks: list[TickCallback]
         tick_payload = to_json_safe(dict(tick))
@@ -11096,7 +11122,10 @@ class MarketDataManager:
             tick_payload.get("received_at") or time.time()
         )
         stage_started = time.perf_counter()
-        self._capture_replay_tick({**tick_payload, "symbol": symbol, "source": source})
+        replay_payload = {**tick_payload, "symbol": symbol, "source": source}
+        if raw_receipt is not None:
+            replay_payload["_replay_raw_receipt"] = raw_receipt
+        self._capture_replay_tick(replay_payload)
         duration_ms = (time.perf_counter() - stage_started) * 1000.0
         self._record_tick_latency("replay_capture", duration_ms)
         if duration_ms >= 50.0:
@@ -15203,7 +15232,8 @@ class MarketDataManager:
         observed_at = payload.pop("_local_timestamp", None)
         received_at = (
             float(observed_at)
-            if isinstance(observed_at, (int, float)) and not isinstance(observed_at, bool)
+            if isinstance(observed_at, (int, float))
+            and not isinstance(observed_at, bool)
             else time.time()
         )
         payload["source"] = source
@@ -15303,7 +15333,6 @@ class MarketDataManager:
             return max(1, int(getattr(engine, "max_bars", 0) or 0))
         except Exception:
             return 0
-
 
     def _claim_canonical_history_loop(self) -> None:
         """Keep asyncio history locks/tasks on their owning loop.
@@ -16026,15 +16055,25 @@ class MarketDataManager:
                     }.values()
                 )
                 deduped.sort(key=lambda item: item["timestamp"])
-                if min_rows > 0 and len(deduped) < min_rows and attempt_name != attempt_specs[-1][0]:
+                if (
+                    min_rows > 0
+                    and len(deduped) < min_rows
+                    and attempt_name != attempt_specs[-1][0]
+                ):
                     if len(deduped) > len(best_so_far):
                         best_so_far = deduped
                         best_attempt_meta = (
-                            attempt_name, from_date, to_date, len(rows)
+                            attempt_name,
+                            from_date,
+                            to_date,
+                            len(rows),
                         )
                     self._logger.info(
                         "HYDRATION_ATTEMPT_INSUFFICIENT_WIDENING symbol=%s attempt=%s returned_rows=%s min_rows=%s",
-                        symbol, attempt_name, len(deduped), min_rows,
+                        symbol,
+                        attempt_name,
+                        len(deduped),
+                        min_rows,
                         extra={
                             "event": "HYDRATION_ATTEMPT_INSUFFICIENT_WIDENING",
                             "symbol": symbol,

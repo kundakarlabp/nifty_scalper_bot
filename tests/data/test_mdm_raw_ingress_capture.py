@@ -189,3 +189,76 @@ def test_preloop_ingress_schedules_only_after_real_loop_attachment() -> None:
     finally:
         loop.run_until_complete(mdm.async_stop())
         loop.close()
+
+
+def test_coalesced_receipts_survive_raw_and_delivered_tick_is_exactly_linked(
+    monkeypatch, tmp_path
+):
+    import shutil
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.storage.replay_archive import load_session
+
+    mdm = MarketDataManager(kite=None)
+    symbol = "NFO:NIFTY26D2925500CE"
+    mdm.register_symbol(symbol, 7)
+    mdm._raw_ingress_enabled = True
+    monkeypatch.setitem(
+        MarketDataManager._capture_raw_ws_ingress.__globals__,
+        "get_market_session_state",
+        lambda _now: "open",
+    )
+    monkeypatch.setenv("REPLAY_RAW_MAX_SESSION_MB", "128")
+    monkeypatch.setattr(config_paths, "get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _path: SimpleNamespace(free=100 * 1024**3)
+    )
+    mdm._start_raw_ingress_capture()
+    # Reproduce the production latest-only far-contract path deliberately.
+    monkeypatch.setattr(
+        mdm,
+        "_resolve_tick_key_and_priority",
+        lambda _raw: (symbol, 3, "context_or_far", ""),
+    )
+    monkeypatch.setattr(mdm, "_far_tick_has_headroom_locked", lambda _key: False)
+    normalized, delivered = [], []
+    monkeypatch.setattr(
+        mdm, "_capture_replay_tick", lambda tick: normalized.append(tick)
+    )
+    mdm.subscribe(symbol, delivered.append)
+    at = datetime.now(timezone.utc)
+    for price in (100.0, 101.0, 102.0):
+        mdm._enqueue_tick_threadsafe(
+            {
+                "instrument_token": 7,
+                "last_price": price,
+                "exchange_timestamp": at,
+                "depth": {
+                    "buy": [{"price": price - 0.05, "quantity": 65}],
+                    "sell": [{"price": price + 0.05, "quantity": 65}],
+                },
+            }
+        )
+    assert mdm._tick_coalesced_total == 2
+    batch = mdm._pop_pending_tick_batch()
+    assert len(batch) == 1
+    mdm._process_queued_tick(batch[0])
+    archive = mdm._raw_ingress_archive
+    assert archive is not None
+    archive.close()
+    day = at.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    path = tmp_path / "replay_raw_ingress" / f"{day}.jsonl"
+    assert verify_raw_ingress_session(path)["wire_events"] == 3
+    raw = [row for row in load_session(path) if row["kind"] == "tick"]
+    assert [row["payload"]["wire"]["last_price"] for row in raw] == [
+        100.0,
+        101.0,
+        102.0,
+    ]
+    assert len(normalized) == len(delivered) == 1
+    assert normalized[0]["_replay_raw_receipt"] == {
+        "run_id": archive.run_id,
+        **raw[-1]["payload"]["receipt"],
+    }
+    assert "_replay_raw_receipt" not in delivered[0]
