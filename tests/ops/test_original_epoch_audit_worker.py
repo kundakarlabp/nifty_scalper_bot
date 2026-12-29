@@ -28,6 +28,29 @@ def _payload() -> dict:
     }
 
 
+def test_quote_anchor_requests_are_bounded_pinned_and_immutable():
+    clock = datetime.fromisoformat("2026-11-13T18:00:00+05:30")
+    anchors = [{"time": "13:54:01", "side": "CE"}, {"time": "10:15:00", "side": "PE"}]
+    fixed = validate_request({**_payload(), "quote_anchors": anchors}, now=clock)
+    assert fixed["quote_anchors"] == list(reversed(anchors))
+    assert not _same_request_definition(fixed, validate_request(_payload(), now=clock))
+    for invalid in (
+        [],
+        anchors + [anchors[0]],
+        [{"time": "14:00:00", "side": "CE", "price": 100}],
+        [{"time": "09:14:59", "side": "PE"}],
+        [{"time": "15:30:00", "side": "PE"}],
+        [{"time": "13:00:00", "side": "BOTH"}],
+        [{"time": f"10:00:{i:02d}", "side": "PE"} for i in range(25)],
+    ):
+        with pytest.raises(ValueError):
+            validate_request({**_payload(), "quote_anchors": invalid}, now=clock)
+    with pytest.raises(ValueError):
+        validate_request(
+            {"id": "wrong", "mode": "runtime", "quote_anchors": anchors}, now=clock
+        )
+
+
 def test_epoch_request_requires_sha_day_and_offmarket_clock():
     after_close = datetime.fromisoformat("2026-11-13T18:00:00+05:30")
     request = validate_request(_payload(), now=after_close)
@@ -124,11 +147,25 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
     journal.write_bytes(b"canonical-unmodified-journal")
     captured = []
 
+    anchors = [{"time": "10:15:00", "side": "PE"}, {"time": "13:54:01", "side": "CE"}]
+    at = datetime.fromisoformat(f"{_DAY}T10:15:00+05:30").timestamp()
+
     def audit(
-        session, trade_db, *, expected_uncompressed_sha256, allow_partial_epochs=False
+        session,
+        trade_db,
+        *,
+        expected_uncompressed_sha256,
+        allow_partial_epochs=False,
+        quote_anchors=None,
     ):
         captured.append(
-            (session, trade_db, expected_uncompressed_sha256, allow_partial_epochs)
+            (
+                session,
+                trade_db,
+                expected_uncompressed_sha256,
+                allow_partial_epochs,
+                quote_anchors,
+            )
         )
         return {
             "session_date_ist": _DAY,
@@ -149,6 +186,42 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
                 else []
             ),
             "original_writer_integrity_verified": True,
+            **(
+                {
+                    "quote_anchor_audit": [
+                        {
+                            **anchors[0],
+                            "status": "epoch_observed",
+                            "epoch_index": 1,
+                            "symbol": "NFO:NIFTY26NOV25200PE",
+                            "horizons": {
+                                **{
+                                    k: {"status": "selection_rotated"}
+                                    for k in ("180", "300", "600")
+                                },
+                                "60": {
+                                    "status": "observed_full_lot_markout_not_fill",
+                                    "entry_ask": 30.0,
+                                    "terminal_bid": 32.0,
+                                    "mfe_pct": 10.0,
+                                    "mae_pct": -2.0,
+                                    "entry_age_s": 0.1,
+                                    "terminal_age_s": 0.5,
+                                    "forward_quotes": 35,
+                                    "lot": 65,
+                                    "net_25bps": 65.0,
+                                    "net_50bps": 55.0,
+                                },
+                            },
+                            "strike_pair_5m": {"status": "neighbor_scope_changed"},
+                            "secret": "NEVER_ARCHIVE_ANCHOR_SECRET",
+                        },
+                        {**anchors[1], "status": "valid_epoch_unavailable"},
+                    ]
+                }
+                if quote_anchors
+                else {}
+            ),
             "journal_same_day_decision_rows": 40,
             "journal_assigned_same_epoch_decision_rows": 39,
             "journal_excluded_before_canonicalization": 4,
@@ -165,6 +238,8 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
             "epochs": [
                 {
                     "epoch_index": 1,
+                    "first_observed_ts": at - 30,
+                    "last_observed_ts": at + 1000,
                     "run_id": "b" * 32,
                     "archive_sha256": "c" * 64,
                     "selected_quote_context_available": True,
@@ -227,6 +302,8 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
         audit,
     )
     payload = {**_payload(), "allow_partial_epochs": True} if partial else _payload()
+    if not raw_unavailable:
+        payload["quote_anchors"] = anchors
     if partial:
         payload["verify_raw_ingress"] = True
         raw_dir = data_dir / "replay_raw_ingress"
@@ -255,7 +332,9 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
                 verify,
             )
     result = worker.run_worker(payload, tmp_path / "no-credentials.env")
-    assert captured == [(tape, journal, _SHA, partial)]
+    assert captured == [
+        (tape, journal, _SHA, partial, None if raw_unavailable else anchors)
+    ]
     assert result["state"] == ("partial" if partial else "completed")
     assert result["requested_work_completed"] is (not partial)
     assert result["epoch_audit_completed"] is (not partial)
@@ -280,6 +359,20 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
     assert header["journal_canonicalized_decision_rows"] == 35
     assert header["epoch_audit_partial"] is partial
     assert header["promotion_eligible"] is False
+    if not raw_unavailable:
+        assert (
+            header["quote_anchor_audit"][0]["horizons"]["300"]["status"]
+            == "selection_rotated"
+        )
+        assert header["quote_anchor_audit"][0]["horizons"]["60"]["net_50bps"] == 55.0
+        assert header["quote_anchor_audit"][1]["status"] == "valid_epoch_unavailable"
+        assert "NEVER_ARCHIVE_ANCHOR_SECRET" not in json.dumps(header)
+        bad = {**result, "quote_anchors": list(reversed(anchors))}
+        assert "quote_anchor_audit" not in json.loads(
+            runtime_research_log_lines(bad)[0].split(" ", 1)[1]
+        )
+    else:
+        assert "quote_anchor_audit" not in header
     if raw_unavailable:
         assert header["raw_ingress"] == {
             "status": "unavailable",

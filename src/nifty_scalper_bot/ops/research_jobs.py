@@ -2,7 +2,8 @@
 
 Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
-pinned SHADOW-only original-tape audits (including explicit partial epoch research)
+pinned SHADOW-only original-tape audits (including explicit partial epochs and
+bounded predeclared quote anchors)
 and runtime replay launches
 strictly outside market hours. A bounded manifest queue advances one exact
 pinned request per poll through the same single-flight worker; terminal child
@@ -85,6 +86,32 @@ def require_epoch_audit_offmarket(moment: datetime) -> None:
     _require_research_offmarket(moment, {"mode": "epoch_audit"}, label="epoch_audit")
 
 
+_MAX_QUOTE_ANCHORS = 24
+
+
+def normalize_quote_anchors(value: Any) -> list[dict[str, str]]:
+    """Validate a fixed bounded set of session-local clocks and option sides."""
+    if not isinstance(value, list) or not 1 <= len(value) <= _MAX_QUOTE_ANCHORS:
+        raise ValueError("invalid_quote_anchors")
+    seen: set[tuple[str, str]] = set()
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"time", "side"}:
+            raise ValueError("invalid_quote_anchor")
+        clock, side = item["time"], item["side"]
+        if (
+            not isinstance(clock, str)
+            or re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", clock)
+            is None
+            or not "09:15:00" <= clock < "15:30:00"
+            or not isinstance(side, str)
+            or side not in {"CE", "PE"}
+            or (clock, side) in seen
+        ):
+            raise ValueError("invalid_quote_anchor")
+        seen.add((clock, side))
+    return [{"time": clock, "side": side} for clock, side in sorted(seen)]
+
+
 def validate_request(
     payload: dict[str, Any],
     *,
@@ -102,6 +129,7 @@ def validate_request(
         "epoch_indexes",
         "allow_partial_epochs",
         "verify_raw_ingress",
+        "quote_anchors",
     }
     if set(payload) - allowed:
         raise ValueError("Unsupported research request field")
@@ -145,6 +173,8 @@ def validate_request(
         type(allow_partial_epochs) is not bool or mode != "epoch_audit"
     ):
         raise ValueError("partial_epochs_only_valid_for_epoch_audit")
+    if "quote_anchors" in payload and mode != "epoch_audit":
+        raise ValueError("quote_anchors_only_valid_for_epoch_audit")
     if mode == "epoch_audit":
         if days != 1 or pinned is None or "profile" in payload:
             raise ValueError("epoch_audit_requires_one_pinned_day")
@@ -246,6 +276,8 @@ def validate_request(
             request["allow_partial_epochs"] = True
         if verify_raw_ingress:
             request["verify_raw_ingress"] = True
+        if "quote_anchors" in payload:
+            request["quote_anchors"] = normalize_quote_anchors(payload["quote_anchors"])
     return request
 
 
@@ -334,6 +366,7 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
         "epoch_indexes",
         "allow_partial_epochs",
         "verify_raw_ingress",
+        "quote_anchors",
     )
     if any(key in existing or key in request for key in special):
         if not all(existing.get(key) == request.get(key) for key in special):
@@ -382,6 +415,7 @@ def _manifest_epoch_queue(payload: dict[str, Any]) -> list[dict[str, Any]] | Non
                 "expected_uncompressed_sha256",
                 "allow_partial_epochs",
                 "verify_raw_ingress",
+                "quote_anchors",
             }
             or item.get("mode") != "epoch_audit"
             or type(item.get("days")) is not int
@@ -399,6 +433,8 @@ def _manifest_epoch_queue(payload: dict[str, Any]) -> list[dict[str, Any]] | Non
         ):
             raise ValueError("epoch_audit_queue_invalid")
         date.fromisoformat(day)
+        if "quote_anchors" in item:
+            normalize_quote_anchors(item["quote_anchors"])
         ids.add(job_id)
         days.add(day)
     return rows
@@ -476,6 +512,8 @@ def read_manifest_epoch_statuses(root: Path) -> list[dict[str, Any]]:
             expected["allow_partial_epochs"] = True
         if item.get("verify_raw_ingress") is True:
             expected["verify_raw_ingress"] = True
+        if "quote_anchors" in item:
+            expected["quote_anchors"] = normalize_quote_anchors(item["quote_anchors"])
         if (
             not _same_request_definition(status, expected)
             or status.get("state") is None
