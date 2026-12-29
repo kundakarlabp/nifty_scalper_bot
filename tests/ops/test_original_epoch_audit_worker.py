@@ -102,9 +102,11 @@ def test_deployed_manifest_validates_without_freezing_request_rotation():
             assert request["expected_uncompressed_sha256"] == _SHA
 
 
-@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize(
+    ("partial", "raw_unavailable"), [(False, False), (True, False), (True, True)]
+)
 def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
-    tmp_path, monkeypatch, partial
+    tmp_path, monkeypatch, partial, raw_unavailable
 ):
     from scripts import run_research_job as worker
 
@@ -231,6 +233,10 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
         raw_dir.mkdir()
         raw_tape = raw_dir / f"{_DAY}.jsonl"
         raw_tape.write_bytes(b"raw-original")
+        if raw_unavailable:
+            import gzip
+
+            (raw_dir / f"{_DAY}.jsonl.gz").write_bytes(gzip.compress(b"")[:-8])
 
         def verify(path):
             assert path == raw_tape
@@ -243,10 +249,11 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
                 },
             }
 
-        monkeypatch.setattr(
-            "nifty_scalper_bot.storage.replay_archive.verify_raw_ingress_session",
-            verify,
-        )
+        if not raw_unavailable:
+            monkeypatch.setattr(
+                "nifty_scalper_bot.storage.replay_archive.verify_raw_ingress_session",
+                verify,
+            )
     result = worker.run_worker(payload, tmp_path / "no-credentials.env")
     assert captured == [(tape, journal, _SHA, partial)]
     assert result["state"] == ("partial" if partial else "completed")
@@ -273,7 +280,12 @@ def test_worker_reads_original_local_tape_without_broker_or_archive_fetch(
     assert header["journal_canonicalized_decision_rows"] == 35
     assert header["epoch_audit_partial"] is partial
     assert header["promotion_eligible"] is False
-    if partial:
+    if raw_unavailable:
+        assert header["raw_ingress"] == {
+            "status": "unavailable",
+            "reason": "raw_ingress_verification_failed",
+        }
+    elif partial:
         assert header["raw_ingress"] == {
             "status": "verified",
             "sha256": "a" * 64,
@@ -398,4 +410,19 @@ def test_raw_proof_missing_or_invalid_is_explicit_and_does_not_invent_data(
     assert worker._raw_ingress_proof(tmp_path, _DAY) == {
         "status": "unavailable",
         "reason": "raw_ingress_proof_invalid",
+    }
+
+
+def test_raw_proof_truncated_gzip_is_unavailable(tmp_path):
+    import gzip
+
+    from scripts import run_research_job as worker
+
+    folder = tmp_path / "replay_raw_ingress"
+    folder.mkdir()
+    # Empty valid gzip payload minus the complete trailer: EOFError during read.
+    (folder / f"{_DAY}.jsonl.gz").write_bytes(gzip.compress(b"")[:-8])
+    assert worker._raw_ingress_proof(tmp_path, _DAY) == {
+        "status": "unavailable",
+        "reason": "raw_ingress_verification_failed",
     }

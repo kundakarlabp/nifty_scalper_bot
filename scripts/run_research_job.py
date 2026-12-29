@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -150,7 +151,7 @@ def _raw_ingress_proof(data_dir: Path, day: str) -> dict[str, Any]:
             "wire_events": count,
             "recording_runs": len(scopes),
         }
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, EOFError, ValueError, TypeError, KeyError, zlib.error):
         return {"status": "unavailable", "reason": "raw_ingress_verification_failed"}
 
 
