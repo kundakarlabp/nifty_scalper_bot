@@ -510,6 +510,11 @@ def test_live_guarded_retest_is_scoped_current_and_preserves_stable_state(
     assert decision.confirmed_completed_bars == 0
     assert manager.get_latest_snapshot() is stable
     assert "regime_guarded_vwap_retest_only" in decision.reasons
+    assert manager.get_directional_evaluation_generation() == (
+        "regime_early_evaluation",
+        int(now - 65),
+        "pending_trend" if raw_kind == "trend" else "efficiency_only_CE",
+    )
     assert not manager.can_trade()
     assert not manager.can_trade(context={**context, "symbol": "NFO:NIFTY2691523400PE"})
     assert manager.can_trade(
@@ -529,6 +534,7 @@ def test_live_guarded_retest_is_scoped_current_and_preserves_stable_state(
         assert not manager.can_trade(context=context)
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
     assert not manager.can_trade(context=context)
+    assert manager.get_directional_evaluation_generation() is None
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     quote["timestamp_ms"] = (now - 5) * 1000
@@ -538,3 +544,5 @@ def test_live_guarded_retest_is_scoped_current_and_preserves_stable_state(
     assert "regime_block_intrabar_spot_shock" in manager.get_filter_reasons()
     quote["ltp"] = 25000.0
     assert not manager.can_trade(context=context)
+    monkeypatch.setattr(time, "time", lambda: now + 60)
+    assert manager.get_directional_evaluation_generation() is None

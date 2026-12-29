@@ -446,7 +446,7 @@ def test_pairing_hold_does_not_retry_when_only_confirmation_disappears(
     manager = DirectionAwareStrategyManager()
     marker = [("regime_confirmation", 840, "range")]
     manager._regime_manager = SimpleNamespace(
-        get_confirmed_directional_generation=lambda: marker[0] if marker else None,
+        get_directional_evaluation_generation=lambda: marker[0] if marker else None,
     )
     runner._strategy_manager = manager
     wall_clock = [1000.0]
@@ -467,3 +467,97 @@ def test_pairing_hold_does_not_retry_when_only_confirmation_disappears(
     ]
     runner._candle_versions[FUT] += 1
     assert runner._direction_context_retry_due(OPTION)["direction_context_retry_due"]
+
+
+@pytest.mark.parametrize(
+    "previous_reason",
+    [
+        "regime_unknown",
+        "regime_transition_unconfirmed",
+        "regime_volume_alignment_pending",
+    ],
+)
+def test_selected_option_retries_on_guarded_pending_raw_trend_before_confirmation(
+    monkeypatch, previous_reason
+):
+    # Only the existing opt-in pilot is in scope. The new bar is already in
+    # the runner; the asynchronous classifier publication is the sole change.
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    for flag in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        monkeypatch.setenv(flag, "false")
+    monkeypatch.setenv("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", "true")
+    now = [1_800_000_125.0]
+    monkeypatch.setattr("nifty_scalper_bot.strategies.runner.time.time", lambda: now[0])
+    runner = _runner()
+    strategy_manager = DirectionAwareStrategyManager()
+    quote = {"symbol": SPOT, "ltp": 25000.0, "timestamp_ms": now[0] * 1000}
+    regime = MarketRegimeManager(
+        MarketRegimeDetector(),
+        datahub=SimpleNamespace(get_quote=lambda _s, **_kw: quote),
+        regime_settings={"symbol": SPOT, "require_completed_evidence": True},
+        transition_confirmations=2,
+    )
+    strategy_manager._regime_manager = regime
+    runner._strategy_manager = strategy_manager
+    runner._required_bars_for_symbol = lambda _: 5
+    runner._last_same_bar_eval_ts_by_symbol = {OPTION: now[0]}
+    runner._last_eval_price_by_symbol = {OPTION: 100.0}
+    runner._last_same_bar_eval_block_reason_by_symbol = {}
+    runner._last_same_bar_eval_block_detail_by_symbol = {}
+
+    def snapshot(name, bar, confidence=0.8):
+        return RegimeSnapshot(
+            SPOT,
+            name,
+            confidence,
+            "futures_vwap_structure",
+            bar + 60,
+            {
+                "completed_bar_timestamp": bar,
+                "completed_reference_price": 25000.0,
+                "intrabar_event_move_points": 35.0,
+                "structural_selection_policy": "futures_led",
+                "futures_structure_side": "CE" if name == "trend" else None,
+                "volatility_risk_confidence": 0.0,
+            },
+        )
+
+    bar = now[0] - 65
+    regime.ingest_snapshot(snapshot("range", bar - 120))
+    regime.ingest_snapshot(snapshot("range", bar - 60))
+    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+    strategy_manager.decision = SimpleNamespace(
+        blocked_at="regime_gate",
+        final_block_reason="regime_gate_block",
+        reason=previous_reason,
+        created_ts=now[0] + 0.1,
+    )
+    now[0] += 1
+    regime.ingest_snapshot(snapshot("trend", bar))
+    assert regime.get_current_regime() == "range"
+    assert not regime.can_trade()
+    assert regime.evaluate_trade(
+        context={"symbol": OPTION, "vwap_retest_probe": True}
+    ).allowed
+    kwargs = dict(symbol=OPTION, price=100.0, tick={}, candle_count=50, now_ts=now[0])
+    assert runner._same_bar_eval_reason(**kwargs) == "same_bar_context_generation_eval"
+    assert not runner._should_skip_symbol_eval(OPTION, {}, bar_key="bar-1")[0]
+    assert runner._candle_versions == {OPTION: 1, SPOT: 1, FUT: 1}
+    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar-1")
+    assert runner._same_bar_eval_reason(**kwargs) is None
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
+    assert not regime.evaluate_trade(
+        context={"symbol": OPTION, "vwap_retest_probe": True}
+    ).allowed
+    assert not runner._direction_context_retry_due(OPTION)[
+        "direction_context_retry_due"
+    ]
