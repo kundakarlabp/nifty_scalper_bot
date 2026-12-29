@@ -844,3 +844,208 @@ def test_local_horizon_watch_does_not_authorize_trading(patch, status, monkeypat
             "unknown_private"
             not in sources["spot_context"]["direction_context_reasons"]
         )
+
+
+def _range_breakout_watch_fixture(side="CE"):
+    _, symbol, at, _, context = _early_watch_fixture(side)
+    bar = datetime.fromtimestamp(
+        context["regime_research_proof"]["raw_completed_bar_timestamp"], tz=timezone.utc
+    )
+    future = "NFO:NIFTY26NOVFUT"
+    context["regime_research_proof"].update(
+        raw_regime="range", stable_regime="range", raw_symbol="NSE:NIFTY"
+    )
+    context.update(
+        regime="range",
+        regime_gate_allowed=True,
+        regime_transition_pending=False,
+        active_futures_symbol=future,
+        underlying_direction_bias=side,
+        underlying_direction_state=(
+            "CONFIRMED_BULL" if side == "CE" else "CONFIRMED_BEAR"
+        ),
+        direction_transition=False,
+        direction_resolution_reason="spot_futures_agree",
+        underlying_direction_confidence=0.85,
+        context_age_seconds=0.5,
+        quote_update_version=123,
+        context_fresh=True,
+        _research_direction_sources={
+            role: {
+                "snapshot": {
+                    "symbol": contract,
+                    "last_tick_ts_ms": (at.timestamp() - 0.5) * 1000,
+                    "context_snapshot_version": 11,
+                    "direction_bias": side,
+                },
+                "fresh": True,
+                "observation_bias": side,
+                "age_seconds": 0.5,
+            }
+            for role, contract in (
+                ("spot_context", "NSE:NIFTY"),
+                ("futures_context", future),
+            )
+        },
+    )
+    from nifty_scalper_bot.core.research_observability import project_range_watch_quote
+
+    context["_research_range_quote"] = project_range_watch_quote(
+        {
+            "symbol": symbol,
+            "source": "ws",
+            "source_timestamp_valid": True,
+            "timestamp_ms": (at.timestamp() - 0.2) * 1000,
+            "instrument_token": 100,
+            "quote_update_version": 123,
+            "tradable_quote": True,
+            "bid": 11.8,
+            "ask": 12.0,
+            "depth": {
+                "buy": [{"price": 11.8, "quantity": 130}],
+                "sell": [{"price": 12.0, "quantity": 130}],
+            },
+        },
+        {
+            "tradingsymbol": symbol.split(":")[-1],
+            "name": "NIFTY",
+            "instrument_type": side,
+            "instrument_token": 100,
+            "lot_size": 65,
+        },
+    )
+    evidence = {
+        "bar_timestamp": bar.isoformat(),
+        "source": "contiguous_session_futures_1m",
+        "local_range_breakout": True,
+        "local_range_state": "BREAKOUT",
+        "local_breakout_evidence": {
+            "side": side,
+            "mechanisms": ["prior_30_high" if side == "CE" else "prior_30_low"],
+            "boundaries": {
+                "prior_30_high" if side == "CE" else "prior_30_low": 25250.0
+            },
+            "current_close": 25260.0 if side == "CE" else 25240.0,
+            "prior_close": 25248.0,
+            "atr": 5.0,
+        },
+    }
+    return symbol, at, context, evidence
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_range_breakout_watch_binds_direction_and_full_book_without_order_permission(
+    side, monkeypatch
+):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    symbol, at, context, evidence = _range_breakout_watch_fixture(side)
+    record = research.range_breakout_watch_record(
+        symbol=symbol, context=context, structural=evidence, at=at
+    )
+    assert record["scope"] == "non_executable_watch"
+    assert record["risk_approved"] is False
+    assert record["side"] == side
+    assert record["breakout_evidence"] == evidence["local_breakout_evidence"]
+    assert record["direction_sources"]["futures_context"]["observation_bias"] == side
+    assert record["book"]["lot_size"] == 65
+    assert record["book"]["quote_update_version"] == 123
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"direction_transition": True},
+        {"direction_resolution_reason": "single_fresh_underlying_source"},
+        {"underlying_direction_bias": "PE"},
+        {"_research_range_quote": {}},
+        {"regime_gate_allowed": False},
+        {"regime_transition_pending": True},
+        {"_research_direction_sources": {}},
+        {"selected_ce": "NFO:NIFTY26NOV25000CE"},
+    ],
+)
+def test_range_breakout_watch_never_infers_qualification(patch, monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    symbol, at, context, evidence = _range_breakout_watch_fixture()
+    assert (
+        research.range_breakout_watch_record(
+            symbol=symbol, context={**context, **patch}, structural=evidence, at=at
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("reserve", [None, True, "0", 0.1])
+def test_range_breakout_watch_requires_exact_zero_hazard(reserve, monkeypatch):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    symbol, at, context, evidence = _range_breakout_watch_fixture()
+    context["regime_research_proof"]["volatility_risk_confidence"] = reserve
+    assert (
+        research.range_breakout_watch_record(
+            symbol=symbol, context=context, structural=evidence, at=at
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"source": "rest"},
+        {"lot_size": 131},
+        {"lot_source": None},
+        {"source_timestamp_valid": False},
+        {"timestamp_ms": 1},
+        {"sell": {"price": 12.0, "quantity": 64}},
+        {"bid": 11.7},
+        {"quote_identity_token_mismatch": True},
+        {"symbol": PE},
+    ],
+)
+def test_range_breakout_watch_checks_original_book_not_mixed_fields(
+    change, monkeypatch
+):
+    from nifty_scalper_bot.core import research_observability as research
+
+    monkeypatch.setattr(research, "canonical_max_spread_pct", lambda: 3.0)
+    symbol, at, context, evidence = _range_breakout_watch_fixture()
+    context["_research_range_quote"].update(change)
+    assert (
+        research.range_breakout_watch_record(
+            symbol=symbol, context=context, structural=evidence, at=at
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {
+            "name": "NIFTY",
+            "instrument_type": "CE",
+            "lot_size": 65,
+            "tradingsymbol": CE.split(":")[-1],
+            "instrument_token": 999,
+        },
+        {
+            "name": "NIFTY",
+            "instrument_type": "PE",
+            "lot_size": 65,
+            "tradingsymbol": PE.split(":")[-1],
+            "instrument_token": 123,
+        },
+    ],
+)
+def test_range_book_projection_never_inherits_lot_from_unverified_contract(metadata):
+    from nifty_scalper_bot.core.research_observability import project_range_watch_quote
+
+    quote = {"symbol": CE, "instrument_token": 123, "lot_size": 65}
+    assert "lot_size" not in project_range_watch_quote(quote, metadata)

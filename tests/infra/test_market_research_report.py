@@ -1565,3 +1565,84 @@ def test_strike_pair_aggregate_reconciles_and_does_not_export_raw_contracts():
     assert "symbol" not in safe["all"]
     audit["all"]["neighbor_priced"] = 1
     assert _bounded_strike_pair_audit(market) is None
+
+
+def test_range_breakout_watch_joins_only_exact_signed_bar_side_and_causal_time(
+    tmp_path,
+):
+    future = "NFO:NIFTY26NOVFUT"
+    bar = DECISION - timedelta(minutes=1)
+    evidence = {
+        "side": "CE",
+        "mechanisms": ["prior_30_high"],
+        "boundaries": {"prior_30_high": 25000.0},
+        "prior_close": 24999.0,
+        "current_close": 25010.0,
+        "atr": 5.0,
+    }
+    local = {
+        "v": 1,
+        "decision_at": DECISION.isoformat(),
+        "bar_timestamp": bar.isoformat(),
+        "futures_symbol": future,
+        "source": "contiguous_session_futures_1m",
+        "local_range_state": "BREAKOUT",
+        "local_range_breakout": True,
+        "local_breakout_evidence": evidence,
+        "futures_atr_bps": 5.0,
+    }
+    proof = {
+        "source": "atomic_gate_decision",
+        "raw_regime": "range",
+        "stable_regime": "range",
+        "raw_completed_bar_timestamp": bar.timestamp(),
+        "volatility_risk_confidence": 0.0,
+    }
+    watch = {
+        "v": 1,
+        "decision_at": (DECISION + timedelta(seconds=41)).isoformat(),
+        "bar_timestamp": bar.isoformat(),
+        "futures_symbol": future,
+        "symbol": CONTRACT,
+        "side": "CE",
+        "scope": "non_executable_watch",
+        "risk_approved": False,
+        "status": "direction_full_lot_book_observed_not_entry",
+        "breakout_evidence": evidence,
+        "regime_research_proof": proof,
+        "book": {
+            "bid": 99.0,
+            "ask": 100.0,
+            "lot_size": 65,
+            "lot_source": "instrument_manager",
+            "bid_qty": 65,
+            "ask_qty": 65,
+            "timestamp_ms": (DECISION + timedelta(seconds=40)).timestamp() * 1000,
+            "quote_update_version": 10,
+            "instrument_token": 123,
+            "source": "ws",
+        },
+    }
+    rows = [
+        {**watch, "decision_at": (DECISION - timedelta(seconds=1)).isoformat()},
+        {**watch, "symbol": OTHER},
+        {**watch, "breakout_evidence": {**evidence, "current_close": 25011.0}},
+        watch,
+        {**watch, "decision_at": (DECISION + timedelta(seconds=45)).isoformat()},
+    ]
+    journal = "RANGE_VWAP_LOCAL_REGIME " + json.dumps(local) + "\n"
+    journal += "\n".join("RANGE_VWAP_BREAKOUT_WATCH " + json.dumps(row) for row in rows)
+    report = build_session_research_report(
+        session_date=date(2026, 11, 3),
+        journal=journal,
+        replay_path=tmp_path / "missing.jsonl",
+        trade_db=tmp_path / "missing.db",
+        output_path=tmp_path / "report.json",
+    )
+    assert report["local_regime_summary"]["signed_local_breakout_minutes"] == 1
+    assert report["local_regime_summary"]["range_breakout_watch_matched_minutes"] == 1
+    attached = report["local_regime_minutes"][0]["range_breakout_watch"]
+    assert attached["decision_at"] == watch["decision_at"]
+    assert attached["risk_approved"] is False
+    assert report["eligible_for_entry_filter_change"] is False
+    assert report["local_regime_summary"]["live_policy_changed"] is False

@@ -11,7 +11,8 @@ assess_option_cost_risk accepts spot-referenced delta and observed spot/futures
 basis and emits conservative option IV/theta/time-stop and early-exit scenarios.
 RangeVWAPReclaimStrategy records first-seen futures excursions, shadow local
 range evidence and observed book sizes independently of live admission.
-Local regime records retain the same atomic decision proof when available.
+Local regime records retain the same atomic decision proof and signed breakout
+boundary when available; a later same-bar direction/book watch is research only.
 Rolling-center-only reclaims have separate research identities and never reserve
 a live session-VWAP opportunity. An explicit isolated replay may promote a
 center-disagreement-only rejection using the frozen local band and center;
@@ -372,11 +373,50 @@ def assess_range_vwap_reclaim(
     )
     current_close = float(latest["close"])
     prior_close = float(previous["close"])
-    local_breakout = bool(
-        current_close > max(float(row["high"]) for row in history[-30:])
-        or current_close < min(float(row["low"]) for row in history[-30:])
-        or (current_close > local_upper and current_close > prior_close > local_upper)
-        or (current_close < local_lower and current_close < prior_close < local_lower)
+    prior_high = max(float(row["high"]) for row in history[-30:])
+    prior_low = min(float(row["low"]) for row in history[-30:])
+    upper_breaks = {
+        key: boundary
+        for key, boundary, condition in (
+            ("prior_30_high", prior_high, current_close > prior_high),
+            (
+                "two_closes_above_band",
+                local_upper,
+                current_close > prior_close > local_upper,
+            ),
+        )
+        if condition
+    }
+    lower_breaks = {
+        key: boundary
+        for key, boundary, condition in (
+            ("prior_30_low", prior_low, current_close < prior_low),
+            (
+                "two_closes_below_band",
+                local_lower,
+                current_close < prior_close < local_lower,
+            ),
+        )
+        if condition
+    }
+    local_breakout = bool(upper_breaks or lower_breaks)
+    # Preserve the exact existing veto, even if inconsistent boundaries ever
+    # yield contradictory signed evidence. Do not invent a continuation side.
+    breakout_evidence = (
+        {
+            "side": (
+                "CE"
+                if upper_breaks and not lower_breaks
+                else "PE" if lower_breaks and not upper_breaks else None
+            ),
+            "mechanisms": list({**upper_breaks, **lower_breaks}),
+            "boundaries": {**upper_breaks, **lower_breaks},
+            "current_close": current_close,
+            "prior_close": prior_close,
+            "atr": atr,
+        }
+        if local_breakout
+        else None
     )
     two_sided = lower_rejections > 0 and upper_rejections > 0
     local_confirmed = bool(
@@ -453,6 +493,7 @@ def assess_range_vwap_reclaim(
             previous["timestamp"] if local_reclaim_side is not None else None
         ),
         "local_range_breakout": local_breakout,
+        "local_breakout_evidence": breakout_evidence,
         "broader_60bar_trend_side": broader_trend_side,
         "broader_60bar_directional_efficiency": broader_efficiency,
         "broader_60bar_displacement_atr": (
@@ -1084,6 +1125,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                                     "local_upper_boundary_rejections",
                                     "local_reclaim_side",
                                     "local_range_breakout",
+                                    "local_breakout_evidence",
                                     "broader_60bar_trend_side",
                                     "broader_60bar_directional_efficiency",
                                     "broader_60bar_displacement_atr",
@@ -1104,6 +1146,52 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                         "bypass_filters": True,
                     },
                 )
+        if structural.get("local_range_breakout") is True:
+            # This reuses the computed structure and same-evaluation source
+            # pair/quote. A direction/book observation never emits a vote.
+            from nifty_scalper_bot.core.research_observability import (
+                range_breakout_watch_record,
+            )
+
+            watch_key = (future, f"BREAKOUT_WATCH:{side}")
+            attempt_key = (future, f"BREAKOUT_ATTEMPT:{side}")
+            attempt = f"{bar_stamp}:{int(decision_at.timestamp() // 5)}"
+            with self._guard_lock:
+                already_observed = (
+                    self._research_observed_minute.get(watch_key) == bar_stamp
+                    or self._research_observed_minute.get(attempt_key) == attempt
+                )
+                if not already_observed:
+                    self._research_observed_minute[attempt_key] = attempt
+            if not already_observed:
+                try:
+                    watch = range_breakout_watch_record(
+                        symbol=symbol,
+                        context=indicators,
+                        structural=structural,
+                        at=decision_at,
+                    )
+                    if watch is not None:
+                        with self._guard_lock:
+                            if (
+                                self._research_observed_minute.get(watch_key)
+                                != bar_stamp
+                            ):
+                                self._research_observed_minute[watch_key] = bar_stamp
+                                LOGGER.info(
+                                    "RANGE_VWAP_BREAKOUT_WATCH %s",
+                                    json.dumps(
+                                        watch, separators=(",", ":"), allow_nan=False
+                                    ),
+                                    extra={
+                                        "event": "range_vwap_breakout_watch",
+                                        "bypass_filters": True,
+                                    },
+                                )
+                except (
+                    Exception
+                ):  # noqa: BLE001 - passive diagnostics cannot interrupt a strategy
+                    pass
         bid = _value(indicators.get("bid"))
         ask = _value(indicators.get("ask"))
         lot = indicators.get("lot_size")

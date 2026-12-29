@@ -839,3 +839,82 @@ def test_denied_transition_uses_independent_current_direction_for_watch(monkeypa
     assert samples[-1]["context"]["watch_direction_reason"] != "spot_futures_agree"
     assert "watch_local_direction" not in samples[-1]["context"]
     assert len(range_samples) == 4
+
+
+def test_allowed_range_evaluation_freezes_exact_cached_book_and_broker_lot(monkeypatch):
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.core.market_regime import RegimeSnapshot
+
+    symbol = "NFO:NIFTY26NOV25700CE"
+    seen = []
+
+    class ReadyIndicators(_EmptyIndicatorEngine):
+        def get_indicators(self, _symbol, _names=None):
+            # Deliberately conflicting old quantity and lot must not be reused.
+            return {
+                "vwap": 100.0,
+                "volume": 1000,
+                "avg_volume": 100,
+                "regime": "RANGE",
+                "bid_qty": 999,
+                "lot_size": 999,
+            }
+
+    class AllowedRegime:
+        def can_trade(self, **_kwargs):
+            return True
+
+        def get_filter_reasons(self):
+            return ()
+
+        def get_latest_snapshot(self):
+            return RegimeSnapshot("NSE:NIFTY", "range", 0.85, "range", time.time())
+
+        get_raw_snapshot = get_latest_snapshot
+
+    strategy = SimpleNamespace(
+        name="RangeVWAPReclaim",
+        generate_signal=lambda sym, ctx, *_: seen.append(ctx.copy()),
+    )
+    manager = StrategyManager(
+        [],
+        ReadyIndicators(),
+        SimpleNamespace(get_position=lambda _: None),
+        market_regime_manager=AllowedRegime(),
+    )
+    manager._strategies = [strategy]
+    quote = {
+        "symbol": symbol,
+        "source": "ws",
+        "source_timestamp_valid": True,
+        "instrument_token": 123,
+        "quote_update_version": 6,
+        "timestamp_ms": time.time() * 1000,
+        "tradable_quote": True,
+        "bid": 98.0,
+        "ask": 100.0,
+        "depth": {
+            "buy": [{"price": 98.0, "quantity": 65}],
+            "sell": [{"price": 100.0, "quantity": 65}],
+        },
+    }
+    manager._data_hub = SimpleNamespace(
+        get_quote=lambda *_args, **_kwargs: quote,
+        get_option_contract_metadata=lambda _: {
+            "name": "NIFTY",
+            "instrument_type": "CE",
+            "tradingsymbol": symbol.split(":")[-1],
+            "instrument_token": 123,
+            "lot_size": 65,
+        },
+    )
+    assert manager.generate_signal(symbol, 100.0) is None
+    assert seen
+    captured = seen[-1]["_research_range_quote"]
+    assert captured["buy"]["quantity"] == 65
+    assert captured["lot_size"] == 65
+    assert captured["lot_source"] == "instrument_manager"
+    quote["depth"]["buy"][0]["quantity"] = 12345
+    assert captured["buy"]["quantity"] == 65
+    assert captured["quote_update_version"] == 6
