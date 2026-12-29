@@ -1,6 +1,6 @@
 """Read-only quote markouts from independently verified prequeue WS receipts.
 
-Only writer-verified normalized snapshot identities and upstream-invalid epoch
+Safety: only writer-verified normalized snapshot identities and upstream-invalid epoch
 bounds are used; no normalized price path, runtime reconstruction or strategy
 decisions. Raw receipt timestamps and exact catalog/selection/token/generation
 scope govern hypothetical full-lot quotes. Both source files remain immutable.
