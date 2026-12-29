@@ -11,7 +11,8 @@ coalesced, or corrupted records invalidate affected execution evidence.
 Partitioning and storage may inventory upstream gaps without admitting their
 runs to replay.
 verify_raw_ingress_session checks exact per-contract/generation receipt sequences
-and observed-versus-persisted per-day counts before certifying a wire tape.
+and observed-versus-persisted per-day counts before certifying a wire tape;
+reports separately count all recorded events and actual wire receipts.
 Same-day canonical writer sidecars detect omitted process runs; unrelated
 non-writer files are ignored and unsettled writers cannot certify replay.
 """
@@ -478,7 +479,9 @@ def verify_raw_ingress_session(path: Path) -> dict[str, Any]:
     )
     seen: dict[str, dict[str, int]] = {}
     last_sequence: dict[tuple[str, str], int] = {}
+    recorded_events = 0
     for event in iter_session(path):
+        recorded_events += 1
         run = str(event["run_id"])
         payload = event["payload"]
         if payload.get("capture_stream") != "raw_ws_ingress":
@@ -577,6 +580,7 @@ def verify_raw_ingress_session(path: Path) -> dict[str, Any]:
         raise ValueError("raw_ingress_no_wire_observations")
     return {
         "verified": True,
+        "recorded_events": recorded_events,
         "wire_events": sum(sum(by_id.values()) for by_id in seen.values()),
         "counts_by_run_and_contract_epoch": seen,
         "sha256": archive_fingerprint(path),

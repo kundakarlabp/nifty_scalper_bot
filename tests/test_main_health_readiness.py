@@ -41,6 +41,7 @@ def _ctx(**overrides):
 def setup_function():
     main.app.state.bot = None
     main.app.state.bot_error = None
+    main.app.state.bot_startup_failure_code = None
     main.app.state.bot_started = False
     main.app.state.bot_starting = False
 
@@ -1222,3 +1223,31 @@ def test_readiness_rejection_timeline_reuses_canonical_stage_evidence():
     assert result["stages"][3]["latest_rejection"] == rejection
     assert result["stages"][3]["live_orders_armed"] is False
     assert result["basis"] == "current_stage_snapshot_plus_historical_last_rejection"
+
+
+@pytest.mark.asyncio
+async def test_failed_startup_health_has_fixed_broker_auth_reason_without_secret():
+    from nifty_scalper_bot.utils.errors import BrokerAuthenticationError
+
+    main._release_bot_start_guard()
+
+    def fail_factory():
+        raise BrokerAuthenticationError("secret diagnostic DO_NOT_EXPORT")
+
+    await main._run_bot_background(main.app, startup_delay=0, app_factory=fail_factory)
+    result = main.health_trading()
+    body = _json(result)
+    assert result.status_code == 200
+    assert body["status"] == "blocked"
+    assert body["primary_blocker"] == "broker_authentication_invalid"
+    assert "startup_failed" in body["blockers"]
+    assert not body["live_orders_armed"]
+    assert "DO_NOT_EXPORT" not in json.dumps(body)
+
+
+def test_contextless_generic_failed_startup_not_reported_as_still_starting():
+    main.app.state.bot_error = "unknown failure"
+    body = _json(main.health_trading())
+    assert body["status"] == "blocked"
+    assert body["primary_blocker"] == "startup_failed"
+    assert body["blockers"] == ["startup_failed"]

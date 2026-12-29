@@ -6,7 +6,8 @@ and authenticate host-local administrative daily-risk requests,
 and provide explicit startup/shutdown management.
 Health also reports effective, read-only canonical risk settings and a safe
 allowlisted summary of the actual loaded runtime strategy profile.
-Health labels separate execution permission from observed signal pipeline activity.
+Health labels separate execution permission from observed signal pipeline activity;
+failed contextless startup reports fixed nonsecret broker dependency codes.
 Lifespan supplies the existing engine context to the archive's broker audit.
 Read-only status unifies source-owned per-symbol feed proof, tick percentiles,
 strategy evidence, risk readiness, and last historical execution rejection.
@@ -46,6 +47,10 @@ from nifty_scalper_bot.infra.scheduled_tasks import (
 )
 from nifty_scalper_bot.journal.trade_ledger import load_trade_ledger_rows
 from nifty_scalper_bot.utils.async_helpers import safe_task
+from nifty_scalper_bot.utils.errors import (
+    BrokerAuthenticationError,
+    BrokerBalanceUnavailableError,
+)
 from nifty_scalper_bot.utils.metrics import ensure_multiproc_dir
 
 # -------------------------------------------------------
@@ -232,6 +237,17 @@ async def _run_bot_background(
 
     except Exception as exc:
         app.state.bot_error = str(exc)
+        # The raw exception may contain confidential broker details. Export
+        # only an explicit typed classification through the heartbeat surface.
+        app.state.bot_startup_failure_code = (
+            "broker_authentication_invalid"
+            if isinstance(exc, BrokerAuthenticationError)
+            else (
+                "broker_balance_unavailable"
+                if isinstance(exc, BrokerBalanceUnavailableError)
+                else "startup_failed"
+            )
+        )
         app.state.bot_started = False
         app.state.bot_starting = False
         print(f"⚠️ BOT STARTUP WARNING: {exc}", flush=True)
@@ -257,6 +273,7 @@ async def _run_bot_background(
 async def lifespan(app: FastAPI):
     app.state.bot = None
     app.state.bot_error = None
+    app.state.bot_startup_failure_code = None
     app.state.bot_started = False
     app.state.bot_starting = False
     app.state.startup_instance_id = STARTUP_INSTANCE_ID
@@ -302,6 +319,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 app.state.bot = None
 app.state.bot_error = None
+app.state.bot_startup_failure_code = None
 app.state.bot_started = False
 app.state.bot_starting = False
 
@@ -1303,14 +1321,27 @@ def health_trading():
     release_hold = release_entry_hold_active()
     ctx = _latest_context()
     if ctx is None:
+        failed = getattr(app.state, "bot_error", None) is not None
+        failure_code = getattr(app.state, "bot_startup_failure_code", None)
+        blocker = "startup_failed" if failed else "startup_incomplete"
+        primary = (
+            failure_code
+            if failed
+            and failure_code
+            in {
+                "broker_authentication_invalid",
+                "broker_balance_unavailable",
+            }
+            else blocker
+        )
         return JSONResponse(
             status_code=200,
             content={
-                "status": "starting",
+                "status": "blocked" if failed else "starting",
                 "ready": False,
                 "live_orders_armed": False,
-                "primary_blocker": "startup_incomplete",
-                "blockers": ["startup_incomplete"],
+                "primary_blocker": primary,
+                "blockers": list(dict.fromkeys([primary, blocker])),
                 "install_proof": build_runtime_install_proof(None),
             },
         )

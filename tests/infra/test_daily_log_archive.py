@@ -707,3 +707,61 @@ def test_finalized_queue_relays_each_date_and_retries_only_failed_group(
     assert not archiver.archive_once(overnight)["archived"]
     assert len(reads) == offset
     assert len(calls) == offset + 3
+
+
+def test_preopen_capture_and_failure_diagnostics_are_bounded(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.infra import daily_log_archive
+
+    start = datetime(2026, 12, 29, 8, 45, tzinfo=IST)
+    end = datetime(2026, 12, 29, 9, 15, tzinfo=IST)
+    gate = (
+        "VWAP_EARLY_TREND_CONTEXT_GATE_CONFIG min_conf=0.55 max_age_s=90.00 "
+        "trend_momentum_enabled=True live_neutral_slope_enabled=False "
+        "strict_continuation=True live_rebreak_quote_required=True "
+        "guarded_retest_pilot=False"
+    )
+    messages = [
+        "BROKER_AUTH_INVALID_AT_STARTUP reason=DO_NOT_EXPORT",
+        "BROKER_BALANCE_UNAVAILABLE_AT_STARTUP reason=DO_NOT_EXPORT",
+        "STARTUP_PHASE_FAILED phase=create_context exception=RuntimeError "
+        "reason=DO_NOT_EXPORT",
+        "candidate deployed; broker authentication unavailable, "
+        "trading remains blocked",
+        "RAW_WS_CAPTURE_STATUS enabled=True archive_ready=True received=123 "
+        "capture_errors=0 written=124 dropped=0 failed=0",
+        "RAW_WS_CAPTURE_UNAVAILABLE error_type=OSError DO_NOT_EXPORT",
+        gate + " credentials=DO_NOT_EXPORT",
+    ]
+    stdout = "\n".join(
+        json.dumps(
+            {
+                "MESSAGE": message,
+                "__REALTIME_TIMESTAMP": str(int(start.timestamp() * 1_000_000)),
+            }
+        )
+        for message in messages
+    )
+    monkeypatch.setattr(
+        daily_log_archive.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=stdout),
+    )
+    out = DailyLogArchiver(
+        endpoint_url="https://example.test/archive", log_reader=lambda *_a: ""
+    )._read_startup_journal(start, end)
+    for marker in (
+        "BROKER_AUTH_INVALID_AT_STARTUP",
+        "BROKER_BALANCE_UNAVAILABLE_AT_STARTUP",
+        "STARTUP_PHASE_FAILED phase=create_context exception=RuntimeError",
+        "candidate deployed; broker authentication unavailable, "
+        "trading remains blocked",
+        "RAW_WS_CAPTURE_STATUS enabled=True archive_ready=True received=123 "
+        "capture_errors=0 written=124 dropped=0 failed=0",
+        "RAW_WS_CAPTURE_UNAVAILABLE error_type=OSError",
+        gate,
+    ):
+        assert marker in out
+    assert "DO_NOT_EXPORT" not in out
