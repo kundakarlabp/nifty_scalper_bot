@@ -81,6 +81,8 @@ Runtime role:
   OHLCV fields. Canonical catch-up expands the bounded tail after interruptions.
 - Completed observed underlying closes request the manager's coalesced refresh
   after successful indicator ingestion, independently of bracket statistics.
+  Newly published confirmed or guarded early regime evidence permits one
+  selected-option reevaluation after a recoverable gate denial.
   A failed indicator update cannot advance runner history or live provenance.
 
 Position in the pipeline:
@@ -12660,7 +12662,7 @@ class StrategyRunner:
     def _current_direction_context_generation(
         self,
     ) -> tuple[tuple[str, int, str], ...]:
-        """Return the completed-bar and accepted-regime generations."""
+        """Return completed-bar and regime evaluation generations."""
         versions = getattr(self, "_candle_versions", {}) or {}
         last_bars = getattr(self, "_last_bar_ts", {}) or {}
         generation: list[tuple[str, int, str]] = []
@@ -12686,13 +12688,13 @@ class StrategyRunner:
         regime_manager = getattr(
             getattr(self, "_strategy_manager", None), "_regime_manager", None
         )
-        confirmed_generation = getattr(
-            regime_manager, "get_confirmed_directional_generation", None
+        evaluation_generation = getattr(
+            regime_manager, "get_directional_evaluation_generation", None
         )
-        if callable(confirmed_generation):
-            confirmed = confirmed_generation()
-            if confirmed is not None:
-                generation.append(confirmed)
+        if callable(evaluation_generation):
+            marker = evaluation_generation()
+            if marker is not None:
+                generation.append(marker)
         return tuple(generation)
 
     def _direction_context_retry_due(self, symbol: str) -> dict[str, Any]:
@@ -12729,33 +12731,38 @@ class StrategyRunner:
         )
         previous_reason = getattr(decision, "reason", None)
         regime_gate = getattr(decision, "blocked_at", None) == "regime_gate"
-        confirmed_now = (
+        regime_markers = {"regime_confirmation", "regime_early_evaluation"}
+        marker = (
             current_generation[-1]
-            if current_generation and current_generation[-1][0] == "regime_confirmation"
+            if current_generation and current_generation[-1][0] in regime_markers
             else None
         )
-        new_confirmation = confirmed_now is not None and confirmed_now not in last_generation
-        current_bars = tuple(x for x in current_generation if x[0] != "regime_confirmation")
-        previous_bars = tuple(x for x in last_generation if x[0] != "regime_confirmation")
+        new_marker = marker is not None and marker not in last_generation
+        new_confirmation = bool(new_marker and marker[0] == "regime_confirmation")
+        new_early_evaluation = bool(new_marker and marker[0] == "regime_early_evaluation")
+        current_bars = tuple(x for x in current_generation if x[0] not in regime_markers)
+        previous_bars = tuple(x for x in last_generation if x[0] not in regime_markers)
         bars_changed = current_bars != previous_bars
-        # Losing a previously confirmed marker is not new evidence to retry on.
+        # Losing a marker is not new evidence; never bypass the regular gate.
         pairing_recovered = bool(
             regime_gate
             and previous_reason in {
                 "regime_volume_alignment_pending",
                 "regime_volume_alignment_refresh_overdue",
             }
-            and (bars_changed or new_confirmation)
+            and (bars_changed or new_confirmation or new_early_evaluation)
         )
-        # This schedules a full re-evaluation, never trades the quiet regime.
+        # Only schedule full evaluation, not admission, for accepted or scoped
+        # early evidence published after the option already consumed its bar.
         confirmed_regime_retry = bool(
             regime_gate
             and previous_reason in {
                 "regime_transition_unconfirmed",
                 "regime_unknown",
                 "regime_low_activity",
+                "regime_completed_evidence_unavailable_or_stale",
             }
-            and new_confirmation
+            and (new_confirmation or new_early_evaluation)
             and self._is_selected_option_symbol(symbol_norm)
         )
         if not (pairing_recovered or confirmed_regime_retry):

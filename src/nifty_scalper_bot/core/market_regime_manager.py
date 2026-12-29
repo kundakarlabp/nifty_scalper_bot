@@ -19,7 +19,8 @@ An overdue alignment refresh stays fail-closed; a newly published UNKNOWN
 snapshot supersedes the expired wait without concealing missing evidence.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
-The same accepted directional bar can wake a waiting candidate for reevaluation.
+Accepted directional evidence or a newly published guarded retest candidate
+can wake a waiting option for reevaluation; neither marker grants admission.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Broker-free replay
@@ -834,30 +835,79 @@ class MarketRegimeManager:
                 return raw
             return stable
 
-    def get_confirmed_directional_generation(self) -> tuple[str, int, str] | None:
-        """Identify accepted current directional evidence for retry, not admission."""
+    def get_directional_evaluation_generation(self) -> tuple[str, int, str] | None:
+        """Identify confirmed or scoped early evidence for retry, not admission.
+
+        A runner may have consumed the underlying candle before this asynchronous
+        classifier published its result. Keep the marker independent of quote
+        updates. The full canonical gate, native strategy proof and final broker
+        guard still decide whether any trade may proceed.
+        """
         with self._lock:
-            snapshot = self._current
+            stable = self._current
+            raw = self._raw_current
             if (
                 self._indicator_settings.get("require_completed_evidence") is not True
                 or self._pending_volume_bar is not None
-                or snapshot is not self._raw_current
+                or raw is None
             ):
                 return None
-            if snapshot is None:
-                return None
-            regime = normalize_regime(snapshot.regime)
-            evidence_at = snapshot.adjustments.get("completed_bar_timestamp")
+            regime = normalize_regime(raw.regime)
+            evidence_at = raw.adjustments.get("completed_bar_timestamp")
             if (
-                regime not in {MarketRegime.TREND, MarketRegime.RANGE}
-                or not isinstance(evidence_at, (int, float))
+                not isinstance(evidence_at, (int, float))
                 or isinstance(evidence_at, bool)
                 or not math.isfinite(evidence_at)
                 or evidence_at <= 0
                 or evidence_at % 60 != 0
             ):
                 return None
-            return ("regime_confirmation", int(evidence_at), regime.value)
+            if raw is stable and regime in {MarketRegime.TREND, MarketRegime.RANGE}:
+                return ("regime_confirmation", int(evidence_at), regime.value)
+
+            # This is a bounded scheduling hint for the existing guarded route,
+            # not a duplicate of evaluate_trade or a new entry permission.
+            now = time.time()
+            risk = raw.adjustments.get("volatility_risk_confidence")
+            if (
+                not guarded_vwap_pilot_policy_enabled()
+                or stable is None
+                or normalize_regime(stable.regime)
+                not in {MarketRegime.RANGE, MarketRegime.UNKNOWN, MarketRegime.TREND}
+                or not 60 <= now - evidence_at < 120
+                or not evidence_at + 60 <= raw.updated_at <= now
+                or raw.adjustments.get("structural_selection_policy") != "futures_led"
+                or isinstance(risk, bool)
+                or not isinstance(risk, (int, float))
+                or risk != 0.0
+            ):
+                return None
+            if (
+                regime is MarketRegime.TREND
+                and normalize_regime(stable.regime)
+                in {MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                and self.min_confidence <= raw.confidence <= 1.0
+            ):
+                return ("regime_early_evaluation", int(evidence_at), "pending_trend")
+            if (
+                regime is MarketRegime.UNKNOWN
+                and raw.reason
+                in {
+                    "futures_range_evidence_unverified",
+                    "futures_structure_unconfirmed",
+                }
+                and raw.adjustments.get("shadow_continuation_status")
+                == "futures_efficiency_only"
+                and raw.adjustments.get("shadow_continuation_confirmed") is True
+                and raw.adjustments.get("shadow_continuation_side") in {"CE", "PE"}
+            ):
+                side = raw.adjustments["shadow_continuation_side"]
+                return (
+                    "regime_early_evaluation",
+                    int(evidence_at),
+                    f"efficiency_only_{side}",
+                )
+            return None
 
     def get_raw_snapshot(self) -> RegimeSnapshot | None:
         """Return the freshest detector observation, including pending transitions."""
