@@ -125,7 +125,7 @@ def test_manifest_rejects_duplicate_session_and_id_without_launch(
             jobs.start_manifest_job(tmp_path, payload)
 
 
-def test_six_pinned_children_admitted_but_seventh_rejected(tmp_path, monkeypatch):
+def test_seven_pinned_children_admitted_but_eighth_rejected(tmp_path, monkeypatch):
     """An additional same-day job keeps all existing work and the hard cap."""
     after_close = datetime.fromisoformat("2026-12-29T19:00:00+05:30")
 
@@ -150,7 +150,21 @@ def test_six_pinned_children_admitted_but_seventh_rejected(tmp_path, monkeypatch
     monkeypatch.setattr(jobs, "start_job", launch)
     assert jobs.start_manifest_job(tmp_path, payload)["id"] == today["id"]
     assert launched == [today["id"]]
+    raw = _request("2026-12-28", "c")
+    raw.update(
+        raw_gap_only=True,
+        allow_partial_epochs=True,
+        verify_raw_ingress=True,
+        quote_anchors=[{"time": "10:15:00", "side": "CE"}],
+    )
+    payload["epoch_audit_queue"].append(raw)
+    jobs.write_json(
+        tmp_path / "data/research" / today["id"] / "status.json",
+        {**jobs.validate_request(today, now=after_close), "state": "partial"},
+    )
+    assert jobs.start_manifest_job(tmp_path, payload)["id"] == raw["id"]
+    assert launched == [today["id"], raw["id"]]
     payload["epoch_audit_queue"].append(_request("2026-12-22", "c"))
     with pytest.raises(ValueError, match="epoch_audit_queue_invalid"):
         jobs.start_manifest_job(tmp_path, payload)
-    assert launched == [today["id"]]
+    assert launched == [today["id"], raw["id"]]

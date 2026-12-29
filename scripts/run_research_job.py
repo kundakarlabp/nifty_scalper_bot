@@ -15,6 +15,8 @@ Responsibilities:
   raw pre-queue receipt inventory verifies source availability, not fills or
   normalized replay integrity. Predeclared quote anchors preserve exact
   full-lot markouts and excursion evidence on the same pinned archive.
+  Raw-gap-only requests price independent verified wire observations at fixed
+  clocks in upstream-invalid epochs; no normalized replay or ledger access.
 
 Modeled component research never proves live-pipeline parity or profitability.
 No order placement, automatic LIVE promotion or parallel research collector.
@@ -72,6 +74,22 @@ def safe_error_code(exc: Exception) -> str:
         "Zerodha authentication invalid": "broker_authentication_invalid",
     }
     for code in (
+        "raw_gap_session_mismatch",
+        "raw_gap_source_symlink",
+        "raw_gap_integrity_unverified",
+        "raw_gap_raw_source_changed",
+        "raw_gap_normalized_source_changed",
+        "raw_gap_ambiguous_normalized_epochs",
+        "raw_gap_ambiguous_raw_epochs",
+        "raw_gap_cross_session_event",
+        "raw_gap_existing_result_refused",
+        "raw_gap_invalid_normalized_run",
+        "raw_gap_invalid_raw_run",
+        "raw_ingress_capture_incomplete",
+        "raw_ingress_capture_error_observed",
+        "raw_ingress_contract_epoch_sequence_gap",
+        "raw_ingress_contract_epoch_count_mismatch",
+        "raw_ingress_recording_run_missing",
         "research_history_unavailable",
         "research_requires_shadow_process",
         "research_strategy_evaluation_failed",
@@ -109,12 +127,9 @@ def load_active_basket() -> dict[str, Any]:
     raise ValueError("active_option_basket_unavailable")
 
 
-def _raw_ingress_proof(data_dir: Path, day: str) -> dict[str, Any]:
-    """Verify the existing separate raw stream, exporting counters only."""
-    from nifty_scalper_bot.storage.replay_archive import verify_raw_ingress_session
-
+def _raw_ingress_path(data_dir: Path, day: str) -> Path | None:
     folder = data_dir / "replay_raw_ingress"
-    path = next(
+    return next(
         (
             p
             for p in (folder / f"{day}.jsonl.gz", folder / f"{day}.jsonl")
@@ -122,6 +137,13 @@ def _raw_ingress_proof(data_dir: Path, day: str) -> dict[str, Any]:
         ),
         None,
     )
+
+
+def _raw_ingress_proof(data_dir: Path, day: str) -> dict[str, Any]:
+    """Verify the existing separate raw stream, exporting counters only."""
+    from nifty_scalper_bot.storage.replay_archive import verify_raw_ingress_session
+
+    path = _raw_ingress_path(data_dir, day)
     if path is None:
         return {"status": "unavailable", "reason": "raw_ingress_archive_missing"}
     try:
@@ -189,6 +211,63 @@ def run_worker(request: dict[str, Any], env_file: Path) -> dict[str, Any]:
             tape = plain
         else:
             raise ValueError("epoch_audit_original_tape_missing")
+        if request.get("raw_gap_only") is True:
+            # Separate raw-price recovery. Original normalized strategy
+            # replay is not run or reclassified, and the ledger is not read.
+            from scripts.reporting.raw_gap_quote_audit import audit_raw_gap_quotes
+
+            raw = _raw_ingress_path(data_dir, day)
+            baseline = {
+                **request,
+                "stage": "finished",
+                "backtest_completed": False,
+                "runtime_replay_completed": False,
+                "epoch_audit_completed": False,
+                "epoch_audit_partial": False,
+                "promotion_eligible": False,
+            }
+            if raw is None:
+                return {
+                    **baseline,
+                    "state": "blocked",
+                    "requested_work_completed": False,
+                    "raw_ingress": {
+                        "status": "unavailable",
+                        "reason": "raw_ingress_archive_missing",
+                    },
+                }
+            output = ROOT / "data/research" / request["id"] / "raw_gap_audit.json"
+            if output.exists():
+                raise ValueError("raw_gap_existing_result_refused")
+            report = audit_raw_gap_quotes(
+                tape,
+                raw,
+                expected_uncompressed_sha256=request["expected_uncompressed_sha256"],
+                anchors=request["quote_anchors"],
+            )
+            write_json(output, report)
+            return {
+                **baseline,
+                "state": "completed",
+                "requested_work_completed": True,
+                "raw_ingress": report["raw_ingress"],
+                "raw_gap_audit_report": "raw_gap_audit.json",
+                "epoch_audit": {
+                    "session_date_ist": report["session_date_ist"],
+                    "source_uncompressed_sha256": report["source_uncompressed_sha256"],
+                    "original_writer_integrity_verified": report[
+                        "original_writer_integrity_verified"
+                    ],
+                    "original_epoch_count": report["original_epoch_count"],
+                    "analysed_epoch_count": 0,
+                    "epochs": [],
+                    "raw_gap_epochs": report["raw_gap_epochs"],
+                    "raw_gap_quote_anchor_audit": report["raw_gap_quote_anchor_audit"],
+                    "raw_run_by_anchor": report["raw_run_by_anchor"],
+                    "promotion_eligible": False,
+                    "actual_broker_fills_verified": False,
+                },
+            }
         source_db = data_dir / "trades.db"
         if not source_db.is_file():
             raise ValueError("epoch_audit_canonical_trade_db_missing")

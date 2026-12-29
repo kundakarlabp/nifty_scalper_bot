@@ -20,6 +20,8 @@ It marks unverifiable epochs unavailable and can replay independently verified e
 Date-pinned captured baselines can select original epoch numbers for a bounded
 25 bps replay; excluded or missing requested epochs never count as completed.
 Original epoch identities survive gap exclusions in reports and deferred work.
+A raw-gap-only request pins an original tape and fixed quote clocks; never
+replays normalized strategy state or changes its fidelity classification.
 read_status recovers source-pinned timely-only quote evidence and complete
 per-epoch cost sums from retained terminal original-tape audit reports, plus
 bounded readiness and evaluation evidence from terminal
@@ -130,6 +132,7 @@ def validate_request(
         "allow_partial_epochs",
         "verify_raw_ingress",
         "quote_anchors",
+        "raw_gap_only",
     }
     if set(payload) - allowed:
         raise ValueError("Unsupported research request field")
@@ -175,6 +178,17 @@ def validate_request(
         raise ValueError("partial_epochs_only_valid_for_epoch_audit")
     if "quote_anchors" in payload and mode != "epoch_audit":
         raise ValueError("quote_anchors_only_valid_for_epoch_audit")
+    raw_gap_only = payload.get("raw_gap_only", False)
+    if "raw_gap_only" in payload and (
+        type(raw_gap_only) is not bool
+        or not raw_gap_only
+        or mode != "epoch_audit"
+        or verify_raw_ingress is not True
+        or allow_partial_epochs is not True
+        or "quote_anchors" not in payload
+    ):
+        raise ValueError("raw_gap_requires_pinned_partial_quote_anchors")
+
     if mode == "epoch_audit":
         if days != 1 or pinned is None or "profile" in payload:
             raise ValueError("epoch_audit_requires_one_pinned_day")
@@ -278,6 +292,8 @@ def validate_request(
             request["verify_raw_ingress"] = True
         if "quote_anchors" in payload:
             request["quote_anchors"] = normalize_quote_anchors(payload["quote_anchors"])
+        if raw_gap_only:
+            request["raw_gap_only"] = True
     return request
 
 
@@ -367,6 +383,7 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
         "allow_partial_epochs",
         "verify_raw_ingress",
         "quote_anchors",
+        "raw_gap_only",
     )
     if any(key in existing or key in request for key in special):
         if not all(existing.get(key) == request.get(key) for key in special):
@@ -380,7 +397,7 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
     return True
 
 
-_MAX_EPOCH_AUDIT_QUEUE = 6
+_MAX_EPOCH_AUDIT_QUEUE = 7
 _EPOCH_TERMINAL_STATES = {"completed", "partial", "failed", "blocked"}
 
 
@@ -416,6 +433,7 @@ def _manifest_epoch_queue(payload: dict[str, Any]) -> list[dict[str, Any]] | Non
                 "allow_partial_epochs",
                 "verify_raw_ingress",
                 "quote_anchors",
+                "raw_gap_only",
             }
             or item.get("mode") != "epoch_audit"
             or type(item.get("days")) is not int
@@ -428,6 +446,15 @@ def _manifest_epoch_queue(payload: dict[str, Any]) -> list[dict[str, Any]] | Non
             or re.fullmatch(r"[a-fA-F0-9]{64}", digest) is None
             or type(item.get("allow_partial_epochs", False)) is not bool
             or type(item.get("verify_raw_ingress", False)) is not bool
+            or (
+                "raw_gap_only" in item
+                and (
+                    item.get("raw_gap_only") is not True
+                    or item.get("allow_partial_epochs") is not True
+                    or item.get("verify_raw_ingress") is not True
+                    or "quote_anchors" not in item
+                )
+            )
             or job_id in ids
             or day in days
         ):
@@ -514,6 +541,8 @@ def read_manifest_epoch_statuses(root: Path) -> list[dict[str, Any]]:
             expected["verify_raw_ingress"] = True
         if "quote_anchors" in item:
             expected["quote_anchors"] = normalize_quote_anchors(item["quote_anchors"])
+        if item.get("raw_gap_only") is True:
+            expected["raw_gap_only"] = True
         if (
             not _same_request_definition(status, expected)
             or status.get("state") is None

@@ -27,7 +27,8 @@ epoch identities/spans in partial audits, and recovered timely-only episode
 rows with reconciled full-epoch quote markout sums and bounded paired sweep
 entry-delay aggregates. Export bounded selected-versus-fixed-OTM strike
 aggregates for common cash-eligible quote paths and bounded predeclared
-quote-anchor markouts, not risk eligibility, raw tapes or fills.
+quote-anchor markouts, not risk eligibility, raw tapes or fills. Separate raw
+receipt gap markouts use writer-verified selection scope, never runtime replay.
 Safety: No broker orders or network calls, missing evidence fails closed, and
 observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
@@ -2132,7 +2133,85 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
                 journal_excluded_before_canonicalization=excluded,
                 journal_canonicalized_decision_rows=canonical,
             )
-        if hash_verified and audit.get("original_writer_integrity_verified") is True:
+        if status.get("raw_gap_only") is True:
+            header.update(
+                raw_gap_only=True,
+                raw_quote_scope="raw_ws_receipt_markout_not_runtime_replay",
+            )
+            raw_epochs = audit.get("raw_gap_epochs")
+            if (
+                hash_verified
+                and audit.get("original_writer_integrity_verified") is True
+                and (header.get("raw_ingress") or {}).get("status") == "verified"
+                and isinstance(raw_epochs, list)
+                and len(raw_epochs) <= 16
+                and all(
+                    isinstance(epoch, Mapping)
+                    and type(epoch.get("epoch_index")) is int
+                    and 1 <= epoch["epoch_index"] <= 16
+                    and isinstance(epoch.get("run_id"), str)
+                    and re.fullmatch(r"[a-f0-9]{32}", epoch["run_id"]) is not None
+                    and epoch.get("writer_integrity_verified") is True
+                    and type(epoch.get("first_observed_ts")) in (int, float)
+                    and type(epoch.get("last_observed_ts")) in (int, float)
+                    and math.isfinite(epoch["first_observed_ts"])
+                    and math.isfinite(epoch["last_observed_ts"])
+                    and epoch["first_observed_ts"] <= epoch["last_observed_ts"]
+                    for epoch in raw_epochs
+                )
+            ):
+                # Reuse the bounded anchor serializer, but never put raw
+                # results in the normalized quote_anchor_audit namespace.
+                raw_view = {
+                    **audit,
+                    "epochs": raw_epochs,
+                    "quote_anchor_audit": audit.get("raw_gap_quote_anchor_audit"),
+                }
+                anchored = _bounded_quote_anchor_audit(status, raw_view)
+                if anchored is not None:
+                    bindings = audit.get("raw_run_by_anchor")
+                    by_clock = {}
+                    if isinstance(bindings, list):
+                        for binding in bindings[:24]:
+                            if not isinstance(binding, Mapping):
+                                continue
+                            run_id = binding.get("raw_run_id")
+                            clock, side = binding.get("time"), binding.get("side")
+                            if (
+                                isinstance(clock, str)
+                                and isinstance(side, str)
+                                and isinstance(run_id, str)
+                                and re.fullmatch(r"[a-f0-9]{32}", run_id) is not None
+                            ):
+                                by_clock[(clock, side)] = run_id
+                    for row in anchored:
+                        raw_run = by_clock.get((row["time"], row["side"]))
+                        if raw_run is not None:
+                            row["raw_run_id"] = raw_run
+                    # A priced raw row must retain its raw receipt run.
+                    if all(
+                        "raw_run_id" in row
+                        or not any(
+                            value.get("status") == "observed_full_lot_markout_not_fill"
+                            for value in row.get("horizons", {}).values()
+                        )
+                        for row in anchored
+                    ):
+                        header["raw_gap_quote_anchor_audit"] = anchored
+                        header["raw_gap_epochs"] = [
+                            fields(
+                                e,
+                                (
+                                    "epoch_index",
+                                    "run_id",
+                                    "first_observed_ts",
+                                    "last_observed_ts",
+                                    "writer_integrity_verified",
+                                ),
+                            )
+                            for e in raw_epochs
+                        ]
+        elif hash_verified and audit.get("original_writer_integrity_verified") is True:
             anchored = _bounded_quote_anchor_audit(status, audit)
             if anchored is not None:
                 header["quote_anchor_audit"] = anchored
