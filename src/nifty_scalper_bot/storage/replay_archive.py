@@ -12,6 +12,8 @@ Partitioning and storage may inventory upstream gaps without admitting their
 runs to replay.
 verify_raw_ingress_session checks exact per-contract/generation receipt sequences
 and observed-versus-persisted per-day counts before certifying a wire tape.
+Same-day canonical writer sidecars detect omitted process runs; unrelated
+non-writer files are ignored and unsettled writers cannot certify replay.
 """
 
 from __future__ import annotations
@@ -387,7 +389,8 @@ def iter_session(
         if run in sequences:
             continue
         if not re.fullmatch(r"[a-f0-9]{32}", run):
-            raise ValueError("replay_capture_sidecar_invalid")
+            # Only writer-generated UUID filenames are owned sidecars.
+            continue
         integrity = json.loads(sidecar.read_text())
         written_by_day = integrity.get("written_by_day")
         if not isinstance(written_by_day, dict):
@@ -526,7 +529,7 @@ def verify_raw_ingress_session(path: Path) -> dict[str, Any]:
         if run in seen:
             continue
         if not re.fullmatch(r"[a-f0-9]{32}", run):
-            raise ValueError("raw_ingress_sidecar_invalid")
+            continue
         integrity = json.loads(sidecar.read_text())
         written = integrity.get("written_by_day")
         initial = integrity.get("upstream_start")

@@ -27,7 +27,10 @@ Runtime role:
   a fictitious loop. REST fallback cannot count as WebSocket receipt proof.
 - Pre-queue raw receipt capture uses ReplayArchive; default on for recorded LIVE
   sessions, with explicit opt-out and disk reserve. Capture failure invalidates
-  research only. Preserve far-tick FIFO bursts within existing drain headroom;
+  research only. _capture_raw_ws_ingress returns a source-issued receipt pointer
+  for exact normalized replay linkage, not persistence proof; the pointer is
+  excluded from quote cache and subscriber delivery. Preserve far-tick FIFO
+  bursts within existing drain headroom;
   overload still coalesces low-priority work. Replay snapshots include explicit
   token-bound lifecycle generations; discarded requeues release reservations.
 - Basket commits and subscription reconciliation union entry tokens with the
