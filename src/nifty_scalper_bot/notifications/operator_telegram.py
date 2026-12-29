@@ -7,6 +7,8 @@ Runtime role:
   keeps the last strategy verdict, cached entry precheck and P&L diagnostics separate.
 - Owns aliases, authorization and execution-report classification directly.
 - Exposes guarded control commands for pausing/resuming/shadow mode and emergency handling.
+- Lets the private operator confirm a scoped VWAP pilot setting and queue
+  the existing broker-safe restart; reports configured versus effective state.
 - Never submits entry orders. Destructive controls require confirmation except the kill-switch emergency.
 """
 
@@ -768,12 +770,31 @@ async def _request_confirmation(update: Update, service: Any, *, action: str, de
     await safe_reply(update, f"CONFIRM REQUIRED: {description}\nType /confirm {action} {code} within {ttl_seconds} seconds.")
 
 
+def _private_operator(update: Update, service: Any) -> bool:
+    """Require the configured one-to-one operator, not a group participant."""
+    expected = _expected_chat_id(service)
+    chat = getattr(update, "effective_chat", None)
+    user = getattr(update, "effective_user", None)
+    return (
+        expected is not None
+        and expected > 0
+        and _chat_id(update) == expected
+        and getattr(chat, "type", None) == "private"
+        and getattr(user, "id", None) == expected
+    )
+
+
 async def cmd_confirm(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any) -> None:
     args = _command_args(update)
     if len(args) < 2:
         await safe_reply(update, "Usage: /confirm <action> <code>")
         return
     action, code = args[0].strip().lower(), args[1].strip()
+    if action == "guarded_vwap" and not _private_operator(update, service):
+        await safe_reply(
+            update, "Guarded VWAP requires the authorized private operator chat."
+        )
+        return
     store = _confirmation_store(service)
     item = store.get(action)
     if not item:
@@ -1571,6 +1592,82 @@ async def cmd_shadow(update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any)
     await _request_confirmation(update, service, action="shadow_off", description="turn shadow mode OFF and allow live-routing policy to take effect", callback=_apply_shadow)
 
 
+async def cmd_guarded_vwap(
+    update: Update, _: ContextTypes.DEFAULT_TYPE, service: Any
+) -> None:
+    """Inspect or confirm a single persisted pilot flag, never arm or place orders."""
+    from nifty_scalper_bot.config.strategy_taxonomy import guarded_vwap_live_enabled
+    from nifty_scalper_bot.ops.service_control import queue_validated_restart
+    from nifty_scalper_bot.superlite_admin_core import ENV_PATH, read_env, write_env
+
+    if not _private_operator(update, service):
+        await safe_reply(
+            update, "Guarded VWAP requires the authorized private operator chat."
+        )
+        return
+    args = [arg.lower() for arg in _command_args(update)]
+    if args not in ([], ["status"], ["on"], ["off"]):
+        await safe_reply(update, "Usage: /guarded_vwap [status|on|off]")
+        return
+
+    def config_available() -> bool:
+        return (
+            os.getenv("DEPLOYMENT_PLATFORM") == "aws_lightsail"
+            and ENV_PATH.is_file()
+            and not ENV_PATH.is_symlink()
+        )
+
+    if not config_available():
+        await safe_reply(
+            update, "Guarded VWAP: protected runtime configuration unavailable."
+        )
+        return
+    key = "ENABLE_GUARDED_VWAP_LIVE"
+    if not args or args == ["status"]:
+        configured = await asyncio.to_thread(read_env)
+        if not configured:
+            await safe_reply(update, "Guarded VWAP: cannot read configuration.")
+            return
+        value = configured.get(key, "false").strip().lower()
+        requested = value in {"1", "true", "yes", "on"}
+        await safe_reply(
+            update,
+            f"Guarded VWAP configured={str(requested).lower()} "
+            f"effective={str(guarded_vwap_live_enabled()).lower()}. "
+            "Effective state also requires existing LIVE authorization.",
+        )
+        return
+
+    desired = "true" if args == ["on"] else "false"
+
+    def persist_and_queue() -> str:
+        if not config_available():
+            return "not saved: protected runtime configuration unavailable"
+        try:
+            write_env({key: desired})
+        except OSError:
+            return "not saved: protected runtime configuration write failed"
+        result = queue_validated_restart()
+        if not result.ok:
+            return f"configured={desired}; restart not confirmed: {result.message}"
+        return f"configured={desired}; validated restart queued, not yet effective"
+
+    async def apply_setting() -> str:
+        return await asyncio.to_thread(persist_and_queue)
+
+    await _request_confirmation(
+        update,
+        service,
+        action="guarded_vwap",
+        description=(
+            f"Set {key}={desired}; request broker-safe restart. "
+            "This experimental route affects real-money entry eligibility in "
+            "already-authorized LIVE mode; no risk or global arm change."
+        ),
+        callback=apply_setting,
+    )
+
+
 async def _call_emergency_hook(func: Callable[..., Any], *, name: str) -> Any:
     for args, kwargs in (((), {"reason": "telegram_emergency"}), (("telegram_emergency",), {}), ((), {})):
         try:
@@ -1688,6 +1785,13 @@ OPERATOR_COMMANDS: list[CommandSpec] = [
     CommandSpec("pause", "pause new entries while keeping protective exits alive", cmd_pause, "Control", "control"),
     CommandSpec("resume", "request confirmed resume of new entries", cmd_resume, "Control", "confirmed-control"),
     CommandSpec("shadow", "inspect or toggle shadow mode (/shadow [on|off])", cmd_shadow, "Control", "confirmed-control"),
+    CommandSpec(
+        "guarded_vwap",
+        "inspect or request guarded VWAP pilot setting (/guarded_vwap [status|on|off])",
+        cmd_guarded_vwap,
+        "Control",
+        "confirmed-control",
+    ),
     CommandSpec("emergency", "immediate kill switch / disable live damage path", cmd_emergency, "Control", "emergency"),
     CommandSpec("flatten", "confirmed flatten of bot-owned open positions", cmd_flatten, "Control", "confirmed-destructive"),
     CommandSpec(
