@@ -444,3 +444,29 @@ decisions in excluded epochs are accounted for separately, not reassigned.
 The worker exports a `partial` state, actual analysed and original epoch
 counts, and bounded exclusion metadata; full completion and promotion flags
 remain false. No missing market observations are reconstructed.
+
+### Fixed queue for original-epoch audit days
+
+The release manifest may contain only `{"epoch_audit_queue": [...]}` with
+one to five distinct, explicit `epoch_audit` requests. Every child needs its
+own immutable request ID, completed IST date, expected uncompressed SHA-256,
+and explicit partial-epoch policy where relevant. All children validate before
+the first launch. The existing off-market guard, systemd single-flight lock,
+credential-free SHADOW worker and per-job timeout apply independently to each
+child. Each poll advances at most one child; terminal partial or failed jobs
+remain recorded, never silently restarted or described as complete. A
+completed queue with unavailable children remains partial. Do not replace the
+manifest until the child reports have been published and checked.
+
+The archive relay retains the existing per-job status/session format and
+publishes each child under its original request ID and date. No new data
+service, worker, broker call or changed live trading policy is involved.
+
+For a child specifying `"verify_raw_ingress": true`, verify the separate
+pre-queue `replay_raw_ingress` recording and receipt sidecars using the
+canonical raw ingress verifier. Its separate `raw_ingress` status reports
+only verified file digest, wire-event count and run count, or an explicit
+unavailable reason. A raw receipt proof is **not** a normalized replay,
+exchange stream completeness, tradable fill, or evidence of profitability.
+It does not upgrade a partial normalized epoch audit. Raw tick payloads and
+contract/receipt identities remain on the host.

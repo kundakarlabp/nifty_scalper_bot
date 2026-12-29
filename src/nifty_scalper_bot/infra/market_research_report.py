@@ -31,6 +31,8 @@ observational quotes cannot authorize changing any live entry or risk policy.
 Date-scoped journal decisions must match the replay session's IST calendar date.
 All markout passes must read the same immutable replay bytes.
 Observation-only quote coverage is independent of executable replay eligibility.
+
+Independent raw-ingress receipt integrity is exported as bounded evidence only.
 """
 
 from __future__ import annotations
@@ -1746,6 +1748,46 @@ def runtime_research_log_lines(status: Mapping[str, Any]) -> list[str]:
             sessions_truncated=isinstance(raw_epochs, list) and len(raw_epochs) > 16,
             grouped_outcomes=groups,
         )
+        # Independent pre-queue receipt integrity never verifies normalized
+        # replay, execution, or any trading decision. Export only fixed counters.
+        raw_ingress = status.get("raw_ingress")
+        if status.get("verify_raw_ingress") is True and isinstance(
+            raw_ingress, Mapping
+        ):
+            digest = raw_ingress.get("sha256")
+            wires = raw_ingress.get("wire_events")
+            runs = raw_ingress.get("recording_runs")
+            if (
+                raw_ingress.get("status") == "verified"
+                and isinstance(digest, str)
+                and re.fullmatch(r"[a-f0-9]{64}", digest)
+                and type(wires) is int
+                and wires > 0
+                and type(runs) is int
+                and 1 <= runs <= wires
+            ):
+                header["raw_ingress"] = {
+                    "status": "verified",
+                    "sha256": digest,
+                    "wire_events": wires,
+                    "recording_runs": runs,
+                }
+            else:
+                reason = raw_ingress.get("reason")
+                header["raw_ingress"] = {
+                    "status": "unavailable",
+                    "reason": (
+                        reason
+                        if reason
+                        in (
+                            "raw_ingress_archive_missing",
+                            "raw_ingress_archive_changed",
+                            "raw_ingress_proof_invalid",
+                            "raw_ingress_verification_failed",
+                        )
+                        else "raw_ingress_proof_invalid"
+                    ),
+                }
         assigned = audit.get("journal_assigned_same_epoch_decision_rows")
         excluded = audit.get("journal_excluded_before_canonicalization")
         canonical = audit.get("journal_canonicalized_decision_rows")

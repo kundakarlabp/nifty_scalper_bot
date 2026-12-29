@@ -4,7 +4,9 @@ Responsibilities: Manage single-flight collection and credential-free historical
 replay, date-pin completed sessions, partition genuine process epochs, and admit
 pinned SHADOW-only original-tape audits (including explicit partial epoch research)
 and runtime replay launches
-strictly outside market hours.
+strictly outside market hours. A bounded manifest queue advances one exact
+pinned request per poll through the same single-flight worker; terminal child
+results are retained and published separately.
 run_recorded_replays accepts explicit offline archive and report directories or
 uses the existing host defaults. It supports captured-config, paired exits,
 local-range and directional VOLATILE VWAP, adaptive continuation distance,
@@ -97,6 +99,7 @@ def validate_request(
         "expected_uncompressed_sha256",
         "epoch_indexes",
         "allow_partial_epochs",
+        "verify_raw_ingress",
     }
     if set(payload) - allowed:
         raise ValueError("Unsupported research request field")
@@ -131,6 +134,11 @@ def validate_request(
     pinned = payload.get("session_date")
     source_digest = payload.get("expected_uncompressed_sha256")
     allow_partial_epochs = payload.get("allow_partial_epochs", False)
+    verify_raw_ingress = payload.get("verify_raw_ingress", False)
+    if "verify_raw_ingress" in payload and (
+        type(verify_raw_ingress) is not bool or mode != "epoch_audit"
+    ):
+        raise ValueError("raw_ingress_only_valid_for_epoch_audit")
     if "allow_partial_epochs" in payload and (
         type(allow_partial_epochs) is not bool or mode != "epoch_audit"
     ):
@@ -234,6 +242,8 @@ def validate_request(
         request["expected_uncompressed_sha256"] = source_digest.lower()
         if allow_partial_epochs:
             request["allow_partial_epochs"] = True
+        if verify_raw_ingress:
+            request["verify_raw_ingress"] = True
     return request
 
 
@@ -321,6 +331,7 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
         "expected_uncompressed_sha256",
         "epoch_indexes",
         "allow_partial_epochs",
+        "verify_raw_ingress",
     )
     if any(key in existing or key in request for key in special):
         if not all(existing.get(key) == request.get(key) for key in special):
@@ -332,6 +343,145 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
     # Rolling requests resolve their dates once; polling tomorrow is not a
     # new job. Explicit pinned dates and source digests remain immutable.
     return True
+
+
+_MAX_EPOCH_AUDIT_QUEUE = 5
+_EPOCH_TERMINAL_STATES = {"completed", "partial", "failed", "blocked"}
+
+
+def _manifest_epoch_queue(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Check the fixed queue envelope before resolving any child status path."""
+    if not isinstance(payload, dict):
+        raise ValueError("research_manifest_invalid")
+    if "epoch_audit_queue" not in payload:
+        return None
+    rows = payload["epoch_audit_queue"]
+    if (
+        set(payload) != {"epoch_audit_queue"}
+        or not isinstance(rows, list)
+        or not 1 <= len(rows) <= _MAX_EPOCH_AUDIT_QUEUE
+    ):
+        raise ValueError("epoch_audit_queue_invalid")
+    ids: set[str] = set()
+    days: set[str] = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            raise ValueError("epoch_audit_queue_invalid")
+        job_id = item.get("id")
+        day = item.get("session_date")
+        digest = item.get("expected_uncompressed_sha256")
+        if (
+            set(item)
+            - {
+                "id",
+                "days",
+                "mode",
+                "session_date",
+                "expected_uncompressed_sha256",
+                "allow_partial_epochs",
+                "verify_raw_ingress",
+            }
+            or item.get("mode") != "epoch_audit"
+            or type(item.get("days")) is not int
+            or item["days"] != 1
+            or not isinstance(job_id, str)
+            or re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", job_id) is None
+            or not isinstance(day, str)
+            or re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) is None
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[a-fA-F0-9]{64}", digest) is None
+            or type(item.get("allow_partial_epochs", False)) is not bool
+            or type(item.get("verify_raw_ingress", False)) is not bool
+            or job_id in ids
+            or day in days
+        ):
+            raise ValueError("epoch_audit_queue_invalid")
+        date.fromisoformat(day)
+        ids.add(job_id)
+        days.add(day)
+    return rows
+
+
+def start_manifest_job(
+    root: Path, payload: dict[str, Any], *, wait: bool = False
+) -> dict[str, Any]:
+    """Advance one fixed, source-pinned child; never rerun a terminal request."""
+    queue = _manifest_epoch_queue(payload)
+    if queue is None:
+        return start_job(root, payload, wait=True) if wait else start_job(root, payload)
+
+    # Validate every child, including the off-market clock, before any launch.
+    # The existing single-flight lock, launcher and worker recheck still apply.
+    validated = [validate_request(item) for item in queue]
+    existing_children: list[dict[str, Any]] = []
+    for request in validated:
+        status_file = root / "data/research" / request["id"] / "status.json"
+        existing = _read_job_status(status_file, {})
+        if status_file.exists() and not _same_request_definition(existing, request):
+            raise ValueError("research_request_id_conflict")
+        existing_children.append(existing)
+
+    for item, existing in zip(queue, existing_children):
+        if existing.get("state") not in _EPOCH_TERMINAL_STATES:
+            return start_job(root, item, wait=wait)
+
+    states = [existing["state"] for existing in existing_children]
+    complete = all(state == "completed" for state in states)
+    return {
+        "state": (
+            "completed"
+            if complete
+            else (
+                "partial"
+                if any(state in {"completed", "partial"} for state in states)
+                else "failed"
+            )
+        ),
+        "requested_work_completed": complete,
+        "backtest_completed": False,
+        "runtime_replay_completed": False,
+        "promotion_eligible": False,
+        "queue_results": [
+            {"id": item["id"], "session_date": item["session_date"], "state": state}
+            for item, state in zip(queue, states)
+        ],
+    }
+
+
+def read_manifest_epoch_statuses(root: Path) -> list[dict[str, Any]]:
+    """Return retained exact child statuses for publication; never launch work."""
+    try:
+        payload = json.loads((root / "deploy/research_request.json").read_text())
+        queue = _manifest_epoch_queue(payload)
+    except (OSError, ValueError, TypeError):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in queue or []:
+        path = root / "data/research" / item["id"] / "status.json"
+        status = _read_job_status(path, {})
+        expected = {
+            "id": item["id"],
+            "days": 1,
+            "mode": "epoch_audit",
+            "session_date": item["session_date"],
+            "start": item["session_date"],
+            "end": item["session_date"],
+            "expected_uncompressed_sha256": item[
+                "expected_uncompressed_sha256"
+            ].lower(),
+        }
+        if item.get("allow_partial_epochs") is True:
+            expected["allow_partial_epochs"] = True
+        if item.get("verify_raw_ingress") is True:
+            expected["verify_raw_ingress"] = True
+        if (
+            not _same_request_definition(status, expected)
+            or status.get("state") is None
+        ):
+            continue
+        _recover_retained_epoch_evidence(root, status)
+        result.append(status)
+    return result
 
 
 def _launcher_mode() -> str:

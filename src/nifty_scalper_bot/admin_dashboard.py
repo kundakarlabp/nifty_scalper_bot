@@ -6,6 +6,7 @@ Responsibilities:
 - Verify owner through the same request-token form before enabling any writes.
 - Signed Zerodha owner session replaces the redundant admin Basic password.
 - Serve sanitized runtime overview, protected logs and research-status endpoints.
+- Poll fixed bounded research manifests through the existing single-flight launcher.
 - Route GitHub-update/restart requests through service-control owners.
 - Keep risk controls visible while the engine is unloaded during AUTO QUIET.
 - Forward signed risk-reset requests to the running engine; display acknowledged status.
@@ -1205,7 +1206,7 @@ def start_research(request: Request, mode: str = "all", days: int = 30) -> JSONR
 def poll_research_manifest(request: Request) -> JSONResponse:
     """Launch the fixed manifest request from the persistent admin service."""
 
-    from nifty_scalper_bot.ops.research_jobs import start_job
+    from nifty_scalper_bot.ops.research_jobs import start_manifest_job
     from nifty_scalper_bot.superlite_admin_core import same_origin
 
     _check_auth(request)
@@ -1218,7 +1219,7 @@ def poll_research_manifest(request: Request) -> JSONResponse:
         )
     try:
         payload = json.loads(manifest.read_text(encoding="utf-8"))
-        result = start_job(APP_DIR, payload)
+        result = start_manifest_job(APP_DIR, payload)
     except (OSError, ValueError, json.JSONDecodeError):
         return JSONResponse(
             {"error": "Invalid research request manifest"},

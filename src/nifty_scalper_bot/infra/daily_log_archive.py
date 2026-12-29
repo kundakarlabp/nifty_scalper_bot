@@ -7,7 +7,8 @@ Responsibilities:
   trading-session research window or inferring continuous readiness.
 - Archive bounded runtime replay aggregates without copying private tapes;
   update a finalized archive only when its sanitized runtime results change;
-  publish status-only summaries after off-market restarts without rewriting logs.
+  publish each bounded queued audit summary independently after off-market
+  restarts without rewriting logs.
 - Archive bounded post-close parity and exact-contract markout summaries;
   retry transient replay settlement failures once before finalizing. Exchange
   holidays retain operational logs without running trading-session research.
@@ -145,17 +146,42 @@ class DailyLogArchiver:
             from nifty_scalper_bot.infra.market_research_report import (
                 runtime_research_log_lines,
             )
-            from nifty_scalper_bot.ops.research_jobs import read_status
+            from nifty_scalper_bot.ops.research_jobs import (
+                read_manifest_epoch_statuses,
+                read_status,
+            )
 
-            status = read_status(Path(__file__).resolve().parents[3])
-            if isinstance(status, Mapping):
-                return tuple(runtime_research_log_lines(status))
+            root = Path(__file__).resolve().parents[3]
+            statuses = read_manifest_epoch_statuses(root)
+            latest = read_status(root)
+            if isinstance(latest, Mapping) and all(
+                item.get("id") != latest.get("id") for item in statuses
+            ):
+                statuses.append(latest)
+            return tuple(
+                line
+                for status in statuses
+                for line in runtime_research_log_lines(status)
+            )
         except Exception as exc:  # noqa: BLE001 - archive must survive
             LOGGER.warning(
                 "RESEARCH_RUNTIME_STATUS_UNAVAILABLE error_type=%s",
                 type(exc).__name__,
             )
         return ()
+
+    @staticmethod
+    def _runtime_report_groups(lines: tuple[str, ...]) -> list[tuple[str, ...]]:
+        """Keep each report's existing status header and scoped session rows."""
+        groups: list[list[str]] = []
+        for line in lines:
+            if line.startswith("RESEARCH_RUNTIME_STATUS "):
+                groups.append([line])
+            elif groups and line.startswith("RESEARCH_RUNTIME_SESSION "):
+                groups[-1].append(line)
+            else:
+                raise ValueError("invalid_runtime_research_marker")
+        return [tuple(group) for group in groups]
 
     def _send_archive(
         self,
@@ -203,19 +229,30 @@ class DailyLogArchiver:
             if lines and lines != self._finalized_runtime_lines:
                 # No frozen session payload survives a process restart. Send
                 # only the bounded replay report, never a replacement journal.
-                header = json.loads(lines[0].split(" ", 1)[1])
-                if all(
-                    isinstance(header.get(key), str)
-                    and re.fullmatch(r"\d{4}-\d{2}-\d{2}", header[key])
-                    for key in ("start", "end")
-                ):
+                previous = set(
+                    self._runtime_report_groups(self._finalized_runtime_lines)
+                )
+                groups = self._runtime_report_groups(lines)
+                published = False
+                for group in groups:
+                    if group in previous:
+                        continue
+                    header = json.loads(group[0].split(" ", 1)[1])
+                    if not all(
+                        isinstance(header.get(key), str)
+                        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", header[key])
+                        for key in ("start", "end")
+                    ):
+                        continue
                     response = self._transport(
                         self._endpoint_url,
-                        {"runtime_research_lines": list(lines)},
+                        {"runtime_research_lines": list(group)},
                         self._timeout_seconds,
                     )
                     if response.get("ok") is not True:
                         raise RuntimeError("runtime research summary rejected")
+                    published = True
+                if published:
                     self._finalized_runtime_lines = lines
                     return {"archived": True, "research_only": True}
             return {"archived": False, "reason": "outside_session"}

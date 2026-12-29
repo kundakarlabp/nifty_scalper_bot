@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -586,3 +587,58 @@ def test_offmarket_restart_publishes_only_replay_summary(monkeypatch) -> None:
     assert archiver.archive_once(weekend)["archived"] is True
     assert '"state":"completed"' in calls[-1]["runtime_research_lines"][0]
     assert len(calls) == 3
+
+
+def test_offmarket_queue_relay_preserves_each_report_header(monkeypatch) -> None:
+    from nifty_scalper_bot.ops import research_jobs
+
+    def status(job, day):
+        return {
+            "id": job,
+            "mode": "epoch_audit",
+            "state": "partial",
+            "start": day,
+            "end": day,
+            "session_date": day,
+        }
+
+    first = status("first-audit", "2026-12-14")
+    second = status("second-audit", "2026-12-17")
+    monkeypatch.setattr(research_jobs, "read_status", lambda _root: second)
+    monkeypatch.setattr(
+        research_jobs, "read_manifest_epoch_statuses", lambda _root: [first, second]
+    )
+    calls = []
+
+    def forbidden(*_args):
+        raise AssertionError("off-market summary must not read journals")
+
+    def transport(_url, payload, _timeout):
+        calls.append(payload)
+        return {"ok": True}
+
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        transport=transport,
+        log_reader=forbidden,
+        research_runner=forbidden,
+    )
+    archiver._capture_storage_probe_enabled = True
+    assert archiver.archive_once(datetime(2026, 12, 19, 18, 0, tzinfo=IST))["archived"]
+    assert len(calls) == 2
+    headers = [
+        json.loads(call["runtime_research_lines"][0].split(" ", 1)[1]) for call in calls
+    ]
+    assert [header["id"] for header in headers] == ["first-audit", "second-audit"]
+    assert all(headers[i]["start"] == headers[i]["end"] for i in range(2))
+    assert (
+        archiver.archive_once(datetime(2026, 12, 19, 18, 1, tzinfo=IST))["archived"]
+        is False
+    )
+    second["state"] = "completed"
+    assert archiver.archive_once(datetime(2026, 12, 19, 18, 2, tzinfo=IST))["archived"]
+    assert len(calls) == 3
+    assert (
+        json.loads(calls[-1]["runtime_research_lines"][0].split(" ", 1)[1])["id"]
+        == "second-audit"
+    )
