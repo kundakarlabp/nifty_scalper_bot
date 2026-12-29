@@ -151,6 +151,114 @@
       "expected_uncompressed_sha256": "a5b8b30ea3ad412d529d768e2371bc998c65d5f0944d81f12767dcb4d5012759",
       "allow_partial_epochs": true,
       "verify_raw_ingress": true
+    },
+    {
+      "id": "research-20261228-raw-gap-anchors-20261229",
+      "days": 1,
+      "mode": "epoch_audit",
+      "session_date": "2026-12-28",
+      "expected_uncompressed_sha256": "17a87da6a9f2d8afcf06ed2bedd6dc980e6ed803c07a643b028068905e4c0373",
+      "allow_partial_epochs": true,
+      "verify_raw_ingress": true,
+      "raw_gap_only": true,
+      "quote_anchors": [
+        {
+          "time": "10:14:55",
+          "side": "CE"
+        },
+        {
+          "time": "10:14:55",
+          "side": "PE"
+        },
+        {
+          "time": "10:15:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:15:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:16:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:16:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:17:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:17:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:18:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:18:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:19:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:19:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:20:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:20:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:21:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:21:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:22:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:22:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:23:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:23:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:24:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:24:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:25:00",
+          "side": "CE"
+        },
+        {
+          "time": "10:25:00",
+          "side": "PE"
+        }
+      ]
     }
   ]
 }

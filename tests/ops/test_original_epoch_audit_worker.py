@@ -519,3 +519,129 @@ def test_raw_proof_truncated_gzip_is_unavailable(tmp_path):
         "status": "unavailable",
         "reason": "raw_ingress_verification_failed",
     }
+
+
+def test_raw_gap_request_is_bounded_immutable_and_requires_both_proofs():
+    clock = datetime.fromisoformat("2026-11-13T18:00:00+05:30")
+    anchors = [{"time": "10:15:00", "side": "CE"}]
+    base = {
+        **_payload(),
+        "quote_anchors": anchors,
+        "allow_partial_epochs": True,
+        "verify_raw_ingress": True,
+    }
+    raw = validate_request({**base, "raw_gap_only": True}, now=clock)
+    assert raw["raw_gap_only"] is True
+    assert not _same_request_definition(raw, validate_request(base, now=clock))
+    for patch in (
+        {"allow_partial_epochs": False},
+        {"verify_raw_ingress": False},
+        {"raw_gap_only": "yes"},
+        {"mode": "runtime"},
+        {"quote_anchors": []},
+        {"raw_gap_only": False},
+    ):
+        with pytest.raises(ValueError):
+            validate_request({**base, "raw_gap_only": True, **patch}, now=clock)
+
+
+def test_raw_gap_worker_uses_raw_only_and_reports_separate_namespace(
+    tmp_path, monkeypatch
+):
+    from scripts import run_research_job as worker
+    from scripts import validate_epoch_structural_markouts as original
+    from scripts.reporting import raw_gap_quote_audit as gap
+
+    from nifty_scalper_bot.infra.market_research_report import (
+        runtime_research_log_lines,
+    )
+
+    root = tmp_path / "checkout"
+    data = tmp_path / "canonical_data"
+    normalized = data / "replay_archive" / f"{_DAY}.jsonl"
+    raw = data / "replay_raw_ingress" / f"{_DAY}.jsonl"
+    for path in (normalized, raw):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    monkeypatch.setattr(worker, "ROOT", root)
+    monkeypatch.setenv("DATA_DIR", str(data))
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setattr(
+        original,
+        "audit_original_session",
+        lambda *_a, **_k: pytest.fail("normalized replay rerun"),
+    )
+    import nifty_scalper_bot.ops.research_jobs as jobs
+
+    monkeypatch.setattr(jobs, "require_epoch_audit_offmarket", lambda _: None)
+    anchors = [{"time": "10:15:00", "side": "CE"}]
+    request = validate_request(
+        {
+            **_payload(),
+            "quote_anchors": anchors,
+            "allow_partial_epochs": True,
+            "verify_raw_ingress": True,
+            "raw_gap_only": True,
+        },
+        now=datetime.fromisoformat("2026-11-13T18:00:00+05:30"),
+    )
+    start = datetime.fromisoformat(f"{_DAY}T10:14:00+05:30").timestamp()
+
+    def inspect(tape, wire, **kw):
+        assert tape == normalized and wire == raw
+        assert kw == {"expected_uncompressed_sha256": _SHA, "anchors": anchors}
+        return {
+            "scope": "raw_ws_receipt_markout_not_runtime_replay",
+            "session_date_ist": _DAY,
+            "source_uncompressed_sha256": _SHA,
+            "original_writer_integrity_verified": True,
+            "original_epoch_count": 2,
+            "raw_ingress": {
+                "status": "verified",
+                "sha256": "b" * 64,
+                "wire_events": 100,
+                "recording_runs": 1,
+            },
+            "raw_gap_epochs": [
+                {
+                    "epoch_index": 1,
+                    "run_id": "a" * 32,
+                    "first_observed_ts": start,
+                    "last_observed_ts": start + 700,
+                    "writer_integrity_verified": True,
+                }
+            ],
+            "raw_run_by_anchor": [{**anchors[0], "raw_run_id": "c" * 32}],
+            "raw_gap_quote_anchor_audit": [
+                {
+                    **anchors[0],
+                    "status": "epoch_observed",
+                    "epoch_index": 1,
+                    "symbol": "NFO:NIFTY26NOV25200CE",
+                    "horizons": {
+                        str(n): {"status": "no_tradable_exact_contract_quotes"}
+                        for n in (60, 180, 300, 600)
+                    },
+                }
+            ],
+            "runtime_replay_completed": False,
+            "actual_broker_fills_verified": False,
+            "promotion_eligible": False,
+        }
+
+    monkeypatch.setattr(gap, "audit_raw_gap_quotes", inspect)
+    result = worker.run_worker(request, root / "env")
+    assert result["requested_work_completed"] is True
+    assert result["epoch_audit_completed"] is False
+    assert result["runtime_replay_completed"] is False
+    assert (root / "data/research/original-epoch-test/raw_gap_audit.json").is_file()
+    assert not (root / "data/research/original-epoch-test/epoch_audit.json").exists()
+    header = json.loads(runtime_research_log_lines(result)[0].split(" ", 1)[1])
+    assert header["raw_gap_only"] is True
+    assert header["raw_gap_quote_anchor_audit"][0]["raw_run_id"] == "c" * 32
+    assert "quote_anchor_audit" not in header
+    assert header["analysed_epoch_count"] == 0
+    assert header["promotion_eligible"] is False
+    result["raw_ingress"]["sha256"] = "not-a-digest"
+    rejected = json.loads(runtime_research_log_lines(result)[0].split(" ", 1)[1])
+    assert "raw_gap_quote_anchor_audit" not in rejected
