@@ -245,6 +245,13 @@ def test_rejection_keeps_exact_direction_source_proof_not_runner_copy(caplog) ->
                             "ema_slow": 25393.68,
                             "ema_50": 25378.58,
                             "current_structure": "CE",
+                            "direction_context_reasons": [
+                                "close_below_ema50",
+                                "ema_fast_above_slow",
+                                "direction_family_conflict",
+                                "NEVER_ARCHIVE_ARBITRARY_REASON",
+                                {"secret": "NEVER_ARCHIVE_REASON_OBJECT"},
+                            ],
                             "atr": 12.45,
                             "api_secret": "NEVER_ARCHIVE_DIRECTION_SECRET",
                         },
@@ -276,6 +283,12 @@ def test_rejection_keeps_exact_direction_source_proof_not_runner_copy(caplog) ->
     assert proof["spot_context"]["ltp"] == 25373.25
     assert proof["spot_context"]["fresh"] is True
     assert proof["spot_context"]["observation_bias"] is None
+    assert proof["spot_context"]["direction_context_reasons"] == [
+        "close_below_ema50",
+        "ema_fast_above_slow",
+        "direction_family_conflict",
+    ]
+    assert "direction_context_reasons" not in proof["futures_context"]
     assert proof["futures_context"]["observation_bias"] == "CE"
     assert proof["futures_context"]["context_snapshot_version"] == 332
     assert proof["futures_context"]["age_seconds"] == 0.75

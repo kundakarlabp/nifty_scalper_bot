@@ -1,7 +1,8 @@
 """Bounded, read-only evidence for selected CE/PE parity and strategy no-votes.
 
 Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, and ORB
-decision-time scalar evidence, the exact bounded direction arbitration pair,
+decision-time scalar evidence, the exact bounded direction arbitration pair
+and its producer-owned reason codes,
 and selected-option volume parity in journald.
 For a pending raw TREND, independently qualify a bounded, non-order local
 pullback watch. For aligned TREND VWAP distance or slope rejections, retain
@@ -132,6 +133,49 @@ _DIRECTION_SOURCE_KEYS = (
 )
 
 
+# Fixed codes from StrategyManager's direction derivation and stabilization.
+# Keep the causal reasons, not arbitrary nested snapshot values or text.
+_DIRECTION_REASON_CODES = frozenset(
+    {
+        "close_above_vwap",
+        "close_below_vwap",
+        "close_above_ema50",
+        "close_below_ema50",
+        "close_above_previous_close",
+        "close_below_previous_close",
+        "ltp_above_open",
+        "ltp_below_open",
+        "ema_fast_above_slow",
+        "ema_fast_below_slow",
+        "direction_price_inside_atr_noise_floor",
+        "current_structure_ce",
+        "current_structure_pe",
+        "session_bias_unreliable",
+        "vwap_slope_inside_atr_noise_floor",
+        "vwap_slope_positive",
+        "vwap_slope_negative",
+        "session_bias_ce",
+        "session_bias_pe",
+        "futures_volume_active",
+        "tick_slope_positive",
+        "tick_slope_negative",
+        "price_location_conflict",
+        "trend_structure_conflict",
+        "current_structure_unavailable",
+        "session_bias_trend_fallback",
+        "direction_requires_location_and_trend",
+        "direction_family_conflict",
+        "horizon_disagreement",
+        "horizon_disagreement_research_candidate",
+        "tick_direction_disagrees",
+        "underlying_market_time_unavailable_or_stale",
+        "direction_tie_hysteresis",
+        "direction_reversal_confirmed",
+        "direction_reversal_pending",
+    }
+)
+
+
 def _direction_sources(indicators: Mapping[str, Any]) -> dict[str, Any]:
     """Project the manager's exact arbitration pair; never re-read mutable caches."""
     sources = indicators.get("_research_direction_sources")
@@ -151,6 +195,17 @@ def _direction_sources(indicators: Mapping[str, Any]) -> dict[str, Any]:
             if key in snapshot
             if (scalar := _research_scalar(snapshot[key])) is not None
         }
+        reasons = snapshot.get("direction_context_reasons")
+        if isinstance(reasons, (list, tuple)):
+            known_reasons = list(
+                dict.fromkeys(
+                    reason
+                    for reason in reasons
+                    if isinstance(reason, str) and reason in _DIRECTION_REASON_CODES
+                )
+            )
+            if known_reasons:
+                evidence["direction_context_reasons"] = known_reasons
         evidence["fresh"] = item.get("fresh") is True
         observation_bias = item.get("observation_bias")
         evidence["observation_bias"] = (
