@@ -1,6 +1,113 @@
 {
   "epoch_audit_queue": [
     {
+      "id": "research-20261229-quote-anchors-20261229",
+      "days": 1,
+      "mode": "epoch_audit",
+      "session_date": "2026-12-29",
+      "expected_uncompressed_sha256": "8394fac9dbed8a0758f90d8eae9bd9d87628cef04d2ebb0ee1a3394b1c3f969e",
+      "allow_partial_epochs": true,
+      "verify_raw_ingress": true,
+      "quote_anchors": [
+        {
+          "time": "09:51:00",
+          "side": "CE"
+        },
+        {
+          "time": "09:59:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:07:01",
+          "side": "PE"
+        },
+        {
+          "time": "10:15:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:17:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:30:02",
+          "side": "PE"
+        },
+        {
+          "time": "10:31:00",
+          "side": "PE"
+        },
+        {
+          "time": "10:56:00",
+          "side": "PE"
+        },
+        {
+          "time": "11:02:00",
+          "side": "PE"
+        },
+        {
+          "time": "11:17:00",
+          "side": "PE"
+        },
+        {
+          "time": "11:36:00",
+          "side": "PE"
+        },
+        {
+          "time": "12:07:01",
+          "side": "PE"
+        },
+        {
+          "time": "12:11:00",
+          "side": "PE"
+        },
+        {
+          "time": "12:37:00",
+          "side": "CE"
+        },
+        {
+          "time": "12:44:00",
+          "side": "PE"
+        },
+        {
+          "time": "13:02:01",
+          "side": "PE"
+        },
+        {
+          "time": "13:04:00",
+          "side": "PE"
+        },
+        {
+          "time": "13:38:01",
+          "side": "PE"
+        },
+        {
+          "time": "13:53:01",
+          "side": "CE"
+        },
+        {
+          "time": "13:54:01",
+          "side": "CE"
+        },
+        {
+          "time": "13:58:01",
+          "side": "CE"
+        },
+        {
+          "time": "14:15:42",
+          "side": "PE"
+        },
+        {
+          "time": "14:17:01",
+          "side": "PE"
+        },
+        {
+          "time": "14:20:00",
+          "side": "PE"
+        }
+      ]
+    },
+    {
       "id": "research-20261217-ten-session-epoch-20261229",
       "days": 1,
       "mode": "epoch_audit",

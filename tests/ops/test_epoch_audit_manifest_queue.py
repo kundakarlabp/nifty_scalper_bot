@@ -123,3 +123,34 @@ def test_manifest_rejects_duplicate_session_and_id_without_launch(
         )
         with pytest.raises(ValueError, match="epoch_audit_queue_invalid"):
             jobs.start_manifest_job(tmp_path, payload)
+
+
+def test_six_pinned_children_admitted_but_seventh_rejected(tmp_path, monkeypatch):
+    """An additional same-day job keeps all existing work and the hard cap."""
+    after_close = datetime.fromisoformat("2026-12-29T19:00:00+05:30")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after_close.astimezone(tz)
+
+    monkeypatch.setattr(jobs, "datetime", Clock)
+    queue = [_request(f"2026-12-{day:02d}", "a") for day in range(14, 19)]
+    today = _request("2026-12-29", "b")
+    today["quote_anchors"] = [{"time": "10:30:02", "side": "PE"}]
+    payload = {"epoch_audit_queue": [today, *queue]}
+    for item in queue:
+        _status(tmp_path, item, "partial")
+    launched = []
+
+    def launch(root, item, **kwargs):
+        launched.append(item["id"])
+        return {"state": "queued", "id": item["id"]}
+
+    monkeypatch.setattr(jobs, "start_job", launch)
+    assert jobs.start_manifest_job(tmp_path, payload)["id"] == today["id"]
+    assert launched == [today["id"]]
+    payload["epoch_audit_queue"].append(_request("2026-12-22", "c"))
+    with pytest.raises(ValueError, match="epoch_audit_queue_invalid"):
+        jobs.start_manifest_job(tmp_path, payload)
+    assert launched == [today["id"]]

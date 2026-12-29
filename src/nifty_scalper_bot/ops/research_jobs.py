@@ -380,7 +380,7 @@ def _same_request_definition(existing: dict[str, Any], request: dict[str, Any]) 
     return True
 
 
-_MAX_EPOCH_AUDIT_QUEUE = 5
+_MAX_EPOCH_AUDIT_QUEUE = 6
 _EPOCH_TERMINAL_STATES = {"completed", "partial", "failed", "blocked"}
 
 
