@@ -13,6 +13,7 @@ Runtime role:
   Pass that context to the guarded directional VOLATILE VWAP route.
   Broker-free guarded UNKNOWN evaluation is scoped to VWAPPro retest proof;
   context votes, canonical raw labels and the final execution recheck survive.
+  Valid structural uncertainty may use only the authorized native retest scope.
   Age joint direction evidence by the older participating quote.
   Preserve the runner book for denied research without a quote pull. Freeze
   the same cached option book separately for range-breakout research.
@@ -3678,6 +3679,9 @@ class StrategyManager(_BaseStrategyManager):
         indicators["regime_transition_pending"] = regime_transition_pending
         guarded_vwap = bool(regime_allowed and "regime_guarded_vwap_retest_only" in regime_reasons)
         indicators["regime_guarded_vwap_retest_only"] = guarded_vwap
+        indicators["regime_guarded_structural_context_retest"] = bool(
+            guarded_vwap and "regime_guarded_structural_context_retest" in regime_reasons
+        )
         indicators["regime_gate_allowed"] = regime_allowed
         indicators["regime_confirmed_completed_bars"] = (
             gate_decision.confirmed_completed_bars if gate_decision is not None else 0

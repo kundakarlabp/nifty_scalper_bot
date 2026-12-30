@@ -142,6 +142,7 @@ _REGIME_GATE_REASON_CODES = frozenset(
         "regime_stale",
         "regime_guarded_vwap_retest_only",
         "regime_guarded_pending_trend_retest",
+        "regime_guarded_structural_context_retest",
         "regime_unknown",
         "confidence_invalid",
         "confidence_below_floor",
@@ -254,13 +255,24 @@ def structural_ambiguity_watch_eligible(
         and proof.get("raw_reason") == "futures_structure_unconfirmed"
         and proof.get("structural_selection_policy") == "futures_led"
         and proof.get("futures_structure_status") == "structure_ambiguous"
-        and context.get("watch_unknown_status") != "futures_efficiency_only"
+        and (
+            context.get("watch_unknown_status") != "futures_efficiency_only"
+            or "regime_guarded_structural_context_retest" in reasons
+        )
         and isinstance(risk, (int, float))
         and not isinstance(risk, bool)
         and risk == 0.0
-        and context.get("regime_gate_allowed") is False
-        and reasons
-        in ({"regime_unknown"}, {"regime_unknown", "confidence_below_floor"})
+        and (
+            context.get("regime_gate_allowed") is False
+            and reasons
+            in ({"regime_unknown"}, {"regime_unknown", "confidence_below_floor"})
+            or context.get("regime_gate_allowed") is True
+            and reasons
+            == {
+                "regime_guarded_vwap_retest_only",
+                "regime_guarded_structural_context_retest",
+            }
+        )
         and all(
             isinstance(
                 failures := proof.get(f"futures_{family}_failures"), (tuple, list)

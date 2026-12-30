@@ -27,7 +27,9 @@ can wake a waiting option for reevaluation; neither marker grants admission.
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Broker-free replay
 may request a scoped VWAP retest evaluation of confirmed structural ambiguity;
-only efficiency may fail for a futures-led continuation candidate.
+only efficiency may fail for the original futures-led continuation candidate.
+The authorized LIVE retest also evaluates valid structural uncertainty,
+without inferring a confirmed directional label or bypassing native proof.
 Missing evidence and all independent safety gates remain binding. Raw EVENT and
 VOLATILE thresholds are checked at the latest observation; execution routing
 uses current safety regimes and confirmed TREND/RANGE transitions. A fresh
@@ -919,6 +921,28 @@ class MarketRegimeManager:
                     int(evidence_at),
                     f"efficiency_only_{side}",
                 )
+            if (
+                regime is MarketRegime.UNKNOWN
+                and raw.reason
+                in {
+                    "futures_structure_unconfirmed",
+                    "futures_range_evidence_unverified",
+                }
+                and raw.adjustments.get("futures_structure_status")
+                == "structure_ambiguous"
+                and all(
+                    isinstance(failures, (tuple, list)) and bool(failures)
+                    for failures in (
+                        raw.adjustments.get("futures_trend_failures"),
+                        raw.adjustments.get("futures_range_failures"),
+                    )
+                )
+            ):
+                return (
+                    "regime_early_evaluation",
+                    int(evidence_at),
+                    "structural_context_unknown",
+                )
             return None
 
     def get_raw_snapshot(self) -> RegimeSnapshot | None:
@@ -1699,6 +1723,30 @@ class MarketRegimeManager:
                         MarketRegime.LOW_ACTIVITY,
                     }
                 )
+                # Valid ambiguity is market context, not an independent proof
+                # of a bad option setup. Only the already authorized one-lot
+                # native VWAP retest may challenge this label. It must provide
+                # its own two-source direction and price/volume/book evidence.
+                structural_context_retest = bool(
+                    live_scope
+                    and context_evidence_ready
+                    and raw_regime is MarketRegime.UNKNOWN
+                    and not unknown_retest
+                    and not (
+                        raw_snapshot.adjustments.get("shadow_continuation_confirmed")
+                        is True
+                        and raw_snapshot.adjustments.get("shadow_continuation_side")
+                        != side
+                    )
+                    and side in {"CE", "PE"}
+                    and all(
+                        isinstance(failures, (tuple, list)) and bool(failures)
+                        for failures in (
+                            raw_snapshot.adjustments.get("futures_trend_failures"),
+                            raw_snapshot.adjustments.get("futures_range_failures"),
+                        )
+                    )
+                )
                 raw_side = raw_snapshot.adjustments.get("futures_structure_side")
                 pending_trend_retest = (
                     live_scope
@@ -1713,11 +1761,17 @@ class MarketRegimeManager:
                 guarded_vwap = bool(
                     strict
                     and (context or {}).get("vwap_retest_probe") is True
-                    and (unknown_retest or pending_trend_retest)
+                    and (
+                        unknown_retest
+                        or pending_trend_retest
+                        or structural_context_retest
+                    )
                 )
                 guarded_live_scope = guarded_vwap and live_scope
                 if guarded_vwap:
                     reasons.append("regime_guarded_vwap_retest_only")
+                    if structural_context_retest:
+                        reasons.append("regime_guarded_structural_context_retest")
                     if pending_trend_retest:
                         # Scoped evaluation only. The stable regime remains
                         # unchanged and receives no fake completed confirmations.

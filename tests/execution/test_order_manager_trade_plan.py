@@ -1163,7 +1163,12 @@ def test_live_entry_nonfinite_depth_quantity_fails_closed() -> None:
     assert _reject_reason(quote) == "entry_executable_depth_missing"
 
 
-def test_guarded_pilot_protected_limit_never_chases_or_falls_back(monkeypatch):
+@pytest.mark.parametrize(
+    "scope_kind", ["pending_raw_trend", "structural_context_unknown"]
+)
+def test_guarded_pilot_protected_limit_never_chases_or_falls_back(
+    monkeypatch, scope_kind
+):
     from nifty_scalper_bot.execution import order_manager_core as module
 
     monkeypatch.setattr(module, "guarded_vwap_pilot_policy_enabled", lambda: True)
@@ -1185,7 +1190,7 @@ def test_guarded_pilot_protected_limit_never_chases_or_falls_back(monkeypatch):
                 "symbol": symbol,
                 "max_ask": 100.0,
                 "breakout_floor": 98.0,
-                "kind": "pending_raw_trend",
+                "kind": scope_kind,
                 "completed_bar_timestamp": int(time.time() // 60) * 60 - 60,
             }
         },

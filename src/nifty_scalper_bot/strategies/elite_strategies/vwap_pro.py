@@ -9,6 +9,7 @@ In isolated guarded replay a completed hold may defer body-size proof to
 the mandatory prior VWAP retest and executable rebreak.
 One normalized regime and executable quote serve all continuation checks.
 Strict continuation reuses the momentum profile’s completed direction checks.
+Valid structural-context UNKNOWN uses the same guarded native retest proof.
 Explicit canonical direction confidence cannot be replaced by component values.
 Chronological thesis resets cannot rewind a newer same-session anchor.
 A cached LIVE TREND thesis can recover the latest missed completed session-VWAP
@@ -2184,6 +2185,9 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_continuation_allowed_distance_fraction": continuation_allowed_distance,
                 "vwap_continuation_proof": continuation_proof,
                 "vwap_guarded_unknown_retest": guarded_unknown,
+                "vwap_guarded_structural_context_retest": bool(
+                    guarded_unknown and indicators.get("regime_guarded_structural_context_retest") is True
+                ),
                 "vwap_guarded_pending_trend_retest": bool(guarded_retest and pilot_pending),
                 "vwap_guarded_live_symbol": symbol if guarded_retest and self._guarded_vwap_pilot else None,
                 "vwap_guarded_live_max_ask": verified_continuation_ask if guarded_retest and self._guarded_vwap_pilot else None,

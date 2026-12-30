@@ -1288,6 +1288,12 @@ def test_valid_structural_ambiguity_can_qualify_independent_watch(monkeypatch):
         ]
         == "failed"
     )
+    context["regime_gate_allowed"] = True
+    assert research.structural_ambiguity_watch_eligible(
+        context,
+        ("regime_guarded_vwap_retest_only", "regime_guarded_structural_context_retest"),
+    )
+    context["regime_gate_allowed"] = False
     for status in (
         "spot_reference_missing",
         "paired_evidence_unavailable",

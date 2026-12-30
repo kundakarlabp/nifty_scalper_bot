@@ -617,3 +617,94 @@ def test_context_only_denial_checks_actual_intrabar_safety(monkeypatch):
         decision = gate(status, risk, reason).evaluate_trade(context=context)
         assert not decision.allowed and not decision.context_only_denial
         assert decision.intrabar_safety_status == "not_evaluated"
+
+
+def test_live_structural_context_retest_requires_native_scope_and_current_safety(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    now = 1_800_000_125.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    for key, value in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ENABLE_GUARDED_VWAP_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+    }.items():
+        monkeypatch.setenv(key, value)
+    quote = {"symbol": "NSE:NIFTY", "ltp": 25000.0, "timestamp_ms": now * 1000}
+    context = {"symbol": "NFO:NIFTY2691523400CE", "vwap_retest_probe": True}
+
+    def gate(**updates):
+        mgr = MarketRegimeManager(
+            MarketRegimeDetector(),
+            datahub=SimpleNamespace(get_quote=lambda _s, **_kw: quote),
+            regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
+        )
+        for age in (125, 65):
+            stamp = now - age
+            mgr.ingest_snapshot(
+                RegimeSnapshot(
+                    "NSE:NIFTY",
+                    "unknown",
+                    0.0,
+                    "futures_structure_unconfirmed",
+                    stamp + 60,
+                    {
+                        "completed_bar_timestamp": stamp,
+                        "completed_reference_price": 25000.0,
+                        "intrabar_event_move_points": 35.0,
+                        "structural_selection_policy": "futures_led",
+                        "futures_structure_status": "structure_ambiguous",
+                        "futures_trend_failures": ("efficiency", "displacement"),
+                        "futures_range_failures": ("center_crossings",),
+                        "volatility_risk_confidence": 0.0,
+                        **updates,
+                    },
+                )
+            )
+        return mgr
+
+    mgr = gate()
+    stable = mgr.get_latest_snapshot()
+    decision = mgr.evaluate_trade(context=context)
+    assert decision.allowed, decision.reasons
+    assert "regime_guarded_structural_context_retest" in decision.reasons
+    assert decision.intrabar_safety_status == "clear"
+    assert decision.confirmed_completed_bars == 0
+    assert mgr.get_latest_snapshot() is stable
+    assert mgr.get_directional_evaluation_generation() == (
+        "regime_early_evaluation",
+        int(now - 65),
+        "structural_context_unknown",
+    )
+    assert not mgr.can_trade(context={"symbol": context["symbol"]})
+    assert mgr.can_trade(
+        context=context,
+        expected_regime="UNKNOWN",
+        expected_completed_bar_timestamp=now - 65,
+    )
+    assert not mgr.can_trade(
+        context=context,
+        expected_regime="UNKNOWN",
+        expected_completed_bar_timestamp=now - 125,
+    )
+    for change in (
+        {"futures_structure_status": "paired_evidence_unavailable"},
+        {"volatility_risk_confidence": 0.2},
+        {"futures_range_failures": ()},
+    ):
+        assert not gate(**change).can_trade(context=context)
+    quote["timestamp_ms"] = (now - 10) * 1000
+    assert not mgr.can_trade(context=context)
+    quote.update(timestamp_ms=now * 1000, ltp=25040.0)
+    assert not mgr.can_trade(context=context)
+    assert "regime_block_intrabar_spot_shock" in mgr.get_filter_reasons()
+    quote["ltp"] = 25000.0
+    assert not mgr.can_trade(context=context)
