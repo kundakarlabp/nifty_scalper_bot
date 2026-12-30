@@ -96,3 +96,41 @@ def test_retry_max_is_compatibility_only_and_never_resubmits() -> None:
         assert calls == [("MIS", "IOC", "regular")]
         assert len(result.attempts) == 1
         assert result.attempts[0].attempt == 1
+
+
+def test_failed_exit_diagnostics_do_not_report_a_retry(caplog) -> None:
+    with caplog.at_level(logging.WARNING):
+        result, calls = _route(time(14, 30), "MIS", (False, None, "read timeout"))
+
+    assert not result.ok
+    assert len(calls) == 1
+    events = [getattr(record, "event", None) for record in caplog.records]
+    assert "plan_and_send_exit_failed" in events
+    assert "plan_and_send_exit_retry" not in events
+    assert not any("exit_retry" in record.getMessage() for record in caplog.records)
+
+
+def test_failed_exit_preserves_known_owner_codes_without_logging_secrets(
+    caplog,
+) -> None:
+    for code in (
+        "native_exit_owner_blocked",
+        "native_exit_order_not_registered",
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.ERROR):
+            result, calls = _route(time(14, 30), "MIS", (False, None, code))
+        assert not result.ok
+        assert len(calls) == 1
+        failed = [
+            record
+            for record in caplog.records
+            if getattr(record, "event", None) == "plan_and_send_exit_failed"
+        ]
+        assert len(failed) == 1
+        assert failed[0].submission_error == code
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        _route(time(14, 30), "MIS", (False, None, "access_token=SECRET_VALUE"))
+    assert "SECRET_VALUE" not in caplog.text

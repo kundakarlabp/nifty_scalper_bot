@@ -25,6 +25,8 @@ Runtime role:
   record structural-context and original efficiency-only scope separately.
   Test a preferred candidate's materialized risk before discarding alternatives;
   a cash-only readiness observation cannot establish entry affordability.
+  Preserve zero ATM distance in the single-candidate screen and reject a
+  replacement that loses its final contract proof without reusing a failed plan.
   Retain original strategy-owned setup provenance on candidate selection blocks.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
@@ -19780,15 +19782,22 @@ class StrategyRunner:
                 signal_symbol = normalize_symbol(signal.symbol)
                 selected_ce = self._selected_option_symbol_for_side("CE", metadata)
                 selected_pe = self._selected_option_symbol_for_side("PE", metadata)
-                strike_distance = float(
-                    metadata.get("strike_distance_from_atm") or 999.0
-                )
+                distance_raw = metadata.get("strike_distance_from_atm")
+                try:
+                    strike_distance = (
+                        float(distance_raw) if distance_raw is not None else None
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    strike_distance = None
                 selected_or_near = (
                     signal_symbol in {selected_ce, selected_pe}
                     or bool(metadata.get("is_selected_option"))
-                    or strike_distance
-                    <= float(
-                        os.getenv("PREMIUM_FALLBACK_MAX_STRIKE_DISTANCE", "100") or 100
+                    or (
+                        strike_distance is not None
+                        and math.isfinite(strike_distance)
+                        and 0 <= strike_distance <= float(
+                            os.getenv("PREMIUM_FALLBACK_MAX_STRIKE_DISTANCE", "100") or 100
+                        )
                     )
                 )
                 quote_fresh = self._is_option_symbol_tick_fresh(
@@ -19880,7 +19889,12 @@ class StrategyRunner:
                     if distance_raw is None and strike and atm:
                         strike_distance = abs(strike - atm)
                     else:
-                        strike_distance = float(distance_raw or 999.0)
+                        try:
+                            strike_distance = (
+                                float(distance_raw) if distance_raw is not None else None
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            strike_distance = None
                     is_selected = (
                         bool(lone.get("is_selected_option"))
                         or lone_symbol == selected_symbol
@@ -19973,10 +19987,13 @@ class StrategyRunner:
                         and is_fresh
                         and tradable
                         and premium_ok
-                        and strike_distance
-                        <= float(
-                            os.getenv("PREMIUM_FALLBACK_MAX_STRIKE_DISTANCE", "100")
-                            or 100
+                        and (
+                            strike_distance is not None
+                            and math.isfinite(strike_distance)
+                            and 0 <= strike_distance <= float(
+                                os.getenv("PREMIUM_FALLBACK_MAX_STRIKE_DISTANCE", "100")
+                                or 100
+                            )
                         )
                     ):
                         basket_details = {
@@ -20291,7 +20308,17 @@ class StrategyRunner:
                                 **replacement_policy,
                             },
                         )
-                        selected_symbol = original_symbol
+                        # The preferred contract already failed the capital
+                        # selection (or another binding check). A replacement
+                        # that changes before submission cannot revive it.
+                        return _reject_after_dedup(
+                            reason="candidate_replacement_changed",
+                            details={
+                                "original_symbol": original_symbol,
+                                "candidate_symbol": selected_symbol,
+                                "replacement_blocker": replacement_blocked_reason,
+                            },
+                        )
                     else:
                         metadata["_runner_approved_replacement_symbol"] = (
                             selected_symbol
