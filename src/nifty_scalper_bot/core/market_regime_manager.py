@@ -19,6 +19,8 @@ An overdue alignment refresh stays fail-closed; a newly published UNKNOWN
 snapshot supersedes the expired wait without concealing missing evidence.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
+A valid contextual denial separately evaluates the current intrabar spot hazard;
+its context-only proof is evaluation evidence, not order permission.
 Accepted directional evidence or a newly published guarded retest candidate
 can wake a waiting option for reevaluation; neither marker grants admission.
 
@@ -76,6 +78,13 @@ logger = get_logger(__name__)
 
 # The observed spot/futures close publication race is sub-two-second.
 _VOLUME_ALIGNMENT_GRACE_SECONDS = 2.0
+_CONTEXT_RESTRICTIONS = frozenset(
+    {
+        "regime_unknown",
+        "confidence_below_floor",
+        "regime_transition_unconfirmed",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -92,6 +101,9 @@ class RegimeDecision:
     raw_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
     stable_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
     confirmed_completed_bars: int = 0
+    # An independently assessed, non-admitting market-context decision.
+    context_only_denial: bool = False
+    intrabar_safety_status: str = "not_evaluated"
 
 
 @dataclass(slots=True)
@@ -1481,6 +1493,8 @@ class MarketRegimeManager:
             reasons: list[str] = []
             guarded_vwap = False
             guarded_live_scope = False
+            context_evidence_ready = False
+            intrabar_status = "not_evaluated"
             allowed = True
             now = time.time()
             if strict and pending_volume_bar is not None:
@@ -1595,6 +1609,36 @@ class MarketRegimeManager:
                     and math.isfinite(value)
                     and value > 0
                     for value in (reference, shock_limit)
+                )
+                structure_status = raw_snapshot.adjustments.get(
+                    "futures_structure_status"
+                )
+                # A valid model uncertainty is different from missing inputs.
+                # Do not infer readiness solely from a zero volatility reserve.
+                context_evidence_ready = bool(
+                    strict
+                    and canonical_nifty_option_symbol((context or {}).get("symbol"))
+                    is not None
+                    and current_bar
+                    and hazard_reference_ready
+                    and risk_free
+                    and raw_snapshot.symbol == self._indicator_symbol
+                    and raw_snapshot.adjustments.get("structural_selection_policy")
+                    == "futures_led"
+                    and stable_snapshot is not None
+                    and stable_regime
+                    in {MarketRegime.TREND, MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                    and (
+                        raw_regime in {MarketRegime.TREND, MarketRegime.RANGE}
+                        and structure_status == raw_regime.value
+                        or raw_regime is MarketRegime.UNKNOWN
+                        and raw_snapshot.reason
+                        in {
+                            "futures_structure_unconfirmed",
+                            "futures_range_evidence_unverified",
+                        }
+                        and structure_status == "structure_ambiguous"
+                    )
                 )
                 live_scope = (
                     live_retest
@@ -1756,10 +1800,17 @@ class MarketRegimeManager:
                 ):
                     allowed = False
                     reasons.append("regime_block_independent_volatile")
-            if strict and allowed and raw_snapshot is not None:
+            context_probe = bool(
+                not allowed
+                and context_evidence_ready
+                and reasons
+                and set(reasons) <= _CONTEXT_RESTRICTIONS
+            )
+            if strict and (allowed or context_probe) and raw_snapshot is not None:
                 # Quote-only protection: never publish a directional snapshot,
                 # reset hysteresis or let a stale tick create a shock.
                 intrabar_quote_current = False
+                intrabar_status = "unavailable"
                 get_quote = getattr(self.datahub, "get_quote", None)
                 reference = raw_snapshot.adjustments.get("completed_reference_price")
                 limit = raw_snapshot.adjustments.get("intrabar_event_move_points")
@@ -1808,8 +1859,11 @@ class MarketRegimeManager:
                         # Wait for a completed observation covering the event.
                         shock_pending = self._last_intrabar_shock_at >= evidence_at + 60
                     if shock_pending:
+                        intrabar_status = "shock"
                         allowed = False
                         reasons.append("regime_block_intrabar_spot_shock")
+                    elif intrabar_quote_current:
+                        intrabar_status = "clear"
                 if guarded_live_scope and not intrabar_quote_current:
                     allowed = False
                     reasons.append("regime_guarded_live_intrabar_quote_unavailable")
@@ -1845,6 +1899,8 @@ class MarketRegimeManager:
                 raw_snapshot=raw_snapshot,
                 stable_snapshot=stable_snapshot,
                 confirmed_completed_bars=confirmed_completed_bars,
+                context_only_denial=context_probe and intrabar_status == "clear",
+                intrabar_safety_status=intrabar_status,
             )
             self._record_decision(decision, record_decision)
             self._emit_decision_log(

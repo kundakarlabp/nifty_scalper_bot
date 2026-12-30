@@ -1133,6 +1133,8 @@ def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(cap
             "futures_trend_failures": ("efficiency",),
             "futures_range_failures": ("displacement", "center_crossings"),
             "volatility_risk_confidence": 0.0,
+            "context_only_denial": True,
+            "intrabar_safety_status": "clear",
         },
         "bid": 99.0,
         "ask": 100.0,
@@ -1155,6 +1157,8 @@ def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(cap
         "risk": "not_evaluated",
         "execution": "not_evaluated",
     }
+    assert record["regime_research_proof"]["context_only_denial"] is True
+    assert record["regime_research_proof"]["intrabar_safety_status"] == "clear"
     predicates = record["regime_research_proof"]["structural_predicates"]
     assert predicates["trend"]["efficiency"] == "failed"
     assert predicates["trend"]["displacement"] == "passed"

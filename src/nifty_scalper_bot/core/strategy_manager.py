@@ -19,6 +19,7 @@ Runtime role:
   Share shadow metadata extraction across allowed and denied contexts.
   Preserve atomic gate denials and simultaneous routing checks in research-only
   observations, with unevaluated stages explicit; never synthesize permission.
+  Forward canonical context-only denial and independent intrabar safety status.
   Evaluate a local premium watch during raw TREND confirmation without order permission.
   Preserve a separately labelled same-horizon direction watch when the
   session location conflicts; it never authorizes an executable bias.
@@ -3011,6 +3012,8 @@ class StrategyManager(_BaseStrategyManager):
             "stable_regime": stable.regime if isinstance(stable, RegimeSnapshot) and isinstance(stable.regime, str) else None,
             "stable_updated_at": finite_number(stable.updated_at) if isinstance(stable, RegimeSnapshot) else None,
             "gate_decided_at": finite_number(gate_decision.decided_at),
+            "context_only_denial": gate_decision.context_only_denial,
+            "intrabar_safety_status": gate_decision.intrabar_safety_status,
             **{
                 key: adjustments[key]
                 for key in ("structural_selection_policy", "futures_structure_status", "futures_trend_failures", "futures_range_failures")

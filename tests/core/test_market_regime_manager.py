@@ -546,3 +546,74 @@ def test_live_guarded_retest_is_scoped_current_and_preserves_stable_state(
     assert not manager.can_trade(context=context)
     monkeypatch.setattr(time, "time", lambda: now + 60)
     assert manager.get_directional_evaluation_generation() is None
+
+
+def test_context_only_denial_checks_actual_intrabar_safety(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 1_800_000_125.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
+    quote = {"symbol": "NSE:NIFTY", "ltp": 25000.0, "timestamp_ms": now * 1000}
+    context = {"component": "strategy_manager", "symbol": "NFO:NIFTY2691523400CE"}
+
+    def gate(status, risk=0.0, reason="futures_structure_unconfirmed"):
+        manager = MarketRegimeManager(
+            MarketRegimeDetector(),
+            datahub=SimpleNamespace(get_quote=lambda _s, **_kw: quote),
+            regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
+        )
+        for age in (125, 65):
+            stamp = now - age
+            manager.ingest_snapshot(
+                RegimeSnapshot(
+                    "NSE:NIFTY",
+                    "unknown",
+                    0.0,
+                    reason,
+                    stamp + 60,
+                    {
+                        "completed_bar_timestamp": stamp,
+                        "completed_reference_price": 25000.0,
+                        "intrabar_event_move_points": 35.0,
+                        "structural_selection_policy": "futures_led",
+                        "futures_structure_status": status,
+                        "futures_trend_failures": ("efficiency", "displacement"),
+                        "futures_range_failures": ("center_crossings",),
+                        "volatility_risk_confidence": risk,
+                    },
+                )
+            )
+        return manager
+
+    manager = gate("structure_ambiguous")
+    decision = manager.evaluate_trade(context=context)
+    assert not decision.allowed
+    assert decision.context_only_denial
+    assert decision.intrabar_safety_status == "clear"
+    assert decision.confirmed_completed_bars == 0
+
+    quote["timestamp_ms"] = (now - 10) * 1000
+    decision = manager.evaluate_trade(context=context)
+    assert not decision.allowed and not decision.context_only_denial
+    assert decision.intrabar_safety_status == "unavailable"
+
+    quote.update(timestamp_ms=now * 1000, ltp=25040.0)
+    decision = manager.evaluate_trade(context=context)
+    assert not decision.allowed and not decision.context_only_denial
+    assert decision.intrabar_safety_status == "shock"
+    assert "regime_block_intrabar_spot_shock" in decision.reasons
+    quote["ltp"] = 25000.0
+    decision = manager.evaluate_trade(context=context)
+    assert decision.intrabar_safety_status == "shock"
+    assert not decision.context_only_denial
+
+    for status, risk, reason in (
+        ("paired_evidence_unavailable", 0.0, "futures_structure_unconfirmed"),
+        ("structure_ambiguous", 0.2, "futures_structure_unconfirmed"),
+        ("structure_ambiguous", 0.0, "insufficient_regime_features"),
+    ):
+        decision = gate(status, risk, reason).evaluate_trade(context=context)
+        assert not decision.allowed and not decision.context_only_denial
+        assert decision.intrabar_safety_status == "not_evaluated"

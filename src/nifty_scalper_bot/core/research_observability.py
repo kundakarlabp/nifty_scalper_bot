@@ -6,6 +6,7 @@ and its producer-owned reason codes, signed local RANGE-breakout direction/book
 observations without permission to enter,
 and selected-option volume parity in journald. Preserve atomic gate denials
 and owner-evaluated structural predicates, distinguishing unevaluated stages.
+Preserve independently verified context-only denial and intrabar hazard status.
 For a pending raw TREND, independently qualify a bounded, non-order local
 pullback watch, including a separately labelled local-horizon conflict and
 one recovery observation after an initially unready sample. For aligned TREND
@@ -190,6 +191,18 @@ def _project_regime_proof(proof: Any) -> dict[str, Any]:
             "gate_decided_at",
         )
     }
+    record["context_only_denial"] = (
+        proof.get("context_only_denial")
+        if type(proof.get("context_only_denial")) is bool
+        else None
+    )
+    intrabar_status = proof.get("intrabar_safety_status")
+    record["intrabar_safety_status"] = (
+        intrabar_status
+        if isinstance(intrabar_status, str)
+        and intrabar_status in {"clear", "shock", "unavailable", "not_evaluated"}
+        else None
+    )
     status = proof.get("futures_structure_status")
     record["futures_structure_status"] = (
         status
