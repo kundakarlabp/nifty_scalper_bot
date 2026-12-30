@@ -445,6 +445,7 @@ def test_live_guarded_retest_is_scoped_current_and_preserves_stable_state(
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     monkeypatch.setenv("ENABLE_LIVE", "true")
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.setenv("REGIME_CONTEXT_ONLY_LIVE", "false")
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     for flag in (
         "PAPER__ENABLED",
@@ -630,6 +631,7 @@ def test_live_structural_context_retest_requires_native_scope_and_current_safety
         "EXECUTION_MODE": "LIVE",
         "ENABLE_LIVE": "true",
         "ENABLE_GUARDED_VWAP_LIVE": "true",
+        "REGIME_CONTEXT_ONLY_LIVE": "false",
         "ALLOW_REAL_BROKER": "true",
         "PAPER__ENABLED": "false",
         "PAPER_MODE": "false",
@@ -799,3 +801,89 @@ def test_context_only_live_decision_uses_safety_not_label(monkeypatch, regime):
     assert not mgr.can_trade(context=final)
     monkeypatch.setenv("REGIME_CONTEXT_ONLY_LIVE", "false")
     assert not gate().can_trade(context=final)
+
+
+@pytest.mark.parametrize(
+    "unsafe_evidence",
+    [
+        {"futures_context_data_ready": False},
+        {"futures_context_hazard": True},
+        {"volatility_risk_confidence": 0.2},
+        {"volatility_risk_confidence": None},
+    ],
+)
+def test_live_context_request_cannot_fall_back_to_legacy_label(
+    monkeypatch, unsafe_evidence
+) -> None:
+    from types import SimpleNamespace
+
+    now = 1_800_000_125.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    for key, value in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+    }.items():
+        monkeypatch.setenv(key, value)
+    quote = {"symbol": "NSE:NIFTY", "ltp": 25000.0, "timestamp_ms": now * 1000}
+    manager = MarketRegimeManager(
+        MarketRegimeDetector(),
+        datahub=SimpleNamespace(get_quote=lambda _s, **_kw: quote),
+        regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
+        transition_confirmations=2,
+    )
+    for offset in (185, 125, 65):
+        stamp = now - offset
+        evidence = {
+            "completed_bar_timestamp": stamp,
+            "completed_reference_price": 25000.0,
+            "intrabar_event_move_points": 35.0,
+            "structural_selection_policy": "futures_led",
+            "futures_context_data_ready": True,
+            "futures_context_hazard": False,
+            "volatility_risk_confidence": 0.0,
+        }
+        if offset == 65:
+            evidence.update(unsafe_evidence)
+        manager.ingest_snapshot(
+            RegimeSnapshot("NSE:NIFTY", "trend", 0.8, "context", stamp + 60, evidence)
+        )
+    assert manager.get_latest_snapshot().regime == "trend"
+    decision = manager.evaluate_trade(
+        context={"symbol": "NFO:NIFTY2691523400CE", "context_only_live": True}
+    )
+    assert not decision.allowed, decision.reasons
+    # The stable label must not mask a same-bar safety readiness change.
+    assert manager.get_directional_evaluation_generation() is None
+    recovered = {
+        "completed_bar_timestamp": now - 65,
+        "completed_reference_price": 25000.0,
+        "intrabar_event_move_points": 35.0,
+        "structural_selection_policy": "futures_led",
+        "futures_context_data_ready": True,
+        "futures_context_hazard": False,
+        "volatility_risk_confidence": 0.0,
+    }
+    manager.ingest_snapshot(
+        RegimeSnapshot("NSE:NIFTY", "trend", 0.8, "context", now - 4, recovered)
+    )
+    assert manager.get_directional_evaluation_generation() is not None
+    assert manager.can_trade(
+        context={"symbol": "NFO:NIFTY2691523400CE", "context_only_live": True}
+    )
+
+
+def test_required_context_proof_cannot_be_bypassed_by_legacy_mode(monkeypatch) -> None:
+    monkeypatch.setenv("REGIME_CONTEXT_ONLY_LIVE", "false")
+    manager = MarketRegimeManager(MarketRegimeDetector())
+    manager.set_regime_filter_bypass(True)
+    assert manager.can_trade()
+    decision = manager.evaluate_trade(context={"context_only_required": True})
+    assert not decision.allowed
+    assert "regime_context_safety_revalidation_failed" in decision.reasons

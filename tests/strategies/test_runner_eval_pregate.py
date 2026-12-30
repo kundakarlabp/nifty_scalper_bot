@@ -475,6 +475,7 @@ def test_pairing_hold_does_not_retry_when_only_confirmation_disappears(
         "regime_unknown",
         "regime_transition_unconfirmed",
         "regime_volume_alignment_pending",
+        "regime_context_safety_revalidation_failed",
     ],
 )
 def test_selected_option_retries_on_guarded_pending_raw_trend_before_confirmation(
@@ -486,6 +487,7 @@ def test_selected_option_retries_on_guarded_pending_raw_trend_before_confirmatio
     monkeypatch.setenv("ENABLE_LIVE", "true")
     monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "true")
+    monkeypatch.setenv("REGIME_CONTEXT_ONLY_LIVE", "false")
     for flag in (
         "PAPER__ENABLED",
         "PAPER_MODE",

@@ -33,7 +33,8 @@ Runtime role:
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
   Fresh frozen direction is resolved before canonical candidate eligibility.
   Retry selected options on new underlying evidence or freshly confirmed
-  directional regime after a recoverable context gate, including quiet recovery.
+  directional regime after a recoverable context gate, including newly
+  published paired safety proof on the same completed bar.
   Loss of a confirmation alone never schedules a pairing retry.
 - Exposes inspect_recent_canonical_history for a bounded, read-only OHLCV
   check of latest completed MDM, runner and indicator candles after reseeding;
@@ -12766,6 +12767,7 @@ class StrategyRunner:
                 "regime_unknown",
                 "regime_low_activity",
                 "regime_completed_evidence_unavailable_or_stale",
+                "regime_context_safety_revalidation_failed",
             }
             and (new_confirmation or new_early_evaluation)
             and self._is_selected_option_symbol(symbol_norm)
