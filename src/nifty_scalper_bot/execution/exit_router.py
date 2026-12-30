@@ -7,7 +7,7 @@ Responsibilities:
 Boundaries: The caller owns position truth and reconciles filled exits.
 Safety: Timeout or rejection never authorizes another reducing order;
 AMO is not an immediate flatten after the exchange has closed.
-Failed submissions are reported without implying a retry was made.
+Failed submissions retain bounded owner codes without implying a retry.
 """
 
 from __future__ import annotations
@@ -165,17 +165,32 @@ def plan_and_send_exit(
         )
         return ExitResult(True, order_id, BrokerReject.UNKNOWN, attempts)
     reason = parse_broker_error(error_text)
+    # Preserve the canonical caller's distinct ownership failures without
+    # copying arbitrary broker exception text (which can contain secrets).
+    submission_error = (
+        error_text
+        if error_text
+        in {
+            "native_exit_owner_blocked",
+            "native_exit_order_not_registered",
+        }
+        else None
+    )
     # Neither a timeout nor a broker rejection proves the first order
     # was absent. Canonical reconciliation must precede any replacement.
     logger.error(
-        "Failure in plan_and_send_exit: not_confirmed reason=%s attempts=%s",
+        "Failure in plan_and_send_exit: not_confirmed reason=%s attempts=%s "
+        "submission_error=%s",
         reason.value,
         len(attempts),
+        submission_error,
         extra={
             "event": "plan_and_send_exit_failed",
             "symbol": symbol,
             "attempts": len(attempts),
             "reason": reason.value,
+            "submission_error": submission_error,
+            "error_text_present": bool(error_text),
         },
     )
     return ExitResult(False, None, reason, attempts)
