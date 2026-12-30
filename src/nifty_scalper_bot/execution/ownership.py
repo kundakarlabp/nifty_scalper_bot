@@ -6,6 +6,8 @@ Key responsibilities:
     - Preserve a compatibility fallback for noncanonical external test doubles.
     - Resolve live-mode consistently before durable bracket-state enforcement.
     - Surface position/reconciliation lifecycle blockers to the native entry gate.
+    - Read the OrderManager's canonical position owner; fail closed on missing
+      or failed LIVE position-safety evidence.
     - Keep active virtual brackets supplied with fresh canonical market data.
     - Forward the original protection tick to read-only full-lot research
       without introducing another quote cache or stop authority.
@@ -59,6 +61,10 @@ def _running_under_test_harness() -> bool:
 
 
 def _order_manager_position_manager(order_manager: Any) -> Any | None:
+    # OrderManager owns its PositionManager as _positions. Compatibility
+    # aliases must never shadow that canonical live owner.
+    if hasattr(order_manager, "_positions"):
+        return getattr(order_manager, "_positions", None)
     for name in ("_position_manager", "position_manager", "positions"):
         value = getattr(order_manager, name, None)
         if value is not None:
@@ -70,28 +76,23 @@ def _call_blocker(source: Any, method_name: str) -> Any | None:
     method = getattr(source, method_name, None)
     if not callable(method):
         return None
-    try:
-        return method()
-    except TypeError:
-        return None
+    return method()
 
 
 def _call_sequence(source: Any, names: Sequence[str]) -> list[Any]:
     for name in names:
         method = getattr(source, name, None)
         if callable(method):
-            try:
-                value = method()
-            except Exception:
-                continue
+            value = method()
+            if value is None:
+                raise TypeError(f"{name} returned no position snapshot")
         else:
             value = getattr(source, name, None)
         if value is None:
             continue
-        try:
-            return list(value)
-        except TypeError:
-            continue
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(f"{name} returned an invalid position snapshot")
+        return list(value)
     return []
 
 
@@ -120,6 +121,12 @@ def _synthetic_position_blocker(position_manager: Any) -> dict[str, Any] | None:
         position_manager,
         ("get_open_positions", "get_all_positions", "open_positions"),
     )
+    if any(
+        not isinstance(getattr(position, "symbol", None), str)
+        or not str(position.symbol).strip()
+        for position in positions
+    ):
+        raise TypeError("position snapshot contains an invalid position")
     unmanaged = [
         getattr(position, "symbol", None)
         for position in positions
@@ -735,8 +742,13 @@ class BoundBracketManager(RuntimeBracketManager):
         position_manager = _order_manager_position_manager(
             getattr(self, "order_manager", None)
         )
+        live = self._is_live_execution()
         if position_manager is None:
-            return None
+            return (
+                _block("position_safety_evidence_unavailable", source="order_manager")
+                if live
+                else None
+            )
 
         post_pnl_methods = (
             "current_position_reconciliation_blocker",
@@ -748,13 +760,46 @@ class BoundBracketManager(RuntimeBracketManager):
             "unresolved_terminal_summary",
             "get_open_positions",
         )
-
-        for method_name in (
+        blocker_methods = (
             "current_entry_protection_blocker",
             "current_pnl_reconciliation_blocker",
             *post_pnl_methods,
-        ):
-            reason = _call_blocker(position_manager, method_name)
+        )
+        if live:
+            missing = [
+                name
+                for name in (
+                    *blocker_methods,
+                    "unresolved_terminal_summary",
+                    "get_open_positions",
+                )
+                if not callable(getattr(position_manager, name, None))
+            ]
+            if missing:
+                return _block(
+                    "position_safety_evidence_unavailable",
+                    source="position_manager",
+                    missing_methods=missing,
+                )
+
+        for method_name in blocker_methods:
+            try:
+                reason = _call_blocker(position_manager, method_name)
+                if (
+                    live
+                    and reason is not None
+                    and (not isinstance(reason, str) or not reason.strip())
+                ):
+                    return _block(
+                        "position_safety_evidence_unavailable",
+                        source=method_name,
+                    )
+            except Exception as exc:  # noqa: BLE001 - safety provider must fail closed
+                return _block(
+                    "entry_blocker_provider_error",
+                    source=method_name,
+                    provider_error_type=type(exc).__name__,
+                )
             if not reason:
                 continue
             if (
@@ -770,8 +815,17 @@ class BoundBracketManager(RuntimeBracketManager):
 
         summary_getter = getattr(position_manager, "unresolved_terminal_summary", None)
         if callable(summary_getter):
-            with suppress(Exception):
+            try:
                 summary = summary_getter()
+                if live and (
+                    not isinstance(summary, Mapping)
+                    or type(summary.get("count")) is not int
+                    or summary["count"] < 0
+                ):
+                    return _block(
+                        "position_safety_evidence_unavailable",
+                        source="unresolved_terminal_summary",
+                    )
                 if isinstance(summary, Mapping) and int(summary.get("count") or 0) > 0:
                     return _block(
                         "unresolved_terminal_order",
@@ -779,8 +833,21 @@ class BoundBracketManager(RuntimeBracketManager):
                         unresolved_terminal_count=int(summary.get("count") or 0),
                         oldest_unresolved_terminal_age_s=summary.get("oldest_age_s"),
                     )
+            except Exception as exc:  # noqa: BLE001 - unknown is not clear
+                return _block(
+                    "entry_blocker_provider_error",
+                    source="unresolved_terminal_summary",
+                    provider_error_type=type(exc).__name__,
+                )
 
-        return _synthetic_position_blocker(position_manager)
+        try:
+            return _synthetic_position_blocker(position_manager)
+        except Exception as exc:  # noqa: BLE001 - unknown is not an empty book
+            return _block(
+                "entry_blocker_provider_error",
+                source="position_manager_positions",
+                provider_error_type=type(exc).__name__,
+            )
 
 
 class SymbolLifecycleClassification(str, Enum):
