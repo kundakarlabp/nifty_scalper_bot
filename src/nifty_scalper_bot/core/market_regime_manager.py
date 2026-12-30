@@ -21,9 +21,9 @@ One refresh loop coalesces observed underlying-close requests with periodic fall
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 A valid contextual denial separately evaluates the current intrabar spot hazard;
 its context-only proof is evaluation evidence, not order permission.
-Explicit LIVE context requests route on verified paired data and independent
-current hazard proof instead of categorical labels; native strategy, risk and
-final same-bar safety checks still own trade eligibility.
+Explicit LIVE context requests require verified paired data and independent
+current hazard proof; they cannot fall back to legacy label-based admission.
+Native strategy, risk and final same-bar safety checks own trade eligibility.
 Accepted directional evidence or a newly published guarded retest candidate
 can wake a waiting option for reevaluation; neither marker grants admission.
 
@@ -881,7 +881,12 @@ class MarketRegimeManager:
                 or evidence_at % 60 != 0
             ):
                 return None
-            if raw is stable and regime in {MarketRegime.TREND, MarketRegime.RANGE}:
+            context_live = regime_context_only_live_enabled()
+            if (
+                not context_live
+                and raw is stable
+                and regime in {MarketRegime.TREND, MarketRegime.RANGE}
+            ):
                 return ("regime_confirmation", int(evidence_at), regime.value)
 
             # This is a bounded scheduling hint for the existing guarded route,
@@ -889,7 +894,7 @@ class MarketRegimeManager:
             now = time.time()
             risk = raw.adjustments.get("volatility_risk_confidence")
             if (
-                regime_context_only_live_enabled()
+                context_live
                 and raw.adjustments.get("structural_selection_policy") == "futures_led"
                 and raw.adjustments.get("futures_context_data_ready") is True
                 and raw.adjustments.get("futures_context_hazard") is False
@@ -906,11 +911,21 @@ class MarketRegimeManager:
                     MarketRegime.LOW_ACTIVITY,
                 }
             ):
+                if raw is stable and regime in {MarketRegime.TREND, MarketRegime.RANGE}:
+                    return (
+                        "regime_confirmation",
+                        int(evidence_at),
+                        f"{regime.value}:context_safety_ready",
+                    )
                 return (
                     "regime_early_evaluation",
                     int(evidence_at),
                     "context_safety_ready",
                 )
+            # A label alone cannot wake a LIVE context-only evaluation. A later
+            # same-bar publication of paired safety proof changes the marker.
+            if context_live:
+                return None
             if (
                 not guarded_vwap_pilot_policy_enabled()
                 or stable is None
@@ -1512,6 +1527,14 @@ class MarketRegimeManager:
             snapshot: RegimeSnapshot | None
             raw_snapshot: RegimeSnapshot | None
             bypass: bool
+            context_requested = bool(
+                (context or {}).get("context_only_live") is True
+                and regime_context_only_live_enabled()
+            )
+            context_required = bool(
+                context_requested
+                or (context or {}).get("context_only_required") is True
+            )
             with self._lock:
                 snapshot = self.get_execution_snapshot()
                 raw_snapshot = self._raw_current
@@ -1519,7 +1542,7 @@ class MarketRegimeManager:
                 strict = (
                     self._indicator_settings.get("require_completed_evidence") is True
                 )
-                bypass = self._bypass and not strict
+                bypass = self._bypass and not strict and not context_required
                 pending_volume_bar = self._pending_volume_bar
             if bypass:
                 bypass_reasons = ("bypass_enabled",)
@@ -2012,11 +2035,15 @@ class MarketRegimeManager:
                     if intrabar_status != "shock":
                         reasons.append("regime_context_live_intrabar_quote_unavailable")
 
-            if (context or {}).get(
-                "context_only_required"
-            ) is True and not context_only_live:
+            # A requested LIVE context decision must never silently revert to
+            # legacy label-based admission when its independent proof is absent.
+            # This is also required on the final same-bar revalidation path.
+            if context_required and not context_only_live:
                 allowed = False
-                reasons.append("regime_context_safety_revalidation_failed")
+                # The strategy journal records the first reason. Keep the
+                # actual veto ahead of nonblocking guarded-scope annotations
+                # so a later same-bar safety recovery can trigger reevaluation.
+                reasons.insert(0, "regime_context_safety_revalidation_failed")
             if context:
                 reasons.extend(
                     [f"ctx_{key}" for key in context.keys() if isinstance(key, str)]
