@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy/scripts/recover_failed_live_startup.sh"
@@ -64,3 +67,68 @@ def test_broker_fail_closed_proofs_precede_restart() -> None:
     assert source.index("os.replace(temporary, proof)") < source.index(
         'bash "$release_file" --auto'
     )
+
+
+@pytest.mark.parametrize(
+    ("health", "expected"),
+    [
+        ({"status": "starting", "primary_blocker": "startup_incomplete"}, True),
+        (
+            {
+                "status": "blocked",
+                "ready": False,
+                "primary_blocker": "broker_balance_unavailable",
+                "blockers": ["broker_balance_unavailable", "startup_failed"],
+            },
+            True,
+        ),
+        (
+            {
+                "status": "blocked",
+                "ready": True,
+                "primary_blocker": "broker_balance_unavailable",
+                "blockers": ["broker_balance_unavailable", "startup_failed"],
+            },
+            False,
+        ),
+        (
+            {
+                "status": "blocked",
+                "ready": False,
+                "primary_blocker": "broker_balance_unavailable",
+                "blockers": [
+                    "broker_balance_unavailable",
+                    "startup_failed",
+                    "unprotected_broker_position",
+                ],
+            },
+            False,
+        ),
+        (
+            {
+                "status": "blocked",
+                "ready": False,
+                "primary_blocker": "broker_authentication_invalid",
+                "blockers": ["broker_authentication_invalid", "startup_failed"],
+            },
+            False,
+        ),
+    ],
+)
+def test_bootstrap_trading_status_contract(health, expected) -> None:
+    """Exercise the actual assertion without contacting the broker or writing proof."""
+    source = (
+        SCRIPT.read_text(encoding="utf-8")
+        .split("<<'PY_RECOVER'\n", 1)[1]
+        .split("\nPY_RECOVER", 1)[0]
+    )
+    assertions = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assert)
+        and isinstance(node.msg, ast.Constant)
+        and node.msg.value == "unexpected_trading_blocker"
+    ]
+    assert len(assertions) == 1
+    check = compile(ast.Expression(body=assertions[0].test), "<recover>", "eval")
+    assert eval(check, {"__builtins__": {}}, {"health": health}) is expected

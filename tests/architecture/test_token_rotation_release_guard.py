@@ -68,9 +68,12 @@ ready = {
 }
 release = {"effective_sha": os.environ.get("TEST_RELEASE_SHA", "a" * 12)}
 if not live["bot_loaded"]:
+    failure = os.environ.get("TEST_TYPED_STARTUP_FAILURE")
     health.update({
-        "status": "starting",
-        "primary_blocker": "startup_incomplete",
+        "status": "blocked" if failure else "starting",
+        "ready": False,
+        "primary_blocker": failure or "startup_incomplete",
+        "blockers": [failure, "startup_failed"] if failure else ["startup_incomplete"],
         "live_orders_armed": False,
     })
 def response(url, timeout=3):
@@ -136,6 +139,53 @@ _FAILED_START = {"TEST_BOT_LOADED": "0", "TEST_STARTUP_FAILED": "1"}
         # A constructor failure cannot complete local reconciliation. Permit
         # recovery only with fresh, broker-bound proof and no trading stack.
         ("invalid", True, {**_FAILED_START, "TEST_RECONCILED": "0"}, True),
+        (
+            "invalid",
+            True,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_balance_unavailable",
+            },
+            True,
+        ),
+        (
+            "invalid",
+            False,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_balance_unavailable",
+            },
+            False,
+        ),
+        (
+            "invalid",
+            True,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_authentication_invalid",
+            },
+            False,
+        ),
+        (
+            "invalid",
+            True,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_balance_unavailable",
+                "TEST_POSITION": "1",
+            },
+            False,
+        ),
+        (
+            "invalid",
+            True,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_balance_unavailable",
+                "TEST_OPEN_ORDER": "1",
+            },
+            False,
+        ),
         ("invalid", False, _FAILED_START, False),
         ("invalid", True, {"TEST_BOT_LOADED": "0"}, False),
         ("invalid", True, {**_FAILED_START, "TEST_POSITION": "1"}, False),

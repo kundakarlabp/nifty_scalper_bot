@@ -495,8 +495,22 @@ def is_safe() -> bool:
                 ready.get("status") == "degraded"
                 and ready.get("primary_blocker") == "startup_failed"
                 and ready.get("error") == "LIVE startup requires validated broker balance"
-                and health.get("status") == "starting"
-                and health.get("primary_blocker") == "startup_incomplete"
+                and (
+                    # Legacy runtime before typed startup health reporting.
+                    (
+                        health.get("status") == "starting"
+                        and health.get("primary_blocker") == "startup_incomplete"
+                    )
+                    or (
+                        # The canonical typed constructor-failure response.
+                        health.get("status") == "blocked"
+                        and health.get("ready") is False
+                        and health.get("primary_blocker") == "broker_balance_unavailable"
+                        and health.get("blockers") == [
+                            "broker_balance_unavailable", "startup_failed"
+                        ]
+                    )
+                )
                 and health.get("live_orders_armed") is False
                 and len(expected_sha) == 40
                 and str(release.get("effective_sha") or "").startswith(expected_sha[:12])
