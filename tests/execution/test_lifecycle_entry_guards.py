@@ -341,3 +341,133 @@ def test_current_entry_blocker_is_read_only() -> None:
     assert blocker["block_reason"] == "unresolved_exit_position"
     assert reconcile_calls == 0
     assert state == before
+
+
+def _canonical_position_contract() -> SimpleNamespace:
+    return SimpleNamespace(
+        current_entry_protection_blocker=lambda: None,
+        current_pnl_reconciliation_blocker=lambda: None,
+        current_position_reconciliation_blocker=lambda: None,
+        current_orphan_position_blocker=lambda: None,
+        current_exit_lifecycle_blocker=lambda: None,
+        unresolved_terminal_summary=lambda: {"count": 0},
+        get_open_positions=lambda: [],
+    )
+
+
+def _live_bound_manager_with_core_positions(positions: Any) -> BoundBracketManager:
+    manager = BoundBracketManager.__new__(BoundBracketManager)
+    manager.order_manager = SimpleNamespace(_positions=positions)
+    manager.has_unresolved_exit = lambda: False
+    manager._is_live_execution = lambda: True
+    return manager
+
+
+def test_live_bracket_reads_the_order_managers_canonical_positions() -> None:
+    positions = _canonical_position_contract()
+    positions.current_entry_protection_blocker = lambda: "broker_state_unverified"
+    manager = _live_bound_manager_with_core_positions(positions)
+    # A compatibility alias must not override the actual OrderManager owner.
+    manager.order_manager._position_manager = _canonical_position_contract()
+
+    blocker = manager.current_entry_blocker()
+
+    assert blocker is not None
+    assert blocker["block_reason"] == "broker_state_unverified"
+    assert blocker["block_source"] == "current_entry_protection_blocker"
+
+
+def test_live_bracket_rejects_missing_or_failed_position_evidence() -> None:
+    def failed():
+        raise TypeError("unavailable")
+
+    assert (
+        _live_bound_manager_with_core_positions(None).current_entry_blocker()
+        is not None
+    )
+    missing_owner = _live_bound_manager_with_core_positions(None)
+    missing_owner.order_manager._position_manager = _canonical_position_contract()
+    assert missing_owner.current_entry_blocker() is not None
+    for method in (
+        "current_entry_protection_blocker",
+        "current_pnl_reconciliation_blocker",
+        "current_position_reconciliation_blocker",
+        "current_orphan_position_blocker",
+        "current_exit_lifecycle_blocker",
+        "unresolved_terminal_summary",
+        "get_open_positions",
+    ):
+        positions = _canonical_position_contract()
+        setattr(positions, method, failed)
+        blocker = _live_bound_manager_with_core_positions(
+            positions
+        ).current_entry_blocker()
+        assert blocker is not None, method
+        assert blocker["block_reason"] == "entry_blocker_provider_error", method
+
+    positions = _canonical_position_contract()
+    del positions.current_entry_protection_blocker
+    assert (
+        _live_bound_manager_with_core_positions(positions).current_entry_blocker()
+        is not None
+    )
+    positions = _canonical_position_contract()
+    positions.unresolved_terminal_summary = lambda: None
+    assert (
+        _live_bound_manager_with_core_positions(positions).current_entry_blocker()
+        is not None
+    )
+
+
+def test_live_bracket_rejects_malformed_position_safety_snapshots() -> None:
+    for value in ({}, {"count": -1}, {"count": True}, []):
+        positions = _canonical_position_contract()
+        positions.unresolved_terminal_summary = lambda: value
+        assert (
+            _live_bound_manager_with_core_positions(positions).current_entry_blocker()
+            is not None
+        )
+    for value in (None, {}, "not-a-position", [None]):
+        positions = _canonical_position_contract()
+        positions.get_open_positions = lambda: value
+        assert (
+            _live_bound_manager_with_core_positions(positions).current_entry_blocker()
+            is not None
+        )
+    positions = _canonical_position_contract()
+    positions.current_entry_protection_blocker = lambda: False
+    assert (
+        _live_bound_manager_with_core_positions(positions).current_entry_blocker()
+        is not None
+    )
+
+
+def test_live_bracket_accepts_verified_clear_canonical_positions() -> None:
+    assert (
+        _live_bound_manager_with_core_positions(
+            _canonical_position_contract()
+        ).current_entry_blocker()
+        is None
+    )
+
+
+def test_live_native_entry_gate_consumes_real_position_owner(tmp_path) -> None:
+    positions = PositionManager(state_file=str(tmp_path / "positions.json"))
+    positions._consecutive_reconcile_failures = 1
+    bracket_manager = _live_bound_manager_with_core_positions(positions)
+    order_manager = _Manager(bracket_manager)
+    order_manager._positions = positions
+
+    result = native_entry_gate.block_result(
+        order_manager,
+        _BaseModule,
+        _base_place_order,
+        "place_order",
+        (),
+        {"intent": "ENTRY"},
+    )
+
+    assert result is None  # place_order's blocked return contract
+    assert order_manager._last_order_decision["block_reason"] == (
+        "position_reconciliation_unhealthy"
+    )
