@@ -1164,7 +1164,8 @@ def test_live_entry_nonfinite_depth_quantity_fails_closed() -> None:
 
 
 @pytest.mark.parametrize(
-    "scope_kind", ["pending_raw_trend", "structural_context_unknown"]
+    "scope_kind",
+    ["pending_raw_trend", "structural_context_unknown", "context_only_native"],
 )
 def test_guarded_pilot_protected_limit_never_chases_or_falls_back(
     monkeypatch, scope_kind
@@ -1172,6 +1173,7 @@ def test_guarded_pilot_protected_limit_never_chases_or_falls_back(
     from nifty_scalper_bot.execution import order_manager_core as module
 
     monkeypatch.setattr(module, "guarded_vwap_pilot_policy_enabled", lambda: True)
+    monkeypatch.setattr(module, "regime_context_only_live_enabled", lambda: True)
     monkeypatch.setattr(module.time, "time", lambda: 1_800_000_125.0)
     symbol = "NFO:NIFTY26NOV25700CE"
     plan = TradePlan(
@@ -1230,6 +1232,7 @@ def test_guarded_pilot_protected_limit_never_chases_or_falls_back(
     assert OrderManager._protected_limit_price(manager, plan) is None
     quote["instrument_token"] = 42
     monkeypatch.setattr(module, "guarded_vwap_pilot_policy_enabled", lambda: False)
+    monkeypatch.setattr(module, "regime_context_only_live_enabled", lambda: False)
     assert OrderManager._protected_limit_price(manager, plan) is None
     # Original strategy provenance on a protective reduction must never
     # subject it to the entry pilot's ask cap or authorization.

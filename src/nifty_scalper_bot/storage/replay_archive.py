@@ -15,6 +15,8 @@ and observed-versus-persisted per-day counts before certifying a wire tape;
 reports separately count all recorded events and actual wire receipts.
 Same-day canonical writer sidecars detect omitted process runs; unrelated
 non-writer files are ignored and unsettled writers cannot certify replay.
+
+Capture effective context-only gate policy for isolated replay parity.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     futures_regime_enabled,
     futures_structure_v3_enabled,
     guarded_vwap_live_enabled,
+    regime_context_only_live_enabled,
 )
 from nifty_scalper_bot.utils.serialization import to_json_safe
 
@@ -90,6 +93,9 @@ def capture_environment() -> dict[str, str]:
     )
     captured["ENABLE_GUARDED_VWAP_LIVE"] = (
         "true" if guarded_vwap_live_enabled() else "false"
+    )
+    captured["REGIME_CONTEXT_ONLY_LIVE"] = (
+        "true" if regime_context_only_live_enabled() else "false"
     )
     return captured
 

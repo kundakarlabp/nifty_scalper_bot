@@ -77,7 +77,9 @@ Runtime role:
   Readiness uses one cached quote for BBO, spread, age and tradability proof;
   an unrelated tick clock or subsequent quote cannot certify an older BBO.
 - Rechecks the canonical regime gate immediately before live entry submission;
-  the broker-free guarded VWAP probe must carry the completed retest proof.
+  the guarded VWAP probe must carry the completed retest proof.
+  Context-only entries revalidate actual current safety and the same bar,
+  not the descriptive label.
 - Gap repair imports complete, valid observed cached bars only; never invents
   OHLCV fields. Canonical catch-up expands the bounded tail after interruptions.
 - Completed observed underlying closes request the manager's coalesced refresh
@@ -20048,7 +20050,8 @@ class StrategyRunner:
                     and confirmation.get("smc_sustained_flow_confirmed") is True
                 )
                 contract_bound_guarded_retest = (
-                    metadata.get("regime_guarded_vwap_retest_only") is True
+                    (metadata.get("regime_guarded_vwap_retest_only") is True
+                     or metadata.get("vwap_context_native_price_guard") is True)
                     and metadata.get("vwap_guarded_live_symbol") is not None
                 )
                 verified_absolute_bracket = (
@@ -21375,8 +21378,12 @@ class StrategyRunner:
                 },
             )
             guarded_pilot = (
-                guarded_vwap_pilot_policy_enabled()
-                and metadata.get("regime_guarded_vwap_retest_only") is True
+                (
+                    guarded_vwap_pilot_policy_enabled()
+                    and metadata.get("regime_guarded_vwap_retest_only") is True
+                    or metadata.get("regime_context_only") is True
+                    and metadata.get("vwap_context_native_price_guard") is True
+                )
                 and metadata.get("vwap_guarded_live_symbol") is not None
             )
             if guarded_pilot:
@@ -21436,7 +21443,8 @@ class StrategyRunner:
                             "max_ask": metadata.get("vwap_guarded_live_max_ask"),
                             "breakout_floor": metadata.get("vwap_guarded_live_breakout_floor"),
                             "kind": (
-                                "pending_raw_trend" if metadata.get("vwap_guarded_pending_trend_retest") is True
+                                "context_only_native" if metadata.get("vwap_context_native_price_guard") is True
+                                else "pending_raw_trend" if metadata.get("vwap_guarded_pending_trend_retest") is True
                                 else "structural_context_unknown" if metadata.get("vwap_guarded_structural_context_retest") is True
                                 else "efficiency_only_unknown"
                             ),
@@ -21596,14 +21604,15 @@ class StrategyRunner:
                 if (
                     str(execution_mode).upper() == "LIVE"
                     and (metadata.get("regime_guarded_vwap_retest_only") is True or metadata.get("vwap_guarded_live_symbol") is not None)
-                    and not guarded_retest_probe
+                    and not (guarded_retest_probe or metadata.get("vwap_context_native_price_guard") is True)
                 ):
                     return _reject_after_dedup(
                         reason="guarded_vwap_live_scope_proof_missing",
                         details={"stage": "before_submit", "broker_attempted": False},
                     )
-                if guarded_retest_probe and (
+                if (guarded_retest_probe or metadata.get("vwap_context_native_price_guard") is True) and (
                     str(execution_mode).upper() == "LIVE" or guarded_vwap_pilot_policy_enabled()
+                    or metadata.get("regime_context_only") is True
                 ):
                     # The experimental proof is owned by one exact option.
                     # Do not rotate contracts, increase exposure or chase an ask
@@ -21623,6 +21632,8 @@ class StrategyRunner:
                         context={
                             "component": "runner_before_submit", "symbol": order_symbol,
                             "vwap_retest_probe": guarded_retest_probe,
+                            "context_only_live": metadata.get("regime_context_only") is True,
+                            "context_only_required": metadata.get("regime_context_only") is True,
                         },
                         record_decision=False,
                         expected_regime=metadata.get("regime_effective") or "UNKNOWN",

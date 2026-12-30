@@ -12,6 +12,8 @@ Expiry and invalidation close the shared SETUP_LIFECYCLE record immediately so
 a later basket rotation cannot relabel a dead setup as contract-rotated.
 A completed post-sweep close through the extreme invalidates the setup even
 when candidate evaluation skipped that candle.
+
+Attested context-only evaluation requires independent sweep corroboration.
 """
 
 from __future__ import annotations
@@ -1355,10 +1357,19 @@ class SMCStrategy(EliteStrategy):
                 local_support_present = bool(local_support_sources)
                 raw_regime = indicators.get("regime") or indicators.get("market_regime")
                 regime = normalize_regime(raw_regime)
-                if raw_regime is not None and regime in {
-                    MarketRegime.UNKNOWN,
-                    MarketRegime.LOW_ACTIVITY,
-                }:
+                independent_context = bool(
+                    indicators.get("regime_context_only") is True
+                    and indicators.get("regime_gate_allowed") is True
+                )
+                if (
+                    not independent_context
+                    and raw_regime is not None
+                    and regime
+                    in {
+                        MarketRegime.UNKNOWN,
+                        MarketRegime.LOW_ACTIVITY,
+                    }
+                ):
                     self._no_vote("smc_regime_unverified_or_inactive")
                     return None
                 # A single BOS/CHOCH generated from the option premium is
@@ -1371,11 +1382,26 @@ class SMCStrategy(EliteStrategy):
                     event["volume_confirmation"]
                     or (retest_confirmed and premium_reclaim)
                 )
+                # Under uncertain/background contexts, use independent futures
+                # participation or a native retest plus reclaim, not a label
+                # or a correlated option-only BOS as a shortcut.
+                native_direction_proven = bool(
+                    direction_aligned
+                    and context_fresh
+                    and indicators.get("direction_resolution_reason")
+                    == "spot_futures_agree"
+                    and underlying_direction_confidence >= 0.80
+                )
+                conservative_context = (
+                    not native_direction_proven
+                    if independent_context
+                    else regime == MarketRegime.RANGE
+                )
                 quality_corroborated = bool(
                     range_quality_support
-                    or (regime != MarketRegime.RANGE and structure_confirmed)
+                    or (not conservative_context and structure_confirmed)
                 )
-                if regime == MarketRegime.RANGE and not range_quality_support:
+                if conservative_context and not range_quality_support:
                     self._no_vote(
                         "smc_range_correlated_structure_only"
                         if structure_confirmed
@@ -1386,7 +1412,7 @@ class SMCStrategy(EliteStrategy):
                 # proof of a lasting reversal. Require the existing distinct
                 # traded-volume, causally dated BOS/CHOCH, or retest-and-reclaim
                 # evidence. No additional OrderFlow vote is manufactured here.
-                if regime != MarketRegime.RANGE and not quality_corroborated:
+                if not conservative_context and not quality_corroborated:
                     self._no_vote("smc_trend_corroboration_missing")
                     return None
                 # SMC owns the structural setup. StrategyManager already owns

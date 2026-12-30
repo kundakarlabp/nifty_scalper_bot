@@ -29,6 +29,8 @@ The lightweight runner classifier is diagnostic only, not a live entry authority
 
 Safety: missing evidence stays UNKNOWN, quiet volume alone never licenses
 mean reversion, and caller-owned entry/risk guards remain authoritative.
+
+Paired futures data readiness and hazard are recorded independently of labels.
 """
 
 from __future__ import annotations
@@ -749,6 +751,25 @@ class MarketRegimeDetector:
                         volatility_risk, future_risk
                     )
                     adjustments["futures_structure_side"] = side
+                elif (
+                    regime == "low_activity"
+                    and price is not None
+                    and effective_atr is not None
+                ):
+                    # Keep the existing descriptive spot label. Independently
+                    # check paired futures data and hazards rather than treat
+                    # a quiet spot label as a missing-market-data veto.
+                    _, future_confidence, _, future_risk, _ = self._classify_futures(
+                        indicators,
+                        params,
+                        evidence_at,
+                        diagnostics=adjustments,
+                        allow_quiet_range=False,
+                    )
+                    if adjustments.get("futures_context_hazard") is True:
+                        adjustments["volatility_risk_confidence"] = max(
+                            volatility_risk, future_risk, future_confidence
+                        )
                 for key in (
                     "regime_vwap",
                     "regime_vwap_slope_atr",
@@ -1538,6 +1559,9 @@ class MarketRegimeDetector:
             diagnostics["futures_structure_status"] = "paired_evidence_unavailable"
             return "unknown", 0.0, "futures_evidence_unavailable", 0.0, None
         momentum = self._price_momentum(price, history)
+        diagnostics["futures_context_data_ready"] = bool(
+            volume > 0 and momentum is not None and math.isfinite(momentum)
+        )
         effective_atr = max(atr, atr * params.atr_reference_index_level / price)
         regime, confidence, reason, risk = self._classify(
             params,
@@ -1550,6 +1574,19 @@ class MarketRegimeDetector:
             event_signal=None,
             price_momentum=momentum,
             realized_vol=None,
+        )
+        # Record an independent hazard assessment even when the eventual
+        # context classification is ambiguous or quiet. Event risk can be
+        # encoded by the event reason with a zero volatility reserve.
+        diagnostics["futures_context_hazard"] = bool(
+            regime in {"event", "volatile"}
+            or risk > 0
+            or momentum is None
+            or not math.isfinite(momentum)
+            or not math.isfinite(effective_atr)
+            or not math.isfinite(risk)
+            or effective_atr >= params.atr_volatile_threshold
+            or abs(momentum) >= params.price_momentum_volatile
         )
         if self._below_volatility_threshold(regime, risk, momentum, params):
             require_structure = True

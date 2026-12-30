@@ -736,6 +736,7 @@ def test_smc_contract_switch_cannot_reset_prior_option_risk_reference(
     [
         ("RANGE", False, False),
         ("CHOPPY", False, False),
+        ("UNKNOWN", True, False),
         ("RANGE", True, False),
         ("TREND", False, False),
     ],
@@ -752,6 +753,8 @@ def test_regime_aware_smc_requires_corroboration_in_ranges(
     indicators = _indicators(
         latest_bar_ts=sweep["timestamp"],
         regime=regime,
+        regime_context_only=regime == "UNKNOWN",
+        regime_gate_allowed=True,
         bos_confirmed=structure,
         choch_confirmed=False,
         retest_confirmed=False,
@@ -1195,14 +1198,17 @@ def test_conflicting_completed_futures_candles_fail_closed(
     assert strategy.last_no_vote_reason == "underlying_context_not_ready"
 
 
-def test_range_smc_requires_distinct_support(monkeypatch) -> None:
+@pytest.mark.parametrize("regime", ["RANGE", "UNKNOWN", "LOW_ACTIVITY"])
+def test_range_smc_requires_distinct_support(monkeypatch, regime) -> None:
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     rows = _base_rows()
     strategy = _strategy(rows, volume_spike_mult=1.5)
     rows.append(_bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2400))
     ctx = _indicators(
         latest_bar_ts=rows[-1]["timestamp"],
-        regime="RANGE",
+        regime=regime,
+        regime_context_only=True,
+        regime_gate_allowed=True,
         bos_confirmed=False,
         choch_confirmed=False,
         retest_confirmed=False,

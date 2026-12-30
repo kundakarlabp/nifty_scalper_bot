@@ -13,6 +13,8 @@ Responsibilities:
 
 Boundaries: No spot-volume proxy, option-led direction, or future-candle access.
 Safety: Missing data fail closed; immutable breakout failures remain terminal.
+
+Attested live context-only routing still requires the native opening range and trigger.
 """
 
 from __future__ import annotations
@@ -821,7 +823,9 @@ class ORBProStrategy(EliteStrategy):
         if regime in {
             MarketRegime.RANGE,
             MarketRegime.LOW_ACTIVITY,
-        } and not strategy_regime_eligible("ORBPro", regime):
+        } and not strategy_regime_eligible(
+            "ORBPro", regime, symbol=symbol, context=indicators
+        ):
             self._no_vote("non_breakout_regime")
             return None
 

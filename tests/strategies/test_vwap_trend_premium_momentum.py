@@ -2304,3 +2304,70 @@ def test_guarded_live_retest_requires_native_proof_and_caps_one_lot(
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
     _, disabled = _evaluate(monkeypatch, **kwargs)
     assert disabled is None
+
+
+@pytest.mark.parametrize("regime", ["TREND", "RANGE", "UNKNOWN", "LOW_ACTIVITY"])
+def test_context_only_vwap_native_setup_independent_of_label(monkeypatch, regime):
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    for flag in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        monkeypatch.setenv(flag, "false")
+    kwargs = {
+        "side": "CE",
+        "enabled": False,
+        "execution_mode": "LIVE",
+        "regime": regime,
+        "regime_raw": regime,
+        "regime_stable": "RANGE",
+        "regime_context_only": True,
+        "regime_gate_allowed": True,
+        "context_fresh": True,
+        "direction_transition": False,
+        "direction_resolution_reason": "spot_futures_agree",
+        "tradable_quote": True,
+        "quote_depth_valid": True,
+        "low": 100.0,
+        "prior_high": 102.0,
+        "bid": 102.9,
+        "ask": 103.1,
+    }
+    _, signal = _evaluate(monkeypatch, **kwargs)
+    assert signal is not None
+    assert signal.metadata["vwap_context_only_native"] is True
+    assert signal.metadata["trend_momentum_regime"] == regime
+    assert signal.quantity == 1
+    assert signal.metadata["vwap_context_native_price_guard"] is True
+    from nifty_scalper_bot.core.strategy_vote_policy import (
+        verified_guarded_vwap_live_order,
+    )
+
+    meta = {**signal.metadata, "regime_context_only": True}
+    args = dict(
+        strategy="VWAPPro",
+        final_symbol=signal.symbol,
+        broker_quantity=65,
+        broker_lot_size=65,
+        entry_price=103.1,
+        quote_bid=102.9,
+        quote_ask=103.1,
+    )
+    assert verified_guarded_vwap_live_order(meta, **args)
+    assert not verified_guarded_vwap_live_order(meta, **{**args, "quote_ask": 103.15})
+    assert not verified_guarded_vwap_live_order(
+        meta, **{**args, "broker_quantity": 130}
+    )
+    for change in (
+        {"direction_resolution_reason": "fresh_spot_futures_disagreement"},
+        {"context_fresh": False},
+        {"quote_depth_valid": False},
+        {"bid": 104.0, "ask": 104.1},
+    ):
+        _, rejected = _evaluate(monkeypatch, **{**kwargs, **change})
+        assert rejected is None

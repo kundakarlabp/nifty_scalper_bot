@@ -27,6 +27,8 @@ broker access; modeled execution cannot establish exchange-fill profitability.
 Supports isolated fixed, adaptive and evidence-driven OFI holdoff trials,
 opening ADX and futures regime trials,
 including a single opening 25-bar futures trend ablation.
+
+Captured context-only admission runs solely under the isolated broker contract.
 """
 
 from __future__ import annotations
@@ -704,6 +706,16 @@ def run_runtime_session(
             else "false"
         ),
         "ENABLE_GUARDED_VWAP_LIVE": "false",
+        "REGIME_CONTEXT_ONLY_REPLAY": (
+            "true"
+            if captured_futures
+            and str(configuration.get("REGIME_CONTEXT_ONLY_LIVE", "false"))
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"}
+            else "false"
+        ),
+        "REGIME_CONTEXT_ONLY_LIVE": "false",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
         "ENABLE_TREND_COMPRESSION_REPLAY": "true" if trend_compression else "false",
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",

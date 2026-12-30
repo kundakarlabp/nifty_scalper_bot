@@ -696,6 +696,8 @@ def test_futures_structure_diagnostics_preserve_admission(
     assert snapshot.regime == expected_regime
     assert snapshot.adjustments["futures_structure_status"] == expected_status
     assert snapshot.adjustments.get("futures_range_failures") == expected_failures
+    assert snapshot.adjustments["futures_context_data_ready"] is True
+    assert snapshot.adjustments["futures_context_hazard"] is False
     if expected_regime == "unknown":
         assert snapshot.confidence == 0.0
         assert snapshot.reason == "futures_range_evidence_unverified"

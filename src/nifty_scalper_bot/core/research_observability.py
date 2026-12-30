@@ -72,6 +72,7 @@ _REJECTION_CONTEXT_KEYS = (
     "regime_stable",
     "regime_raw",
     "regime_gate_allowed",
+    "regime_context_only",
     "regime_transition_pending",
     "regime_evidence_status",
     "regime_shadow_transition_v2",
@@ -143,6 +144,9 @@ _REGIME_GATE_REASON_CODES = frozenset(
         "regime_guarded_vwap_retest_only",
         "regime_guarded_pending_trend_retest",
         "regime_guarded_structural_context_retest",
+        "regime_context_only_live",
+        "regime_context_live_intrabar_quote_unavailable",
+        "regime_context_safety_revalidation_failed",
         "regime_unknown",
         "confidence_invalid",
         "confidence_below_floor",
@@ -202,6 +206,11 @@ def _project_regime_proof(proof: Any) -> dict[str, Any]:
         intrabar_status
         if isinstance(intrabar_status, str)
         and intrabar_status in {"clear", "shock", "unavailable", "not_evaluated"}
+        else None
+    )
+    record["context_only_live"] = (
+        proof.get("context_only_live")
+        if type(proof.get("context_only_live")) is bool
         else None
     )
     status = proof.get("futures_structure_status")

@@ -38,6 +38,8 @@ an adverse stop liquidation fill and preserves decay in the stalled-exit diagnos
 Safety: LIVE requires an explicit pilot opt-in, attested reversal and quote
 provenance; isolated replay uses identical entry proofs with a simulated broker.
 Broker-stop, order affordability and capital gates remain authoritative.
+
+Attested context-only evaluation reuses adjacent native local range windows.
 """
 
 from __future__ import annotations
@@ -1648,22 +1650,44 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         local_in_trend = (
             regime is MarketRegime.TREND and range_vwap_local_trend_enabled()
         )
-        confirmation_key = f"{future}:LOCAL_TREND" if local_in_trend else future
-        if regime is not MarketRegime.RANGE and not local_in_trend:
+        local_context_only = bool(
+            indicators.get("regime_context_only") is True
+            and indicators.get("regime_gate_allowed") is True
+            and (
+                regime is not MarketRegime.RANGE
+                or indicators.get("regime_transition_pending") is True
+                or not indicators.get("regime_confirmed_completed_bars")
+            )
+        )
+        confirmation_key = (
+            f"{future}:LOCAL_CONTEXT"
+            if local_context_only
+            else f"{future}:LOCAL_TREND" if local_in_trend else future
+        )
+        if regime is not MarketRegime.RANGE and not (
+            local_in_trend or local_context_only
+        ):
             self._regime_bars.pop(future, None)
             self._regime_bars.pop(f"{future}:LOCAL_TREND", None)
             self._no_vote("not_verified_range_regime")
             return None
-        if local_in_trend and not (
-            normalize_regime(indicators.get("regime_stable")) is MarketRegime.TREND
-            and normalize_regime(indicators.get("regime_raw")) is MarketRegime.TREND
-            and indicators.get("regime_gate_allowed") is True
-            and indicators.get("regime_transition_pending") is False
+        if (
+            local_in_trend
+            and not local_context_only
+            and not (
+                normalize_regime(indicators.get("regime_stable")) is MarketRegime.TREND
+                and normalize_regime(indicators.get("regime_raw")) is MarketRegime.TREND
+                and indicators.get("regime_gate_allowed") is True
+                and indicators.get("regime_transition_pending") is False
+            )
         ):
             self._regime_bars.pop(confirmation_key, None)
             self._no_vote("range_local_trend_canonical_evidence_unconfirmed")
             return None
-        if indicators.get("regime_transition_pending") is True:
+        if (
+            indicators.get("regime_transition_pending") is True
+            and not local_context_only
+        ):
             self._regime_bars.pop(confirmation_key, None)
             self._no_vote("range_regime_transition_pending")
             return None
@@ -1729,7 +1753,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             and abs(spot_move) >= 1.5 * spot_atr
         ):
             spot_broad_side = "CE" if spot_move > 0 else "PE"
-        if local_in_trend and not (
+        if (local_in_trend or local_context_only) and not (
             aligned_spot
             and spot_broad_side == structural.get("broader_60bar_trend_side")
             and (spot_broad_side in {"CE", "PE"} or futures_structure_v3_enabled())
@@ -1752,6 +1776,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         canonical_count = _value(indicators.get("regime_confirmed_completed_bars"))
         canonical_range_confirmed = bool(
             not local_in_trend
+            and not local_context_only
             and aligned_spot
             and indicators.get("regime_gate_allowed") is True
             and indicators.get("regime_transition_pending") is False
@@ -1760,10 +1785,29 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             and canonical_count is not None
             and canonical_count >= max(1, int(self._cfg.min_regime_completed_bars))
         )
+        if local_context_only and (
+            structural.get("local_range_confirmed") is not True
+            or structural.get("local_range_breakout") is True
+        ):
+            self._regime_bars.pop(confirmation_key, None)
+            self._no_vote("range_local_context_structure_invalidated")
+            return None
         local_confirmed = bool(
             timestamp and self._regime_bar_confirmed(confirmation_key, timestamp)
         )
-        regime_confirmed = canonical_range_confirmed or local_confirmed
+        # The native range assessor already proves two adjacent local
+        # completed windows before the reclaim. Reuse that real persistence
+        # instead of waiting for two subsequent classification observations.
+        native_local_persistence = bool(
+            local_context_only
+            and aligned_spot
+            and structural.get("local_range_persistent") is True
+            and structural.get("local_range_confirmed") is True
+            and max(1, int(self._cfg.min_regime_completed_bars)) <= 2
+        )
+        regime_confirmed = (
+            canonical_range_confirmed or native_local_persistence or local_confirmed
+        )
         # A local breakout invalidates this entry, not the independent
         # canonical RANGE observation. A later completed reclaim may qualify.
         if structural.get("local_range_breakout") is True:
@@ -1793,7 +1837,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             direction in {"CE", "PE"} and direction != side
             for direction in (broader_trend_side, spot_broad_side)
         )
-        if (counter_broad_trend or local_in_trend) and not (
+        if (counter_broad_trend or local_in_trend or local_context_only) and not (
             structural.get("local_range_confirmed") is True
             and structural.get("local_reclaim_side") == side
         ):
@@ -1947,6 +1991,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             conditional_center
             or counter_broad_trend
             or local_in_trend
+            or local_context_only
             or local_center_replay
         )
         if stronger_context and (
@@ -2234,7 +2279,8 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 "range_conditional_center_exception": conditional_center,
                 "range_local_center_replay": local_center_replay,
                 "range_counter_broad_trend": counter_broad_trend,
-                "range_local_trend_pilot": local_in_trend,
+                "range_local_trend_pilot": local_in_trend and not local_context_only,
+                "range_native_context_only": local_context_only,
                 "range_spot_broad_trend_side": spot_broad_side,
                 "range_required_net_rr": (
                     conditional_min_rr

@@ -78,7 +78,7 @@ Safe-edit notes:
   PAPER-only; SHADOW and SIMULATION also fail closed. PAPER sizes that
   fallback from the canonical long-option BUY cash helper.
 
-The guarded structural-context retest uses the same one-lot and book proof.
+Both structural-context and native context entries use one-lot book proof.
 """
 
 from __future__ import annotations
@@ -116,6 +116,7 @@ from nifty_scalper_bot.config.paths import get_data_dir
 from nifty_scalper_bot.config.strategy_taxonomy import (
     guarded_vwap_pilot_policy_enabled,
     normalize_strategy_name,
+    regime_context_only_live_enabled,
 )
 from nifty_scalper_bot.core.active_basket import active_contract_selection_from_basket
 from nifty_scalper_bot.core.signal_arbitrator import SignalArbitrator
@@ -5850,14 +5851,19 @@ class OrderManager:
         """Preserve one-lot, same-contract and current-book geometry."""
         proof = plan.trade_provenance.get("guarded_vwap_pilot")
         if (
-            not guarded_vwap_pilot_policy_enabled()
-            or not isinstance(proof, Mapping)
+            not isinstance(proof, Mapping)
+            or not (
+                regime_context_only_live_enabled()
+                if proof.get("kind") == "context_only_native"
+                else guarded_vwap_pilot_policy_enabled()
+            )
             or normalize_strategy_name(plan.strategy_name) != "vwap_pro"
             or proof.get("kind")
             not in {
                 "pending_raw_trend",
                 "efficiency_only_unknown",
                 "structural_context_unknown",
+                "context_only_native",
             }
             or not isinstance(proof.get("symbol"), str)
             or normalize_symbol(proof["symbol"]) != normalize_symbol(plan.symbol)
