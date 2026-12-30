@@ -1133,6 +1133,8 @@ def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(cap
             "futures_trend_failures": ("efficiency",),
             "futures_range_failures": ("displacement", "center_crossings"),
             "volatility_risk_confidence": 0.0,
+            "context_only_denial": True,
+            "intrabar_safety_status": "clear",
         },
         "bid": 99.0,
         "ask": 100.0,
@@ -1155,6 +1157,8 @@ def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(cap
         "risk": "not_evaluated",
         "execution": "not_evaluated",
     }
+    assert record["regime_research_proof"]["context_only_denial"] is True
+    assert record["regime_research_proof"]["intrabar_safety_status"] == "clear"
     predicates = record["regime_research_proof"]["structural_predicates"]
     assert predicates["trend"]["efficiency"] == "failed"
     assert predicates["trend"]["displacement"] == "passed"
@@ -1284,6 +1288,12 @@ def test_valid_structural_ambiguity_can_qualify_independent_watch(monkeypatch):
         ]
         == "failed"
     )
+    context["regime_gate_allowed"] = True
+    assert research.structural_ambiguity_watch_eligible(
+        context,
+        ("regime_guarded_vwap_retest_only", "regime_guarded_structural_context_retest"),
+    )
+    context["regime_gate_allowed"] = False
     for status in (
         "spot_reference_missing",
         "paired_evidence_unavailable",

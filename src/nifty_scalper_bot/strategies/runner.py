@@ -21,7 +21,8 @@ Runtime role:
   Pass verified Trend and Range VWAP absolute levels to the selector for their
   own contract only; keep the verified VWAP materialization safety checks.
   Keep sustained SMC and scoped live VWAP proof on their originating contract.
-  A guarded live retest requires one lot and cannot chase the verified ask.
+  A guarded live retest requires one lot and cannot chase the verified ask;
+  record structural-context and original efficiency-only scope separately.
   Test a preferred candidate's materialized risk before discarding alternatives;
   a cash-only readiness observation cannot establish entry affordability.
   Retain original strategy-owned setup provenance on candidate selection blocks.
@@ -21434,7 +21435,11 @@ class StrategyRunner:
                             "symbol": metadata.get("vwap_guarded_live_symbol"),
                             "max_ask": metadata.get("vwap_guarded_live_max_ask"),
                             "breakout_floor": metadata.get("vwap_guarded_live_breakout_floor"),
-                            "kind": "pending_raw_trend" if metadata.get("vwap_guarded_pending_trend_retest") is True else "efficiency_only_unknown",
+                            "kind": (
+                                "pending_raw_trend" if metadata.get("vwap_guarded_pending_trend_retest") is True
+                                else "structural_context_unknown" if metadata.get("vwap_guarded_structural_context_retest") is True
+                                else "efficiency_only_unknown"
+                            ),
                             "completed_bar_timestamp": metadata.get("regime_completed_bar_timestamp"),
                             "raw_regime": metadata.get("regime_raw"),
                             "stable_regime": metadata.get("regime_stable"),

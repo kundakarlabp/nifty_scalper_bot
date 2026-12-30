@@ -2259,6 +2259,7 @@ def test_guarded_live_retest_requires_native_proof_and_caps_one_lot(
         "regime_transition_pending": True,
         "regime_gate_allowed": True,
         "regime_guarded_vwap_retest_only": True,
+        "regime_guarded_structural_context_retest": regime == "UNKNOWN",
         "context_fresh": True,
         "direction_transition": False,
         "direction_resolution_reason": "spot_futures_agree",
@@ -2277,6 +2278,9 @@ def test_guarded_live_retest_requires_native_proof_and_caps_one_lot(
     assert signal.metadata["vwap_guarded_live_max_ask"] == 103.1
     assert signal.metadata["vwap_guarded_pending_trend_retest"] is (regime == "TREND")
     assert signal.metadata["vwap_guarded_unknown_retest"] is (regime == "UNKNOWN")
+    assert signal.metadata["vwap_guarded_structural_context_retest"] is (
+        regime == "UNKNOWN"
+    )
     for change in (
         {"context_fresh": False},
         {"direction_transition": True},

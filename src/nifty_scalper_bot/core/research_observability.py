@@ -6,6 +6,7 @@ and its producer-owned reason codes, signed local RANGE-breakout direction/book
 observations without permission to enter,
 and selected-option volume parity in journald. Preserve atomic gate denials
 and owner-evaluated structural predicates, distinguishing unevaluated stages.
+Preserve independently verified context-only denial and intrabar hazard status.
 For a pending raw TREND, independently qualify a bounded, non-order local
 pullback watch, including a separately labelled local-horizon conflict and
 one recovery observation after an initially unready sample. For aligned TREND
@@ -141,6 +142,7 @@ _REGIME_GATE_REASON_CODES = frozenset(
         "regime_stale",
         "regime_guarded_vwap_retest_only",
         "regime_guarded_pending_trend_retest",
+        "regime_guarded_structural_context_retest",
         "regime_unknown",
         "confidence_invalid",
         "confidence_below_floor",
@@ -190,6 +192,18 @@ def _project_regime_proof(proof: Any) -> dict[str, Any]:
             "gate_decided_at",
         )
     }
+    record["context_only_denial"] = (
+        proof.get("context_only_denial")
+        if type(proof.get("context_only_denial")) is bool
+        else None
+    )
+    intrabar_status = proof.get("intrabar_safety_status")
+    record["intrabar_safety_status"] = (
+        intrabar_status
+        if isinstance(intrabar_status, str)
+        and intrabar_status in {"clear", "shock", "unavailable", "not_evaluated"}
+        else None
+    )
     status = proof.get("futures_structure_status")
     record["futures_structure_status"] = (
         status
@@ -241,13 +255,24 @@ def structural_ambiguity_watch_eligible(
         and proof.get("raw_reason") == "futures_structure_unconfirmed"
         and proof.get("structural_selection_policy") == "futures_led"
         and proof.get("futures_structure_status") == "structure_ambiguous"
-        and context.get("watch_unknown_status") != "futures_efficiency_only"
+        and (
+            context.get("watch_unknown_status") != "futures_efficiency_only"
+            or "regime_guarded_structural_context_retest" in reasons
+        )
         and isinstance(risk, (int, float))
         and not isinstance(risk, bool)
         and risk == 0.0
-        and context.get("regime_gate_allowed") is False
-        and reasons
-        in ({"regime_unknown"}, {"regime_unknown", "confidence_below_floor"})
+        and (
+            context.get("regime_gate_allowed") is False
+            and reasons
+            in ({"regime_unknown"}, {"regime_unknown", "confidence_below_floor"})
+            or context.get("regime_gate_allowed") is True
+            and reasons
+            == {
+                "regime_guarded_vwap_retest_only",
+                "regime_guarded_structural_context_retest",
+            }
+        )
         and all(
             isinstance(
                 failures := proof.get(f"futures_{family}_failures"), (tuple, list)

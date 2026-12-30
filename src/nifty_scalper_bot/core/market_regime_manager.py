@@ -19,13 +19,17 @@ An overdue alignment refresh stays fail-closed; a newly published UNKNOWN
 snapshot supersedes the expired wait without concealing missing evidence.
 One refresh loop coalesces observed underlying-close requests with periodic fallback.
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
+A valid contextual denial separately evaluates the current intrabar spot hazard;
+its context-only proof is evaluation evidence, not order permission.
 Accepted directional evidence or a newly published guarded retest candidate
 can wake a waiting option for reevaluation; neither marker grants admission.
 
 Safety: Missing, stale, future-dated, UNKNOWN or LOW_ACTIVITY raw evidence
 cannot inherit trade permission from an older stable regime. Broker-free replay
 may request a scoped VWAP retest evaluation of confirmed structural ambiguity;
-only efficiency may fail for a futures-led continuation candidate.
+only efficiency may fail for the original futures-led continuation candidate.
+The authorized LIVE retest also evaluates valid structural uncertainty,
+without inferring a confirmed directional label or bypassing native proof.
 Missing evidence and all independent safety gates remain binding. Raw EVENT and
 VOLATILE thresholds are checked at the latest observation; execution routing
 uses current safety regimes and confirmed TREND/RANGE transitions. A fresh
@@ -76,6 +80,13 @@ logger = get_logger(__name__)
 
 # The observed spot/futures close publication race is sub-two-second.
 _VOLUME_ALIGNMENT_GRACE_SECONDS = 2.0
+_CONTEXT_RESTRICTIONS = frozenset(
+    {
+        "regime_unknown",
+        "confidence_below_floor",
+        "regime_transition_unconfirmed",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -92,6 +103,9 @@ class RegimeDecision:
     raw_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
     stable_snapshot: RegimeSnapshot | None = field(default=None, repr=False)
     confirmed_completed_bars: int = 0
+    # An independently assessed, non-admitting market-context decision.
+    context_only_denial: bool = False
+    intrabar_safety_status: str = "not_evaluated"
 
 
 @dataclass(slots=True)
@@ -907,6 +921,28 @@ class MarketRegimeManager:
                     int(evidence_at),
                     f"efficiency_only_{side}",
                 )
+            if (
+                regime is MarketRegime.UNKNOWN
+                and raw.reason
+                in {
+                    "futures_structure_unconfirmed",
+                    "futures_range_evidence_unverified",
+                }
+                and raw.adjustments.get("futures_structure_status")
+                == "structure_ambiguous"
+                and all(
+                    isinstance(failures, (tuple, list)) and bool(failures)
+                    for failures in (
+                        raw.adjustments.get("futures_trend_failures"),
+                        raw.adjustments.get("futures_range_failures"),
+                    )
+                )
+            ):
+                return (
+                    "regime_early_evaluation",
+                    int(evidence_at),
+                    "structural_context_unknown",
+                )
             return None
 
     def get_raw_snapshot(self) -> RegimeSnapshot | None:
@@ -1481,6 +1517,8 @@ class MarketRegimeManager:
             reasons: list[str] = []
             guarded_vwap = False
             guarded_live_scope = False
+            context_evidence_ready = False
+            intrabar_status = "not_evaluated"
             allowed = True
             now = time.time()
             if strict and pending_volume_bar is not None:
@@ -1596,6 +1634,36 @@ class MarketRegimeManager:
                     and value > 0
                     for value in (reference, shock_limit)
                 )
+                structure_status = raw_snapshot.adjustments.get(
+                    "futures_structure_status"
+                )
+                # A valid model uncertainty is different from missing inputs.
+                # Do not infer readiness solely from a zero volatility reserve.
+                context_evidence_ready = bool(
+                    strict
+                    and canonical_nifty_option_symbol((context or {}).get("symbol"))
+                    is not None
+                    and current_bar
+                    and hazard_reference_ready
+                    and risk_free
+                    and raw_snapshot.symbol == self._indicator_symbol
+                    and raw_snapshot.adjustments.get("structural_selection_policy")
+                    == "futures_led"
+                    and stable_snapshot is not None
+                    and stable_regime
+                    in {MarketRegime.TREND, MarketRegime.RANGE, MarketRegime.UNKNOWN}
+                    and (
+                        raw_regime in {MarketRegime.TREND, MarketRegime.RANGE}
+                        and structure_status == raw_regime.value
+                        or raw_regime is MarketRegime.UNKNOWN
+                        and raw_snapshot.reason
+                        in {
+                            "futures_structure_unconfirmed",
+                            "futures_range_evidence_unverified",
+                        }
+                        and structure_status == "structure_ambiguous"
+                    )
+                )
                 live_scope = (
                     live_retest
                     and current_bar
@@ -1655,6 +1723,30 @@ class MarketRegimeManager:
                         MarketRegime.LOW_ACTIVITY,
                     }
                 )
+                # Valid ambiguity is market context, not an independent proof
+                # of a bad option setup. Only the already authorized one-lot
+                # native VWAP retest may challenge this label. It must provide
+                # its own two-source direction and price/volume/book evidence.
+                structural_context_retest = bool(
+                    live_scope
+                    and context_evidence_ready
+                    and raw_regime is MarketRegime.UNKNOWN
+                    and not unknown_retest
+                    and not (
+                        raw_snapshot.adjustments.get("shadow_continuation_confirmed")
+                        is True
+                        and raw_snapshot.adjustments.get("shadow_continuation_side")
+                        != side
+                    )
+                    and side in {"CE", "PE"}
+                    and all(
+                        isinstance(failures, (tuple, list)) and bool(failures)
+                        for failures in (
+                            raw_snapshot.adjustments.get("futures_trend_failures"),
+                            raw_snapshot.adjustments.get("futures_range_failures"),
+                        )
+                    )
+                )
                 raw_side = raw_snapshot.adjustments.get("futures_structure_side")
                 pending_trend_retest = (
                     live_scope
@@ -1669,11 +1761,17 @@ class MarketRegimeManager:
                 guarded_vwap = bool(
                     strict
                     and (context or {}).get("vwap_retest_probe") is True
-                    and (unknown_retest or pending_trend_retest)
+                    and (
+                        unknown_retest
+                        or pending_trend_retest
+                        or structural_context_retest
+                    )
                 )
                 guarded_live_scope = guarded_vwap and live_scope
                 if guarded_vwap:
                     reasons.append("regime_guarded_vwap_retest_only")
+                    if structural_context_retest:
+                        reasons.append("regime_guarded_structural_context_retest")
                     if pending_trend_retest:
                         # Scoped evaluation only. The stable regime remains
                         # unchanged and receives no fake completed confirmations.
@@ -1756,10 +1854,17 @@ class MarketRegimeManager:
                 ):
                     allowed = False
                     reasons.append("regime_block_independent_volatile")
-            if strict and allowed and raw_snapshot is not None:
+            context_probe = bool(
+                not allowed
+                and context_evidence_ready
+                and reasons
+                and set(reasons) <= _CONTEXT_RESTRICTIONS
+            )
+            if strict and (allowed or context_probe) and raw_snapshot is not None:
                 # Quote-only protection: never publish a directional snapshot,
                 # reset hysteresis or let a stale tick create a shock.
                 intrabar_quote_current = False
+                intrabar_status = "unavailable"
                 get_quote = getattr(self.datahub, "get_quote", None)
                 reference = raw_snapshot.adjustments.get("completed_reference_price")
                 limit = raw_snapshot.adjustments.get("intrabar_event_move_points")
@@ -1808,8 +1913,11 @@ class MarketRegimeManager:
                         # Wait for a completed observation covering the event.
                         shock_pending = self._last_intrabar_shock_at >= evidence_at + 60
                     if shock_pending:
+                        intrabar_status = "shock"
                         allowed = False
                         reasons.append("regime_block_intrabar_spot_shock")
+                    elif intrabar_quote_current:
+                        intrabar_status = "clear"
                 if guarded_live_scope and not intrabar_quote_current:
                     allowed = False
                     reasons.append("regime_guarded_live_intrabar_quote_unavailable")
@@ -1845,6 +1953,8 @@ class MarketRegimeManager:
                 raw_snapshot=raw_snapshot,
                 stable_snapshot=stable_snapshot,
                 confirmed_completed_bars=confirmed_completed_bars,
+                context_only_denial=context_probe and intrabar_status == "clear",
+                intrabar_safety_status=intrabar_status,
             )
             self._record_decision(decision, record_decision)
             self._emit_decision_log(

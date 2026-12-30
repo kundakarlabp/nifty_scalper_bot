@@ -13,12 +13,14 @@ Runtime role:
   Pass that context to the guarded directional VOLATILE VWAP route.
   Broker-free guarded UNKNOWN evaluation is scoped to VWAPPro retest proof;
   context votes, canonical raw labels and the final execution recheck survive.
+  Valid structural uncertainty may use only the authorized native retest scope.
   Age joint direction evidence by the older participating quote.
   Preserve the runner book for denied research without a quote pull. Freeze
   the same cached option book separately for range-breakout research.
   Share shadow metadata extraction across allowed and denied contexts.
   Preserve atomic gate denials and simultaneous routing checks in research-only
   observations, with unevaluated stages explicit; never synthesize permission.
+  Forward canonical context-only denial and independent intrabar safety status.
   Evaluate a local premium watch during raw TREND confirmation without order permission.
   Preserve a separately labelled same-horizon direction watch when the
   session location conflicts; it never authorizes an executable bias.
@@ -3011,6 +3013,8 @@ class StrategyManager(_BaseStrategyManager):
             "stable_regime": stable.regime if isinstance(stable, RegimeSnapshot) and isinstance(stable.regime, str) else None,
             "stable_updated_at": finite_number(stable.updated_at) if isinstance(stable, RegimeSnapshot) else None,
             "gate_decided_at": finite_number(gate_decision.decided_at),
+            "context_only_denial": gate_decision.context_only_denial,
+            "intrabar_safety_status": gate_decision.intrabar_safety_status,
             **{
                 key: adjustments[key]
                 for key in ("structural_selection_policy", "futures_structure_status", "futures_trend_failures", "futures_range_failures")
@@ -3675,6 +3679,9 @@ class StrategyManager(_BaseStrategyManager):
         indicators["regime_transition_pending"] = regime_transition_pending
         guarded_vwap = bool(regime_allowed and "regime_guarded_vwap_retest_only" in regime_reasons)
         indicators["regime_guarded_vwap_retest_only"] = guarded_vwap
+        indicators["regime_guarded_structural_context_retest"] = bool(
+            guarded_vwap and "regime_guarded_structural_context_retest" in regime_reasons
+        )
         indicators["regime_gate_allowed"] = regime_allowed
         indicators["regime_confirmed_completed_bars"] = (
             gate_decision.confirmed_completed_bars if gate_decision is not None else 0

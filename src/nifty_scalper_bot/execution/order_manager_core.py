@@ -77,6 +77,8 @@ Safe-edit notes:
   instead of inventing a fallback balance. Zero-balance synthetic capital is
   PAPER-only; SHADOW and SIMULATION also fail closed. PAPER sizes that
   fallback from the canonical long-option BUY cash helper.
+
+The guarded structural-context retest uses the same one-lot and book proof.
 """
 
 from __future__ import annotations
@@ -5851,7 +5853,12 @@ class OrderManager:
             not guarded_vwap_pilot_policy_enabled()
             or not isinstance(proof, Mapping)
             or normalize_strategy_name(plan.strategy_name) != "vwap_pro"
-            or proof.get("kind") not in {"pending_raw_trend", "efficiency_only_unknown"}
+            or proof.get("kind")
+            not in {
+                "pending_raw_trend",
+                "efficiency_only_unknown",
+                "structural_context_unknown",
+            }
             or not isinstance(proof.get("symbol"), str)
             or normalize_symbol(proof["symbol"]) != normalize_symbol(plan.symbol)
             or plan.side != "BUY"

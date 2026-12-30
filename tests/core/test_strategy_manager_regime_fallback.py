@@ -555,6 +555,8 @@ def test_research_observation_requires_atomic_gate_snapshot() -> None:
         "stable_regime": "range",
         "stable_updated_at": 60.0,
         "gate_decided_at": 121.0,
+        "context_only_denial": False,
+        "intrabar_safety_status": "not_evaluated",
     }
     assert StrategyManager._regime_shadow_context(raw)["regime_research_proof"] is None
     assert (
