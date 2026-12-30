@@ -727,3 +727,125 @@ def test_smc_source_closes_lifecycle_at_expiry_invalidation_pops() -> None:
         assert "self._events.pop(event_key, None)" in window
         assert "_terminalize_setup(" in window
         assert stage in window
+
+
+@pytest.mark.parametrize("distance", [0, 0.0, "0", None])
+def test_single_atm_snapshot_is_not_treated_as_unknown_distance(
+    monkeypatch, distance
+) -> None:
+    runner = _live_rotation_runner(
+        monkeypatch,
+        option_symbols=NEAR_ATM_BASKET,
+        selected_ce=CE_25350,
+        selected_pe=PE_25350,
+    )
+    signal = _armed_pe_signal()
+    signal.metadata["candidate_snapshots"] = [
+        {
+            **signal.metadata["candidate_snapshots"][0],
+            "atm_strike": 25350,
+            "strike_distance_from_atm": distance,
+        }
+    ]
+    runner._trade_candidate_selector.min_option_premium = 40.0
+    runner._trade_candidate_selector.max_option_premium = 650.0
+    runner._trade_candidate_selector.option_strike_window_each_side = 2
+    runner._live_entry_candidate_eligibility = lambda *a, **kw: (True, "ready")
+
+    result = _submit_armed_pe(runner, signal)
+
+    assert result.accepted, (result.reason, result.details)
+    assert len(runner._order_manager.plans) == 1
+
+
+@pytest.mark.parametrize("distance", [-1, "nan", "bad", float("inf")])
+def test_single_candidate_rejects_invalid_distance(monkeypatch, distance) -> None:
+    runner = _live_rotation_runner(
+        monkeypatch,
+        option_symbols=NEAR_ATM_BASKET,
+        selected_ce=CE_25350,
+        selected_pe=PE_25350,
+    )
+    signal = _armed_pe_signal()
+    signal.metadata["candidate_snapshots"] = [
+        {
+            **signal.metadata["candidate_snapshots"][0],
+            "atm_strike": 25350,
+            "strike_distance_from_atm": distance,
+        }
+    ]
+    runner._trade_candidate_selector.min_option_premium = 40.0
+    runner._trade_candidate_selector.max_option_premium = 650.0
+    runner._trade_candidate_selector.option_strike_window_each_side = 2
+    runner._live_entry_candidate_eligibility = lambda *a, **kw: (True, "ready")
+
+    result = _submit_armed_pe(runner, signal)
+
+    assert result.reason == "candidate_basket_inadequate"
+    assert not runner._order_manager.plans
+
+
+@pytest.mark.parametrize("failure", ["quote", "contract"])
+def test_late_replacement_failure_cannot_reuse_rejected_original(
+    monkeypatch, failure
+) -> None:
+    runner = _live_rotation_runner(
+        monkeypatch,
+        option_symbols=NEAR_ATM_BASKET,
+        selected_ce=CE_25350,
+        selected_pe=PE_25350,
+    )
+    signal = _signal(PE_25350)
+    signal.metadata["atm_strike"] = 25350
+    signal.metadata["candidate_snapshots"] = _armed_pe_signal().metadata[
+        "candidate_snapshots"
+    ]
+    original = SimpleNamespace(
+        symbol=PE_25350,
+        entry_price=100.0,
+        stop_loss=90.0,
+        target=120.0,
+        rr=2.0,
+        net_rr=1.6,
+        spread_pct=1.0,
+        tick_age_s=0.1,
+    )
+    alternative = SimpleNamespace(
+        symbol=PE_25300,
+        entry_price=80.0,
+        stop_loss=70.0,
+        target=100.0,
+        rr=2.0,
+        net_rr=1.6,
+        spread_pct=1.0,
+        tick_age_s=0.1,
+    )
+    runner._trade_candidate_selector.select_ranked_candidates = lambda **kw: [
+        original,
+        alternative,
+    ]
+    runner._select_capital_eligible_candidate = lambda **kw: (
+        alternative,
+        {
+            PE_25350: {"reason": "minimum_lot_risk_unaffordable"},
+            PE_25300: {"reason": "affordable"},
+        },
+    )
+    runner._candidate_replacement_contract_guard = lambda **kw: (
+        "expiry_mismatch" if failure == "contract" else None,
+        {},
+    )
+    runner._ensure_symbol_execution_ready_result = lambda symbol, **kw: SimpleNamespace(
+        allowed=failure != "quote" or symbol != PE_25300,
+        reason="quote_stale",
+        details={},
+    )
+
+    result = _submit_armed_pe(runner, signal)
+
+    assert not result.accepted
+    assert result.reason == "candidate_replacement_changed", result
+    assert result.details["replacement_blocker"] == (
+        "quote_not_tradable" if failure == "quote" else "expiry_mismatch"
+    )
+    assert not runner._order_manager.plans
