@@ -8,6 +8,8 @@ Responsibilities:
   even when candidate evaluation skipped that bar. A prior resolved active
   setup must not suppress a distinct new crossover after a verified reset.
 - Use the canonical taxonomy for guarded live RANGE breakout evaluation.
+- Share immutable momentum proof between live detection and history recovery;
+  structural/retest thresholds remain separately configured and binding.
 - Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
   retest candle without reviving permanently invalid breakouts.
 
@@ -436,12 +438,8 @@ class ORBProStrategy(EliteStrategy):
             breakout_tolerance = (
                 max(0.0, _env_float("ORB_RETEST_TOLERANCE_ATR", 0.15)) * breakout_atr
             )
-            momentum_emitted = bool(
-                _env_bool("ORB_MOMENTUM_BRANCH_ENABLED", True)
-                and body_ratio >= _env_float("ORB_MOMENTUM_MIN_BODY_PCT", 0.60)
-                and penetration_atr
-                >= _env_float("ORB_MOMENTUM_MIN_PENETRATION_ATR", 0.20)
-                and volume_ratio >= _env_float("ORB_MOMENTUM_MIN_VOLUME_RATIO", 1.20)
+            momentum_emitted = self._momentum_breakout_confirmed(
+                body_ratio, penetration_atr, volume_ratio
             )
             if momentum_emitted:
                 return None
@@ -506,6 +504,18 @@ class ORBProStrategy(EliteStrategy):
             if float(row["high"]) >= boundary - tolerance and close <= boundary:
                 return "RETESTED"
         return None
+
+    @staticmethod
+    def _momentum_breakout_confirmed(
+        body_ratio: float, penetration_atr: float, volume_ratio: float
+    ) -> bool:
+        """Use the same immutable breakout evidence in live and history recovery."""
+        return bool(
+            _env_bool("ORB_MOMENTUM_BRANCH_ENABLED", True)
+            and body_ratio >= _env_float("ORB_MOMENTUM_MIN_BODY_PCT", 0.60)
+            and penetration_atr >= _env_float("ORB_MOMENTUM_MIN_PENETRATION_ATR", 0.20)
+            and volume_ratio >= _env_float("ORB_MOMENTUM_MIN_VOLUME_RATIO", 1.20)
+        )
 
     def _structural_evidence(
         self,
@@ -1090,13 +1100,8 @@ class ORBProStrategy(EliteStrategy):
             }
             self._events[key] = event
 
-            momentum_enabled = _env_bool("ORB_MOMENTUM_BRANCH_ENABLED", True)
-            momentum_confirmed = bool(
-                momentum_enabled
-                and body_ratio >= _env_float("ORB_MOMENTUM_MIN_BODY_PCT", 0.60)
-                and penetration_atr
-                >= _env_float("ORB_MOMENTUM_MIN_PENETRATION_ATR", 0.20)
-                and volume_ratio >= _env_float("ORB_MOMENTUM_MIN_VOLUME_RATIO", 1.20)
+            momentum_confirmed = self._momentum_breakout_confirmed(
+                body_ratio, penetration_atr, volume_ratio
             )
             setup_id = (
                 f"orbv2:{snapshot['session_date']}:{snapshot['symbol']}:{side}:"

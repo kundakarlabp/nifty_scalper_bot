@@ -2449,3 +2449,29 @@ def test_context_only_native_reclaim_and_neutral_slope(monkeypatch, side, reclai
         }
         _, rejected = _evaluate(monkeypatch, **{**kwargs, "is_complete": False})
         assert rejected is None
+
+
+def test_context_native_proof_cannot_transfer_to_another_side(monkeypatch):
+    from nifty_scalper_bot.strategies.elite_strategies import vwap_pro
+
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setattr(
+        vwap_pro, "resolve_signal_domain", lambda *_: ("PE", True, False)
+    )
+    strategy, signal = _evaluate(
+        monkeypatch,
+        side="CE",
+        enabled=False,
+        regime="UNKNOWN",
+        regime_context_only=True,
+        regime_gate_allowed=True,
+        context_fresh=True,
+        direction_transition=False,
+        direction_resolution_reason="spot_futures_agree",
+        tradable_quote=True,
+        quote_depth_valid=True,
+    )
+    assert signal is None
+    assert strategy.last_no_vote_reason == "vwap_native_contract_side_mismatch"
