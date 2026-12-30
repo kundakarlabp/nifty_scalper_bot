@@ -1,11 +1,14 @@
-"""Native entry gate shared by the explicit runtime order manager."""
+"""Native entry gate shared by the explicit runtime order manager.
+
+LIVE entries require the canonical bracket safety provider. Explicit protective
+exits remain routed to the order owner even when entry evidence is unavailable.
+"""
 
 from __future__ import annotations
 
-from contextlib import suppress
 import inspect
+from contextlib import suppress
 from typing import Any, Mapping
-
 
 NO_BLOCK = object()
 _PROTECTIVE_INTENTS = {"EXIT", "REDUCE"}
@@ -47,11 +50,7 @@ def _bound_place_order_values(
             *args,
             **dict(kwargs),
         )
-        return {
-            key: value
-            for key, value in bound.arguments.items()
-            if key != "self"
-        }
+        return {key: value for key, value in bound.arguments.items() if key != "self"}
     except Exception:
         return dict(kwargs)
 
@@ -64,22 +63,22 @@ def _protective_place_order(
 ) -> bool:
     values = _bound_place_order_values(base_place_order, manager, args, kwargs)
     intent = str(values.get("intent") or "").strip().upper()
-    if intent in _PROTECTIVE_INTENTS:
-        return True
+    if intent:
+        return intent in _PROTECTIVE_INTENTS
 
     # Explicit legacy flags are retained for compatibility with older restored
-    # runtime objects. Tag text is diagnostic only; it is no longer sufficient to
-    # prove protective status in live mode.
+    # non-live objects. Flags and tags do not prove a live protective intent.
+    live_checker = getattr(manager, "is_live_mode", None)
+    if not callable(live_checker):
+        return False
+    try:
+        live_mode = live_checker()
+    except Exception:  # noqa: BLE001 - unknown mode cannot prove protection
+        return False
+    if not isinstance(live_mode, bool) or live_mode:
+        return False
     if bool(values.get("reduce_only")) or bool(values.get("is_exit")):
         return True
-
-    live_checker = getattr(manager, "is_live_mode", None)
-    live_mode = False
-    if callable(live_checker):
-        with suppress(Exception):
-            live_mode = bool(live_checker())
-    if live_mode:
-        return False
 
     tag = str(values.get("tag") or "").strip().upper()
     return tag.startswith(_LEGACY_PROTECTIVE_TAG_PREFIXES)
@@ -189,6 +188,22 @@ def _refresh_pnl_blocker(
 
 def unresolved_details(manager: Any) -> dict[str, Any] | None:
     provider = getattr(manager, "_unresolved_exit_provider", None)
+    try:
+        mode_checker = getattr(manager, "is_live_mode", None)
+        if not callable(mode_checker):
+            raise TypeError("execution mode unavailable")
+        live = mode_checker()
+        if not isinstance(live, bool):
+            raise TypeError("execution mode invalid")
+    except Exception as exc:  # noqa: BLE001 - unknown mode cannot authorize entry
+        mode_details = {
+            "block_reason": "entry_blocker_provider_error",
+            "provider_error_type": type(exc).__name__,
+            "broker_attempted": False,
+            "retryable": False,
+        }
+        _record_block(manager, mode_details)
+        return mode_details
     provider_block = _provider_block_details(provider, manager)
     if provider_block is not None:
         provider_block = _refresh_pnl_blocker(provider, manager, provider_block)
@@ -198,14 +213,35 @@ def unresolved_details(manager: Any) -> dict[str, Any] | None:
 
     checker = getattr(provider, "has_unresolved_exit", None)
     if not callable(checker):
+        if live:
+            missing_details = {
+                "block_reason": "position_safety_provider_unavailable",
+                "provider_blocker_source": "bracket_manager",
+                "broker_attempted": False,
+                "retryable": False,
+            }
+            _record_block(manager, missing_details)
+            return missing_details
         return None
     try:
-        unresolved = bool(checker())
+        result = checker()
+        if live and not isinstance(result, bool):
+            raise TypeError("unresolved-exit evidence invalid")
+        unresolved = bool(result)
         provider_error = None
     except Exception as exc:
         unresolved = True
         provider_error = f"{type(exc).__name__}: {exc}"
     if not unresolved:
+        if live and not callable(getattr(provider, "current_entry_blocker", None)):
+            missing_details = {
+                "block_reason": "position_safety_provider_unavailable",
+                "provider_blocker_source": "bracket_manager",
+                "broker_attempted": False,
+                "retryable": False,
+            }
+            _record_block(manager, missing_details)
+            return missing_details
         return None
     bracket_id = None
     getter = getattr(provider, "get_first_unresolved_exit_bracket_id", None)
@@ -262,6 +298,23 @@ def block_result(
         kwargs,
     ):
         return NO_BLOCK
+    if method_name in {"submit_trade_plan", "submit_trade_plan_result"}:
+        plan = args[0] if args else kwargs.get("plan")
+        if (
+            str(getattr(plan, "intent", "") or "").strip().upper()
+            in _PROTECTIVE_INTENTS
+        ):
+            return NO_BLOCK
+    if method_name in {"place_managed_order", "place_managed_order_result"}:
+        owner = getattr(base_module, "OrderManager", None)
+        method = getattr(owner, method_name, None)
+        values = (
+            _bound_place_order_values(method, manager, args, kwargs)
+            if callable(method)
+            else dict(kwargs)
+        )
+        if str(values.get("intent") or "").strip().upper() in _PROTECTIVE_INTENTS:
+            return NO_BLOCK
     details = unresolved_details(manager)
     if details is None:
         return NO_BLOCK

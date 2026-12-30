@@ -49,6 +49,7 @@ class _Provider:
 
 def _manager(provider: Any | None = None) -> RuntimeOrderManager:
     manager = object.__new__(RuntimeOrderManager)
+    manager._execution_mode = "SHADOW"
     manager._logger = _Logger()
     manager._last_order_decision = {}
     manager._unresolved_exit_provider = provider
@@ -146,6 +147,67 @@ def test_unresolved_exit_provider_is_canonical_reconciliation_owner() -> None:
 
     assert manager._unresolved_exit_provider is None
     assert manager._bracket_manager is None
+
+
+def test_live_missing_bracket_owner_blocks_entries_but_preserves_reductions() -> None:
+    manager = _manager(None)
+    manager.is_live_mode = lambda: True
+    symbol = "NFO:NIFTY26JUN24000CE"
+
+    blocked = manager._blocked(
+        "place_managed_order_result",
+        (),
+        {"symbol": symbol, "side": "BUY", "quantity": 65, "intent": "ENTRY"},
+    )
+    assert blocked.accepted is False
+    assert blocked.reason == "position_safety_provider_unavailable"
+    assert blocked.broker_attempted is False
+    assert (
+        manager._blocked(
+            "place_order",
+            (),
+            {
+                "symbol": symbol,
+                "side": "BUY",
+                "quantity": 65,
+                "intent": "ENTRY",
+                "tag": "EXIT_HARD_SL",
+            },
+        )
+        is None
+    )
+    assert (
+        manager._blocked(
+            "place_order",
+            (),
+            {"symbol": symbol, "side": "SELL", "quantity": 65, "intent": "EXIT"},
+        )
+        is NO_BLOCK
+    )
+    # Managed-order intent can also be positional; bind the real signature.
+    args = (
+        symbol,
+        "SELL",
+        65,
+        None,
+        None,
+        None,
+        None,
+        "test",
+        "exit",
+        "MIS",
+        "regular",
+        None,
+        False,
+        "REDUCE",
+    )
+    assert manager._blocked("place_managed_order_result", args, {}) is NO_BLOCK
+    assert (
+        manager._blocked(
+            "submit_trade_plan_result", (SimpleNamespace(intent="EXIT"),), {}
+        )
+        is NO_BLOCK
+    )
 
 
 def test_successful_native_order_marks_endpoint_verified(monkeypatch) -> None:
