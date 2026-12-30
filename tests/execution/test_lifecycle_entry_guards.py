@@ -46,6 +46,7 @@ def test_native_entry_gate_refreshes_broker_pnl_before_blocking() -> None:
 
     provider = SimpleNamespace(
         current_entry_blocker=lambda: state["blocker"],
+        has_unresolved_exit=lambda: False,
     )
     manager = _Manager(provider)
     manager._positions = SimpleNamespace(reconcile_now=reconcile_now)
@@ -75,6 +76,7 @@ def test_native_entry_gate_uses_authoritative_broker_snapshot_for_pnl(
     )
     provider = SimpleNamespace(
         current_entry_blocker=position_manager.current_pnl_reconciliation_blocker,
+        has_unresolved_exit=lambda: False,
     )
     manager = _Manager(provider)
     manager._positions = position_manager
@@ -471,3 +473,127 @@ def test_live_native_entry_gate_consumes_real_position_owner(tmp_path) -> None:
     assert order_manager._last_order_decision["block_reason"] == (
         "position_reconciliation_unhealthy"
     )
+
+
+def test_live_entry_requires_the_canonical_bracket_provider() -> None:
+    for provider in (
+        None,
+        SimpleNamespace(has_unresolved_exit=lambda: False),
+        SimpleNamespace(current_entry_blocker=lambda: None),
+    ):
+        manager = _Manager(provider)
+        plan = SimpleNamespace(intent="ENTRY")
+        result = native_entry_gate.block_result(
+            manager,
+            _BaseModule,
+            _base_place_order,
+            "submit_trade_plan_result",
+            (plan,),
+            {},
+        )
+        assert result is not native_entry_gate.NO_BLOCK
+        assert result.accepted is False
+        assert result.reason == "position_safety_provider_unavailable"
+        assert result.broker_attempted is False
+
+
+def test_missing_live_provider_does_not_disable_explicit_protective_exits() -> None:
+    manager = _Manager(None)
+    for intent in ("EXIT", "REDUCE"):
+        plan = SimpleNamespace(intent=intent)
+        for method, args, kwargs in (
+            ("place_order", (), {"intent": intent}),
+            ("submit_trade_plan_result", (plan,), {}),
+            ("submit_trade_plan", (plan,), {}),
+            ("place_managed_order_result", (), {"intent": intent}),
+            ("place_managed_order", (), {"intent": intent}),
+        ):
+            result = native_entry_gate.block_result(
+                manager, _BaseModule, _base_place_order, method, args, kwargs
+            )
+            assert result is native_entry_gate.NO_BLOCK, (method, intent)
+
+
+def test_unknown_live_mode_cannot_treat_missing_provider_as_clear() -> None:
+    manager = _Manager(None)
+
+    def unavailable() -> bool:
+        raise RuntimeError("mode unavailable")
+
+    manager.is_live_mode = unavailable
+    result = native_entry_gate.block_result(
+        manager,
+        _BaseModule,
+        _base_place_order,
+        "submit_trade_plan_result",
+        (SimpleNamespace(intent="ENTRY"),),
+        {},
+    )
+    assert result is not native_entry_gate.NO_BLOCK
+    assert result.accepted is False
+    assert result.reason == "entry_blocker_provider_error"
+    assert (
+        native_entry_gate.block_result(
+            manager,
+            _BaseModule,
+            _base_place_order,
+            "place_order",
+            (),
+            {"tag": "EXIT_HARD_SL"},
+        )
+        is None
+    )
+    assert (
+        manager._last_order_decision["block_reason"] == "entry_blocker_provider_error"
+    )
+
+
+def test_live_exit_state_must_be_explicitly_known() -> None:
+    provider = SimpleNamespace(
+        current_entry_blocker=lambda: None,
+        has_unresolved_exit=lambda: None,
+    )
+    manager = _Manager(provider)
+    result = native_entry_gate.block_result(
+        manager,
+        _BaseModule,
+        _base_place_order,
+        "submit_trade_plan_result",
+        (SimpleNamespace(intent="ENTRY"),),
+        {},
+    )
+    assert result is not native_entry_gate.NO_BLOCK
+    assert result.accepted is False
+    assert result.reason == "unresolved_exit_position"
+
+
+def test_live_entry_cannot_claim_protective_legacy_flags() -> None:
+    manager = _Manager(None)
+    assert (
+        native_entry_gate.block_result(
+            manager,
+            _BaseModule,
+            _base_place_order,
+            "place_order",
+            (),
+            {"intent": "ENTRY", "reduce_only": True, "tag": "EXIT_HARD_SL"},
+        )
+        is None
+    )
+    assert manager._last_order_decision["block_reason"] == (
+        "position_safety_provider_unavailable"
+    )
+
+
+def test_nonlive_compatibility_does_not_require_bracket_provider() -> None:
+    manager = _Manager(None)
+    manager.is_live_mode = lambda: False
+    result = native_entry_gate.block_result(
+        manager,
+        _BaseModule,
+        _base_place_order,
+        "submit_trade_plan_result",
+        (SimpleNamespace(intent="ENTRY"),),
+        {},
+    )
+    assert result is native_entry_gate.NO_BLOCK
