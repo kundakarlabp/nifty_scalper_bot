@@ -119,6 +119,9 @@ sys.modules["kiteconnect"] = kiteconnect
 _FAILED_START = {"TEST_BOT_LOADED": "0", "TEST_STARTUP_FAILED": "1"}
 
 
+_AUTH_STARTUP_ERROR = "LIVE startup requires validated broker authentication"
+
+
 @pytest.mark.parametrize(
     ("mode", "verified", "overrides", "expected_success"),
     [
@@ -183,6 +186,47 @@ _FAILED_START = {"TEST_BOT_LOADED": "0", "TEST_STARTUP_FAILED": "1"}
                 **_FAILED_START,
                 "TEST_TYPED_STARTUP_FAILURE": "broker_balance_unavailable",
                 "TEST_OPEN_ORDER": "1",
+            },
+            False,
+        ),
+        (
+            "invalid",
+            True,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_authentication_invalid",
+                "TEST_STARTUP_ERROR": _AUTH_STARTUP_ERROR,
+            },
+            True,
+        ),
+        (
+            "invalid",
+            False,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_authentication_invalid",
+                "TEST_STARTUP_ERROR": _AUTH_STARTUP_ERROR,
+            },
+            False,
+        ),
+        (
+            "invalid",
+            True,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_authentication_invalid",
+                "TEST_STARTUP_ERROR": _AUTH_STARTUP_ERROR,
+                "TEST_OPEN_ORDER": "1",
+            },
+            False,
+        ),
+        (
+            "invalid",
+            True,
+            {
+                **_FAILED_START,
+                "TEST_TYPED_STARTUP_FAILURE": "broker_balance_unavailable",
+                "TEST_STARTUP_ERROR": _AUTH_STARTUP_ERROR,
             },
             False,
         ),

@@ -258,6 +258,22 @@ Routine updates must continue through the single canonical
 compiles the actual candidate dashboard tree rather than pinning retired
 internal helper filenames.
 
+## Failed LIVE startup: distinguish authentication from funds
+
+A contextless broker authentication failure is reported as
+`broker_authentication_invalid`, with fixed readiness error
+`LIVE startup requires validated broker authentication`. A genuine failure to
+obtain validated funds still uses `broker_balance_unavailable`. Pre-open logs
+retain only bounded authentication reason categories, not broker messages or
+credentials. Correcting a diagnostic does not restore a rejected session.
+
+For the unloaded, disarmed constructor-failure recovery path, the guarded
+release and operator bootstrap require the exact matching readiness and trading
+health pair (legacy balance-only shape remains supported), verified token
+rotation, pinned broker owner, fresh validated funds and two flat/terminal
+broker observations. An unknown or mixed failure is not recoverable through
+this exception. Do not bypass the release guard or manually enable trading.
+
 ## Console dependency failures are explicit, not silent
 
 Code-only releases and same-commit restarts do not reinstall Streamlit

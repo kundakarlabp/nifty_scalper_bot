@@ -53,6 +53,8 @@ _PREOPEN_EVENT = re.compile(
     r"|STARTUP_WS_START_DONE"
     r"|STARTUP_PHASE_FAILED phase=[a-z_]{1,64} exception=[A-Za-z_][A-Za-z0-9_]{0,63}"
     r"|BROKER_AUTH_INVALID_AT_STARTUP"
+    r"(?: reason_code=(?:credential_rejected|session_expired|http_401|http_403"
+    r"|authentication_rejected)\b)?"
     r"|BROKER_BALANCE_UNAVAILABLE_AT_STARTUP"
     r"|candidate deployed; broker authentication unavailable, trading remains blocked"
     r"|RAW_WS_CAPTURE_UNAVAILABLE error_type=[A-Za-z_][A-Za-z0-9_]{0,63}"

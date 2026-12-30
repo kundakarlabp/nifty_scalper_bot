@@ -70,9 +70,13 @@ def test_broker_fail_closed_proofs_precede_restart() -> None:
 
 
 @pytest.mark.parametrize(
-    ("health", "expected"),
+    ("health", "startup_error", "expected"),
     [
-        ({"status": "starting", "primary_blocker": "startup_incomplete"}, True),
+        (
+            {"status": "starting", "primary_blocker": "startup_incomplete"},
+            "LIVE startup requires validated broker balance",
+            True,
+        ),
         (
             {
                 "status": "blocked",
@@ -80,6 +84,7 @@ def test_broker_fail_closed_proofs_precede_restart() -> None:
                 "primary_blocker": "broker_balance_unavailable",
                 "blockers": ["broker_balance_unavailable", "startup_failed"],
             },
+            "LIVE startup requires validated broker balance",
             True,
         ),
         (
@@ -89,6 +94,7 @@ def test_broker_fail_closed_proofs_precede_restart() -> None:
                 "primary_blocker": "broker_balance_unavailable",
                 "blockers": ["broker_balance_unavailable", "startup_failed"],
             },
+            "LIVE startup requires validated broker balance",
             False,
         ),
         (
@@ -102,6 +108,7 @@ def test_broker_fail_closed_proofs_precede_restart() -> None:
                     "unprotected_broker_position",
                 ],
             },
+            "LIVE startup requires validated broker balance",
             False,
         ),
         (
@@ -111,11 +118,41 @@ def test_broker_fail_closed_proofs_precede_restart() -> None:
                 "primary_blocker": "broker_authentication_invalid",
                 "blockers": ["broker_authentication_invalid", "startup_failed"],
             },
+            "LIVE startup requires validated broker balance",
+            False,
+        ),
+        (
+            {
+                "status": "blocked",
+                "ready": False,
+                "primary_blocker": "broker_authentication_invalid",
+                "blockers": ["broker_authentication_invalid", "startup_failed"],
+            },
+            "LIVE startup requires validated broker authentication",
+            True,
+        ),
+        (
+            {
+                "status": "blocked",
+                "ready": False,
+                "primary_blocker": "broker_authentication_invalid",
+                "blockers": [
+                    "broker_authentication_invalid",
+                    "startup_failed",
+                    "unprotected_broker_position",
+                ],
+            },
+            "LIVE startup requires validated broker authentication",
+            False,
+        ),
+        (
+            {"status": "starting", "primary_blocker": "startup_incomplete"},
+            "LIVE startup requires validated broker authentication",
             False,
         ),
     ],
 )
-def test_bootstrap_trading_status_contract(health, expected) -> None:
+def test_bootstrap_trading_status_contract(health, startup_error, expected) -> None:
     """Exercise the actual assertion without contacting the broker or writing proof."""
     source = (
         SCRIPT.read_text(encoding="utf-8")
@@ -131,4 +168,11 @@ def test_bootstrap_trading_status_contract(health, expected) -> None:
     ]
     assert len(assertions) == 1
     check = compile(ast.Expression(body=assertions[0].test), "<recover>", "eval")
-    assert eval(check, {"__builtins__": {}}, {"health": health}) is expected
+    assert (
+        eval(
+            check,
+            {"__builtins__": {}},
+            {"health": health, "ready": {"error": startup_error}},
+        )
+        is expected
+    )
