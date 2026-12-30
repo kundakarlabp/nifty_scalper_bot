@@ -13,7 +13,8 @@ Runtime role:
   Pass that context to the guarded directional VOLATILE VWAP route.
   Broker-free guarded UNKNOWN evaluation is scoped to VWAPPro retest proof;
   context votes, canonical raw labels and the final execution recheck survive.
-  Valid structural uncertainty may use only the authorized native retest scope.
+  Valid paired safety context allows native strategy evaluation independent of labels.
+  Context-only VWAP uses its own strong directional and executable native proof.
   Age joint direction evidence by the older participating quote.
   Preserve the runner book for denied research without a quote pull. Freeze
   the same cached option book separately for range-breakout research.
@@ -96,6 +97,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_entry_enabled,
     strategy_regime_eligible,
     guarded_vwap_pilot_policy_enabled,
+    regime_context_only_live_enabled,
 )
 from nifty_scalper_bot.core.active_basket import active_contract_selection_from_basket
 from nifty_scalper_bot.core.adaptive_calibration import (
@@ -3015,6 +3017,7 @@ class StrategyManager(_BaseStrategyManager):
             "gate_decided_at": finite_number(gate_decision.decided_at),
             "context_only_denial": gate_decision.context_only_denial,
             "intrabar_safety_status": gate_decision.intrabar_safety_status,
+            "context_only_live": gate_decision.context_only_live,
             **{
                 key: adjustments[key]
                 for key in ("structural_selection_policy", "futures_structure_status", "futures_trend_failures", "futures_range_failures")
@@ -3525,7 +3528,7 @@ class StrategyManager(_BaseStrategyManager):
             gate_context = {"component": "strategy_manager", "symbol": symbol}
             try:
                 if isinstance(regime_manager, MarketRegimeManager):
-                    gate_decision = regime_manager.evaluate_trade(context={**gate_context, "vwap_retest_probe": True})
+                    gate_decision = regime_manager.evaluate_trade(context={**gate_context, "vwap_retest_probe": True, "context_only_live": regime_context_only_live_enabled()})
                     allowed = gate_decision.allowed
                     reasons = gate_decision.reasons
                     regime_snapshot = gate_decision.execution_snapshot
@@ -3683,6 +3686,8 @@ class StrategyManager(_BaseStrategyManager):
             guarded_vwap and "regime_guarded_structural_context_retest" in regime_reasons
         )
         indicators["regime_gate_allowed"] = regime_allowed
+        context_only = bool(regime_allowed and gate_decision is not None and gate_decision.context_only_live)
+        indicators["regime_context_only"] = context_only
         indicators["regime_confirmed_completed_bars"] = (
             gate_decision.confirmed_completed_bars if gate_decision is not None else 0
         )
@@ -4249,7 +4254,7 @@ class StrategyManager(_BaseStrategyManager):
                     level=logging.INFO,
                 )
             elif (
-                normalize_regime(indicators.get("regime")) is MarketRegime.RANGE
+                (normalize_regime(indicators.get("regime")) is MarketRegime.RANGE or context_only)
                 and spot_fresh
                 and fut_fresh
                 and not spot_direction_valid
@@ -4451,6 +4456,7 @@ class StrategyManager(_BaseStrategyManager):
                 )
                 for regime in eligibility_regimes
             )
+            guarded_native_vwap = guarded_vwap and strategy_name == "VWAPPro"
             if guarded_vwap:
                 # The canonical manager granted only a VWAP evaluation. Keep
                 # context votes (including opposing flow), never other triggers.
@@ -4800,7 +4806,7 @@ class StrategyManager(_BaseStrategyManager):
                             },
                         )
                 continue
-            if guarded_vwap and strategy_name == "VWAPPro" and (
+            if guarded_native_vwap and (
                 (base_signal.metadata or {}).get("vwap_continuation_proof") != "retest_rebreak"
                 or not (
                     (base_signal.metadata or {}).get("vwap_guarded_unknown_retest") is True
@@ -5082,6 +5088,7 @@ class StrategyManager(_BaseStrategyManager):
                 combined.metadata.setdefault("regime_effective", regime_name)
                 combined.metadata.setdefault("regime_raw", raw_regime_name)
                 combined.metadata["regime_guarded_vwap_retest_only"] = guarded_vwap
+                combined.metadata["regime_context_only"] = context_only
                 combined.metadata.setdefault("regime_gate_allowed", regime_allowed)
                 combined.metadata.setdefault(
                     "regime_completed_bar_timestamp", adjustments.get("completed_bar_timestamp")
@@ -5463,7 +5470,9 @@ class StrategyManager(_BaseStrategyManager):
             range_reversal_verified
             and direction_state == UnderlyingDirectionState.NEUTRAL.value
             and indicator_map.get("range_neutral_context_verified") is True
-            and normalize_regime(indicator_map.get("regime")) is MarketRegime.RANGE
+            and (normalize_regime(indicator_map.get("regime")) is MarketRegime.RANGE
+                 or (indicator_map.get("regime_context_only") is True
+                     and (trigger_votes[0][0].metadata or {}).get("range_native_context_only") is True))
         )
         if direction_state == UnderlyingDirectionState.TRANSITION.value:
             _record_no_signal(

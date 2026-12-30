@@ -264,3 +264,32 @@ def test_shadow_strict_wick_preserves_ordinary_retest_and_restart_causality(
         is None
     )
     assert restarted.last_no_vote_reason == "no_fresh_underlying_breakout"
+
+
+@pytest.mark.parametrize("regime", ["RANGE", "UNKNOWN", "LOW_ACTIVITY"])
+def test_live_context_only_orb_uses_native_breakout(monkeypatch, regime):
+    for key, val in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+        "ORB_LIVE_ALLOW_RANGE_TRANSITION": "false",
+    }.items():
+        monkeypatch.setenv(key, val)
+    rows = _breakout_rows("CE")
+    ctx = _base_indicators("CE", rows[-1]["timestamp"])
+    ctx.update(regime=regime, regime_context_only=True, regime_gate_allowed=True)
+    signal = _strategy({FUTURE: rows}).generate_signal(CE, ctx, 50.0)
+    assert signal is not None
+    assert signal.metadata["setup_pass"] is True
+    rows[-1] = _bar(
+        15, open_=24000.0, high=24015.0, low=23995.0, close=24010.0, volume=3000.0
+    )
+    strategy = _strategy({FUTURE: rows})
+    assert strategy.generate_signal(CE, ctx, 50.0) is None
+    assert strategy.last_no_vote_reason == "no_fresh_underlying_breakout"

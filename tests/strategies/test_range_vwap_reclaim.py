@@ -1904,3 +1904,119 @@ def test_breakout_watch_recovers_on_later_same_bar_confirmation_without_vote(
     assert recovered["decision_at"] == later.isoformat()
     assert recovered["risk_approved"] is False
     assert recovered["scope"] == "non_executable_watch"
+
+
+def test_context_only_range_requires_real_local_structure(monkeypatch):
+    for key, val in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+        "ENABLE_RANGE_VWAP_LIVE": "true",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+        "REGIME_FUTURES_LED_ENABLED": "true",
+        "REGIME_FUTURES_STRUCTURE_V3_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(key, val)
+    engine = History(bars())
+    strategy = RangeVWAPReclaimStrategy(RangeVWAPReclaimStrategyConfig(), engine)
+    monkeypatch.setattr(strategy, "_load_persistent_guard", lambda _at: True)
+    stamp = datetime.fromisoformat(bars()[-1]["timestamp"]).timestamp()
+    ctx = indicators(
+        regime="UNKNOWN",
+        regime_raw="UNKNOWN",
+        regime_stable="TREND",
+        regime_context_only=True,
+        regime_gate_allowed=True,
+        regime_transition_pending=True,
+        _regime_adjustments={"completed_bar_timestamp": stamp},
+    )
+    assert strategy._evaluate_signal(OPTION, ctx, 100.0) is None
+    assert strategy.last_no_vote_reason != "range_two_completed_regime_bars_required"
+    key = f"{FUTURE}:LOCAL_CONTEXT"
+    assert strategy._regime_bars[key][1] == 1
+    assert strategy._evaluate_signal(OPTION, ctx, 100.0) is None
+    assert strategy._regime_bars[key][1] == 1
+
+    # Genuine breakout must never be rescued by an uncertain regime label.
+    changed = bars()
+    changed[-1].update(open=25275.0, high=25285.0, low=25270.0, close=25280.0)
+    engine.history = changed
+    assert strategy._evaluate_signal(OPTION, ctx, 100.0) is None
+    assert strategy.last_no_vote_reason in {
+        "range_local_trend_structure_unconfirmed",
+        "range_local_context_structure_invalidated",
+    }
+    assert key not in strategy._regime_bars
+
+
+def test_context_only_native_range_reentry_can_emit_without_range_label(
+    monkeypatch, tmp_path
+):
+    for key, val in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+        "ENABLE_RANGE_VWAP_LIVE": "true",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+        "REGIME_FUTURES_LED_ENABLED": "true",
+        "REGIME_FUTURES_STRUCTURE_V3_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setattr(
+        range_module,
+        "assess_option_cost_risk",
+        lambda *_a, **_k: {
+            "qualified": True,
+            "worst_stop_loss_including_costs": 650.0,
+            "net_reward_risk": 1.9,
+            "stop_price_model": 94.0,
+            "vwap_limited_target_price_model": 112.0,
+            "model_only": True,
+        },
+    )
+    monkeypatch.setattr(
+        PositionManager,
+        "_trading_date_ist",
+        staticmethod(lambda _now=None: "2026-11-18"),
+    )
+    strategy = RangeVWAPReclaimStrategy(
+        RangeVWAPReclaimStrategyConfig(), History(bars())
+    )
+    strategy.attach_persistent_guard(PositionManager(str(tmp_path / "positions.json")))
+    stamp = datetime.fromisoformat(bars()[-1]["timestamp"]).timestamp()
+    ctx = indicators(
+        regime="UNKNOWN",
+        regime_raw="UNKNOWN",
+        regime_stable="TREND",
+        regime_context_only=True,
+        regime_gate_allowed=True,
+        regime_transition_pending=True,
+        _regime_adjustments={"completed_bar_timestamp": stamp},
+    )
+    signal = strategy._evaluate_signal(OPTION, ctx, 100.0)
+    assert signal is not None, strategy.last_no_vote_reason
+    assert signal.metadata["range_native_context_only"] is True
+    assert verified_range_vwap_reversal(
+        signal.metadata, strategy=signal.strategy_name, side="CE"
+    )
+    assert not verified_range_vwap_reversal(
+        {
+            **signal.metadata,
+            "range_structure": {
+                **signal.metadata["range_structure"],
+                "local_range_breakout": True,
+            },
+        },
+        strategy=signal.strategy_name,
+        side="CE",
+    )

@@ -21,6 +21,8 @@ The futures-led regime policy has a live rollback and isolated replay parity.
 The live structural V3 policy supports one rollback and captured replay parity.
 The opening-only 25-bar ablation remains available in broker-free replay.
 Safety: Canonical role mapping is authoritative across builder and manager.
+
+Attested LIVE context-only safety permits native evaluation independent of labels.
 """
 
 from __future__ import annotations
@@ -127,6 +129,21 @@ def guarded_vwap_live_enabled() -> bool:
         and not _enabled("REPLAY_ISOLATED_PROCESS")
         and not _enabled("BROKER_SIMULATION")
         and os.getenv("ALLOW_REAL_BROKER", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+
+def regime_context_only_live_enabled() -> bool:
+    """Use the independent safety gate in LIVE or captured isolated replay."""
+    if _isolated_broker_replay():
+        return os.getenv("REGIME_CONTEXT_ONLY_REPLAY") == "true"
+    return (
+        _live_strategy_mode()
+        and not _enabled("REPLAY_ISOLATED_PROCESS")
+        and not _enabled("BROKER_SIMULATION")
+        and os.getenv("ALLOW_REAL_BROKER", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+        and os.getenv("REGIME_CONTEXT_ONLY_LIVE", "true").strip().lower()
         in {"1", "true", "yes", "on"}
     )
 
@@ -278,6 +295,17 @@ def strategy_regime_eligible(
     state = normalize_regime(regime)
     if key == "trend_compression_breakout":
         return trend_compression_replay_enabled() and state is MarketRegime.TREND
+    # The manager's freshly assessed market-safety decision authorizes
+    # native evaluation, not a strategy vote or order. Keep research-only
+    # and explicitly disabled strategy roles separate.
+    if (
+        key in {"vwap_pro", "smc_lite", "orb_pro", "range_vwap_reclaim"}
+        and context is not None
+        and context.get("regime_context_only") is True
+        and context.get("regime_gate_allowed") is True
+        and regime_context_only_live_enabled()
+    ):
+        return True
     eligible = {
         "range_vwap_reclaim": {MarketRegime.RANGE},
         "vwap_pro": {MarketRegime.TREND},
@@ -359,6 +387,7 @@ __all__ = [
     "range_vwap_entry_enabled",
     "range_vwap_live_enabled",
     "guarded_vwap_live_enabled",
+    "regime_context_only_live_enabled",
     "guarded_vwap_pilot_policy_enabled",
     "range_vwap_local_replay_enabled",
     "range_vwap_local_trend_enabled",

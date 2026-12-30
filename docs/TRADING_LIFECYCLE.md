@@ -33,7 +33,7 @@ flowchart TD
   H --> I[Reconcile broker ack, fills, remaining quantity and positions]
 ```
 
-The direction decision uses fresh underlying spot/futures context, not option premium alone. A TradePlan is only intent: an accepted, partial, rejected, cancelled or timed-out order must be tracked explicitly. The single final order-submission point is the runtime order manager; no strategy or operator shortcut may bypass it.
+The direction decision uses fresh underlying spot/futures context, not option premium alone. In authorized LIVE mode the default context-only policy (rollback: `REGIME_CONTEXT_ONLY_LIVE=false`) separates the descriptive regime label from independently verified paired-data and intrabar hazard checks. A safety-clear context may evaluate the enabled native VWAP, SMC, ORB and Range VWAP setups regardless of TREND/RANGE/UNKNOWN/LOW_ACTIVITY labels. Native structure, direction, participation, executable liquidity, price geometry, and risk remain binding. A contextual VWAP entry also retains the same one-lot, exact-contract and non-chasing protected quote policy whether its native trigger is a retest, momentum or reclaim; Range uses actual completed local-range persistence and invalidation, not the global label. Broker submission revalidates current market safety and the completed-bar identity rather than requiring an unchanged descriptive label. Isolated replay reproduces this only when the captured policy requests it; it cannot enable live orders. A TradePlan is only intent: an accepted, partial, rejected, cancelled or timed-out order must be tracked explicitly. The single final order-submission point is the runtime order manager; no strategy or operator shortcut may bypass it.
 
 ## 3. Open trade / exit / recovery
 

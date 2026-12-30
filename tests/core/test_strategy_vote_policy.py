@@ -666,3 +666,34 @@ def test_guarded_live_final_order_binds_original_option_price_and_one_lot(monkey
         assert not verified_guarded_vwap_live_order(metadata, **{**current, **updates})
     monkeypatch.setenv("ENABLE_GUARDED_VWAP_LIVE", "false")
     assert not verified_guarded_vwap_live_order(metadata, **current)
+
+
+def test_context_only_dispatch_keeps_strategy_enablement_and_requires_attestation(
+    monkeypatch,
+):
+    from nifty_scalper_bot.config.strategy_taxonomy import strategy_regime_eligible
+
+    for key, val in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+    }.items():
+        monkeypatch.setenv(key, val)
+    context = {"regime_context_only": True, "regime_gate_allowed": True}
+    for name in ("VWAPPro", "SMC", "ORBPro", "RangeVWAPReclaim"):
+        for regime in ("TREND", "RANGE", "UNKNOWN", "LOW_ACTIVITY"):
+            assert strategy_regime_eligible(name, regime, context=context)
+    assert not strategy_regime_eligible(
+        "TrendCompressionBreakout", "UNKNOWN", context=context
+    )
+    assert not strategy_regime_eligible(
+        "SMC", "UNKNOWN", context={**context, "regime_gate_allowed": False}
+    )
+    monkeypatch.setenv("REGIME_CONTEXT_ONLY_LIVE", "false")
+    assert not strategy_regime_eligible("SMC", "UNKNOWN", context=context)

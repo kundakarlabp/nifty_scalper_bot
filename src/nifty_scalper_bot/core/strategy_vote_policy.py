@@ -12,6 +12,8 @@ isolated replay.
 The stronger nested/conditional/local-replay reversal payoff floor survives final
 repricing; local-center evidence is accepted only in an isolated replay.
 Guarded live VWAP retests bind the exact option, one lot and original price cap.
+
+Guarded context-only retests retain the same native and price-bound proof.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_entry_enabled,
     range_vwap_local_replay_enabled,
     range_vwap_local_trend_enabled,
+    regime_context_only_live_enabled,
 )
 from nifty_scalper_bot.risk.cost_model import estimate_round_trip_cost
 from nifty_scalper_bot.utils.symbols import normalize_symbol
@@ -47,6 +50,7 @@ def _range_minimum_net_rr(metadata: Mapping[str, Any]) -> float:
     structure = metadata.get("range_structure")
     stronger = (
         metadata.get("range_local_trend_pilot") is True
+        or metadata.get("range_native_context_only") is True
         or metadata.get("range_counter_broad_trend") is True
         or metadata.get("range_conditional_center_exception") is True
         or metadata.get("range_local_center_replay") is True
@@ -121,6 +125,17 @@ def verified_range_vwap_reversal(
         == structure.get("broader_60bar_trend_side")
     ):
         return False
+    if metadata.get("range_native_context_only") is True and not (
+        regime_context_only_live_enabled()
+        and structure.get("local_range_confirmed") is True
+        and structure.get("local_range_breakout") is False
+        and structure.get("local_reclaim_side") == side
+        and "range_spot_broad_trend_side" in metadata
+        and "broader_60bar_trend_side" in structure
+        and metadata.get("range_spot_broad_trend_side")
+        == structure.get("broader_60bar_trend_side")
+    ):
+        return False
     try:
         risk = float(economics["worst_stop_loss_including_costs"])
         rr = float(economics["net_reward_risk"])
@@ -188,16 +203,41 @@ def verified_guarded_vwap_live_order(
     quote_bid: object,
     quote_ask: object,
 ) -> bool:
-    """Bind a scoped pilot to its native retest, one lot and original ask cap."""
-    if (
-        not guarded_vwap_pilot_policy_enabled()
-        or normalize_strategy_name(strategy) != "vwap_pro"
-        or metadata.get("regime_guarded_vwap_retest_only") is not True
-        or not (
+    """Bind native context or guarded retest to one lot and original ask cap."""
+    native_context = bool(
+        regime_context_only_live_enabled()
+        and metadata.get("regime_context_only") is True
+        and metadata.get("vwap_context_native_price_guard") is True
+        and metadata.get("vwap_context_only_native") is True
+        and metadata.get("setup_pass") is True
+        and metadata.get("vwap_finalized_bar_confirmed") is True
+        and metadata.get("vwap_event_confirmed") is True
+        and (
+            (
+                metadata.get("setup_type") == "vwap_continuation"
+                and metadata.get("vwap_continuation_proof")
+                in {"retest_rebreak", "momentum_breakout"}
+            )
+            or metadata.get("setup_type")
+            in {
+                "vwap_trend_pullback_retest",
+                "vwap_reclaim_momentum",
+                "vwap_reclaim",
+                "vwap_penetration",
+            }
+        )
+    )
+    legacy_guarded = bool(
+        guarded_vwap_pilot_policy_enabled()
+        and metadata.get("regime_guarded_vwap_retest_only") is True
+        and (
             metadata.get("vwap_guarded_unknown_retest") is True
             or metadata.get("vwap_guarded_pending_trend_retest") is True
         )
-        or metadata.get("vwap_continuation_proof") != "retest_rebreak"
+        and metadata.get("vwap_continuation_proof") == "retest_rebreak"
+    )
+    if normalize_strategy_name(strategy) != "vwap_pro" or not (
+        native_context or legacy_guarded
     ):
         return False
     armed_symbol = metadata.get("vwap_guarded_live_symbol")

@@ -557,6 +557,7 @@ def test_research_observation_requires_atomic_gate_snapshot() -> None:
         "gate_decided_at": 121.0,
         "context_only_denial": False,
         "intrabar_safety_status": "not_evaluated",
+        "context_only_live": False,
     }
     assert StrategyManager._regime_shadow_context(raw)["regime_research_proof"] is None
     assert (
@@ -956,3 +957,81 @@ def test_allowed_range_evaluation_freezes_exact_cached_book_and_broker_lot(monke
     quote["depth"]["buy"][0]["quantity"] = 12345
     assert captured["buy"]["quantity"] == 65
     assert captured["quote_update_version"] == 6
+
+
+def test_context_only_native_routes_do_not_share_vwap_guard(monkeypatch):
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.core.market_regime import (
+        MarketRegimeDetector,
+        RegimeSnapshot,
+    )
+    from nifty_scalper_bot.core.market_regime_manager import (
+        MarketRegimeManager,
+        RegimeDecision,
+    )
+
+    for key, val in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+        "ENABLE_GUARDED_VWAP_LIVE": "true",
+    }.items():
+        monkeypatch.setenv(key, val)
+    symbol = "NFO:NIFTY26NOV25700CE"
+    seen = {}
+
+    class ReadyIndicators(_EmptyIndicatorEngine):
+        def get_indicators(self, _symbol, _names=None):
+            return {"vwap": 100.0, "volume": 1000, "avg_volume": 100}
+
+    regime = MarketRegimeManager(MarketRegimeDetector())
+    raw = RegimeSnapshot(
+        "NSE:NIFTY", "unknown", 0.0, "futures_structure_unconfirmed", time.time()
+    )
+    stable = RegimeSnapshot("NSE:NIFTY", "range", 0.8, "range", time.time())
+    gate = RegimeDecision(
+        True,
+        ("regime_context_only_live",),
+        False,
+        time.time(),
+        regime="unknown",
+        execution_snapshot=raw,
+        raw_snapshot=raw,
+        stable_snapshot=stable,
+        context_only_live=True,
+        intrabar_safety_status="clear",
+    )
+    monkeypatch.setattr(MarketRegimeManager, "evaluate_trade", lambda *_a, **_k: gate)
+    manager = StrategyManager(
+        [],
+        ReadyIndicators(),
+        SimpleNamespace(get_position=lambda _: None),
+        market_regime_manager=regime,
+    )
+    manager._strategies = [
+        SimpleNamespace(
+            name=name,
+            generate_signal=lambda _s, ctx, *_a, n=name: seen.update({n: ctx.copy()}),
+        )
+        for name in ("SMC", "ORBPro", "RangeVWAPReclaim", "VWAPPro")
+    ]
+    # Isolate dispatch from separately tested live market-data readiness.
+    assert (
+        StrategyManager._strategy_live_safety_original_generate_signal(
+            manager, symbol, 100.0
+        )
+        is None
+    )
+    assert set(seen) == {"SMC", "ORBPro", "RangeVWAPReclaim", "VWAPPro"}
+    for name, ctx in seen.items():
+        assert ctx["regime_context_only"] is True
+        assert ctx["regime"] == "unknown"
+        assert ctx["regime_guarded_vwap_retest_only"] is False
+        assert ctx.get("regime_guarded_context_only_retest") is None

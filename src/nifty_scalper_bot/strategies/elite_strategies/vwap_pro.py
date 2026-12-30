@@ -9,7 +9,7 @@ In isolated guarded replay a completed hold may defer body-size proof to
 the mandatory prior VWAP retest and executable rebreak.
 One normalized regime and executable quote serve all continuation checks.
 Strict continuation reuses the momentum profile’s completed direction checks.
-Valid structural-context UNKNOWN uses the same guarded native retest proof.
+Context-only VWAP uses strict native proof independent of background labels.
 Explicit canonical direction confidence cannot be replaced by component values.
 Chronological thesis resets cannot rewind a newer same-session anchor.
 A cached LIVE TREND thesis can recover the latest missed completed session-VWAP
@@ -769,6 +769,23 @@ class VWAPProStrategy(EliteStrategy):
                 and normalize_regime(indicators.get("regime_stable")) in {MarketRegime.RANGE, MarketRegime.UNKNOWN}
                 and normalize_regime(indicators.get("regime_raw")) is MarketRegime.TREND
             )
+            context_native = bool(
+                indicators.get("regime_context_only") is True
+                and indicators.get("regime_gate_allowed") is True
+            )
+            if context_native and not (
+                self._strict_continuation_enabled
+                and indicators.get("context_fresh") is True
+                and indicators.get("direction_transition") is False
+                and indicators.get("direction_resolution_reason") == "spot_futures_agree"
+                and explicit_underlying_direction == preliminary_side
+                and strong_fresh_trend_context
+                and indicators.get("tradable_quote") is True
+                and indicators.get("quote_depth_valid") is True
+                and rebreak_quote_valid
+            ):
+                self._no_vote("vwap_native_direction_or_book_unconfirmed")
+                return None
             guarded_retest = bool(
                 (
                     (self._guarded_vwap_replay or self._guarded_vwap_pilot)
@@ -796,13 +813,16 @@ class VWAPProStrategy(EliteStrategy):
             if guarded_unknown:
                 # Local strategy proof only; canonical raw regime remains UNKNOWN.
                 trend_momentum_regime = MarketRegime.TREND
+            native_trend_context = (
+                trend_momentum_regime is MarketRegime.TREND or context_native
+            )
             executable_distance_recovered = False
             atr_safe = max(atr, observed_ltp * 0.01, 1.0)
             distance_atr_reference = atr_safe
             if (
                 self._uses_live_entry_policy
                 and self._strict_continuation_enabled
-                and trend_momentum_regime == MarketRegime.TREND
+                and native_trend_context
                 and vwap_source in {"exchange_vwap", "session_vwap"}
                 and strong_fresh_trend_context
                 and explicit_underlying_direction == preliminary_side
@@ -1019,7 +1039,7 @@ class VWAPProStrategy(EliteStrategy):
                 and self._strict_continuation_enabled
                 and not retest_extension_candidate
                 and vwap_source in {"exchange_vwap", "session_vwap"}
-                and trend_momentum_regime == MarketRegime.TREND
+                and native_trend_context
                 and strong_fresh_trend_context
                 and explicit_underlying_direction == preliminary_side
                 and current_price > vwap
@@ -1325,7 +1345,7 @@ class VWAPProStrategy(EliteStrategy):
                 if not trend_regime_eligible:
                     self._no_vote("trend_momentum_regime_not_trend")
                     return None
-                if trend_momentum_regime != MarketRegime.TREND and not slope_support:
+                if not native_trend_context and not slope_support:
                     self._no_vote("futures_slope_not_aligned")
                     return None
                 if explicit_underlying_direction != contract_side:
@@ -1340,7 +1360,7 @@ class VWAPProStrategy(EliteStrategy):
                 and continuation_confirmed
                 and not pullback_flag
             )
-            if premium_momentum_required or self._require_finalized_signal_bar or strict_continuation_bar_required:
+            if premium_momentum_required or self._require_finalized_signal_bar or strict_continuation_bar_required or context_native:
                 # One completed-bar proof owns both thesis mutation and entry.
                 if not last_bars:
                     last_bars = completed_signal_history()
@@ -1376,7 +1396,7 @@ class VWAPProStrategy(EliteStrategy):
             # A strong slope can skip the optional momentum profile, but a
             # strict breakout still needs the same causal volume observations.
             if premium_momentum_required or (
-                strict_continuation_bar_required and trend_momentum_regime == MarketRegime.TREND
+                strict_continuation_bar_required and native_trend_context
             ):
                 # Current signal volume must never inflate its own reference mean.
                 # Only completed option bars from the same recent session qualify.
@@ -1661,7 +1681,7 @@ class VWAPProStrategy(EliteStrategy):
                     continuation_distance_limit = self._quality_max_distance_atr
                     if (
                         self._research_adaptive_continuation_distance
-                        and trend_momentum_regime == MarketRegime.TREND
+                        and native_trend_context
                         and vwap_source in {"exchange_vwap", "session_vwap"}
                         and (distance_atr > continuation_distance_limit or fraction_extension_candidate)
                     ):
@@ -1699,7 +1719,7 @@ class VWAPProStrategy(EliteStrategy):
                     expired_trend_breakout = (
                         breakout_structure
                         and thesis_age > 180.0
-                        and trend_momentum_regime == MarketRegime.TREND
+                        and native_trend_context
                         and not directional_volatile
                     )
                     prior_vwap_getter = getattr(
@@ -1731,7 +1751,7 @@ class VWAPProStrategy(EliteStrategy):
                         (fresh_breakout or expired_trend_breakout)
                         and (retest or strong_momentum)
                         and is_live
-                        and trend_momentum_regime == MarketRegime.TREND
+                        and native_trend_context
                         and not directional_volatile
                         and vwap_source == "session_vwap"
                         and not thesis_recovered_from_history
@@ -1880,7 +1900,7 @@ class VWAPProStrategy(EliteStrategy):
                         # Preserve the distinct research and VOLATILE policies.
                         ordinary_live_trend = bool(
                             is_live
-                            and trend_momentum_regime == MarketRegime.TREND
+                            and native_trend_context
                             and not self._research_adaptive_continuation_distance
                             and not self._research_local_anchor
                         )
@@ -1973,6 +1993,42 @@ class VWAPProStrategy(EliteStrategy):
                 self._no_vote("vwap_guarded_unknown_retest_required")
                 return None
 
+            context_price_floor = None
+            context_price_cap = None
+            if context_native:
+                # Same native entry and bounded executable price for every
+                # background label. Preserve the existing guarded ask/no-chase
+                # protection without requiring a label or retest subtype.
+                context_price_floor = max(prior_high, vwap) if setup_type == "vwap_continuation" else vwap
+                context_signal_high = float(confirmed_bar["high"]) if confirmed_bar is not None else None
+                if live_neutral_slope_candidate and context_signal_high is not None:
+                    # Native neutral-slope proof requires bid >= candle high.
+                    # The shared executable guard uses a strict > floor; the
+                    # preceding representable float encodes that inclusive
+                    # high exactly, without accepting even one lower float.
+                    context_price_floor = max(
+                        context_price_floor, math.nextafter(context_signal_high, -math.inf)
+                    )
+                if not (
+                    confirmed_bar is not None
+                    and rebreak_quote_valid
+                    and bid is not None and ask is not None
+                    and context_price_floor < bid < ask
+                    and (live_neutral_slope_candidate
+                         or (context_signal_high is not None and ask <= context_signal_high))
+                    and (setup_type != "vwap_continuation"
+                         or (continuation_proof in {"retest_rebreak", "momentum_breakout"}
+                             and verified_continuation_ask == ask))
+                ):
+                    self._no_vote("vwap_context_native_executable_price_unconfirmed")
+                    return None
+                if setup_type != "vwap_continuation" and (
+                    (ask - vwap) / vwap > allowed_distance
+                    or (ask - vwap) / max(atr, ask * 0.01, 1.0) > effective_quality_max_distance_atr
+                ):
+                    self._no_vote("vwap_context_native_ask_outside_band")
+                    return None
+                context_price_cap = ask
             # Compare the existing retest/rebreak proof with the unchanged
             # either-proof baseline. Never relabel momentum as a retest; absent
             # or disabled strict proof fails closed in this SHADOW-only arm.
@@ -2004,7 +2060,7 @@ class VWAPProStrategy(EliteStrategy):
                     or (contract_side == "PE" and futures_slope_bps <= 0.0)
                 )
                 and strong_fresh_trend_context
-                and trend_momentum_regime == MarketRegime.TREND
+                and native_trend_context
                 and momentum_continuation_confirmed
                 and confirmed_bar is not None
                 and completed_option_rvol is not None
@@ -2134,6 +2190,18 @@ class VWAPProStrategy(EliteStrategy):
                     distance_points / vwap_stddev
                     if vwap_stddev is not None and vwap_stddev > 0 else None
                 )
+            if context_price_cap is not None:
+                current_price = context_price_cap
+                distance_atr_reference = max(atr, current_price * 0.01, 1.0)
+                distance_points = current_price - vwap
+                distance_pct = distance_points / vwap
+                distance_atr = distance_points / distance_atr_reference
+                if structural_stop is not None and not structural_stop < current_price:
+                    self._no_vote("vwap_context_native_stop_invalid")
+                    return None
+                if structural_target is not None and not current_price < structural_target:
+                    self._no_vote("vwap_context_native_target_invalid")
+                    return None
             metadata = {
                 "strategy": "VWAPPro",
                 "strategy_name": "VWAPPro",
@@ -2173,7 +2241,7 @@ class VWAPProStrategy(EliteStrategy):
                 "requires_runner_execution_validation": True,
                 "setup_pass": True,
                 "execution_required": True,
-                "regime_required": True,
+                "regime_required": not context_native,
                 "strategy_family": "vwap_continuation_pullback",
                 "context_required": False,
                 "setup_reasons": reasons,
@@ -2185,13 +2253,15 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_continuation_allowed_distance_fraction": continuation_allowed_distance,
                 "vwap_continuation_proof": continuation_proof,
                 "vwap_guarded_unknown_retest": guarded_unknown,
+                "vwap_context_only_native": context_native,
+                "vwap_context_native_price_guard": context_native and context_price_cap is not None,
                 "vwap_guarded_structural_context_retest": bool(
                     guarded_unknown and indicators.get("regime_guarded_structural_context_retest") is True
                 ),
                 "vwap_guarded_pending_trend_retest": bool(guarded_retest and pilot_pending),
-                "vwap_guarded_live_symbol": symbol if guarded_retest and self._guarded_vwap_pilot else None,
-                "vwap_guarded_live_max_ask": verified_continuation_ask if guarded_retest and self._guarded_vwap_pilot else None,
-                "vwap_guarded_live_breakout_floor": max(prior_high, vwap) if guarded_retest and self._guarded_vwap_pilot else None,
+                "vwap_guarded_live_symbol": symbol if (guarded_retest and self._guarded_vwap_pilot) or context_native else None,
+                "vwap_guarded_live_max_ask": context_price_cap if context_native else verified_continuation_ask if guarded_retest and self._guarded_vwap_pilot else None,
+                "vwap_guarded_live_breakout_floor": context_price_floor if context_native else max(prior_high, vwap) if guarded_retest and self._guarded_vwap_pilot else None,
                 "vwap_local_anchor_replay": self._research_local_anchor,
                 "vwap_local_anchor_admitted": local_anchor_admitted,
                 "vwap_original_thesis_anchor": original_thesis_anchor,
@@ -2231,7 +2301,7 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_distance_price": current_price,
                 "vwap_entry_reference_source": (
                     "verified_ask" if verified_continuation_ask is not None
-                    or executable_distance_recovered else "observed_ltp"
+                    or executable_distance_recovered or context_price_cap is not None else "observed_ltp"
                 ),
                 "vwap_distance_atr_reference": distance_atr_reference,
                 "distance_pct": round(distance_pct, 4),
@@ -2296,7 +2366,7 @@ class VWAPProStrategy(EliteStrategy):
                 "trend_momentum_enabled": self._trend_momentum_enabled,
                 "vwap_neutral_slope_premium_proof_required": premium_momentum_required,
                 "vwap_finalized_bar_required": (
-                    self._require_finalized_signal_bar or premium_momentum_required or strict_continuation_bar_required
+                    self._require_finalized_signal_bar or premium_momentum_required or strict_continuation_bar_required or context_native
                 ),
                 "vwap_finalized_bar_confirmed": confirmed_bar is not None,
                 "trend_momentum_regime": trend_momentum_regime.value,
@@ -2349,7 +2419,7 @@ class VWAPProStrategy(EliteStrategy):
                 entry_price=current_price,
                 stop_loss=structural_stop,
                 target=structural_target,
-                quantity=1 if guarded_retest and self._guarded_vwap_pilot else self._cfg.quantity or 1,
+                quantity=1 if context_native or (guarded_retest and self._guarded_vwap_pilot) else self._cfg.quantity or 1,
                 strategy_name="VWAPPro",
                 metadata=metadata,
             )

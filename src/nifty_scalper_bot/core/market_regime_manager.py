@@ -21,6 +21,9 @@ One refresh loop coalesces observed underlying-close requests with periodic fall
 Gate decisions retain the exact raw, stable and effective evidence they evaluated.
 A valid contextual denial separately evaluates the current intrabar spot hazard;
 its context-only proof is evaluation evidence, not order permission.
+Explicit LIVE context requests route on verified paired data and independent
+current hazard proof instead of categorical labels; native strategy, risk and
+final same-bar safety checks still own trade eligibility.
 Accepted directional evidence or a newly published guarded retest candidate
 can wake a waiting option for reevaluation; neither marker grants admission.
 
@@ -59,6 +62,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     _isolated_broker_replay,
     futures_regime_enabled,
     guarded_vwap_pilot_policy_enabled,
+    regime_context_only_live_enabled,
 )
 from nifty_scalper_bot.core.market_regime import (
     MarketRegimeDetector,
@@ -106,6 +110,7 @@ class RegimeDecision:
     # An independently assessed, non-admitting market-context decision.
     context_only_denial: bool = False
     intrabar_safety_status: str = "not_evaluated"
+    context_only_live: bool = False
 
 
 @dataclass(slots=True)
@@ -884,6 +889,29 @@ class MarketRegimeManager:
             now = time.time()
             risk = raw.adjustments.get("volatility_risk_confidence")
             if (
+                regime_context_only_live_enabled()
+                and raw.adjustments.get("structural_selection_policy") == "futures_led"
+                and raw.adjustments.get("futures_context_data_ready") is True
+                and raw.adjustments.get("futures_context_hazard") is False
+                and type(risk) in {float, int}
+                and risk == 0.0
+                and raw.symbol == self._indicator_symbol
+                and 60 <= now - evidence_at < 120
+                and evidence_at + 60 <= raw.updated_at <= now
+                and regime
+                in {
+                    MarketRegime.TREND,
+                    MarketRegime.RANGE,
+                    MarketRegime.UNKNOWN,
+                    MarketRegime.LOW_ACTIVITY,
+                }
+            ):
+                return (
+                    "regime_early_evaluation",
+                    int(evidence_at),
+                    "context_safety_ready",
+                )
+            if (
                 not guarded_vwap_pilot_policy_enabled()
                 or stable is None
                 or normalize_regime(stable.regime)
@@ -1518,6 +1546,8 @@ class MarketRegimeManager:
             guarded_vwap = False
             guarded_live_scope = False
             context_evidence_ready = False
+            live_context_ready = False
+            context_only_live = False
             intrabar_status = "not_evaluated"
             allowed = True
             now = time.time()
@@ -1663,6 +1693,32 @@ class MarketRegimeManager:
                         }
                         and structure_status == "structure_ambiguous"
                     )
+                )
+                # This request is made only by the live strategy manager and
+                # revalidated at final submission. Readiness and hazard proof
+                # come from the paired market-data owner, never a label.
+                live_context_ready = bool(
+                    strict
+                    and (context or {}).get("context_only_live") is True
+                    and regime_context_only_live_enabled()
+                    and canonical_nifty_option_symbol((context or {}).get("symbol"))
+                    is not None
+                    and current_bar
+                    and hazard_reference_ready
+                    and risk_free
+                    and raw_snapshot.symbol == self._indicator_symbol
+                    and raw_snapshot.adjustments.get("structural_selection_policy")
+                    == "futures_led"
+                    and raw_snapshot.adjustments.get("futures_context_data_ready")
+                    is True
+                    and raw_snapshot.adjustments.get("futures_context_hazard") is False
+                    and raw_regime
+                    in {
+                        MarketRegime.TREND,
+                        MarketRegime.RANGE,
+                        MarketRegime.UNKNOWN,
+                        MarketRegime.LOW_ACTIVITY,
+                    }
                 )
                 live_scope = (
                     live_retest
@@ -1823,14 +1879,18 @@ class MarketRegimeManager:
                     ):
                         allowed = False
                         reasons.append("regime_evidence_changed_before_entry")
-                if expected_regime is not None and (
-                    (
-                        normalize_regime(expected_regime) is MarketRegime.UNKNOWN
-                        and not guarded_vwap
+                if (
+                    expected_regime is not None
+                    and not live_context_ready
+                    and (
+                        (
+                            normalize_regime(expected_regime) is MarketRegime.UNKNOWN
+                            and not guarded_vwap
+                        )
+                        or normalize_regime(expected_regime) is not raw_regime
+                        or normalize_regime(getattr(snapshot, "regime", None))
+                        is not raw_regime
                     )
-                    or normalize_regime(expected_regime) is not raw_regime
-                    or normalize_regime(getattr(snapshot, "regime", None))
-                    is not raw_regime
                 ):
                     allowed = False
                     reasons.append("regime_changed_before_entry")
@@ -1854,6 +1914,31 @@ class MarketRegimeManager:
                 ):
                     allowed = False
                     reasons.append("regime_block_independent_volatile")
+            # Strip only categorical restrictions after deciding actual
+            # input/safety evidence. Never strip timestamps, alignment,
+            # independent hazard or malformed evidence.
+            live_context_soft = _CONTEXT_RESTRICTIONS | {"regime_low_activity"}
+            if live_context_ready:
+                remaining = [
+                    reason
+                    for reason in reasons
+                    if reason not in live_context_soft
+                    and reason
+                    not in {
+                        "regime_guarded_vwap_retest_only",
+                        "regime_guarded_pending_trend_retest",
+                        "regime_guarded_structural_context_retest",
+                    }
+                ]
+                # None of the guard reasons themselves are safety proof; the
+                # independent intrabar check below is mandatory for this route.
+                if not remaining:
+                    context_only_live = True
+                    allowed = True
+                    guarded_vwap = False
+                    guarded_live_scope = False
+                    snapshot = raw_snapshot
+                    reasons = ["regime_context_only_live"]
             context_probe = bool(
                 not allowed
                 and context_evidence_ready
@@ -1921,6 +2006,17 @@ class MarketRegimeManager:
                 if guarded_live_scope and not intrabar_quote_current:
                     allowed = False
                     reasons.append("regime_guarded_live_intrabar_quote_unavailable")
+                if context_only_live and intrabar_status != "clear":
+                    allowed = False
+                    context_only_live = False
+                    if intrabar_status != "shock":
+                        reasons.append("regime_context_live_intrabar_quote_unavailable")
+
+            if (context or {}).get(
+                "context_only_required"
+            ) is True and not context_only_live:
+                allowed = False
+                reasons.append("regime_context_safety_revalidation_failed")
             if context:
                 reasons.extend(
                     [f"ctx_{key}" for key in context.keys() if isinstance(key, str)]
@@ -1940,6 +2036,17 @@ class MarketRegimeManager:
                 and raw_snapshot is not None
                 and normalize_regime(raw_snapshot.regime)
                 in {MarketRegime.TREND, MarketRegime.RANGE}
+                and (
+                    not context_only_live
+                    or (
+                        stable_snapshot is not None
+                        and normalize_regime(stable_snapshot.regime)
+                        is normalize_regime(raw_snapshot.regime)
+                        and stable_snapshot.adjustments.get("completed_bar_timestamp")
+                        == raw_snapshot.adjustments.get("completed_bar_timestamp")
+                        and raw_snapshot.confidence >= self.min_confidence
+                    )
+                )
             ):
                 confirmed_completed_bars = self.transition_confirmations
             decision = RegimeDecision(
@@ -1955,6 +2062,7 @@ class MarketRegimeManager:
                 confirmed_completed_bars=confirmed_completed_bars,
                 context_only_denial=context_probe and intrabar_status == "clear",
                 intrabar_safety_status=intrabar_status,
+                context_only_live=context_only_live and allowed,
             )
             self._record_decision(decision, record_decision)
             self._emit_decision_log(
