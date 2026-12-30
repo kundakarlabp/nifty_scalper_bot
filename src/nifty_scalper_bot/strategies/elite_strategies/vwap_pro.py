@@ -1360,7 +1360,7 @@ class VWAPProStrategy(EliteStrategy):
                 and continuation_confirmed
                 and not pullback_flag
             )
-            if premium_momentum_required or self._require_finalized_signal_bar or strict_continuation_bar_required:
+            if premium_momentum_required or self._require_finalized_signal_bar or strict_continuation_bar_required or context_native:
                 # One completed-bar proof owns both thesis mutation and entry.
                 if not last_bars:
                     last_bars = completed_signal_history()
@@ -2000,11 +2000,22 @@ class VWAPProStrategy(EliteStrategy):
                 # background label. Preserve the existing guarded ask/no-chase
                 # protection without requiring a label or retest subtype.
                 context_price_floor = max(prior_high, vwap) if setup_type == "vwap_continuation" else vwap
+                context_signal_high = float(confirmed_bar["high"]) if confirmed_bar is not None else None
+                if live_neutral_slope_candidate and context_signal_high is not None:
+                    # Native neutral-slope proof requires bid >= candle high.
+                    # The shared executable guard uses a strict > floor; the
+                    # preceding representable float encodes that inclusive
+                    # high exactly, without accepting even one lower float.
+                    context_price_floor = max(
+                        context_price_floor, math.nextafter(context_signal_high, -math.inf)
+                    )
                 if not (
                     confirmed_bar is not None
                     and rebreak_quote_valid
                     and bid is not None and ask is not None
-                    and context_price_floor < bid < ask <= float(confirmed_bar["high"])
+                    and context_price_floor < bid < ask
+                    and (live_neutral_slope_candidate
+                         or (context_signal_high is not None and ask <= context_signal_high))
                     and (setup_type != "vwap_continuation"
                          or (continuation_proof in {"retest_rebreak", "momentum_breakout"}
                              and verified_continuation_ask == ask))
@@ -2290,7 +2301,7 @@ class VWAPProStrategy(EliteStrategy):
                 "vwap_distance_price": current_price,
                 "vwap_entry_reference_source": (
                     "verified_ask" if verified_continuation_ask is not None
-                    or executable_distance_recovered else "observed_ltp"
+                    or executable_distance_recovered or context_price_cap is not None else "observed_ltp"
                 ),
                 "vwap_distance_atr_reference": distance_atr_reference,
                 "distance_pct": round(distance_pct, 4),
@@ -2355,7 +2366,7 @@ class VWAPProStrategy(EliteStrategy):
                 "trend_momentum_enabled": self._trend_momentum_enabled,
                 "vwap_neutral_slope_premium_proof_required": premium_momentum_required,
                 "vwap_finalized_bar_required": (
-                    self._require_finalized_signal_bar or premium_momentum_required or strict_continuation_bar_required
+                    self._require_finalized_signal_bar or premium_momentum_required or strict_continuation_bar_required or context_native
                 ),
                 "vwap_finalized_bar_confirmed": confirmed_bar is not None,
                 "trend_momentum_regime": trend_momentum_regime.value,

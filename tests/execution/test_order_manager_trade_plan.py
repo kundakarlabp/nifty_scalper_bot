@@ -1228,6 +1228,16 @@ def test_guarded_pilot_protected_limit_never_chases_or_falls_back(
         assert OrderManager._protected_limit_price(manager, plan) is None
         qd.clear()
         qd.update(original)
+    if scope_kind == "context_only_native":
+        import math
+
+        proof = plan.trade_provenance["guarded_vwap_pilot"]
+        proof["breakout_floor"] = math.nextafter(99.5, -math.inf)
+        assert OrderManager._protected_limit_price(manager, plan) == 100.0
+        qd["bid"] = 99.45
+        assert OrderManager._protected_limit_price(manager, plan) is None
+        qd["bid"] = 99.5
+        proof["breakout_floor"] = 98.0
     quote["instrument_token"] = 43
     assert OrderManager._protected_limit_price(manager, plan) is None
     quote["instrument_token"] = 42

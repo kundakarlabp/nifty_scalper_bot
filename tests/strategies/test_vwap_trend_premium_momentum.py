@@ -2371,3 +2371,81 @@ def test_context_only_vwap_native_setup_independent_of_label(monkeypatch, regime
     ):
         _, rejected = _evaluate(monkeypatch, **{**kwargs, **change})
         assert rejected is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+@pytest.mark.parametrize("reclaim", [True, False])
+def test_context_only_native_reclaim_and_neutral_slope(monkeypatch, side, reclaim):
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    monkeypatch.setenv("VWAP_REQUIRE_FINALIZED_SIGNAL_BAR", "false")
+    for flag in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        monkeypatch.setenv(flag, "false")
+    kwargs = dict(
+        side=side,
+        enabled=False,
+        execution_mode="LIVE",
+        regime="UNKNOWN",
+        regime_raw="UNKNOWN",
+        regime_stable="RANGE",
+        regime_context_only=True,
+        regime_gate_allowed=True,
+        context_fresh=True,
+        direction_transition=False,
+        direction_resolution_reason="spot_futures_agree",
+        tradable_quote=True,
+        quote_depth_valid=True,
+    )
+    if not reclaim:
+        kwargs.update(
+            futures_vwap_slope=0.0001 if side == "CE" else -0.0001,
+            current_price=104.1,
+            bid=104.0,
+            ask=104.2,
+        )
+    _, signal = _evaluate(monkeypatch, **kwargs)
+    assert signal is not None
+    assert signal.metadata["vwap_finalized_bar_confirmed"] is True
+    assert signal.metadata["vwap_finalized_bar_required"] is True
+    assert signal.metadata["vwap_context_native_price_guard"] is True
+    assert signal.metadata["vwap_entry_reference_source"] == "verified_ask"
+    from nifty_scalper_bot.core.strategy_vote_policy import (
+        verified_guarded_vwap_live_order,
+    )
+
+    bid, ask = (102.95, 103.05) if reclaim else (104.0, 104.2)
+    args = dict(
+        strategy="VWAPPro",
+        final_symbol=signal.symbol,
+        broker_quantity=65,
+        broker_lot_size=65,
+        entry_price=ask,
+        quote_bid=bid,
+        quote_ask=ask,
+    )
+    meta = {**signal.metadata, "regime_context_only": True}
+    assert verified_guarded_vwap_live_order(meta, **args)
+    assert not verified_guarded_vwap_live_order(
+        meta, **{**args, "quote_ask": ask + 0.05}
+    )
+    if not reclaim:
+        assert signal.metadata["live_neutral_slope_admitted"] is True
+        assert not verified_guarded_vwap_live_order(
+            meta, **{**args, "quote_bid": 103.95}
+        )
+        _, rejected = _evaluate(monkeypatch, **{**kwargs, "bid": 103.95})
+        assert rejected is None
+    else:
+        assert signal.metadata["setup_type"] in {
+            "vwap_reclaim",
+            "vwap_reclaim_momentum",
+        }
+        _, rejected = _evaluate(monkeypatch, **{**kwargs, "is_complete": False})
+        assert rejected is None
