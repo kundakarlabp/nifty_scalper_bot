@@ -237,3 +237,55 @@ def test_mobile_privacy_policy_and_secondary_login_submit(
     )
     assert result.status_code == 303
     assert result.headers["location"] == "/admin?token=ok"
+
+
+def test_force_restart_requires_owner_and_same_origin(monkeypatch, tmp_path) -> None:
+    client = _setup(monkeypatch, tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        dashboard,
+        "_recover_saved_session_restart",
+        lambda: calls.append(True) or ControlResult(True, "restart_bot", "queued"),
+    )
+    payload = {"recover_startup": "true"}
+    assert (
+        client.post(
+            "/admin/restart", data=payload, headers={"origin": "https://65.0.255.84"}
+        ).status_code
+        == 401
+    )
+    state = _start(client)
+    monkeypatch.setattr(
+        dashboard, "_exchange_request_token", lambda *_: (True, "access-secret")
+    )
+    monkeypatch.setattr(dashboard, "_verify_access_token", lambda *_: (True, "AB1234"))
+    monkeypatch.setattr(
+        dashboard,
+        "_activate_access_token",
+        lambda _: ControlResult(True, "restart_bot", "queued"),
+    )
+    assert (
+        client.post(
+            "/admin/token",
+            data={"owner_state": state, "request_token": "fresh-request"},
+            headers={"origin": "https://65.0.255.84"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    assert (
+        client.post(
+            "/admin/restart", data=payload, headers={"origin": "https://evil.invalid"}
+        ).status_code
+        == 403
+    )
+    assert calls == []
+    assert (
+        client.post(
+            "/admin/restart",
+            data=payload,
+            headers={"origin": "https://65.0.255.84", "accept": "application/json"},
+        ).status_code
+        == 202
+    )
+    assert calls == [True]
