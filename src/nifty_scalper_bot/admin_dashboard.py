@@ -7,7 +7,7 @@ Responsibilities:
 - Signed Zerodha owner session replaces the redundant admin Basic password.
 - Serve sanitized runtime overview, protected logs and research-status endpoints.
 - Poll fixed bounded research manifests through the existing single-flight launcher.
-- Route GitHub-update/restart requests through service-control owners.
+- Route normal and owner-verified startup recovery restarts through service-control owners.
 - Keep risk controls visible while the engine is unloaded during AUTO QUIET.
 - Forward signed risk-reset requests to the running engine; display acknowledged status.
 
@@ -200,6 +200,11 @@ def _activate_access_token(access_token: str) -> ControlResult:
             "BROKER_ACCESS_TOKEN": access_token,
         }
     )
+    return _queue_owner_verified_restart(access_token)
+
+
+def _queue_owner_verified_restart(access_token: str) -> ControlResult:
+    """Record fresh profile proof, then use the canonical guarded release."""
     # Ordinary restart markers never authorize an old-authentication bypass.
     # The broker's /user/profile was verified immediately before this call.
     import tempfile
@@ -231,6 +236,40 @@ def _activate_access_token(access_token: str) -> ControlResult:
     except OSError:
         return ControlResult(False, "restart_bot", "token proof could not be stored")
     return _restart_service()
+
+
+def _recover_saved_session_restart() -> ControlResult:
+    """Revalidate the saved session without changing credentials or risk state."""
+    env = _read_env()
+    owner = owner_user_id(env)
+    keys = {
+        env[name].strip()
+        for name in ("BROKER_API_KEY", "ZERODHA_API_KEY", "KITE_API_KEY")
+        if env.get(name, "").strip()
+    }
+    tokens = {
+        env[name].strip()
+        for name in ("BROKER_ACCESS_TOKEN", "ZERODHA_ACCESS_TOKEN", "KITE_ACCESS_TOKEN")
+        if env.get(name, "").strip()
+    }
+    if not owner or len(keys) != 1 or len(tokens) != 1:
+        return ControlResult(
+            False,
+            "restart_bot",
+            "Saved broker session missing or conflicting; verify daily login",
+        )
+    token = next(iter(tokens))
+    verified, user_id = _verify_access_token(next(iter(keys)), token)
+    if not verified or not hmac.compare_digest(user_id, owner):
+        return ControlResult(
+            False,
+            "restart_bot",
+            "Saved broker session could not be verified; verify daily login",
+        )
+    # The release runner independently checks the token digest, runtime
+    # identity, entry hold, broker owner, funds and two flat/order snapshots.
+    LOGGER.warning("ADMIN_STARTUP_RECOVERY_REQUEST verified_saved_owner=true")
+    return _queue_owner_verified_restart(token)
 
 
 def _complete_kite_session(request_token: str) -> RedirectResponse:
@@ -719,9 +758,14 @@ def _full_dashboard(request: Request, *, preview: bool = False) -> HTMLResponse:
             <form method="post" action="/admin/restart"><button type="submit" class="full amb"
               onclick="return confirm('Restart the LIVE engine as soon as validated? Open-position and stop management may be interrupted.')">
               Queue engine restart</button></form>
+            <form method="post" action="/admin/restart">
+              <button type="submit" name="recover_startup" value="true" class="full amb"
+              onclick="return confirm('Force restart via safe recovery? The saved Zerodha session will be reverified. Open positions, pending orders or uncertain broker state will defer the restart.')">
+              Force restart (safe recovery)</button></form>
           </div>
           <div class="hint">Review release status for CI, validation or service failures.
-          Requests are not confirmation that code deployed or the engine restarted.</div>
+          Force restart rechecks the saved broker session and refreshes recovery proof without changing credentials.
+          All restart requests retain the release guard. Requests are not confirmation that code deployed or the engine restarted.</div>
         </section>
         <section class="card" id="risk-allowance"><h2>Daily risk allowance</h2>
           <p>Owner-controlled once per IST trading day. Realised loss, loss
@@ -1020,9 +1064,13 @@ def reset_daily_risk(request: Request, confirm: str = Form("")) -> RedirectRespo
 
 
 @router.post("/admin/restart")
-def restart(request: Request) -> Response:
+def restart(request: Request, recover_startup: bool = Form(False)) -> Response:
     _check_auth(request)
-    result = queue_validated_restart()
+    result = (
+        _recover_saved_session_restart()
+        if recover_startup
+        else queue_validated_restart()
+    )
     if "application/json" in request.headers.get("accept", ""):
         return JSONResponse(
             {

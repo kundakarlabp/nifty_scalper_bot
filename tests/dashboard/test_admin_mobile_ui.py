@@ -51,6 +51,7 @@ def test_mobile_dashboard_loads_without_expensive_live_probes(monkeypatch) -> No
     assert 'id="engine-value"' in body.text
     assert "Open official Zerodha login" in body.text
     assert "Download Logs" in body.text
+    assert "Force restart (safe recovery)" in body.text
     assert "<details>" in body.text
     assert "not-for-html" not in body.text
     assert "secret-token" not in body.text

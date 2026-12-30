@@ -255,3 +255,113 @@ def test_direct_access_token_supports_zerodha_alias(monkeypatch) -> None:
     )
     assert response.status_code == 303
     assert called == ["key"]
+
+
+def test_force_restart_revalidates_saved_owner_without_rewriting_credentials(
+    monkeypatch, tmp_path
+) -> None:
+    import hashlib
+    import json
+
+    monkeypatch.setenv("NIFTYBOT_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        admin,
+        "_read_env",
+        lambda: {
+            "KITE_API_KEY": "key",
+            "KITE_ACCESS_TOKEN": "saved-token",
+            "ADMIN_ZERODHA_USER_ID": "owner",
+        },
+    )
+    calls = []
+    monkeypatch.setattr(
+        admin,
+        "_verify_access_token",
+        lambda key, token: calls.append((key, token)) or (True, "owner"),
+    )
+    monkeypatch.setattr(
+        admin,
+        "_write_env",
+        lambda *_: (_ for _ in ()).throw(AssertionError("must not rewrite token")),
+    )
+    monkeypatch.setattr(
+        admin,
+        "queue_validated_restart",
+        lambda: ControlResult(True, "restart_bot", "validated restart queued"),
+    )
+    response = _client().post(
+        "/admin/restart",
+        data={"recover_startup": "true"},
+        headers={"accept": "application/json"},
+    )
+    assert response.status_code == 202
+    assert response.json()["state"] == "queued"
+    assert calls == [("key", "saved-token")]
+    proof = tmp_path / "auto_release_verified_token_rotation"
+    assert (
+        json.loads(proof.read_text())["token_sha256"]
+        == hashlib.sha256(b"saved-token").hexdigest()
+    )
+    assert proof.stat().st_mode & 0o777 == 0o600
+
+
+def test_force_restart_fails_closed_for_invalid_or_wrong_owner_token(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("NIFTYBOT_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        admin,
+        "_read_env",
+        lambda: {
+            "KITE_API_KEY": "key",
+            "KITE_ACCESS_TOKEN": "saved-token",
+            "ADMIN_ZERODHA_USER_ID": "owner",
+        },
+    )
+    monkeypatch.setattr(
+        admin,
+        "queue_validated_restart",
+        lambda: (_ for _ in ()).throw(AssertionError("must not queue")),
+    )
+    for verification in [(False, "private detail"), (True, "wrong-owner")]:
+        monkeypatch.setattr(admin, "_verify_access_token", lambda *_: verification)
+        response = _client().post(
+            "/admin/restart",
+            data={"recover_startup": "true"},
+            headers={"accept": "application/json"},
+        )
+        assert response.status_code == 503
+        assert response.json()["state"] == "failed"
+        assert "private detail" not in response.text
+        assert "wrong-owner" not in response.text
+    assert not (tmp_path / "auto_release_verified_token_rotation").exists()
+
+
+def test_force_restart_rejects_conflicting_session_aliases(monkeypatch) -> None:
+    monkeypatch.setattr(
+        admin,
+        "_read_env",
+        lambda: {
+            "KITE_API_KEY": "key",
+            "KITE_ACCESS_TOKEN": "current",
+            "BROKER_ACCESS_TOKEN": "different",
+            "ADMIN_ZERODHA_USER_ID": "owner",
+        },
+    )
+    monkeypatch.setattr(
+        admin,
+        "_verify_access_token",
+        lambda *_: (_ for _ in ()).throw(AssertionError("ambiguous credentials")),
+    )
+    monkeypatch.setattr(
+        admin,
+        "queue_validated_restart",
+        lambda: (_ for _ in ()).throw(AssertionError("must not queue")),
+    )
+    response = _client().post(
+        "/admin/restart",
+        data={"recover_startup": "true"},
+        headers={"accept": "application/json"},
+    )
+    assert response.status_code == 503
+    assert response.json()["state"] == "failed"

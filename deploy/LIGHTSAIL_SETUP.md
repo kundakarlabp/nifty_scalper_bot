@@ -274,6 +274,15 @@ rotation, pinned broker owner, fresh validated funds and two flat/terminal
 broker observations. An unknown or mixed failure is not recoverable through
 this exception. Do not bypass the release guard or manually enable trading.
 
+From the authenticated HTTPS Admin dashboard, use **Force restart (safe
+recovery)** when the engine has failed startup after a valid daily login. It
+revalidates the saved broker token against the pinned owner, renews its
+token-bound proof, and queues the existing validated release runner. It does
+not rewrite credentials or restart a systemd trading service directly. The
+same exact-main CI, entry-hold, broker funds/flatness and terminal-order
+checks still apply; an invalid or ambiguous saved session requires daily
+login. A queued request does not prove deployment or trading readiness.
+
 ## Console dependency failures are explicit, not silent
 
 Code-only releases and same-commit restarts do not reinstall Streamlit
