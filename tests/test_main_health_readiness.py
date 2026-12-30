@@ -1251,3 +1251,20 @@ def test_contextless_generic_failed_startup_not_reported_as_still_starting():
     assert body["status"] == "blocked"
     assert body["primary_blocker"] == "startup_failed"
     assert body["blockers"] == ["startup_failed"]
+
+
+def test_unloaded_balance_failure_reports_typed_recovery_contract(monkeypatch):
+    monkeypatch.setattr(main, "_latest_context", lambda: None)
+    main.app.state.bot_error = "LIVE startup requires validated broker balance"
+    main.app.state.bot_startup_failure_code = "broker_balance_unavailable"
+    ready = _json(main.readyz())
+    health = _json(main.health_trading())
+    assert main.livez()["bot_loaded"] is False
+    assert ready["status"] == "degraded"
+    assert ready["primary_blocker"] == "startup_failed"
+    assert ready["error"] == "LIVE startup requires validated broker balance"
+    assert health["status"] == "blocked"
+    assert health["ready"] is False
+    assert health["primary_blocker"] == "broker_balance_unavailable"
+    assert health["blockers"] == ["broker_balance_unavailable", "startup_failed"]
+    assert health["live_orders_armed"] is False

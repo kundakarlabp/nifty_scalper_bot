@@ -85,8 +85,21 @@ assert live.get("quiet") is not True and live.get("bot_loaded") is False, "engin
 assert ready.get("status") == "degraded", "unexpected_readiness"
 assert ready.get("primary_blocker") == "startup_failed", "not_startup_failed"
 assert ready.get("error") == "LIVE startup requires validated broker balance", "unexpected_startup_error"
-assert health.get("status") == "starting", "unexpected_trading_status"
-assert health.get("primary_blocker") == "startup_incomplete", "unexpected_trading_blocker"
+# Match the release guard: old runtime or exact typed balance failure.
+assert (
+    (
+        health.get("status") == "starting"
+        and health.get("primary_blocker") == "startup_incomplete"
+    )
+    or (
+        health.get("status") == "blocked"
+        and health.get("ready") is False
+        and health.get("primary_blocker") == "broker_balance_unavailable"
+        and health.get("blockers") == [
+            "broker_balance_unavailable", "startup_failed"
+        ]
+    )
+), "unexpected_trading_blocker"
 assert health.get("live_orders_armed") is False, "entry_path_not_disarmed"
 assert str(release.get("effective_sha") or "").startswith(
     os.popen("git rev-parse HEAD").read().strip()[:12]
