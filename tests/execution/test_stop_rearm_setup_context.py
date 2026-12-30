@@ -20,6 +20,10 @@ class _Logger:
 
 
 class _Provider:
+
+    def current_entry_blocker(self) -> None:
+        return None
+
     def has_unresolved_exit(self) -> bool:
         return False
 
@@ -28,8 +32,8 @@ def _manager() -> RuntimeOrderManager:
     manager = object.__new__(RuntimeOrderManager)
     manager._logger = _Logger()
     manager._last_order_decision = {}
-    manager._unresolved_exit_provider = None
-    manager._unresolved_exit_guard_installed = False
+    manager._execution_mode = "SHADOW"
+    manager.set_unresolved_exit_provider(_Provider())
     return manager
 
 

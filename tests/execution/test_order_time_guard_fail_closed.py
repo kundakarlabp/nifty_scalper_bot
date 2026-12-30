@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -50,6 +51,12 @@ def live_manager(
         position_manager=_Positions(),  # type: ignore[arg-type]
         rate_limiter=object(),  # type: ignore[arg-type]
         history_path=tmp_path / "orders.json",
+    )
+    manager.set_unresolved_exit_provider(
+        SimpleNamespace(
+            current_entry_blocker=lambda: None,
+            has_unresolved_exit=lambda: False,
+        )
     )
     monkeypatch.setattr(manager, "_lot_size_for_symbol", lambda _symbol: 75)
     return manager, broker
