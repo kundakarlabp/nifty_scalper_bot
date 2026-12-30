@@ -24,9 +24,11 @@ stronger same-quote option flow and first-barrier after-cost payoff requirements
 An independently armed nested-range pilot requires aligned spot/futures bars,
 confirmed local RANGE and the same session-VWAP contract. Structural V3 also
 accepts two neutral broad contexts without treating them as directional proof.
-Aligned ordinary RANGE reuses the manager's completed-bar confirmation;
-nested ranges retain independent local confirmation. This strategy owns setup
-de-duplication; the manager, runner and broker own execution and protection.
+Legacy aligned RANGE reuses the manager's completed-bar confirmation.
+Context-only LIVE evaluation uses native local evidence independent of labels;
+Actual opposing broad moves and conditional centers retain stronger flow proof.
+This strategy owns setup de-duplication; the manager, runner and broker own
+execution and protection.
 Entry lifecycle: notify_entry_accepted and notify_entry_rejected use existing
 StrategyManager callbacks; exact setup/consumption state is restored and
 write-verified through PositionManager's same-day risk circuit before LIVE
@@ -1647,17 +1649,17 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         if future is None:
             self._no_vote("range_futures_contract_missing")
             return None
-        local_in_trend = (
-            regime is MarketRegime.TREND and range_vwap_local_trend_enabled()
-        )
+        # Context-only admission must use the same native evidence for every
+        # label. Otherwise the label silently selects different confirmation,
+        # flow and payoff contracts for identical completed market data.
         local_context_only = bool(
             indicators.get("regime_context_only") is True
             and indicators.get("regime_gate_allowed") is True
-            and (
-                regime is not MarketRegime.RANGE
-                or indicators.get("regime_transition_pending") is True
-                or not indicators.get("regime_confirmed_completed_bars")
-            )
+        )
+        local_in_trend = (
+            not local_context_only
+            and regime is MarketRegime.TREND
+            and range_vwap_local_trend_enabled()
         )
         confirmation_key = (
             f"{future}:LOCAL_CONTEXT"
@@ -1994,7 +1996,17 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             or local_context_only
             or local_center_replay
         )
-        if stronger_context and (
+        # A context label is not evidence of countertrend risk. Keep the
+        # stronger flow floor for a real opposing broad move, a conditional
+        # center, or the legacy nested/replay lane. The native context route
+        # still requires the same fresh, complete base option-book proof above.
+        stronger_flow_required = bool(
+            conditional_center
+            or counter_broad_trend
+            or local_in_trend
+            or local_center_replay
+        )
+        if stronger_flow_required and (
             ofi is None or ofi < self._cfg.min_conditional_option_ofi_3s
         ):
             self._no_vote(

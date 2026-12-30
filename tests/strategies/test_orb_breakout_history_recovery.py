@@ -141,3 +141,17 @@ def test_recovery_never_replays_a_momentum_breakout(monkeypatch) -> None:
         is None
     )
     assert strategy.last_no_vote_reason == "no_fresh_underlying_breakout"
+
+
+def test_momentum_proof_uses_same_configured_boundaries(monkeypatch) -> None:
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "true")
+    monkeypatch.setenv("ORB_MOMENTUM_MIN_BODY_PCT", "0.6")
+    monkeypatch.setenv("ORB_MOMENTUM_MIN_PENETRATION_ATR", "0.2")
+    monkeypatch.setenv("ORB_MOMENTUM_MIN_VOLUME_RATIO", "1.4")
+    proof = ORBProStrategy._momentum_breakout_confirmed
+    assert proof(0.6, 0.2, 1.4)
+    assert not proof(0.59, 0.2, 1.4)
+    assert not proof(0.6, 0.19, 1.4)
+    assert not proof(0.6, 0.2, 1.39)
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    assert not proof(1.0, 1.0, 10.0)

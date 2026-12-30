@@ -1954,8 +1954,9 @@ def test_context_only_range_requires_real_local_structure(monkeypatch):
     assert key not in strategy._regime_bars
 
 
+@pytest.mark.parametrize("regime", ["UNKNOWN", "RANGE", "TREND", "LOW_ACTIVITY"])
 def test_context_only_native_range_reentry_can_emit_without_range_label(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, regime
 ):
     for key, val in {
         "EXECUTION_MODE": "LIVE",
@@ -1995,14 +1996,27 @@ def test_context_only_native_range_reentry_can_emit_without_range_label(
     strategy.attach_persistent_guard(PositionManager(str(tmp_path / "positions.json")))
     stamp = datetime.fromisoformat(bars()[-1]["timestamp"]).timestamp()
     ctx = indicators(
-        regime="UNKNOWN",
-        regime_raw="UNKNOWN",
-        regime_stable="TREND",
+        regime=regime,
+        regime_raw=regime,
+        regime_stable=regime,
+        ofi_3s_normalized=0.15,
         regime_context_only=True,
         regime_gate_allowed=True,
-        regime_transition_pending=True,
+        regime_transition_pending=False,
+        regime_confirmed_completed_bars=2,
         _regime_adjustments={"completed_bar_timestamp": stamp},
     )
+    # The common floor still rejects insufficient or adverse option flow,
+    # regardless of the background label.
+    weak = {
+        **ctx,
+        "range_orderflow_confirmation": {
+            **ctx["range_orderflow_confirmation"],
+            "ofi_3s_normalized": 0.09,
+        },
+    }
+    assert strategy._evaluate_signal(OPTION, weak, 100.0) is None
+    assert strategy.last_no_vote_reason == "range_independent_option_flow_unconfirmed"
     signal = strategy._evaluate_signal(OPTION, ctx, 100.0)
     assert signal is not None, strategy.last_no_vote_reason
     assert signal.metadata["range_native_context_only"] is True
@@ -2019,4 +2033,57 @@ def test_context_only_native_range_reentry_can_emit_without_range_label(
         },
         strategy=signal.strategy_name,
         side="CE",
+    )
+
+
+@pytest.mark.parametrize("regime", ["UNKNOWN", "RANGE", "TREND", "LOW_ACTIVITY"])
+def test_native_range_retains_stronger_flow_for_actual_countertrend(
+    monkeypatch, regime
+):
+    for key, val in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+        "ENABLE_RANGE_VWAP_LIVE": "true",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+        "REGIME_FUTURES_LED_ENABLED": "true",
+        "REGIME_FUTURES_STRUCTURE_V3_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(key, val)
+    original = range_module.assess_range_vwap_reclaim
+
+    def opposing(*args, **kwargs):
+        return {**original(*args, **kwargs), "broader_60bar_trend_side": "PE"}
+
+    monkeypatch.setattr(range_module, "assess_range_vwap_reclaim", opposing)
+    strategy = RangeVWAPReclaimStrategy(
+        RangeVWAPReclaimStrategyConfig(), History(bars())
+    )
+    monkeypatch.setattr(strategy, "_load_persistent_guard", lambda _at: True)
+    stamp = datetime.fromisoformat(bars()[-1]["timestamp"]).timestamp()
+    ctx = indicators(
+        regime=regime,
+        regime_raw=regime,
+        regime_stable=regime,
+        regime_context_only=True,
+        regime_gate_allowed=True,
+        regime_transition_pending=False,
+        regime_confirmed_completed_bars=2,
+        ofi_3s_normalized=0.15,
+        _regime_adjustments={
+            "completed_bar_timestamp": stamp,
+            "broader_60bar_directional_efficiency": 0.8,
+            "broader_60bar_displacement_bps": -10.0,
+            "atr_bps": 1.0,
+        },
+    )
+    assert strategy._evaluate_signal(OPTION, ctx, 100.0) is None
+    assert (
+        strategy.last_no_vote_reason
+        == "range_counter_broad_trend_option_flow_insufficient"
     )

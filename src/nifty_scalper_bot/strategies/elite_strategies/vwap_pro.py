@@ -30,7 +30,9 @@ Isolated no-network/no-broker replay uses the same LIVE entry policy and may
 opt into research-only continuation or directional VOLATILE eligibility.
 Directional VOLATILE admission in LIVE and replay requires a completed VWAP retest and rebreak,
 causal option volume and an executable quote within the continuation band.
-Strict TREND and momentum use the same completed-bar volume baseline.
+Strict TREND and momentum reuse the completed-bar volume baseline and proof.
+Native context direction is verified once against the resolved contract side.
+Continuation retains its stricter distance cap and current executable-ask check.
 Preceding-candle retests require finite, positive and coherent OHLC geometry;
 an unavailable as-of VWAP cannot prove a retest or invalidate independent momentum.
 Finalized-bar proof requires matching OHLC and positive observed volume;
@@ -1180,6 +1182,11 @@ class VWAPProStrategy(EliteStrategy):
             if not option_premium_domain:
                 self._no_vote("invalid_price_domain")
                 return None
+            # The native context check above is bound to the symbol suffix.
+            # Do not reuse it for a differently resolved contract side.
+            if context_native and contract_side != preliminary_side:
+                self._no_vote("vwap_native_contract_side_mismatch")
+                return None
 
             if close < vwap:
                 self._no_vote("vwap_thesis_reset")
@@ -1348,12 +1355,15 @@ class VWAPProStrategy(EliteStrategy):
                 if not native_trend_context and not slope_support:
                     self._no_vote("futures_slope_not_aligned")
                     return None
-                if explicit_underlying_direction != contract_side:
-                    self._no_vote("trend_momentum_underlying_not_confirmed")
-                    return None
-                if not strong_fresh_trend_context:
-                    self._no_vote("trend_momentum_underlying_quality_unconfirmed")
-                    return None
+                # The native context path already proved the exact resolved
+                # side and the same fresh explicit direction/confidence above.
+                if not context_native:
+                    if explicit_underlying_direction != contract_side:
+                        self._no_vote("trend_momentum_underlying_not_confirmed")
+                        return None
+                    if not strong_fresh_trend_context:
+                        self._no_vote("trend_momentum_underlying_quality_unconfirmed")
+                        return None
 
             strict_continuation_bar_required = bool(
                 self._strict_continuation_enabled
@@ -1573,6 +1583,12 @@ class VWAPProStrategy(EliteStrategy):
             if completed_option_rvol is not None:
                 option_volume_ratio = completed_option_rvol
                 vol_support = option_volume_ratio >= self._option_volume_min_ratio
+            # A strict continuation and the general volume check consume the
+            # same completed option bar. Reuse the causal ratio, while keeping
+            # the independently configured general/futures floors intact.
+            completed_breakout_volume = bool(
+                completed_option_rvol is not None and completed_option_rvol >= 1.0
+            )
             if vol_support and fut_vol_support:
                 volume_confirmation_source = "option_and_futures"
             elif vol_support:
@@ -1646,7 +1662,7 @@ class VWAPProStrategy(EliteStrategy):
                     if not trend_regime_eligible:
                         self._no_vote("vwap_quality_regime_not_trend")
                         return None
-                    if not strong_fresh_trend_context:
+                    if not context_native and not strong_fresh_trend_context:
                         self._no_vote("vwap_quality_underlying_unconfirmed")
                         return None
                 try:
@@ -1678,6 +1694,8 @@ class VWAPProStrategy(EliteStrategy):
                         and prior_volume > 0
                     )
                     close_location = (close - current_low) / (current_high - current_low)
+                    # Strict rebreaks use the continuation cap, not the
+                    # wider preliminary context/reclaim allowance.
                     continuation_distance_limit = self._quality_max_distance_atr
                     if (
                         self._research_adaptive_continuation_distance
@@ -1704,10 +1722,12 @@ class VWAPProStrategy(EliteStrategy):
                         and close_location >= 0.70
                         and distance_atr <= continuation_distance_limit
                     )
-                    breakout_structure = (
-                        price_structure and option_volume_ratio is not None
-                        and option_volume_ratio >= 1.0
+                    breakout_volume = (
+                        completed_breakout_volume
+                        if completed_option_rvol is not None
+                        else option_volume_ratio is not None and option_volume_ratio >= 1.0
                     )
+                    breakout_structure = price_structure and breakout_volume
                     if price_structure and not breakout_structure and not directional_volatile:
                         self._no_vote("vwap_trend_rebreak_volume_below_mean")
                         return None
