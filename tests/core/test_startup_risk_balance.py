@@ -5,9 +5,13 @@ import pytest
 from nifty_scalper_bot.core.app import (
     _refresh_broker_funds_for_rearm,
     _resolve_startup_risk_initial_balance,
+    _startup_auth_reason_code,
     apply_broker_auth_failure_to_context,
 )
-from nifty_scalper_bot.utils.errors import BrokerBalanceUnavailableError
+from nifty_scalper_bot.utils.errors import (
+    BrokerAuthenticationError,
+    BrokerBalanceUnavailableError,
+)
 
 
 def test_live_risk_initial_balance_uses_validated_broker_balance(monkeypatch):
@@ -35,6 +39,30 @@ def test_live_risk_initial_balance_requires_broker_balance(monkeypatch):
             config=config,
             startup_available_balance=None,
         )
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "LIVE_SIMULATION"])
+def test_startup_preserves_typed_auth_failure_without_raw_message(mode):
+    with pytest.raises(BrokerAuthenticationError) as failure:
+        _resolve_startup_risk_initial_balance(
+            settings=SimpleNamespace(execution_mode=mode),
+            config=SimpleNamespace(initial_balance=1_000_000),
+            startup_available_balance=None,
+            startup_broker_auth_error="broker response DO_NOT_EXPORT",
+        )
+    assert str(failure.value) == "LIVE startup requires validated broker authentication"
+
+
+def test_paper_startup_does_not_require_authenticated_margin():
+    assert (
+        _resolve_startup_risk_initial_balance(
+            settings=SimpleNamespace(execution_mode="PAPER"),
+            config=SimpleNamespace(initial_balance=1000),
+            startup_available_balance=None,
+            startup_broker_auth_error="authentication failed",
+        )
+        == 1000
+    )
 
 
 def test_paper_risk_initial_balance_uses_configured_capital(monkeypatch):
@@ -123,3 +151,20 @@ async def test_auth_recovery_requires_fresh_funds_and_reconciliation():
     assert ctx.trading_ready is False
     assert ctx.broker_session_invalid is True
     assert ctx.risk_halt is True
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "Zerodha authentication invalid: Incorrect api_key or access_token",
+            "credential_rejected",
+        ),
+        ("Zerodha authentication invalid: session expired", "session_expired"),
+        ("Zerodha authentication invalid: HTTP 403", "http_403"),
+        ("Zerodha authentication invalid: HTTP 401", "http_401"),
+        ("Zerodha authentication invalid: DO_NOT_EXPORT", "authentication_rejected"),
+    ],
+)
+def test_startup_auth_reason_code_is_bounded(message, expected):
+    assert _startup_auth_reason_code(message) == expected

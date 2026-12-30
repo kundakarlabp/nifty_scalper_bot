@@ -84,20 +84,25 @@ assert live.get("engine_http_responsive") is True, "engine_not_responsive"
 assert live.get("quiet") is not True and live.get("bot_loaded") is False, "engine_not_unloaded"
 assert ready.get("status") == "degraded", "unexpected_readiness"
 assert ready.get("primary_blocker") == "startup_failed", "not_startup_failed"
-assert ready.get("error") == "LIVE startup requires validated broker balance", "unexpected_startup_error"
-# Match the release guard: old runtime or exact typed balance failure.
+# Match the release guard: legacy balance failure or an exact typed pair.
 assert (
     (
-        health.get("status") == "starting"
-        and health.get("primary_blocker") == "startup_incomplete"
+        ready.get("error") == "LIVE startup requires validated broker balance"
+        and (
+            (health.get("status") == "starting"
+             and health.get("primary_blocker") == "startup_incomplete")
+            or (health.get("status") == "blocked"
+                and health.get("ready") is False
+                and health.get("primary_blocker") == "broker_balance_unavailable"
+                and health.get("blockers") == ["broker_balance_unavailable", "startup_failed"])
+        )
     )
     or (
-        health.get("status") == "blocked"
+        ready.get("error") == "LIVE startup requires validated broker authentication"
+        and health.get("status") == "blocked"
         and health.get("ready") is False
-        and health.get("primary_blocker") == "broker_balance_unavailable"
-        and health.get("blockers") == [
-            "broker_balance_unavailable", "startup_failed"
-        ]
+        and health.get("primary_blocker") == "broker_authentication_invalid"
+        and health.get("blockers") == ["broker_authentication_invalid", "startup_failed"]
     )
 ), "unexpected_trading_blocker"
 assert health.get("live_orders_armed") is False, "entry_path_not_disarmed"

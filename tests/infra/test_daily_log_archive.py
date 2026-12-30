@@ -725,6 +725,8 @@ def test_preopen_capture_and_failure_diagnostics_are_bounded(monkeypatch):
     )
     messages = [
         "BROKER_AUTH_INVALID_AT_STARTUP reason=DO_NOT_EXPORT",
+        "BROKER_AUTH_INVALID_AT_STARTUP reason_code=http_403 reason=DO_NOT_EXPORT",
+        "BROKER_AUTH_INVALID_AT_STARTUP reason_code=DO_NOT_EXPORT",
         "BROKER_BALANCE_UNAVAILABLE_AT_STARTUP reason=DO_NOT_EXPORT",
         "STARTUP_PHASE_FAILED phase=create_context exception=RuntimeError "
         "reason=DO_NOT_EXPORT",
@@ -754,6 +756,7 @@ def test_preopen_capture_and_failure_diagnostics_are_bounded(monkeypatch):
     )._read_startup_journal(start, end)
     for marker in (
         "BROKER_AUTH_INVALID_AT_STARTUP",
+        "BROKER_AUTH_INVALID_AT_STARTUP reason_code=http_403",
         "BROKER_BALANCE_UNAVAILABLE_AT_STARTUP",
         "STARTUP_PHASE_FAILED phase=create_context exception=RuntimeError",
         "candidate deployed; broker authentication unavailable, "

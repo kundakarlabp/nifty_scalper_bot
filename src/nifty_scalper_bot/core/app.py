@@ -5,6 +5,7 @@ Runtime role:
   execution, risk, notifications) in one place.
 - Owns the startup sequence: broker auth, instrument load, subsystem bring-up,
   the data-hydration/readiness pipeline, and the live-arming gate.
+  Preserves typed authentication failure before resolving LIVE capital.
 - Owns and stops periodic readiness and broker reconciliation tasks before
   tearing down the runner and market data; off-market reconciliation sleep
   is capped at the next NSE opening boundary.
@@ -5221,13 +5222,35 @@ def _setup_telegram(ctx: BotContext) -> None:
         LOGGER.error(f"❌ Telegram setup failed: {e}", exc_info=True)
 
 
+def _startup_auth_reason_code(message: str) -> str:
+    """Classify known broker error text for a fixed, nonsecret journal marker."""
+    normalized = message.strip().lower()
+    if "session expired" in normalized or "token expired" in normalized:
+        return "session_expired"
+    if any(
+        marker in normalized
+        for marker in (
+            "incorrect api_key",
+            "incorrect access_token",
+            "invalid access_token",
+        )
+    ):
+        return "credential_rejected"
+    if normalized.endswith("http 401"):
+        return "http_401"
+    if normalized.endswith("http 403"):
+        return "http_403"
+    return "authentication_rejected"
+
+
 def _resolve_startup_risk_initial_balance(
     *,
     settings: Settings,
     config: Any,
     startup_available_balance: float | None,
+    startup_broker_auth_error: str | None = None,
 ) -> float:
-    """Return the RiskManager opening balance without synthetic LIVE funding."""
+    """Return validated opening capital or the specific safe startup failure."""
 
     execution_mode = (
         str(
@@ -5238,6 +5261,10 @@ def _resolve_startup_risk_initial_balance(
         .upper()
     )
     if execution_mode in {"LIVE", "LIVE_SIMULATION"}:
+        if startup_broker_auth_error is not None:
+            raise BrokerAuthenticationError(
+                "LIVE startup requires validated broker authentication"
+            )
         if startup_available_balance is None:
             raise BrokerBalanceUnavailableError(
                 "LIVE startup requires validated broker balance"
@@ -5782,7 +5809,8 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         available_balance = broker_client.get_available_balance(segment=margin_segment)
     except BrokerAuthenticationError as exc:
         LOGGER.error(
-            "BROKER_AUTH_INVALID_AT_STARTUP reason=%s",
+            "BROKER_AUTH_INVALID_AT_STARTUP reason_code=%s reason=%s",
+            _startup_auth_reason_code(str(exc)),
             str(exc),
             extra={
                 "event": "BROKER_AUTH_INVALID_AT_STARTUP",
@@ -6427,6 +6455,7 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         settings=settings,
         config=config,
         startup_available_balance=startup_available_balance,
+        startup_broker_auth_error=startup_broker_auth_error,
     )
 
     # 1. Initialize Risk Manager

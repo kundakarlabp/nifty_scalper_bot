@@ -494,21 +494,25 @@ def is_safe() -> bool:
             unloaded_failed_startup = (
                 ready.get("status") == "degraded"
                 and ready.get("primary_blocker") == "startup_failed"
-                and ready.get("error") == "LIVE startup requires validated broker balance"
                 and (
-                    # Legacy runtime before typed startup health reporting.
                     (
-                        health.get("status") == "starting"
-                        and health.get("primary_blocker") == "startup_incomplete"
+                        ready.get("error") == "LIVE startup requires validated broker balance"
+                        and (
+                            # Legacy runtime before typed startup health reporting.
+                            (health.get("status") == "starting"
+                             and health.get("primary_blocker") == "startup_incomplete")
+                            or (health.get("status") == "blocked"
+                                and health.get("ready") is False
+                                and health.get("primary_blocker") == "broker_balance_unavailable"
+                                and health.get("blockers") == ["broker_balance_unavailable", "startup_failed"])
+                        )
                     )
                     or (
-                        # The canonical typed constructor-failure response.
-                        health.get("status") == "blocked"
+                        ready.get("error") == "LIVE startup requires validated broker authentication"
+                        and health.get("status") == "blocked"
                         and health.get("ready") is False
-                        and health.get("primary_blocker") == "broker_balance_unavailable"
-                        and health.get("blockers") == [
-                            "broker_balance_unavailable", "startup_failed"
-                        ]
+                        and health.get("primary_blocker") == "broker_authentication_invalid"
+                        and health.get("blockers") == ["broker_authentication_invalid", "startup_failed"]
                     )
                 )
                 and health.get("live_orders_armed") is False
