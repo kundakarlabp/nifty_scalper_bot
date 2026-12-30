@@ -887,3 +887,59 @@ def test_required_context_proof_cannot_be_bypassed_by_legacy_mode(monkeypatch) -
     decision = manager.evaluate_trade(context={"context_only_required": True})
     assert not decision.allowed
     assert "regime_context_safety_revalidation_failed" in decision.reasons
+
+
+def test_pending_retest_reports_context_safety_failure_as_primary(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    now = 1_800_000_125.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    for key, value in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "REGIME_CONTEXT_ONLY_LIVE": "true",
+        "ENABLE_GUARDED_VWAP_LIVE": "true",
+        "ALLOW_REAL_BROKER": "true",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "BROKER_SIMULATION": "false",
+        "REPLAY_ISOLATED_PROCESS": "false",
+    }.items():
+        monkeypatch.setenv(key, value)
+    quote = {"symbol": "NSE:NIFTY", "ltp": 25000.0, "timestamp_ms": now * 1000}
+    manager = MarketRegimeManager(
+        MarketRegimeDetector(),
+        datahub=SimpleNamespace(get_quote=lambda _s, **_kw: quote),
+        regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
+        transition_confirmations=2,
+    )
+    for offset, regime in ((185, "range"), (125, "range"), (65, "trend")):
+        stamp = now - offset
+        manager.ingest_snapshot(
+            RegimeSnapshot(
+                "NSE:NIFTY",
+                regime,
+                0.8,
+                "futures_vwap_structure",
+                stamp + 60,
+                {
+                    "completed_bar_timestamp": stamp,
+                    "completed_reference_price": 25000.0,
+                    "intrabar_event_move_points": 35.0,
+                    "structural_selection_policy": "futures_led",
+                    "futures_structure_side": "CE" if regime == "trend" else None,
+                    "volatility_risk_confidence": 0.0,
+                },
+            )
+        )
+    decision = manager.evaluate_trade(
+        context={
+            "symbol": "NFO:NIFTY2691523400CE",
+            "vwap_retest_probe": True,
+            "context_only_live": True,
+        }
+    )
+    assert not decision.allowed
+    assert "regime_guarded_vwap_retest_only" in decision.reasons
+    assert decision.reasons[0] == "regime_context_safety_revalidation_failed"

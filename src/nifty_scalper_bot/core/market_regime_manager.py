@@ -2040,7 +2040,10 @@ class MarketRegimeManager:
             # This is also required on the final same-bar revalidation path.
             if context_required and not context_only_live:
                 allowed = False
-                reasons.append("regime_context_safety_revalidation_failed")
+                # The strategy journal records the first reason. Keep the
+                # actual veto ahead of nonblocking guarded-scope annotations
+                # so a later same-bar safety recovery can trigger reevaluation.
+                reasons.insert(0, "regime_context_safety_revalidation_failed")
             if context:
                 reasons.extend(
                     [f"ctx_{key}" for key in context.keys() if isinstance(key, str)]
