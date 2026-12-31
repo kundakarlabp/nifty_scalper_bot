@@ -3,8 +3,8 @@
 Responsibilities: Resolve finite bid/ask, spread, quote age and tradability;
 provide arming and gate diagnostics without inventing market evidence.
 Boundaries: Trading strategy and broker submission remain with their owners.
-Safety: Non-finite prices, malformed book levels, crossed books and
-future-dated quotes cannot prove tradability.
+Safety: Non-numeric or non-finite prices, malformed book levels, crossed books,
+and invalid or future-dated quote timestamps cannot prove tradability.
 """
 
 from __future__ import annotations
@@ -548,11 +548,11 @@ def _quote_float(payload: dict | object, *keys: str) -> float | None:
     getter = _quote_getter(payload)
     for key in keys:
         value = getter(key, None)
-        if value is None:
+        if value is None or isinstance(value, bool):
             continue
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if isfinite(number):
             return number
@@ -585,32 +585,41 @@ def resolve_max_quote_age_seconds(
 
 
 def resolve_quote_age_seconds(payload: dict | object) -> float | None:
-    """Prefer event-time evidence to cached age; never clamp future time to zero."""
-    timestamp_ms = _quote_float(payload, "last_tick_ts_ms", "timestamp_ms")
-    if timestamp_ms is not None and timestamp_ms > 10_000_000_000:
+    """Prefer event time; invalid present evidence cannot fall back to cached age."""
+    getter = _quote_getter(payload)
+    for key in ("last_tick_ts_ms", "timestamp_ms"):
+        raw = getter(key, None)
+        if raw is None or raw == "":
+            continue
+        timestamp_ms = _quote_float(payload, key)
+        if timestamp_ms is None or timestamp_ms <= 10_000_000_000:
+            return None
         event_age_ms = time.time() * 1000.0 - timestamp_ms
         return event_age_ms / 1000.0 if event_age_ms >= 0.0 else None
-    age_ms = _quote_float(
-        payload,
-        "tick_age_ms",
-        "quote_age_ms",
-        "last_tick_age_ms",
-        "market_data_age_ms",
-    )
-    if age_ms is not None:
-        return age_ms / 1000.0 if age_ms >= 0.0 else None
-    age_s = _quote_float(
-        payload,
-        "tick_age_s",
-        "quote_age_s",
-        "data_age_seconds",
-        "age_s",
-        "age_seconds",
-        "last_tick_age_s",
-        "market_data_age_s",
-    )
-    if age_s is not None:
-        return age_s if age_s >= 0.0 else None
+    for keys, divisor in (
+        (
+            ("tick_age_ms", "quote_age_ms", "last_tick_age_ms", "market_data_age_ms"),
+            1000.0,
+        ),
+        (
+            (
+                "tick_age_s",
+                "quote_age_s",
+                "data_age_seconds",
+                "age_s",
+                "age_seconds",
+                "last_tick_age_s",
+                "market_data_age_s",
+            ),
+            1.0,
+        ),
+    ):
+        for key in keys:
+            raw = getter(key, None)
+            if raw is None or raw == "":
+                continue
+            age = _quote_float(payload, key)
+            return age / divisor if age is not None and age >= 0.0 else None
     return None
 
 
