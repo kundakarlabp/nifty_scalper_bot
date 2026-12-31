@@ -44,6 +44,7 @@ provenance; isolated replay uses identical entry proofs with a simulated broker.
 Broker-stop, order affordability and capital gates remain authoritative.
 
 Attested context-only evaluation reuses adjacent native local range windows.
+Numeric market evidence rejects booleans; supplied invalid depth fails closed.
 """
 
 from __future__ import annotations
@@ -84,6 +85,10 @@ _IST = ZoneInfo("Asia/Kolkata")
 
 
 def _value(raw: Any) -> float | None:
+    # JSON booleans are not prices, ages, or flow measurements. In Python
+    # float(False) is 0.0, which could otherwise falsely attest freshness.
+    if isinstance(raw, bool):
+        return None
     try:
         result = float(raw)
     except (TypeError, ValueError, OverflowError):
@@ -1987,6 +1992,9 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
         except (TypeError, ValueError, OverflowError):
             ofi_updates = 0
         depth_imbalance = _value(proof.get("depth_imbalance"))
+        if proof.get("depth_imbalance") is not None and depth_imbalance is None:
+            self._no_vote("range_option_book_depth_unverified")
+            return None
         if depth_imbalance is not None and depth_imbalance <= -0.15:
             self._no_vote("range_adverse_option_book_depth")
             return None
