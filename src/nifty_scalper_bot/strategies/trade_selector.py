@@ -134,6 +134,8 @@ class TradeCandidateSelector:
             raise ValueError("option_strike_window_each_side must be a nonnegative int")
         self.require_real_ticks_last_60s = require_real_ticks_last_60s
         self._last_rejects: dict[str, int] = {}
+        # Evidence from this selection call only; never an entry authorization.
+        self._last_absolute_net_rr_rejection: tuple[str, float, float] | None = None
         self._candidate_reject_log_throttle_seconds = max(
             1.0, float(os.getenv("CANDIDATE_REJECT_LOG_THROTTLE_SECONDS", "120") or 120)
         )
@@ -203,6 +205,7 @@ class TradeCandidateSelector:
         gross_rr: float = 2.0,
         absolute_bracket: tuple[str, float | None, float | None] | None = None,
     ) -> list[TradeCandidate]:
+        self._last_absolute_net_rr_rejection = None
         blocked, gate_reason = expiry_theta_block()
         if not blocked:
             blocked, gate_reason = midday_pause_block()
@@ -557,6 +560,13 @@ class TradeCandidateSelector:
                 half_spread=cost_half_spread,
             )
             if not economics.allowed:
+                if (
+                    absolute_symbol
+                    and normalize_symbol(symbol) == absolute_symbol
+                    and bid is not None
+                    and ask is not None
+                ):
+                    self._last_absolute_net_rr_rejection = (absolute_symbol, bid, ask)
                 rejects["net_rr_insufficient"] += 1
                 self._log_reject(
                     "net_rr_insufficient",
