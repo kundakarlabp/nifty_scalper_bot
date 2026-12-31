@@ -22,7 +22,8 @@ V3 distinguishes a proven, traded quiet range with zero independent hazard
 from LOW_ACTIVITY rather than using relative volume as a second regime veto.
 Spot retains independent event, volatility and low-activity protection.
 In futures-led mode a below-threshold volatility score cannot preempt
-aligned structure. Preserve its sizing ceiling and independent veto, and
+aligned structure or become a measured hazard reserve. Preserve its sizing
+ceiling and independent veto, and
 require positive structural evidence before directional or range admission.
 Completed spot reference prices carry the existing normalized event threshold.
 The lightweight runner classifier is diagnostic only, not a live entry authority.
@@ -700,13 +701,11 @@ class MarketRegimeDetector:
                 adjustments["structural_selection_policy"] = "futures_led"
                 adjustments["spot_baseline_regime"] = regime
                 # A relative score can win against weak alternatives without
-                # any price hazard reaching its threshold. Keep the original
-                # sizing ceiling and configured volatility veto in that case.
+                # a measured hazard. Keep its sizing ceiling, not its label
+                # confidence as a fabricated independent volatility reserve.
                 spot_below_threshold = self._below_volatility_threshold(
                     regime, volatility_risk, price_momentum, params
                 )
-                if spot_below_threshold:
-                    volatility_risk = confidence
                 if spot_below_threshold or regime not in {
                     "event",
                     "volatile",
@@ -731,14 +730,19 @@ class MarketRegimeDetector:
                                 params,
                                 evidence_at,
                                 require_structure=spot_below_threshold,
-                                allow_quiet_range=(volatility_risk == 0.0),
+                                allow_quiet_range=(
+                                    volatility_risk == 0.0 and not spot_below_threshold
+                                ),
                                 diagnostics=adjustments,
                             )
                         )
                     if regime == "volatile":
                         confidence = max(confidence, volatility_risk)
                     selected = self._build_adjustments(regime)
-                    if future_risk > 0 and reason == "futures_vwap_structure":
+                    if (
+                        future_risk > 0
+                        or adjustments.get("futures_relative_volatility") is True
+                    ) and reason == "futures_vwap_structure":
                         cap = self._build_adjustments("volatile")
                         spot_size = min(
                             spot_size, cast(float, cap["sizing_multiplier"])
@@ -1575,11 +1579,16 @@ class MarketRegimeDetector:
             price_momentum=momentum,
             realized_vol=None,
         )
+        relative_volatility = self._below_volatility_threshold(
+            regime, risk, momentum, params
+        )
+        diagnostics["futures_relative_volatility"] = relative_volatility
         # Record an independent hazard assessment even when the eventual
         # context classification is ambiguous or quiet. Event risk can be
         # encoded by the event reason with a zero volatility reserve.
         diagnostics["futures_context_hazard"] = bool(
-            regime in {"event", "volatile"}
+            regime == "event"
+            or (regime == "volatile" and not relative_volatility)
             or risk > 0
             or momentum is None
             or not math.isfinite(momentum)
@@ -1588,9 +1597,8 @@ class MarketRegimeDetector:
             or effective_atr >= params.atr_volatile_threshold
             or abs(momentum) >= params.price_momentum_volatile
         )
-        if self._below_volatility_threshold(regime, risk, momentum, params):
+        if relative_volatility:
             require_structure = True
-            risk = confidence
         elif regime in {"event", "volatile", "low_activity"} or risk > 0:
             diagnostics["futures_structure_status"] = "safety_regime_preempts_structure"
             if require_structure and risk > 0 and regime in {"trend", "range"}:
@@ -1617,6 +1625,7 @@ class MarketRegimeDetector:
             and futures_quiet_range_enabled()
             and allow_quiet_range
             and risk == 0.0
+            and not relative_volatility
             and 0 < volume < params.calm_volume_multiple
         )
         if candidate is not None and (
