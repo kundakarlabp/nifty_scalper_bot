@@ -4,6 +4,7 @@ Responsibilities:
 - dashboard redirects legacy HTTP /admin to the secure original dashboard.
 - Render existing daily request-token form immediately without separate login page.
 - Verify owner through the same request-token form before enabling any writes.
+- Log bounded broker-session rotation stages without credentials or account identifiers.
 - Signed Zerodha owner session replaces the redundant admin Basic password.
 - Serve sanitized runtime overview, protected logs and research-status endpoints.
 - Poll fixed bounded research manifests through the existing single-flight launcher.
@@ -30,6 +31,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -167,10 +169,18 @@ def _exchange_request_token(api_key: str, api_secret: str, request_token: str) -
             payload = json.loads(resp.read().decode())
         tok = (payload.get("data") or {}).get("access_token", "")
         if tok:
+            LOGGER.warning("BROKER_SESSION_ROTATION stage=exchange result=issued")
             return True, tok
+        LOGGER.warning("BROKER_SESSION_ROTATION stage=exchange result=missing_token")
         return False, "Kite did not return an access token"
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+    except urllib.error.HTTPError as exc:
+        LOGGER.warning(
+            "BROKER_SESSION_ROTATION stage=exchange result=rejected http=%s", exc.code
+        )
+        return False, f"Kite exchange rejected (HTTP {exc.code})"
+    except Exception:  # noqa: BLE001
+        LOGGER.warning("BROKER_SESSION_ROTATION stage=exchange result=unavailable")
+        return False, "Kite exchange unavailable"
 
 
 def _verify_access_token(api_key: str, access_token: str) -> tuple[bool, str]:
@@ -186,20 +196,35 @@ def _verify_access_token(api_key: str, access_token: str) -> tuple[bool, str]:
         with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode())
         user_id = str((payload.get("data") or {}).get("user_id") or "").strip()
-        return (True, user_id) if user_id else (False, "profile verification returned no user")
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+        if not user_id:
+            LOGGER.warning("BROKER_SESSION_ROTATION stage=profile result=missing_owner")
+            return False, "profile verification returned no user"
+        LOGGER.warning("BROKER_SESSION_ROTATION stage=profile result=verified")
+        return True, user_id
+    except urllib.error.HTTPError as exc:
+        LOGGER.warning(
+            "BROKER_SESSION_ROTATION stage=profile result=rejected http=%s", exc.code
+        )
+        return False, f"Kite profile rejected (HTTP {exc.code})"
+    except Exception:  # noqa: BLE001
+        LOGGER.warning("BROKER_SESSION_ROTATION stage=profile result=unavailable")
+        return False, "Kite profile unavailable"
 
 
 def _activate_access_token(access_token: str) -> ControlResult:
     """Persist verified token, then queue restart with a bounded rotation proof."""
-    _write_env(
-        {
-            "KITE_ACCESS_TOKEN": access_token,
-            "ZERODHA_ACCESS_TOKEN": access_token,
-            "BROKER_ACCESS_TOKEN": access_token,
-        }
-    )
+    try:
+        _write_env(
+            {
+                "KITE_ACCESS_TOKEN": access_token,
+                "ZERODHA_ACCESS_TOKEN": access_token,
+                "BROKER_ACCESS_TOKEN": access_token,
+            }
+        )
+    except OSError:
+        LOGGER.warning("BROKER_SESSION_ROTATION stage=persist result=failed")
+        raise
+    LOGGER.warning("BROKER_SESSION_ROTATION stage=persist result=saved")
     return _queue_owner_verified_restart(access_token)
 
 
@@ -212,6 +237,9 @@ def _queue_owner_verified_restart(access_token: str) -> ControlResult:
     proof_dir = Path(os.getenv("NIFTYBOT_CONFIG_DIR", "/home/ubuntu/.config/niftybot"))
     proof_file = proof_dir / "auto_release_verified_token_rotation"
     if not proof_dir.is_dir() or proof_dir.is_symlink() or proof_file.is_symlink():
+        LOGGER.warning(
+            "BROKER_SESSION_ROTATION stage=proof result=location_unavailable"
+        )
         return ControlResult(False, "restart_bot", "token proof location unavailable")
     try:
         fd, temporary = tempfile.mkstemp(prefix=".verified-token.", dir=proof_dir)
@@ -234,8 +262,15 @@ def _queue_owner_verified_restart(access_token: str) -> ControlResult:
             if os.path.exists(temporary):
                 os.unlink(temporary)
     except OSError:
+        LOGGER.warning("BROKER_SESSION_ROTATION stage=proof result=storage_failed")
         return ControlResult(False, "restart_bot", "token proof could not be stored")
-    return _restart_service()
+    LOGGER.warning("BROKER_SESSION_ROTATION stage=proof result=stored")
+    result = _restart_service()
+    LOGGER.warning(
+        "BROKER_SESSION_ROTATION stage=restart result=%s",
+        "queued" if result.ok else "not_queued",
+    )
+    return result
 
 
 def _recover_saved_session_restart() -> ControlResult:
@@ -301,6 +336,7 @@ def _complete_kite_session(request_token: str) -> RedirectResponse:
     if os.getenv("DEPLOYMENT_PLATFORM") == "aws_lightsail":
         expected_owner = owner_user_id(env)
         if not expected_owner or not hmac.compare_digest(detail, expected_owner):
+            LOGGER.warning("BROKER_SESSION_ROTATION stage=owner result=mismatch")
             return RedirectResponse(
                 "/admin?token=err&msg=Zerodha+account+mismatch", status_code=303
             )
@@ -893,6 +929,7 @@ def _finish_owner_login(request: Request, owner_state: str, request_token: str) 
         raise HTTPException(status_code=401, detail="kite_token_exchange_failed")
     verified, user_id = _verify_access_token(key, access_token)
     if not verified or not hmac.compare_digest(user_id, owner):
+        LOGGER.warning("BROKER_SESSION_ROTATION stage=owner result=not_verified")
         raise HTTPException(status_code=403, detail="zerodha_owner_mismatch")
     restart = _activate_access_token(access_token)
     location = (
@@ -976,6 +1013,13 @@ def update_token(
     verified, detail = _verify_access_token(api_key, acc_tok)
     if not verified:
         return RedirectResponse(f"/admin?token=err&msg={urllib.parse.quote(('verification failed: ' + detail)[:120])}", status_code=303)
+    if os.getenv("DEPLOYMENT_PLATFORM") == "aws_lightsail":
+        expected_owner = owner_user_id(env)
+        if not expected_owner or not hmac.compare_digest(detail, expected_owner):
+            LOGGER.warning("BROKER_SESSION_ROTATION stage=owner result=mismatch")
+            return RedirectResponse(
+                "/admin?token=err&msg=Zerodha+account+mismatch", status_code=303
+            )
     restart_result = _activate_access_token(acc_tok)
     if restart_result.ok:
         return RedirectResponse("/admin?token=ok", status_code=303)
