@@ -380,3 +380,70 @@ def test_readonly_mapping_keeps_canonical_quote_age(monkeypatch):
     monkeypatch.setattr(readiness.time, "time", lambda: 1_800_000_000.0)
     quote = MappingProxyType({"last_tick_ts_ms": 1_799_999_999_500.0})
     assert resolve_tick_age_ms(quote) == 500.0
+
+
+def test_malformed_quote_age_cannot_be_rescued_by_a_fresh_alias(monkeypatch):
+    import nifty_scalper_bot.execution.readiness as readiness
+
+    monkeypatch.setattr(readiness.time, "time", lambda: 1_800_000_000.0)
+    quote = {
+        "ltp": 100.0,
+        "bid": 99.9,
+        "ask": 100.1,
+        "tradable_quote": True,
+        "depth_available": True,
+        "tick_age_ms": 100,
+    }
+    for field, value in (
+        ("last_tick_ts_ms", True),
+        ("last_tick_ts_ms", float("nan")),
+        ("last_tick_ts_ms", "not-a-timestamp"),
+        ("last_tick_ts_ms", 0),
+        ("tick_age_ms", False),
+        ("tick_age_ms", float("inf")),
+        ("tick_age_ms", "invalid"),
+    ):
+        payload = {**quote, "quote_age_s": 0.1, field: value}
+        assert resolve_tick_age_ms(payload) is None, (field, value)
+        assert not evaluate_quote_readiness(
+            "NFO:NIFTY26JUN24000CE", payload, max_age_s=2.5
+        ).tradable_quote_ready
+        assert not evaluate_execution_quote(
+            "NFO:NIFTY26JUN24000CE",
+            payload,
+            live_mode=True,
+            max_tick_age_ms=2500,
+            max_spread_pct=0.75,
+            require_depth=True,
+        ).allowed
+
+
+def test_boolean_price_cannot_prove_a_quote():
+    quote = {
+        "ltp": 1.0,
+        "bid": True,
+        "ask": 1.001,
+        "tick_age_ms": 100,
+        "tradable_quote": True,
+        "depth_available": True,
+    }
+    assert not evaluate_quote_readiness(
+        "NFO:NIFTY26JUN24000CE", quote, max_age_s=2.5
+    ).tradable_quote_ready
+    assert not evaluate_execution_quote(
+        "NFO:NIFTY26JUN24000CE",
+        quote,
+        live_mode=True,
+        max_tick_age_ms=2500,
+        max_spread_pct=0.75,
+        require_depth=True,
+    ).allowed
+
+
+def test_quote_age_accepts_zero_and_numeric_timestamp(monkeypatch):
+    import nifty_scalper_bot.execution.readiness as readiness
+
+    monkeypatch.setattr(readiness.time, "time", lambda: 1_800_000_000.0)
+    assert resolve_tick_age_ms({"tick_age_ms": 0}) == 0
+    assert resolve_tick_age_ms({"quote_age_s": "0.25"}) == 250
+    assert resolve_tick_age_ms({"timestamp_ms": "1799999999500"}) == 500
