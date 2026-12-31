@@ -1207,6 +1207,59 @@ async def test_futures_regime_live_and_replay_preserve_safety(
     assert raw is not None
     assert raw.regime == expected
     assert diagnostics
+    if case in {
+        "spot_soft_live",
+        "spot_soft_replay",
+        "spot_soft_range",
+        "spot_soft_down",
+        "spot_soft_no_structure",
+        "future_soft",
+        "future_soft_no_structure",
+    }:
+        # Relative label confidence is not an independently measured hazard.
+        assert raw.adjustments["volatility_risk_confidence"] == 0.0
+        assert raw.adjustments["futures_context_hazard"] is False
+    if case in {"spot_soft_live", "future_soft", "future_soft_no_structure"}:
+        from types import SimpleNamespace
+
+        # Exercise the live context gate with the detector's actual snapshot.
+        for key, value in {
+            "EXECUTION_MODE": "LIVE",
+            "ENABLE_LIVE": "true",
+            "REGIME_CONTEXT_ONLY_LIVE": "true",
+            "ALLOW_REAL_BROKER": "true",
+            "PAPER__ENABLED": "false",
+            "PAPER_MODE": "false",
+            "SHADOW_MODE": "false",
+            "BROKER_SIMULATION": "false",
+            "REPLAY_ISOLATED_PROCESS": "false",
+        }.items():
+            monkeypatch.setenv(key, value)
+        quote = {
+            "symbol": "NSE:NIFTY",
+            "ltp": raw.adjustments["completed_reference_price"],
+            "timestamp_ms": now.timestamp() * 1000,
+        }
+        live_manager = MarketRegimeManager(
+            MarketRegimeDetector(),
+            datahub=SimpleNamespace(get_quote=lambda _s, **_kw: quote),
+            regime_settings={"symbol": "NSE:NIFTY", "require_completed_evidence": True},
+        )
+        live_manager.ingest_snapshot(raw)
+        decision = live_manager.evaluate_trade(
+            context={"symbol": "NFO:NIFTY2691523400CE", "context_only_live": True}
+        )
+        assert decision.allowed, decision.reasons
+        assert decision.context_only_live
+        assert decision.intrabar_safety_status == "clear"
+        quote["ltp"] = float(quote["ltp"]) + 40.0
+        shock = live_manager.evaluate_trade(
+            context={"symbol": "NFO:NIFTY2691523400CE", "context_only_live": True}
+        )
+        assert not shock.allowed
+        assert "regime_block_intrabar_spot_shock" in shock.reasons
+    if case in {"spot_real_spike", "future_real_spike", "spot_soft_future_hazard"}:
+        assert raw.adjustments["volatility_risk_confidence"] > 0.0
     if case == "live":
         assert "future_completed_bars=60.0" in diagnostics[-1]
         assert "future_adx=20.0" in diagnostics[-1]
@@ -1223,7 +1276,6 @@ async def test_futures_regime_live_and_replay_preserve_safety(
         if "soft" in case:
             cap = MarketRegimeDetector()._build_adjustments("volatile")
             assert raw.adjustments["sizing_multiplier"] <= cap["sizing_multiplier"]
-            assert raw.adjustments["volatility_risk_confidence"] >= 0.65
         expected_side = None
         if expected == "trend":
             expected_side = (
