@@ -32,6 +32,9 @@ Directional VOLATILE admission in LIVE and replay requires a completed VWAP rete
 causal option volume and an executable quote within the continuation band.
 Strict TREND and momentum reuse the completed-bar volume baseline and proof.
 Native context direction is verified once against the resolved contract side.
+Native context rejections identify the first failed proof without changing
+the entry conditions, so a directional conflict is distinguishable from a
+stale source, insufficient confidence or an unconfirmed executable book.
 Continuation retains its stricter distance cap and current executable-ask check.
 Preceding-candle retests require finite, positive and coherent OHLC geometry;
 an unavailable as-of VWAP cannot prove a retest or invalidate independent momentum.
@@ -786,7 +789,26 @@ class VWAPProStrategy(EliteStrategy):
                 and indicators.get("quote_depth_valid") is True
                 and rebreak_quote_valid
             ):
-                self._no_vote("vwap_native_direction_or_book_unconfirmed")
+                # Keep the same admission predicate, but identify its first
+                # failed proof. A single direction-or-book label concealed
+                # whether an apparent reversal was actually side-conflicted.
+                if not self._strict_continuation_enabled:
+                    reason = "vwap_native_strict_proof_disabled"
+                elif indicators.get("context_fresh") is not True:
+                    reason = "vwap_native_context_unconfirmed"
+                elif indicators.get("direction_transition") is not False:
+                    reason = "vwap_native_direction_transition"
+                elif indicators.get("direction_resolution_reason") != "spot_futures_agree":
+                    reason = "vwap_native_source_unconfirmed"
+                elif explicit_underlying_direction not in {"CE", "PE"}:
+                    reason = "vwap_native_direction_unconfirmed"
+                elif explicit_underlying_direction != preliminary_side:
+                    reason = "vwap_native_direction_conflict"
+                elif not strong_fresh_trend_context:
+                    reason = "vwap_native_direction_quality_unconfirmed"
+                else:
+                    reason = "vwap_native_quote_unconfirmed"
+                self._no_vote(reason)
                 return None
             guarded_retest = bool(
                 (

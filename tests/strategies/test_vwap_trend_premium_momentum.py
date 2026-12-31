@@ -2306,6 +2306,59 @@ def test_guarded_live_retest_requires_native_proof_and_caps_one_lot(
     assert disabled is None
 
 
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"underlying_direction_bias": "PE"}, "vwap_native_direction_conflict"),
+        ({"underlying_direction_bias": None}, "vwap_native_direction_unconfirmed"),
+        ({"direction_transition": True}, "vwap_native_direction_transition"),
+        (
+            {"direction_resolution_reason": "single_fresh_underlying_source"},
+            "vwap_native_source_unconfirmed",
+        ),
+        (
+            {"underlying_direction_confidence": 0.79},
+            "vwap_native_direction_quality_unconfirmed",
+        ),
+        ({"tradable_quote": False}, "vwap_native_quote_unconfirmed"),
+        ({"quote_depth_valid": False}, "vwap_native_quote_unconfirmed"),
+        ({"bid": 103.1, "ask": 103.1}, "vwap_native_quote_unconfirmed"),
+    ],
+)
+def test_context_native_vwap_reports_binding_evidence(monkeypatch, change, reason):
+    monkeypatch.setenv("ENABLE_LIVE", "true")
+    monkeypatch.setenv("ALLOW_REAL_BROKER", "true")
+    monkeypatch.setenv("VWAP_STRICT_CONTINUATION_ENABLED", "true")
+    for flag in (
+        "PAPER__ENABLED",
+        "PAPER_MODE",
+        "SHADOW_MODE",
+        "BROKER_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS",
+    ):
+        monkeypatch.setenv(flag, "false")
+    inputs = dict(
+        side="CE",
+        enabled=False,
+        execution_mode="LIVE",
+        regime="LOW_ACTIVITY",
+        regime_context_only=True,
+        regime_gate_allowed=True,
+        context_fresh=True,
+        direction_transition=False,
+        direction_resolution_reason="spot_futures_agree",
+        tradable_quote=True,
+        quote_depth_valid=True,
+        low=100.0,
+        prior_high=102.0,
+        bid=102.9,
+        ask=103.1,
+    )
+    strategy, signal = _evaluate(monkeypatch, **{**inputs, **change})
+    assert signal is None
+    assert strategy.last_no_vote_reason == reason
+
+
 @pytest.mark.parametrize("regime", ["TREND", "RANGE", "UNKNOWN", "LOW_ACTIVITY"])
 def test_context_only_vwap_native_setup_independent_of_label(monkeypatch, regime):
     monkeypatch.setenv("ENABLE_LIVE", "true")
