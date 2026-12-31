@@ -1093,6 +1093,43 @@ def test_orderflow_mismatched_quote_fails_closed(monkeypatch) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("context_age_seconds", False, "range_underlying_context_stale"),
+        ("context_age_seconds", True, "range_underlying_context_stale"),
+        ("data_age_seconds", False, "range_option_quote_stale"),
+        ("data_age_seconds", True, "range_option_quote_stale"),
+        ("ofi_3s_normalized", True, "range_independent_option_flow_unconfirmed"),
+        ("ofi_1s_normalized", False, "range_independent_option_flow_unconfirmed"),
+        ("depth_imbalance", True, "range_option_book_depth_unverified"),
+        ("depth_imbalance", float("nan"), "range_option_book_depth_unverified"),
+        ("depth_imbalance", "invalid", "range_option_book_depth_unverified"),
+    ],
+)
+def test_malformed_numeric_evidence_fails_closed(monkeypatch, field, value, reason):
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setattr(
+        range_module,
+        "assess_option_cost_risk",
+        lambda *_a, **_k: {
+            "qualified": True,
+            "worst_stop_loss_including_costs": 650.0,
+            "net_reward_risk": 1.9,
+            "stop_price_model": 94.0,
+            "vwap_limited_target_price_model": 112.0,
+        },
+    )
+    strategy = RangeVWAPReclaimStrategy(
+        RangeVWAPReclaimStrategyConfig(), History(bars())
+    )
+    strategy._regime_bar_confirmed(FUTURE, bars()[-2]["timestamp"])
+    assert (
+        strategy._evaluate_signal(OPTION, indicators(**{field: value}), 100.0) is None
+    )
+    assert strategy.last_no_vote_reason == reason
+
+
 def test_spot_basis_and_delta_provenance_required() -> None:
     cfg = RangeVWAPReclaimStrategyConfig()
     quote = {
