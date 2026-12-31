@@ -5,6 +5,8 @@ import sys
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from nifty_scalper_bot.core import strategy_live_safety as guard
 from nifty_scalper_bot.core.strategy_manager import StrategyManager
 from nifty_scalper_bot.strategies.signal_generator import Signal
@@ -942,3 +944,43 @@ def test_live_strategy_manager_production_wired_fresh_runtime_invokes_once(
     assert strategy.calls == 1
     assert mdm.get_active_contract_basket()["selected_ce"] == "NFO:NIFTY2662324050CE"
     assert set(manager._latest_context_snapshots) >= {"spot_context", "futures_context"}
+
+
+@pytest.mark.parametrize(
+    "spot",
+    [
+        {"context_age_seconds": False},
+        {"context_age_seconds": True},
+        {"tick_age_ms": float("-inf")},
+        {"context_timestamp_epoch": float("nan")},
+        {"timestamp": "NaN"},
+        {"timestamp": True},
+        {"context_age_seconds": "invalid", "timestamp": 100.0},
+    ],
+)
+def test_live_context_rejects_invalid_numeric_freshness(monkeypatch, spot) -> None:
+    _live_env(monkeypatch)
+    _set_now(monkeypatch, 1800000005.0)
+    manager, strategy = _manager_with_strategy(_Engine(5))
+    manager._latest_context_snapshots = {
+        "spot_context": spot,
+        "futures_context": {"timestamp": 1800000004.0},
+    }
+
+    result = manager.generate_signal("NFO:NIFTY2662324050CE", 100.0)
+
+    assert result is None
+    assert strategy.calls == 0
+    assert (
+        manager.get_last_no_signal_decision("NFO:NIFTY2662324050CE").reason
+        == "live_spot_context_freshness_unknown"
+    )
+
+
+def test_context_freshness_accepts_valid_zero_and_millisecond_timestamps(
+    monkeypatch,
+) -> None:
+    _set_now(monkeypatch, 1_800_000_000.0)
+    assert guard._snapshot_age_seconds({"context_age_seconds": 0}) == 0
+    assert guard._snapshot_age_seconds({"tick_age_ms": "500"}) == 0.5
+    assert guard._snapshot_age_seconds({"timestamp": 1_799_999_999_000}) == 1
