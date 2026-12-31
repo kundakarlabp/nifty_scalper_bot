@@ -8,6 +8,8 @@ The approved SMC freshness guard rejects stale or unproven original sweeps
 using the live wall clock and closes the matching SETUP_LIFECYCLE record; a
 separate opt-in VWAP continuation freshness guard uses that same decision-time
 safety boundary without a nondeterministic strategy.
+Context freshness requires finite, non-boolean numeric evidence; malformed
+primary age/timestamp fields cannot be rescued by a lower-priority alias.
 Installation belongs to the completed StrategyManager module, not package
 initialization, so a partial import cannot silently omit the guard.
 """
@@ -169,26 +171,28 @@ def _bar_publication_grace_seconds() -> float:
 
 
 def _coerce_epoch_seconds(value: Any) -> float | None:
-    if value in (None, ""):
+    if value is None or isinstance(value, bool) or value == "":
         return None
     if isinstance(value, (int, float)):
-        raw = float(value)
-        if raw > 1_000_000_000_000:
-            return raw / 1000.0
-        return raw
+        raw = _num(value)
+        if raw is None:
+            return None
+        return raw / 1000.0 if raw > 1_000_000_000_000 else raw
     if isinstance(value, datetime):
         dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        with suppress(OverflowError, OSError, ValueError):
+            return _num(dt.timestamp())
+        return None
     text = str(value).strip()
     if not text:
         return None
-    with suppress(Exception):
+    with suppress(TypeError, ValueError, OverflowError):
         return _coerce_epoch_seconds(float(text))
-    with suppress(Exception):
+    with suppress(TypeError, ValueError, OverflowError, OSError):
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        return _num(dt.timestamp())
     return None
 
 
@@ -346,26 +350,30 @@ def _live_option_tick_block(manager: Any, symbol: str) -> dict[str, Any] | None:
 
 
 def _num(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return number if number == number else None
+    return number if math.isfinite(number) else None
 
 
 def _snapshot_age_seconds(snapshot: dict[str, Any]) -> float | None:
     for key in ("tick_age_s", "age_seconds", "context_age_seconds"):
-        age = _num(snapshot.get(key))
-        if age is not None:
-            return age
+        raw = snapshot.get(key)
+        if raw is not None and raw != "":
+            return _num(raw)
     for key in ("tick_age_ms", "quote_age_ms"):
-        age_ms = _num(snapshot.get(key))
-        if age_ms is not None:
-            return age_ms / 1000.0
+        raw = snapshot.get(key)
+        if raw is not None and raw != "":
+            age_ms = _num(raw)
+            return age_ms / 1000.0 if age_ms is not None else None
     for key in ("context_timestamp_epoch", "timestamp"):
-        epoch = _coerce_epoch_seconds(snapshot.get(key))
-        if epoch is not None:
-            return time.time() - epoch
+        raw = snapshot.get(key)
+        if raw is not None and raw != "":
+            epoch = _coerce_epoch_seconds(raw)
+            return time.time() - epoch if epoch is not None else None
     return None
 
 
