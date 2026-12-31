@@ -27,6 +27,8 @@ accepts two neutral broad contexts without treating them as directional proof.
 Legacy aligned RANGE reuses the manager's completed-bar confirmation.
 Context-only LIVE evaluation uses native local evidence independent of labels;
 Actual opposing broad moves and conditional centers retain stronger flow proof.
+Local confirmation failures distinguish bar alignment, broad direction and
+native range structure; an already-proven local range is not checked twice.
 This strategy owns setup de-duplication; the manager, runner and broker own
 execution and protection.
 Entry lifecycle: notify_entry_accepted and notify_entry_rejected use existing
@@ -1755,12 +1757,28 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             and abs(spot_move) >= 1.5 * spot_atr
         ):
             spot_broad_side = "CE" if spot_move > 0 else "PE"
-        if (local_in_trend or local_context_only) and not (
-            aligned_spot
-            and spot_broad_side == structural.get("broader_60bar_trend_side")
-            and (spot_broad_side in {"CE", "PE"} or futures_structure_v3_enabled())
-            and structural.get("local_range_confirmed") is True
-        ):
+        if local_in_trend or local_context_only:
+            future_broad_side = structural.get("broader_60bar_trend_side")
+            local_block_reason = None
+            if not aligned_spot:
+                local_block_reason = "range_local_spot_futures_bar_unaligned"
+            elif spot_broad_side != future_broad_side:
+                local_block_reason = (
+                    "range_local_broad_direction_conflict"
+                    if spot_broad_side in {"CE", "PE"}
+                    and future_broad_side in {"CE", "PE"}
+                    else "range_local_broad_direction_unconfirmed"
+                )
+            elif (
+                spot_broad_side not in {"CE", "PE"}
+                and not futures_structure_v3_enabled()
+            ):
+                local_block_reason = "range_local_broad_direction_unconfirmed"
+            elif structural.get("local_range_confirmed") is not True:
+                local_block_reason = "range_local_structure_unconfirmed"
+        else:
+            local_block_reason = None
+        if local_block_reason is not None:
             # Adjacent spot/futures closes can arrive in either order. Do
             # not admit the mismatched observation or erase the prior proof.
             # A real aligned contradiction or a larger gap still resets it.
@@ -1770,7 +1788,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
                 and abs(observed_stamp.timestamp() - spot_stamp) == 60
             ):
                 self._regime_bars.pop(confirmation_key, None)
-            self._no_vote("range_local_trend_structure_unconfirmed")
+            self._no_vote(local_block_reason)
             return None
         # For ordinary RANGE, reuse the canonical completed-bar proof when
         # spot and futures evidence align. Nested ranges in a broader TREND
@@ -1787,10 +1805,9 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             and canonical_count is not None
             and canonical_count >= max(1, int(self._cfg.min_regime_completed_bars))
         )
-        if local_context_only and (
-            structural.get("local_range_confirmed") is not True
-            or structural.get("local_range_breakout") is True
-        ):
+        # The local-context branch above has already proved local range
+        # confirmation. Only the independently observed breakout can invalidate it here.
+        if local_context_only and structural.get("local_range_breakout") is True:
             self._regime_bars.pop(confirmation_key, None)
             self._no_vote("range_local_context_structure_invalidated")
             return None
@@ -1804,7 +1821,6 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             local_context_only
             and aligned_spot
             and structural.get("local_range_persistent") is True
-            and structural.get("local_range_confirmed") is True
             and max(1, int(self._cfg.min_regime_completed_bars)) <= 2
         )
         regime_confirmed = (
