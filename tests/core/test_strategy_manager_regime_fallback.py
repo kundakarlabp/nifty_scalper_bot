@@ -531,6 +531,8 @@ def test_research_observation_requires_atomic_gate_snapshot() -> None:
             "completed_bar_timestamp": 60.0,
             "volatility_risk_confidence": 0.0,
             "futures_structure_side": "CE",
+            "futures_context_data_ready": True,
+            "futures_context_hazard": False,
         },
     )
     stable = RegimeSnapshot("NSE:NIFTY", "range", 0.9, "range", 60.0)
@@ -555,6 +557,9 @@ def test_research_observation_requires_atomic_gate_snapshot() -> None:
         "stable_regime": "range",
         "stable_updated_at": 60.0,
         "gate_decided_at": 121.0,
+        "raw_context_bar_age_seconds": 61.0,
+        "futures_context_data_ready": True,
+        "futures_context_hazard": False,
         "context_only_denial": False,
         "intrabar_safety_status": "not_evaluated",
         "context_only_live": False,
@@ -572,6 +577,11 @@ def test_research_observation_requires_atomic_gate_snapshot() -> None:
         ]
         assert proof["volatility_risk_confidence"] is None
         assert proof["futures_structure_side"] is None
+    raw.adjustments["futures_context_data_ready"] = 1
+    raw.adjustments.pop("futures_context_hazard")
+    proof = StrategyManager._regime_shadow_context(raw, gate)["regime_research_proof"]
+    assert proof["futures_context_data_ready"] is None
+    assert proof["futures_context_hazard"] is None
 
 
 def test_denied_range_observation_uses_authoritative_basket_lot() -> None:

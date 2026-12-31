@@ -22,6 +22,7 @@ Runtime role:
   Preserve atomic gate denials and simultaneous routing checks in research-only
   observations, with unevaluated stages explicit; never synthesize permission.
   Forward canonical context-only denial and independent intrabar safety status.
+  Preserve paired futures readiness/hazard and decision-time bar age for audits.
   Evaluate a local premium watch during raw TREND confirmation without order permission.
   Preserve a separately labelled same-horizon direction watch when the
   session location conflicts; it never authorizes an executable bias.
@@ -3003,18 +3004,31 @@ class StrategyManager(_BaseStrategyManager):
 
         risk = finite_number(adjustments.get("volatility_risk_confidence"))
         side = adjustments.get("futures_structure_side")
+        bar_at = finite_number(adjustments.get("completed_bar_timestamp"))
+        decided_at = finite_number(gate_decision.decided_at)
         context["regime_research_proof"] = {
             "source": "atomic_gate_decision",
             "raw_regime": raw.regime if isinstance(raw.regime, str) else None,
             "raw_reason": raw.reason if isinstance(raw.reason, str) else None,
             "raw_symbol": raw.symbol if isinstance(raw.symbol, str) else None,
             "raw_updated_at": finite_number(raw.updated_at),
-            "raw_completed_bar_timestamp": finite_number(adjustments.get("completed_bar_timestamp")),
+            "raw_completed_bar_timestamp": bar_at,
+            "raw_context_bar_age_seconds": (
+                finite_number(decided_at - bar_at)
+                if decided_at is not None and bar_at is not None
+                else None
+            ),
             "volatility_risk_confidence": risk if risk is not None and 0 <= risk <= 1 else None,
             "futures_structure_side": side if isinstance(side, str) and side in ("CE", "PE") else None,
             "stable_regime": stable.regime if isinstance(stable, RegimeSnapshot) and isinstance(stable.regime, str) else None,
             "stable_updated_at": finite_number(stable.updated_at) if isinstance(stable, RegimeSnapshot) else None,
-            "gate_decided_at": finite_number(gate_decision.decided_at),
+            "gate_decided_at": decided_at,
+            **{
+                key: adjustments.get(key)
+                if type(adjustments.get(key)) is bool
+                else None
+                for key in ("futures_context_data_ready", "futures_context_hazard")
+            },
             "context_only_denial": gate_decision.context_only_denial,
             "intrabar_safety_status": gate_decision.intrabar_safety_status,
             "context_only_live": gate_decision.context_only_live,

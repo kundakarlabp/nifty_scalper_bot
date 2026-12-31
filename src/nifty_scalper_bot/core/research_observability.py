@@ -6,7 +6,8 @@ and its producer-owned reason codes, signed local RANGE-breakout direction/book
 observations without permission to enter,
 and selected-option volume parity in journald. Preserve atomic gate denials
 and owner-evaluated structural predicates, distinguishing unevaluated stages.
-Preserve independently verified context-only denial and intrabar hazard status.
+Preserve context-only denial, intrabar status, paired futures readiness/hazard,
+and the completed bar's age at the same gate decision.
 For a pending raw TREND, independently qualify a bounded, non-order local
 pullback watch, including a separately labelled local-horizon conflict and
 one recovery observation after an initially unready sample. For aligned TREND
@@ -212,6 +213,21 @@ def _project_regime_proof(proof: Any) -> dict[str, Any]:
         proof.get("context_only_live")
         if type(proof.get("context_only_live")) is bool
         else None
+    )
+    for key in ("futures_context_data_ready", "futures_context_hazard"):
+        value = proof.get(key)
+        record[key] = value if type(value) is bool else None
+    age = proof.get("raw_context_bar_age_seconds")
+    try:
+        age_seconds = (
+            float(age)
+            if isinstance(age, (int, float)) and not isinstance(age, bool)
+            else None
+        )
+    except OverflowError:
+        age_seconds = None
+    record["raw_context_bar_age_seconds"] = (
+        age_seconds if age_seconds is not None and math.isfinite(age_seconds) else None
     )
     status = proof.get("futures_structure_status")
     record["futures_structure_status"] = (
