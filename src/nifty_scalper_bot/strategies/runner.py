@@ -58,8 +58,9 @@ Runtime role:
   the candidate-capacity estimate at the protected entry.
 - Checks independent original/replacement expiry, strike, side, premium,
   and basket eligibility before affordability and again before final order routing.
-- A recent exact-book absolute-bracket net-RR rejection also permits
-  independent alternative evaluation, never a transferred setup or order.
+- A recent absolute-bracket net-RR rejection permits independent alternative
+  evaluation while the same bracket still fails at the current executable ask.
+  It never transfers a setup or authorizes an order.
 - When the selected ATM contract fails a binding eligibility check, evaluates
   independently qualified same-side near-ATM options on their own quotes,
   history, spread, cash and risk proof. Default LIVE keeps ATM when it is
@@ -239,6 +240,10 @@ from nifty_scalper_bot.options.strike_selector import (
     _parse_strike_from_symbol,
 )
 from nifty_scalper_bot.risk import RiskManager
+from nifty_scalper_bot.risk.cost_model import (
+    cost_half_spread_for_buy_entry,
+    evaluate_net_reward_risk,
+)
 from nifty_scalper_bot.risk.expiry_gate import expiry_theta_block, midday_pause_block
 from nifty_scalper_bot.strategies.bar_builder import OneMinuteBar, OneMinuteBarBuilder
 from nifty_scalper_bot.strategies.indicators import IndicatorEngine
@@ -1044,7 +1049,9 @@ class StrategyRunner:
         self._submitted_entry_order_context: dict[str, dict[str, Any]] = {}
         self._signal_reject_cooldown_ts: dict[str, float] = {}
         self._execution_reject_cooldown_ts: dict[str, float] = {}
-        self._selected_atm_net_rr_rejections: dict[str, tuple[float, float, float]] = {}
+        self._selected_atm_net_rr_rejections: dict[
+            str, tuple[float, float, float, int]
+        ] = {}
         self._exec_reject_runtime_not_ready_seconds = max(
             1.0,
             float(
@@ -14260,7 +14267,7 @@ class StrategyRunner:
             if self._contract_side_from_symbol(prior) == side:
                 self._selected_atm_net_rr_rejections.pop(prior, None)
         self._selected_atm_net_rr_rejections[selected] = (
-            time.monotonic(), rejection[1], rejection[2]
+            time.monotonic(), rejection[1], rejection[2], rejection[3]
         )
 
     def _selected_atm_binding_eligible(self, symbol: str) -> bool:
@@ -14305,15 +14312,31 @@ class StrategyRunner:
             rejections = getattr(self, "_selected_atm_net_rr_rejections", {})
             previous = rejections.get(selected)
             if previous is not None:
-                rejected_at, rejected_bid, rejected_ask = previous
-                # The rejection only describes this exact executable book.
-                # A new book or expired evidence restores normal ATM ownership.
+                rejected_at, stop, target, lot = previous
+                bid, ask = quote_proof.bid, quote_proof.ask
+                # A changed book does not imply the original bracket now
+                # passes. Reprice the same contract with the selector's cost
+                # model; this is only a bounded hint to evaluate alternatives.
                 if (
                     0.0 <= time.monotonic() - rejected_at <= 15.0
-                    and quote_proof.bid == rejected_bid
-                    and quote_proof.ask == rejected_ask
+                    and bid is not None
+                    and ask is not None
+                    and 0.0 < stop < ask < target
                 ):
-                    return False
+                    spread = cost_half_spread_for_buy_entry(
+                        entry_price=ask,
+                        ask_price=ask,
+                        observed_half_spread=(ask - bid) / 2.0,
+                    )
+                    economics = evaluate_net_reward_risk(
+                        entry_price=ask,
+                        stop_price=stop,
+                        target_price=target,
+                        quantity=lot,
+                        half_spread=spread,
+                    )
+                    if (target - ask) / (ask - stop) < 1.5 or not economics.allowed:
+                        return False
                 rejections.pop(selected, None)
             ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
             if not math.isfinite(ltp) or ltp <= 0:
