@@ -1135,6 +1135,9 @@ def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(cap
             "volatility_risk_confidence": 0.0,
             "context_only_denial": True,
             "intrabar_safety_status": "clear",
+            "futures_context_data_ready": True,
+            "futures_context_hazard": False,
+            "raw_context_bar_age_seconds": 120.4,
         },
         "bid": 99.0,
         "ask": 100.0,
@@ -1159,6 +1162,9 @@ def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(cap
     }
     assert record["regime_research_proof"]["context_only_denial"] is True
     assert record["regime_research_proof"]["intrabar_safety_status"] == "clear"
+    assert record["regime_research_proof"]["futures_context_data_ready"] is True
+    assert record["regime_research_proof"]["futures_context_hazard"] is False
+    assert record["regime_research_proof"]["raw_context_bar_age_seconds"] == 120.4
     predicates = record["regime_research_proof"]["structural_predicates"]
     assert predicates["trend"]["efficiency"] == "failed"
     assert predicates["trend"]["displacement"] == "passed"
@@ -1210,6 +1216,17 @@ def test_regime_denial_records_evaluated_predicates_without_claiming_a_trade(cap
         for value in group.values()
     )
     assert missing["stages"]["risk"] == "not_evaluated"
+    projected = research._project_regime_proof(
+        {
+            "source": "atomic_gate_decision",
+            "futures_context_data_ready": 1,
+            "futures_context_hazard": "false",
+            "raw_context_bar_age_seconds": float("nan"),
+        }
+    )
+    assert projected["futures_context_data_ready"] is None
+    assert projected["futures_context_hazard"] is None
+    assert projected["raw_context_bar_age_seconds"] is None
 
 
 def test_rejection_retains_simultaneous_pre_route_denials_and_no_native_vote():
