@@ -39,6 +39,7 @@ a proven manager non-forward or pre-broker capacity rejection releases a
 reservation.
 assess_option_cost_risk models the bid-price stop trigger separately from
 an adverse stop liquidation fill and preserves decay in the stalled-exit diagnostic.
+The final LIVE cash-risk budget belongs to RiskManager, not a fixed rupee cap.
 Safety: LIVE requires an explicit pilot opt-in, attested reversal and quote
 provenance; isolated replay uses identical entry proofs with a simulated broker.
 Broker-stop, order affordability and capital gates remain authoritative.
@@ -927,7 +928,13 @@ def assess_option_cost_risk(
             "latency",
         ],
     }
-    if loss > min(config.max_trade_cash_risk, 773.0):
+    if not math.isfinite(loss) or loss <= 0:
+        return {**report, "reason": "cash_risk_invalid"}
+    if config.max_trade_cash_risk is not None and (
+        not math.isfinite(config.max_trade_cash_risk)
+        or config.max_trade_cash_risk <= 0
+        or loss > config.max_trade_cash_risk
+    ):
         return {**report, "reason": "cash_risk_over_cap"}
     if net_rr < config.min_net_reward_risk:
         return {**report, "reason": "after_cost_reward_risk_low"}
@@ -2184,10 +2191,7 @@ class RangeVWAPReclaimStrategy(EliteStrategy):  # type: ignore[misc]
             )
             return None
         entry_enabled = range_vwap_entry_enabled()
-        if entry_enabled and (
-            budget["worst_stop_loss_including_costs"] > 773.0
-            or budget["net_reward_risk"] < 1.5
-        ):
+        if entry_enabled and budget["net_reward_risk"] < 1.5:
             self._no_vote("range_live_cash_risk_or_net_rr")
             return None
         active_opportunity = self._active_opportunity

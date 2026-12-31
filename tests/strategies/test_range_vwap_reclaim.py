@@ -827,7 +827,7 @@ def test_reachable_option_reward_is_futures_delta_theta_and_cost_limited() -> No
 
 
 def test_missing_delta_expiry_side_wide_spread_and_high_cash_risk_reject() -> None:
-    cfg = RangeVWAPReclaimStrategyConfig()
+    cfg = RangeVWAPReclaimStrategyConfig(max_trade_cash_risk=773.0)
     quote = {
         "bid": 99.8,
         "ask": 100,
@@ -858,6 +858,30 @@ def test_missing_delta_expiry_side_wide_spread_and_high_cash_risk_reject() -> No
     assert assess_option_cost_risk(quote, config=cfg)["reason"] == (
         "option_contract_side_missing"
     )
+
+
+def test_range_model_does_not_impose_retired_fixed_cash_ceiling() -> None:
+    quote = {
+        "bid": 99.8,
+        "ask": 100.0,
+        "atr": 6.0,
+        "lot_size": 200,
+        "delta": 0.55,
+        "delta_underlying": "NIFTY_SPOT",
+        "spot_ltp": 25230.0,
+        "futures_ltp": 25245.0,
+        "futures_atr": 7.0,
+    }
+    args = dict(side="CE", futures_target_distance=35, futures_stop_distance=3)
+    model = assess_option_cost_risk(
+        quote, config=RangeVWAPReclaimStrategyConfig(), **args
+    )
+    assert model["worst_stop_loss_including_costs"] > 773
+    assert model["qualified"] is True, model
+    explicit = assess_option_cost_risk(
+        quote, config=RangeVWAPReclaimStrategyConfig(max_trade_cash_risk=773), **args
+    )
+    assert explicit["reason"] == "cash_risk_over_cap"
 
 
 def test_context_only_taxonomy_blocks_broker_trigger() -> None:

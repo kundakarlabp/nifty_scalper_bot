@@ -174,7 +174,7 @@ def test_live_range_reversal_requires_proven_structure_flow_and_risk(
             **metadata,
             "option_cost_risk": {
                 **metadata["option_cost_risk"],
-                "worst_stop_loss_including_costs": 774.0,
+                "worst_stop_loss_including_costs": 0.0,
             },
         },
         strategy="RangeVWAPReclaim",
@@ -285,8 +285,44 @@ def test_range_live_final_repricing_respects_actual_broker_lot_and_cash(
         "ask_price": 100.0,
         "stop_price": 91.0,
         "target_price": 120.0,
+        "cash_risk_budget": 1000.0,
     }
     assert verified_range_vwap_final_order_risk(base, **args)
+    assert not verified_range_vwap_final_order_risk(
+        base, **{**args, "cash_risk_budget": None}
+    )
+    assert not verified_range_vwap_final_order_risk(
+        base, **{**args, "cash_risk_budget": 500.0}
+    )
+    # A larger verified budget is not vetoed by the retired INR 773 cap.
+    assert verified_range_vwap_reversal(
+        {
+            **base,
+            "option_cost_risk": {
+                **base["option_cost_risk"],
+                "worst_stop_loss_including_costs": 850.0,
+            },
+        },
+        strategy="RangeVWAPReclaim",
+        side="CE",
+    )
+    larger_risk = {
+        **base,
+        "option_cost_risk": {
+            **base["option_cost_risk"],
+            "worst_stop_loss_including_costs": 1050.0,
+            "stop_price_model": 85.0,
+            "modeled_stressed_stop_fill_price": 84.5,
+            "vwap_limited_target_price_model": 140.0,
+        },
+    }
+    larger_args = {**args, "stop_price": 85.0, "target_price": 140.0}
+    assert verified_range_vwap_final_order_risk(
+        larger_risk, **{**larger_args, "cash_risk_budget": 1200.0}
+    )
+    assert not verified_range_vwap_final_order_risk(
+        larger_risk, **{**larger_args, "cash_risk_budget": 900.0}
+    )
     assert not verified_range_vwap_final_order_risk(
         {**base, "range_counter_broad_trend": True}, **args
     )

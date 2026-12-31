@@ -28,6 +28,7 @@ Runtime role:
   Preserve zero ATM distance in the single-candidate screen and reject a
   replacement that loses its final contract proof without reusing a failed plan.
   Retain original strategy-owned setup provenance on candidate selection blocks.
+  Reprice Range VWAP against the risk owner's current per-trade/day budget.
 - Maintains active history counts and uses shared direction-context resolution;
   authoritative spot/futures snapshots cannot be overridden by old option bias.
   The shared arbiter owns agreement, conflict and pending-reversal decisions.
@@ -21153,6 +21154,18 @@ class StrategyRunner:
                 or "runner"
             )
             if normalize_strategy_name(strategy_name) == "range_vwap_reclaim":
+                # Reprice against the same risk owner used by final order
+                # admission. A missing or stale budget must never authorize
+                # a range entry after retiring the fixed INR ceiling.
+                budget_reader = getattr(
+                    getattr(self, "_risk_manager", None),
+                    "remaining_entry_risk_budget",
+                    None,
+                )
+                try:
+                    cash_risk_budget = budget_reader() if callable(budget_reader) else None
+                except Exception:
+                    cash_risk_budget = None
                 if not verified_range_vwap_final_order_risk(
                     dict(signal.metadata or {}),
                     strategy=strategy_name,
@@ -21164,6 +21177,7 @@ class StrategyRunner:
                     ask_price=float(selected_snapshot.get("ask") or 0.0),
                     stop_price=float(stop_loss or 0.0),
                     target_price=float(take_profit or 0.0),
+                    cash_risk_budget=cash_risk_budget,
                 ):
                     return _reject_after_dedup(
                         reason="range_vwap_final_order_cash_risk_or_contract_mismatch",

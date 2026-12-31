@@ -75,3 +75,24 @@ permits execution; a later strategy vote/actual fill is distinct. Historical
 early-trend markouts and bracket P&L were materially different; the available
 literature does not reverse that uncertainty. Do not make the watch an
 order-producing strategy on the basis of these examples or generic literature.
+
+## Strategy-quality review and ownership
+
+- Trend VWAP already identifies a completed retest/rebreak or momentum
+  continuation, reuses completed-volume evidence and binds the executable
+  ask. Its guarded route requires a retest; the ordinary route also permits
+  strong momentum. Do not replace that distinction with a blanket live veto
+  without a matched after-cost comparison.
+- Range VWAP already requires completed local range/reclaim evidence, a
+  reachable first barrier and independent same-quote option flow. Its live
+  risk preflight must use the current per-trade and remaining-day budget,
+  rather than the retired fixed INR 773 limit. Final broker risk checks remain
+  mandatory.
+- ORB already has a causal retest path and a separately qualified momentum
+  path. The existing `retest_only` research arm can measure the trade-off;
+  do not silently disable momentum or extend the entry window.
+- SMC owns the sweep and displacement. The manager owns independent
+  confirmation; option-only structure is not a second independent vote.
+  Genuine opposing flow and broker, quote and risk protections still bind.
+- The optional TCB retest comparison is documented in
+  [trend compression](trend_compression_breakout.md). It remains research-only.

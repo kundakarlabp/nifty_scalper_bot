@@ -7,6 +7,7 @@ run_paired_replays shares one captured or explicitly selected classifier policy
 across both isolated exit arms, or compares a single entry-policy ablation
 with its control on the same verified tape. Single runs opt into Range VWAP
 or a VWAP Pro continuation/directional VOLATILE ablation or TCB addition.
+The TCB retest option requires a TCB run and is never live authorization.
 Directional VOLATILE, VWAP adaptive-distance, local-anchor and OFI comparisons preserve
 the captured portfolio. Captured local range isolates the rolling center under
 futures V3. Each VWAP comparison requires its own strategy in both arms.
@@ -114,6 +115,7 @@ def compare_paired_reports(
     captured_center: bool = False,
     directional_volatile: bool = False,
     trend_compression: bool = False,
+    trend_compression_retest: bool = False,
     adaptive_continuation_distance: bool = False,
     local_anchor: bool = False,
     ofi_recovery: bool = False,
@@ -147,7 +149,11 @@ def compare_paired_reports(
             )
         ),
         f"{other}_policy": (
-            "replay_baseline_plus_tcb"
+            (
+                "replay_baseline_plus_tcb_retest"
+                if trend_compression_retest
+                else "replay_baseline_plus_tcb"
+            )
             if trend_compression
             else (
                 "directional_volatile_vwap"
@@ -156,7 +162,11 @@ def compare_paired_reports(
             )
         ),
         "net_delta_semantics": (
-            "tcb_added_minus_baseline"
+            (
+                "tcb_retest_added_minus_baseline"
+                if trend_compression_retest
+                else "tcb_added_minus_baseline"
+            )
             if trend_compression
             else (
                 "directional_volatile_minus_trend_only"
@@ -415,6 +425,13 @@ def compare_paired_reports(
     if trend_compression and not (
         baseline.get("trend_compression_replay") is False
         and adaptive.get("trend_compression_replay") is True
+        and (
+            not trend_compression_retest
+            or (
+                baseline.get("trend_compression_retest_replay") is False
+                and adaptive.get("trend_compression_retest_replay") is True
+            )
+        )
         and baseline.get("captured_portfolio_preserved") is True
         and adaptive.get("captured_portfolio_preserved") is True
         and baseline.get("regime_profile_source") == "captured_effective"
@@ -556,6 +573,7 @@ def run_paired_replays(
     local_range: bool = False,
     directional_volatile: bool = False,
     trend_compression: bool = False,
+    trend_compression_retest: bool = False,
     adaptive_continuation_distance: bool = False,
     local_anchor: bool = False,
     ofi_recovery: bool = False,
@@ -614,6 +632,8 @@ def run_paired_replays(
         local_range or directional_volatile or regime_profile != "captured"
     ):
         raise ValueError("paired_replay_tcb_requires_captured_regime")
+    if trend_compression_retest and not trend_compression:
+        raise ValueError("paired_replay_tcb_retest_requires_tcb")
     if directional_volatile and (local_range or regime_profile != "captured"):
         raise ValueError("paired_replay_vwap_requires_captured_regime")
     captured_center = local_range and regime_profile == "captured"
@@ -759,6 +779,8 @@ def run_paired_replays(
                 command.append("--preserve-captured-portfolio")
                 if enabled:
                     command.append("--trend-compression")
+                    if trend_compression_retest:
+                        command.append("--trend-compression-retest")
             # The diagnostic scan already ran in this parent. Each child still
             # validates all epochs, sidecars and pre/post replay fingerprints.
             env["REPLAY_PAIRED_CAPTURE_SHA256"] = fingerprint
@@ -847,6 +869,7 @@ def run_paired_replays(
             captured_center=captured_center,
             directional_volatile=directional_volatile,
             trend_compression=trend_compression,
+            trend_compression_retest=trend_compression_retest,
             adaptive_continuation_distance=adaptive_continuation_distance,
             local_anchor=local_anchor,
             ofi_recovery=ofi_recovery,
@@ -930,6 +953,7 @@ def main() -> int:
     comparison.add_argument("--compare-ofi-recovery", action="store_true")
     parser.add_argument("--range-vwap", action="store_true")
     parser.add_argument("--trend-compression", action="store_true")
+    parser.add_argument("--trend-compression-retest", action="store_true")
     parser.add_argument("--preserve-captured-portfolio", action="store_true")
     parser.add_argument("--range-vwap-local", action="store_true")
     parser.add_argument("--vwap-retest-rebreak-only", action="store_true")
@@ -953,6 +977,10 @@ def main() -> int:
         "--stress-bps", type=float, nargs="+", default=[10.0, 25.0, 50.0]
     )
     args = parser.parse_args()
+    if args.trend_compression_retest and not (
+        args.trend_compression or args.compare_trend_compression
+    ):
+        parser.error("--trend-compression-retest requires a trend-compression run")
     if args.range_vwap_local and not (
         args.range_vwap or args.preserve_captured_portfolio
     ):
@@ -1070,6 +1098,7 @@ def main() -> int:
                 local_range=args.compare_local_range,
                 directional_volatile=args.compare_directional_volatile,
                 trend_compression=args.compare_trend_compression,
+                trend_compression_retest=args.trend_compression_retest,
                 adaptive_continuation_distance=args.compare_vwap_adaptive_distance,
                 local_anchor=args.compare_vwap_local_anchor,
                 ofi_recovery=args.compare_ofi_recovery,
@@ -1125,6 +1154,7 @@ def main() -> int:
             vwap_adaptive_continuation_distance=args.vwap_adaptive_continuation_distance,
             vwap_local_anchor=args.vwap_local_anchor,
             trend_compression=args.trend_compression,
+            trend_compression_retest=args.trend_compression_retest,
             preserve_captured_portfolio=args.preserve_captured_portfolio,
             ofi_recovery=args.ofi_recovery,
             ofi_holdoff_policy=args.ofi_holdoff_policy,

@@ -14,6 +14,7 @@ repricing; local-center evidence is accepted only in an isolated replay.
 Guarded live VWAP retests bind the exact option, one lot and original price cap.
 
 Guarded context-only retests retain the same native and price-bound proof.
+Range final repricing uses the risk owner's current cash budget, not a fixed cap.
 """
 
 from __future__ import annotations
@@ -144,7 +145,7 @@ def verified_range_vwap_reversal(
     return bool(
         isfinite(risk)
         and isfinite(rr)
-        and 0 < risk <= 773.0
+        and risk > 0
         and rr >= _range_minimum_net_rr(metadata)
     )
 
@@ -283,12 +284,20 @@ def verified_range_vwap_final_order_risk(
     ask_price: float,
     stop_price: float,
     target_price: float,
+    cash_risk_budget: float | None = None,
 ) -> bool:
     """Recheck final repriced broker plan, not merely the strategy estimate."""
     if not verified_range_vwap_reversal(
         metadata,
         strategy=strategy,
         side="CE" if symbol.endswith("CE") else "PE" if symbol.endswith("PE") else "",
+    ):
+        return False
+    if (
+        isinstance(cash_risk_budget, bool)
+        or not isinstance(cash_risk_budget, (int, float))
+        or not isfinite(cash_risk_budget)
+        or cash_risk_budget <= 0
     ):
         return False
     model = metadata.get("option_cost_risk")
@@ -355,7 +364,7 @@ def verified_range_vwap_final_order_risk(
     return bool(
         isfinite(final_cash_risk)
         and isfinite(net_target_reward)
-        and 0 < final_cash_risk <= 773.0
+        and 0 < final_cash_risk <= cash_risk_budget
         and net_target_reward / final_cash_risk >= _range_minimum_net_rr(metadata)
     )
 

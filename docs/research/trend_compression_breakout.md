@@ -68,3 +68,29 @@ option anchors, missing depth, failed breakouts and current quotes beyond
 the existing maximum breakout penetration cannot emit a trigger. Final
 quote, cost, sizing, reconciliation and protective stops remain with the
 existing owners. These are engineering corrections, not calibrated alpha.
+
+## Selective compression retest (isolated comparison)
+
+The optional `--trend-compression-retest` arm first requires the same
+completed compression and breakout as the original TCB hypothesis. The next
+completed futures minute must hold the frozen boundary within 0.15 ATR and
+close in the breakout direction. A fresh futures quote must then break the
+retest extreme without exceeding the original penetration cap. The setup
+identity is the original breakout, not the retest minute. No forming bar,
+future candle, extra volume vote, or new order path is used.
+
+Compare with the captured portfolio using:
+
+```sh
+REPLAY_ISOLATED_PROCESS=true python scripts/run_runtime_replay.py \
+  --session /private/session.jsonl.gz --output /private/tcb-retest-comparison \
+  --compare-trend-compression --trend-compression-retest \
+  --regime-profile captured --stress-bps 25
+```
+
+The worker enforces a broker-free environment and requires recorded quote
+fidelity. The original TCB and current portfolio are unchanged unless this
+research option is explicitly selected. The 0.15 ATR tolerance is an
+uncalibrated research prior. Assess distinct additional setups, overlap,
+actual bid/ask and lot feasibility, fees, latency, drawdown and chronological
+holdout before any live promotion. A modeled comparison is not a broker fill.
