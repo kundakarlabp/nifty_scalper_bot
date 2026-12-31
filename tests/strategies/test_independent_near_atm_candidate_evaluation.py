@@ -824,3 +824,178 @@ def test_live_admission_defaults_remain_on_existing_switches(monkeypatch) -> Non
     monkeypatch.setenv("LIVE_ENTRY_SELECTED_ONLY", "false")
     monkeypatch.setenv("INDEPENDENT_ITM_PREMIUM_FALLBACK_ENABLED", "false")
     assert bot._independent_premium_fallback_eligible(candidate) is False
+
+
+@pytest.mark.parametrize("cash_fallback", [False, True])
+def test_selected_atm_failed_absolute_net_rr_opens_independent_evaluation(
+    monkeypatch, cash_fallback
+) -> None:
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    monkeypatch.delenv("LIVE_NEAR_ATM_UNIVERSE_RANKING_ENABLED", raising=False)
+    bot, _manager, _risk, orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch, cash_fallback=cash_fallback)
+    )
+    _make_atm_binding_eligible(bot, selected, quotes, cash_fallback=cash_fallback)
+    selector = TradeCandidateSelector(
+        min_option_premium=40.0,
+        max_option_premium=650.0,
+        max_option_spread_pct=1.0,
+        require_real_ticks_last_60s=2,
+        lot_size_resolver=lambda _symbol: 65,
+    )
+    bot._trade_candidate_selector = selector
+    snapshot = {
+        **quotes[selected],
+        "symbol": selected,
+        "side": "CE",
+        "strike": 24000,
+        "real_ticks_last_60s": 5,
+    }
+    assert bot._selected_atm_binding_eligible(selected)
+    assert not bot._independent_premium_fallback_eligible(candidate)
+    assert not selector.select_ranked_candidates(
+        direction_bias="CE",
+        atm_strike=24000,
+        snapshots=[snapshot],
+        absolute_bracket=(selected, 95.1, 108.1),
+    )
+    assert selector._last_rejects["net_rr_insufficient"] == 1
+    bot._record_selected_atm_net_rr_rejection(selected)
+    assert not bot._selected_atm_binding_eligible(selected)
+    assert bot._independent_premium_fallback_eligible(candidate)
+    assert (
+        bot._entry_evaluation_route(candidate) == EntryEvaluationRoute.OPTION_CANDIDATE
+    )
+    orders.submit.assert_not_called()
+
+    # A new executable book must not inherit the old rejection.
+    quotes[selected].update(bid=100.0, ask=100.2)
+    assert bot._selected_atm_binding_eligible(selected)
+    assert not bot._independent_premium_fallback_eligible(candidate)
+
+
+def test_expired_net_rr_rejection_cannot_expand_live_evaluation(monkeypatch) -> None:
+    bot, _manager, _risk, _orders, selected, candidate, quotes = (
+        _independent_fallback_runner(monkeypatch)
+    )
+    _make_atm_binding_eligible(bot, selected, quotes, cash_fallback=False)
+    bot._selected_atm_net_rr_rejections = {
+        selected: (
+            time.monotonic() - 60.0,
+            quotes[selected]["bid"],
+            quotes[selected]["ask"],
+        )
+    }
+    assert bot._selected_atm_binding_eligible(selected)
+    assert not bot._independent_premium_fallback_eligible(candidate)
+
+
+def test_absolute_rr_rejection_is_scoped_to_last_selection(monkeypatch) -> None:
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    selected = "NFO:NIFTY26JUN24000CE"
+    other = "NFO:NIFTY26JUN23950CE"
+    selector = TradeCandidateSelector(
+        min_option_premium=40.0,
+        max_option_premium=650.0,
+        max_option_spread_pct=1.0,
+        require_real_ticks_last_60s=2,
+        lot_size_resolver=lambda _symbol: 65,
+    )
+    snapshot = {
+        "symbol": selected,
+        "side": "CE",
+        "strike": 24000,
+        "ltp": 100.0,
+        "bid": 99.9,
+        "ask": 100.1,
+        "tick_age_ms": 100,
+        "real_ticks_last_60s": 5,
+    }
+    assert not selector.select_ranked_candidates(
+        direction_bias="CE",
+        atm_strike=24000,
+        snapshots=[snapshot],
+        absolute_bracket=(selected, 95.1, 108.1),
+    )
+    assert selector._last_absolute_net_rr_rejection == (selected, 99.9, 100.1)
+    # Another call, including an early gate failure, cannot reuse old evidence.
+    monkeypatch.setattr(
+        selector_module, "expiry_theta_block", lambda: (True, "blocked")
+    )
+    assert not selector.select_ranked_candidates(
+        direction_bias="CE",
+        atm_strike=24000,
+        snapshots=[snapshot],
+        absolute_bracket=(other, 95.1, 108.1),
+    )
+    assert selector._last_absolute_net_rr_rejection is None
+
+
+def test_live_handler_records_own_absolute_rr_failure_without_order(
+    monkeypatch,
+) -> None:
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, ""))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, ""))
+    monkeypatch.setenv("MIN_NET_REWARD_RISK", "1.5")
+    selected = "NFO:NIFTY26JUN24000CE"
+    alternative = "NFO:NIFTY26JUN23950CE"
+    runner = _live_selection_runner(
+        monkeypatch, selected=selected, alternative=alternative
+    )
+    runner._selected_atm_net_rr_rejections = {}
+    runner._trade_candidate_selector = TradeCandidateSelector(
+        min_option_premium=40.0,
+        max_option_premium=650.0,
+        max_option_spread_pct=1.0,
+        require_real_ticks_last_60s=2,
+        lot_size_resolver=lambda _symbol: 65,
+    )
+    signal = _signal(selected)
+    signal = dataclasses.replace(
+        signal,
+        stop_loss=95.1,
+        take_profit=108.1,
+        metadata={
+            **signal.metadata,
+            "atm_strike": 24000,
+            "vwap_structural_invalidation": True,
+            "bracket_anchor_mode": "absolute_level",
+            "candidate_snapshots": [
+                {
+                    "symbol": selected,
+                    "side": "CE",
+                    "strike": 24000,
+                    "ltp": 100.0,
+                    "bid": 99.9,
+                    "ask": 100.1,
+                    "tick_age_ms": 100,
+                    "real_ticks_last_60s": 5,
+                }
+            ],
+        },
+    )
+    result = runner._handle_entry_signal_inner(
+        signal,
+        "NSE:NIFTY",
+        selected,
+        100.1,
+        datetime.now(timezone.utc),
+        trace_id="selected-absolute-rr-rejected",
+    )
+    assert not result.accepted
+    assert result.reason == "no_execution_ready_candidate", (
+        result.reason,
+        result.details,
+    )
+    assert selected in runner._selected_atm_net_rr_rejections
+    assert runner._order_manager.plans == []

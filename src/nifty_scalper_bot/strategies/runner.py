@@ -58,6 +58,8 @@ Runtime role:
   the candidate-capacity estimate at the protected entry.
 - Checks independent original/replacement expiry, strike, side, premium,
   and basket eligibility before affordability and again before final order routing.
+- A recent exact-book absolute-bracket net-RR rejection also permits
+  independent alternative evaluation, never a transferred setup or order.
 - When the selected ATM contract fails a binding eligibility check, evaluates
   independently qualified same-side near-ATM options on their own quotes,
   history, spread, cash and risk proof. Default LIVE keeps ATM when it is
@@ -1042,6 +1044,7 @@ class StrategyRunner:
         self._submitted_entry_order_context: dict[str, dict[str, Any]] = {}
         self._signal_reject_cooldown_ts: dict[str, float] = {}
         self._execution_reject_cooldown_ts: dict[str, float] = {}
+        self._selected_atm_net_rr_rejections: dict[str, tuple[float, float, float]] = {}
         self._exec_reject_runtime_not_ready_seconds = max(
             1.0,
             float(
@@ -14238,6 +14241,28 @@ class StrategyRunner:
             return "tradable_option"
         return "unknown"
 
+    def _record_selected_atm_net_rr_rejection(self, symbol: str) -> None:
+        """Permit only independent probes after this ATM's own absolute RR fails."""
+        selected = normalize_symbol(str(symbol or ""))
+        if selected not in {
+            normalize_symbol(str(getattr(self, "_active_selected_ce", "") or "")),
+            normalize_symbol(str(getattr(self, "_active_selected_pe", "") or "")),
+        } or not selected:
+            return
+        rejection = getattr(
+            self._trade_candidate_selector, "_last_absolute_net_rr_rejection", None
+        )
+        if rejection is None or rejection[0] != selected:
+            return
+        # At most one recent rejection per selected side; this is not risk proof.
+        side = self._contract_side_from_symbol(selected)
+        for prior in tuple(self._selected_atm_net_rr_rejections):
+            if self._contract_side_from_symbol(prior) == side:
+                self._selected_atm_net_rr_rejections.pop(prior, None)
+        self._selected_atm_net_rr_rejections[selected] = (
+            time.monotonic(), rejection[1], rejection[2]
+        )
+
     def _selected_atm_binding_eligible(self, symbol: str) -> bool:
         """Return True only when the selected ATM contract passes binding checks."""
         selected = normalize_symbol(str(symbol or ""))
@@ -14277,6 +14302,19 @@ class StrategyRunner:
             )
             if not quote_proof.allowed:
                 return False
+            rejections = getattr(self, "_selected_atm_net_rr_rejections", {})
+            previous = rejections.get(selected)
+            if previous is not None:
+                rejected_at, rejected_bid, rejected_ask = previous
+                # The rejection only describes this exact executable book.
+                # A new book or expired evidence restores normal ATM ownership.
+                if (
+                    0.0 <= time.monotonic() - rejected_at <= 15.0
+                    and quote_proof.bid == rejected_bid
+                    and quote_proof.ask == rejected_ask
+                ):
+                    return False
+                rejections.pop(selected, None)
             ltp = float(quote.get("ltp") or quote.get("last_price") or 0.0)
             if not math.isfinite(ltp) or ltp <= 0:
                 return False
@@ -20182,6 +20220,8 @@ class StrategyRunner:
                         },
                     )
                 if candidate is None:
+                    if is_live_mode and verified_absolute_bracket:
+                        self._record_selected_atm_net_rr_rejection(signal.symbol)
                     capacity_blocked = any(
                         decision.get("reason")
                         in {
@@ -20271,6 +20311,9 @@ class StrategyRunner:
                         },
                     )
                 selected_symbol = normalize_symbol(candidate.symbol)
+                getattr(self, "_selected_atm_net_rr_rejections", {}).pop(
+                    selected_symbol, None
+                )
                 original_symbol = normalize_symbol(signal.symbol)
                 original_trade_price = float(trade_price or 0.0)
                 replacement_blocked_reason: str | None = None
