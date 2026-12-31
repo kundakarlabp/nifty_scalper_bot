@@ -1582,7 +1582,7 @@ def test_nested_range_requires_aligned_canonical_spot_and_futures(monkeypatch) -
     assert strategy.last_no_vote_reason == "range_durable_setup_guard_unavailable"
     monkeypatch.setattr(strategy, "_load_persistent_guard", lambda _at: True)
     strategy._evaluate_signal(OPTION, context, 100.0)
-    assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
+    assert strategy.last_no_vote_reason == "range_local_spot_futures_bar_unaligned"
 
     # One late close must not wipe the previous verified observation.
     key = f"{FUTURE}:LOCAL_TREND"
@@ -1593,7 +1593,7 @@ def test_nested_range_requires_aligned_canonical_spot_and_futures(monkeypatch) -
         "completed_bar_timestamp": datetime.fromisoformat(previous).timestamp(),
     }
     assert strategy._evaluate_signal(OPTION, context, 100.0) is None
-    assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
+    assert strategy.last_no_vote_reason == "range_local_spot_futures_bar_unaligned"
     assert strategy._regime_bars[key] == (previous, 1)
 
     # A matching observation without the required broad/local proof does reset.
@@ -1601,7 +1601,7 @@ def test_nested_range_requires_aligned_canonical_spot_and_futures(monkeypatch) -
         current
     ).timestamp()
     assert strategy._evaluate_signal(OPTION, context, 100.0) is None
-    assert strategy.last_no_vote_reason == "range_local_trend_structure_unconfirmed"
+    assert strategy.last_no_vote_reason == "range_local_broad_direction_unconfirmed"
     assert key not in strategy._regime_bars
 
     # V3 removes the mandatory 60-bar trend, not the local two-bar proof.
@@ -1948,10 +1948,72 @@ def test_context_only_range_requires_real_local_structure(monkeypatch):
     engine.history = changed
     assert strategy._evaluate_signal(OPTION, ctx, 100.0) is None
     assert strategy.last_no_vote_reason in {
-        "range_local_trend_structure_unconfirmed",
+        "range_local_structure_unconfirmed",
         "range_local_context_structure_invalidated",
     }
     assert key not in strategy._regime_bars
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "inside"),
+    [(9, 59, False), (10, 0, True), (14, 30, True), (14, 31, False)],
+)
+def test_range_entry_window_boundaries_are_unchanged(monkeypatch, hour, minute, inside):
+    strategy = RangeVWAPReclaimStrategy(
+        RangeVWAPReclaimStrategyConfig(), History(bars())
+    )
+    monkeypatch.setattr(strategy, "_load_persistent_guard", lambda _at: False)
+    at = datetime(2026, 11, 18, hour, minute, tzinfo=IST)
+    strategy._evaluate_signal(OPTION, indicators(decision_at=at.isoformat()), 100.0)
+    assert (strategy.last_no_vote_reason != "range_research_time_window") is inside
+
+
+@pytest.mark.parametrize(
+    ("offset", "spot_side", "future_side", "local_confirmed", "reason", "keep_prior"),
+    [
+        (-60, "CE", "CE", True, "range_local_spot_futures_bar_unaligned", True),
+        (0, "CE", "PE", True, "range_local_broad_direction_conflict", False),
+        (0, None, "CE", True, "range_local_broad_direction_unconfirmed", False),
+        (0, "CE", "CE", False, "range_local_structure_unconfirmed", False),
+    ],
+)
+def test_context_only_range_attributes_each_local_confirmation_failure(
+    monkeypatch, offset, spot_side, future_side, local_confirmed, reason, keep_prior
+):
+    monkeypatch.setenv("REGIME_FUTURES_STRUCTURE_V3_ENABLED", "true")
+    history = bars()
+    stamp = history[-1]["timestamp"]
+    stamp_seconds = datetime.fromisoformat(stamp).timestamp()
+    proof = {
+        "bar_timestamp": stamp,
+        "broader_60bar_trend_side": future_side,
+        "local_range_confirmed": local_confirmed,
+    }
+    monkeypatch.setattr(
+        range_module, "assess_range_vwap_reclaim", lambda *a, **k: proof
+    )
+    strategy = RangeVWAPReclaimStrategy(
+        RangeVWAPReclaimStrategyConfig(), History(history)
+    )
+    monkeypatch.setattr(strategy, "_load_persistent_guard", lambda _at: True)
+    monkeypatch.setattr(strategy, "_observe_excursion", lambda *a, **k: None)
+    key = f"{FUTURE}:LOCAL_CONTEXT"
+    previous = history[-2]["timestamp"]
+    strategy._regime_bar_confirmed(key, previous)
+    spot_move = 5.0 if spot_side == "CE" else None
+    context = indicators(
+        regime_context_only=True,
+        regime_gate_allowed=True,
+        _regime_adjustments={
+            "completed_bar_timestamp": stamp_seconds + offset,
+            "broader_60bar_directional_efficiency": 0.9 if spot_side else None,
+            "broader_60bar_displacement_bps": spot_move,
+            "atr_bps": 1.0,
+        },
+    )
+    assert strategy._evaluate_signal(OPTION, context, 100.0) is None
+    assert strategy.last_no_vote_reason == reason
+    assert (key in strategy._regime_bars) is keep_prior
 
 
 @pytest.mark.parametrize("regime", ["UNKNOWN", "RANGE", "TREND", "LOW_ACTIVITY"])
