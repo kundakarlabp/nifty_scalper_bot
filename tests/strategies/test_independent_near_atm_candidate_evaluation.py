@@ -872,8 +872,13 @@ def test_selected_atm_failed_absolute_net_rr_opens_independent_evaluation(
     )
     orders.submit.assert_not_called()
 
-    # A new executable book must not inherit the old rejection.
-    quotes[selected].update(bid=100.0, ask=100.2)
+    # A changed book is not itself proof that the same bracket now passes.
+    quotes[selected].update(ltp=100.1, bid=99.95, ask=100.15)
+    assert not bot._selected_atm_binding_eligible(selected)
+    assert bot._independent_premium_fallback_eligible(candidate)
+
+    # A materially improved executable ask clears the original bracket.
+    quotes[selected].update(ltp=97.2, bid=96.95, ask=97.15)
     assert bot._selected_atm_binding_eligible(selected)
     assert not bot._independent_premium_fallback_eligible(candidate)
 
@@ -886,8 +891,9 @@ def test_expired_net_rr_rejection_cannot_expand_live_evaluation(monkeypatch) -> 
     bot._selected_atm_net_rr_rejections = {
         selected: (
             time.monotonic() - 60.0,
-            quotes[selected]["bid"],
-            quotes[selected]["ask"],
+            95.1,
+            108.1,
+            65,
         )
     }
     assert bot._selected_atm_binding_eligible(selected)
@@ -925,7 +931,7 @@ def test_absolute_rr_rejection_is_scoped_to_last_selection(monkeypatch) -> None:
         snapshots=[snapshot],
         absolute_bracket=(selected, 95.1, 108.1),
     )
-    assert selector._last_absolute_net_rr_rejection == (selected, 99.9, 100.1)
+    assert selector._last_absolute_net_rr_rejection == (selected, 95.1, 108.1, 65)
     # Another call, including an early gate failure, cannot reuse old evidence.
     monkeypatch.setattr(
         selector_module, "expiry_theta_block", lambda: (True, "blocked")

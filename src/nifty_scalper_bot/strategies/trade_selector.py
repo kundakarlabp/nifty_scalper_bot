@@ -134,8 +134,11 @@ class TradeCandidateSelector:
             raise ValueError("option_strike_window_each_side must be a nonnegative int")
         self.require_real_ticks_last_60s = require_real_ticks_last_60s
         self._last_rejects: dict[str, int] = {}
-        # Evidence from this selection call only; never an entry authorization.
-        self._last_absolute_net_rr_rejection: tuple[str, float, float] | None = None
+        # Contract, absolute stop/target and lot from this selection call only.
+        # This is scheduling evidence, never an entry authorization.
+        self._last_absolute_net_rr_rejection: tuple[str, float, float, int] | None = (
+            None
+        )
         self._candidate_reject_log_throttle_seconds = max(
             1.0, float(os.getenv("CANDIDATE_REJECT_LOG_THROTTLE_SECONDS", "120") or 120)
         )
@@ -566,7 +569,12 @@ class TradeCandidateSelector:
                     and bid is not None
                     and ask is not None
                 ):
-                    self._last_absolute_net_rr_rejection = (absolute_symbol, bid, ask)
+                    self._last_absolute_net_rr_rejection = (
+                        absolute_symbol,
+                        sl,
+                        target,
+                        lot_size,
+                    )
                 rejects["net_rr_insufficient"] += 1
                 self._log_reject(
                     "net_rr_insufficient",
