@@ -768,3 +768,75 @@ def test_preopen_capture_and_failure_diagnostics_are_bounded(monkeypatch):
     ):
         assert marker in out
     assert "DO_NOT_EXPORT" not in out
+
+
+def test_release_restart_file_exports_only_bounded_nonsecret_events(tmp_path) -> None:
+    from nifty_scalper_bot.infra.daily_log_archive import _release_restart_lines
+
+    start = datetime(2026, 10, 23, 9, 15, tzinfo=IST)
+    end = datetime(2026, 10, 23, 15, 30, tzinfo=IST)
+    event = {
+        "version": 1,
+        "at_ist": "2026-10-23T10:00:00+05:30",
+        "stage": "requested",
+        "previous_sha": "a" * 40,
+        "candidate_sha": "b" * 40,
+        "auto": True,
+        "force_restart": False,
+        "secret": "DO_NOT_EXPORT",
+    }
+    path = tmp_path / "release_restart_events.jsonl"
+    path.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                event,
+                {**event, "stage": "untrusted DO_NOT_EXPORT"},
+                {**event, "candidate_sha": "b" * 39 + "!"},
+                {**event, "at_ist": "2026-10-22T10:00:00+05:30"},
+                {**event, "auto": "true"},
+            )
+        )
+        + "\nnot json\n"
+    )
+    lines = _release_restart_lines(path, start, end)
+    assert lines == [
+        "[2026-10-23 10:00:00 IST] RELEASE_RESTART_PROVENANCE "
+        "stage=requested previous_sha=aaaaaaaaaaaa candidate_sha=bbbbbbbbbbbb "
+        "auto=true force_restart=false"
+    ]
+    assert "DO_NOT_EXPORT" not in str(lines)
+    assert _release_restart_lines(tmp_path / "missing", start, end) == []
+
+
+def test_release_evidence_is_archived_without_polluting_market_research(
+    monkeypatch,
+) -> None:
+    from nifty_scalper_bot.infra import daily_log_archive, market_research_report
+
+    calls = []
+    research_inputs = []
+    release = (
+        "[2026-10-23 10:00:00 IST] RELEASE_RESTART_PROVENANCE "
+        "stage=requested previous_sha=aaaaaaaaaaaa candidate_sha=bbbbbbbbbbbb "
+        "auto=true force_restart=false"
+    )
+    monkeypatch.setattr(
+        daily_log_archive, "_release_restart_lines", lambda *_args: [release]
+    )
+    monkeypatch.setattr(market_research_report, "capture_storage_status", lambda _: {})
+    monkeypatch.setattr(daily_log_archive, "is_exchange_holiday", lambda _: False)
+    archiver = DailyLogArchiver(
+        endpoint_url="https://example.test/archive",
+        log_reader=lambda *_args: "market journal",
+        research_runner=lambda _day, journal: research_inputs.append(journal)
+        or {"status": "unavailable", "blocker": "test"},
+        transport=lambda _url, payload, _timeout: calls.append(payload) or {"ok": True},
+    )
+    archiver._capture_storage_probe_enabled = True
+    monkeypatch.setattr(archiver, "_runtime_lines", lambda: ())
+    archiver.archive_once(datetime(2026, 10, 23, 16, 0, tzinfo=IST))
+
+    assert release in calls[0]["log_text"]
+    assert release not in research_inputs[0]
+    assert calls[0]["startup_audit"]["schema_version"] == 1

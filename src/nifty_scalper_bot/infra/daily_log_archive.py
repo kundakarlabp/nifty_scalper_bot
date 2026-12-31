@@ -3,8 +3,8 @@
 Responsibilities:
 - build_daily_log_archiver uses GitHub-owned Supabase monitoring defaults.
 - DailyLogArchiver.archive_once snapshots bounded IST journald sessions.
-- Include bounded pre-open startup and release evidence without changing the
-  trading-session research window or inferring continuous readiness.
+- Include bounded pre-open startup and persisted release-restart evidence without
+  changing the trading-session research window or inferring continuous readiness.
 - Archive bounded runtime replay aggregates without copying private tapes;
   update a finalized archive only when its sanitized runtime results change;
   publish each bounded queued audit summary independently after off-market
@@ -89,6 +89,59 @@ _CLOSE = time(15, 30)
 _RESEARCH_SETTLE = timedelta(minutes=3)
 DEFAULT_ARCHIVE_URL = DEFAULT_SUPABASE_ARCHIVE_URL
 Transport = Callable[[str, Mapping[str, Any], float], Mapping[str, Any]]
+
+
+def _release_restart_lines(path: Path, start: datetime, end: datetime) -> list[str]:
+    """Read only bounded, allowlisted restart events from the release owner's file."""
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            offset = max(0, stream.tell() - 65536)
+            stream.seek(offset)
+            if offset:
+                stream.readline(65536)  # The first record may be truncated.
+            raw_lines = stream.read(65536).splitlines()[-256:]
+    except FileNotFoundError:
+        return []
+    lines: list[str] = []
+    for raw in raw_lines:
+        try:
+            row = json.loads(raw)
+            if (
+                not isinstance(row, dict)
+                or type(row.get("version")) is not int
+                or row["version"] != 1
+            ):
+                continue
+            stage = row.get("stage")
+            previous, candidate = row.get("previous_sha"), row.get("candidate_sha")
+            timestamp = row.get("at_ist")
+            auto, force = row.get("auto"), row.get("force_restart")
+            if (
+                stage not in ("requested", "verified_healthy", "rolled_back")
+                or not isinstance(previous, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", previous)
+                or not isinstance(candidate, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", candidate)
+                or not isinstance(timestamp, str)
+                or len(timestamp) > 40
+                or not isinstance(auto, bool)
+                or not isinstance(force, bool)
+            ):
+                continue
+            instant = datetime.fromisoformat(timestamp)
+            if instant.tzinfo is None or not start <= instant < end:
+                continue
+            instant = instant.astimezone(_IST)
+            lines.append(
+                f"[{instant:%Y-%m-%d %H:%M:%S} IST] RELEASE_RESTART_PROVENANCE "
+                f"stage={stage} previous_sha={previous[:12]} "
+                f"candidate_sha={candidate[:12]} auto={str(auto).lower()} "
+                f"force_restart={str(force).lower()}"
+            )
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            continue
+    return list(dict.fromkeys(lines))
 
 
 def archive_interval_seconds() -> float:
@@ -412,6 +465,24 @@ class DailyLogArchiver:
                 )
         if self._startup_evidence_date == session_date and self._startup_evidence:
             text = self._startup_evidence + "\n" + text
+        if self._capture_storage_probe_enabled:
+            # The release runner is outside the bot service's journal. Its
+            # existing append-only file owns provenance for intraday restarts.
+            try:
+                release_path = (
+                    Path(__file__).resolve().parents[3]
+                    / "data"
+                    / "release_restart_events.jsonl"
+                )
+                release_lines = _release_restart_lines(release_path, preopen, end)
+                extra = [line for line in release_lines if line not in text]
+                if extra:
+                    text += "\n" + "\n".join(extra)
+            except OSError as exc:
+                LOGGER.warning(
+                    "RELEASE_RESTART_PROVENANCE_UNAVAILABLE error_type=%s",
+                    type(exc).__name__,
+                )
         payload = {
             "trading_date": session_date.isoformat(),
             "captured_at": current.astimezone(timezone.utc).isoformat(),
