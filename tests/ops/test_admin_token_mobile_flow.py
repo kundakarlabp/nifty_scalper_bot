@@ -127,3 +127,65 @@ def test_review_links_target_secure_token_form():
     assert '_parsed_admin.scheme != "https"' in source
     assert 'ADMIN_PUBLIC = f"https://{_public_ip}/admin#session"' in source
     assert 'link_button("Paste request token", ADMIN_PUBLIC' in source
+
+
+def test_direct_access_token_cannot_replace_owner_with_another_account(
+    monkeypatch, tmp_path
+):
+    client = operator_client(monkeypatch, tmp_path)
+    monkeypatch.setattr(dashboard, "valid_owner_session", lambda *_: True)
+    monkeypatch.setattr(dashboard, "_verify_access_token", lambda *_: (True, "ZZ9999"))
+    monkeypatch.setattr(
+        dashboard,
+        "_activate_access_token",
+        lambda *_: (_ for _ in ()).throw(AssertionError("wrong owner cannot rotate")),
+    )
+    response = client.post(
+        "/admin/token",
+        data={"access_token": "foreign-access"},
+        headers={"origin": "https://65.0.255.84"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert "token=err" in response.headers["location"]
+    assert "mismatch" in response.headers["location"]
+
+
+def test_rotation_audit_distinguishes_persist_and_queue_without_secrets(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setenv("NIFTYBOT_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(dashboard, "_write_env", lambda _: None)
+    monkeypatch.setattr(
+        dashboard,
+        "_restart_service",
+        lambda: ControlResult(False, "restart_bot", "operator detail"),
+    )
+    result = dashboard._activate_access_token("sensitive-access-token")
+
+    assert not result.ok
+    assert "stage=persist result=saved" in caplog.text
+    assert "stage=proof result=stored" in caplog.text
+    assert "stage=restart result=not_queued" in caplog.text
+    assert "sensitive-access-token" not in caplog.text
+    assert "operator detail" not in caplog.text
+
+
+def test_broker_profile_and_exchange_errors_do_not_expose_raw_details(
+    monkeypatch, caplog
+):
+    def unavailable(*_args, **_kwargs):
+        raise ValueError("private broker payload")
+
+    monkeypatch.setattr(dashboard.urllib.request, "urlopen", unavailable)
+    assert dashboard._exchange_request_token("key", "secret", "request") == (
+        False,
+        "Kite exchange unavailable",
+    )
+    assert dashboard._verify_access_token("key", "access") == (
+        False,
+        "Kite profile unavailable",
+    )
+    assert "stage=exchange result=unavailable" in caplog.text
+    assert "stage=profile result=unavailable" in caplog.text
+    assert "private broker payload" not in caplog.text
