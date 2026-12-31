@@ -6,6 +6,8 @@
 Responsibilities: RiskManager checks proposed orders against account/margin
 capacity, per-trade and daily loss budgets, trading switches and cooldowns.
 Key interfaces: RiskManager.check_order, RiskSnapshot, RiskState, OrderSignal.
+remaining_entry_risk_budget supplies the current per-trade/day budget for
+strategy-specific stressed-price preflight without replacing final risk checks.
 Boundaries: Strategy produces intent; broker order submission and fill truth live
 in execution/position management. This module must not place broker orders.
 Safety: Real BUY-option entries require one valid net-RR evaluation for both
@@ -426,6 +428,31 @@ class RiskManager:
             return float(getattr(self, "_available_balance", 0.0) or 0.0)
         except Exception:
             return 0.0
+
+    def remaining_entry_risk_budget(self) -> float | None:
+        """Return the tighter current per-trade and remaining-day cash budget.
+
+        This is a read-only preflight for strategy-specific stressed pricing.
+        The ordinary final order risk check remains authoritative. Missing
+        balance or daily-limit state cannot authorize an entry.
+        """
+        try:
+            self.snapshot()
+            balance = float(self.account_balance)
+            pct = float(self.settings.per_trade_risk_pct)
+            remaining, _, daily_cap = _daily_risk_budget_state(self)
+            if (
+                remaining is None
+                or not all(math.isfinite(v) for v in (balance, pct, remaining, daily_cap))
+                or balance <= 0
+                or pct <= 0
+                or daily_cap <= 0
+                or remaining <= 0
+            ):
+                return None
+            return min(balance * pct / 100.0, remaining)
+        except (TypeError, ValueError, AttributeError, OverflowError, RuntimeError):
+            return None
 
     def set_broker_client(self, broker_client: Any | None) -> None:
         """Attach the broker client used for ancillary integrations."""

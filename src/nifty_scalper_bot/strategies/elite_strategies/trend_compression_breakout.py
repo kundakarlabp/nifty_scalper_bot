@@ -3,6 +3,8 @@
 Responsibilities: Use bounded indicator history, canonical direction and regime,
 and existing EliteSignal/manager/runner risk and execution contracts.
 Require current completed futures evidence and the prepared option depth field.
+An opt-in isolated replay can require a distinct completed breakout retest
+and a fresh executable rebreak, retaining the original breakout identity.
 Safety: No broker access, second classifier, subscriptions or exit owner.
 The hypothesis and initial parameters are unvalidated.
 """
@@ -10,6 +12,7 @@ The hypothesis and initial parameters are unvalidated.
 from __future__ import annotations
 
 import math
+import os
 from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Any, Mapping
@@ -97,6 +100,57 @@ def compression_breakout(
         "breakout_penetration_atr": penetration,
         "underlying_volume_ratio": volume_ratio,
         "underlying_invalidation": low if side == "CE" else high,
+    }
+
+
+def compression_retest(
+    rows: list[dict[str, Any]],
+    side: str,
+    config: TrendCompressionBreakoutStrategyConfig,
+) -> dict[str, Any] | None:
+    """Require a distinct completed retest immediately after a valid breakout.
+
+    The tolerance is a research prior, not a live-calibrated threshold. A wick
+    through the level beyond that tolerance invalidates the setup even if the
+    close recovers. The subsequent executable quote must rebreak the retest.
+    """
+    if not rows:
+        return None
+    evidence = compression_breakout(rows[:-1], side, config)
+    if evidence is None:
+        return None
+    breakout, retest = rows[-2:]
+    if retest["timestamp"] - breakout["timestamp"] != timedelta(minutes=1):
+        return None
+    values = [retest.get(key) for key in ("open", "high", "low", "close", "volume")]
+    if not all(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+        for value in values
+    ):
+        return None
+    if not (
+        retest["low"] <= retest["open"] <= retest["high"]
+        and retest["low"] <= retest["close"] <= retest["high"]
+    ):
+        return None
+    atr = evidence["underlying_atr"]
+    boundary = evidence["compression_high" if side == "CE" else "compression_low"]
+    sign = 1 if side == "CE" else -1
+    wick = retest["low"] if side == "CE" else retest["high"]
+    if not (
+        abs(wick - boundary) <= 0.15 * atr
+        and sign * (retest["close"] - boundary) > 0
+        and sign * (retest["close"] - retest["open"]) > 0
+    ):
+        return None
+    return {
+        **evidence,
+        "breakout_timestamp": breakout["timestamp"],
+        "retest_trigger": retest["high"] if side == "CE" else retest["low"],
+        "retest_invalidation": wick,
     }
 
 
@@ -227,12 +281,17 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         rows.sort(key=lambda row: row["timestamp"])
         if not rows or rows[-1]["timestamp"] != anchor:
             return None
-        rows = rows[-(16 + n) :]
+        retest_only = os.getenv("ENABLE_TREND_COMPRESSION_RETEST_REPLAY") == "true"
+        rows = rows[-(16 + n + int(retest_only)) :]
         first = rows[0]["timestamp"].astimezone(_IST)
         if first.hour * 60 + first.minute < 9 * 60 + 15:
             return None
         self._no_vote("trend_compression_structure_not_confirmed")
-        evidence = compression_breakout(rows, side, self._cfg)
+        evidence = (
+            compression_retest(rows, side, self._cfg)
+            if retest_only
+            else compression_breakout(rows, side, self._cfg)
+        )
         if evidence is None:
             return None
         # Reject a failed breakout or chase beyond the existing penetration cap
@@ -248,7 +307,15 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         )
         if not 0 < live_penetration <= self._cfg.max_breakout_atr:
             return None
-        setup_id = f"tcb:{future}:{side}:{anchor.isoformat()}"
+        if retest_only and sign * (futures_price - evidence["retest_trigger"]) <= 0:
+            return None
+        breakout_timestamp = evidence.get("breakout_timestamp")
+        if retest_only and not isinstance(breakout_timestamp, datetime):
+            return None
+        setup_anchor = (
+            breakout_timestamp if isinstance(breakout_timestamp, datetime) else anchor
+        )
+        setup_id = f"tcb:{future}:{side}:{setup_anchor.isoformat()}"
         if self._last_accepted_setup.get(side) == setup_id:
             self._no_vote("trend_compression_setup_consumed")
             return None
@@ -274,7 +341,11 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
                 "role": "trigger",
                 "setup_pass": True,
                 "setup_id": setup_id,
-                "setup_type": "underlying_trend_compression_breakout",
+                "setup_type": (
+                    "underlying_trend_compression_retest"
+                    if retest_only
+                    else "underlying_trend_compression_breakout"
+                ),
                 "source_domain": "futures_completed_bars",
                 "side": side,
                 "trade_side": side,
@@ -295,5 +366,10 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
                 "required_data_present": True,
                 "stale_data_used": False,
                 **evidence,
+                **(
+                    {"breakout_timestamp": setup_anchor.isoformat()}
+                    if retest_only
+                    else {}
+                ),
             },
         )

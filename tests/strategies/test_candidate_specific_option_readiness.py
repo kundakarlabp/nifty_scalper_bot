@@ -1284,6 +1284,7 @@ def test_verified_neutral_range_manager_vote_reaches_final_cash_risk_check(
     }.items():
         monkeypatch.setenv(name, value)
     runner, _ = _execution_runner(monkeypatch, ce_ok=True, pe_ok=True)
+    runner._risk_manager = SimpleNamespace(remaining_entry_risk_budget=lambda: 1200.0)
     symbol = f"NFO:{side}"
     manager = StrategyManager.__new__(StrategyManager)
     manager._last_no_signal_decision_by_symbol = {}

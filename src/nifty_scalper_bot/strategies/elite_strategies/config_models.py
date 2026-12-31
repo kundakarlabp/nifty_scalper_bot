@@ -3,6 +3,7 @@
 Responsibilities: Maintain inherited dataclass configs and the aggregate
 EliteStrategiesSettings registry. RangeVWAPReclaimStrategyConfig carries
 prespecified, unvalidated research thresholds; they do not authorize trades.
+Its optional fixed cash ceiling defaults to absent; LIVE uses the risk owner.
 TrendCompressionBreakoutStrategyConfig defines one isolated replay hypothesis.
 Safety: Existing SMC, VWAPPro, ORB and broker-risk configurations are unchanged.
 """
@@ -89,7 +90,9 @@ class RangeVWAPReclaimStrategyConfig(EliteStrategyConfig):
     # an assumed reachable option target (now futures/delta derived).
     gross_target_r: float = 2.5
     min_net_reward_risk: float = 1.5
-    max_trade_cash_risk: float = 773.0
+    # Optional research ceiling; LIVE risk is owned by RiskManager's
+    # percentage and remaining-day budget, not a legacy fixed rupee cap.
+    max_trade_cash_risk: float | None = None
     min_abs_option_delta: float = 0.25
     max_abs_option_delta: float = 0.85
     target_delta_haircut: float = 0.80  # Retained for old config serialization.

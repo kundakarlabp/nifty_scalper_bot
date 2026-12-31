@@ -712,6 +712,43 @@ def _paired_fidelity():
     }
 
 
+def test_paired_compression_retest_requires_matching_recorded_policy():
+    baseline = {
+        **_paired_report(),
+        "trend_compression_replay": False,
+        "trend_compression_retest_replay": False,
+        "captured_portfolio_preserved": True,
+        "range_vwap_local_replay": False,
+        "vwap_directional_volatile_replay": False,
+        "vwap_retest_rebreak_only": False,
+        "adaptive_profit_lock_enabled": False,
+        "adaptive_policy_source": "captured",
+        "slippage_bps_per_side": 25,
+        "range_vwap_research_enabled": False,
+    }
+    candidate = {
+        **baseline,
+        "trend_compression_replay": True,
+        "trend_compression_retest_replay": False,
+    }
+    kwargs = dict(
+        expected_sha="verified_sha",
+        slippage_bps=25,
+        trend_compression=True,
+        trend_compression_retest=True,
+    )
+    fidelity = {**_paired_fidelity(), "event_count": 12, "snapshot_count": 1}
+    rejected = worker.compare_paired_reports(baseline, candidate, fidelity, **kwargs)
+    assert rejected["blocker"] == "paired_replay_tcb_policy_or_input_mismatch"
+    candidate["trend_compression_retest_replay"] = True
+    accepted_policy = worker.compare_paired_reports(
+        baseline, candidate, fidelity, **kwargs
+    )
+    assert (
+        accepted_policy.get("blocker") != "paired_replay_tcb_policy_or_input_mismatch"
+    )
+
+
 @pytest.mark.parametrize("counts", [{}, {"VWAPPro": 0}, {"VWAPPro": True}, None])
 def test_paired_replay_refuses_unproven_strategy_evaluation(counts):
     baseline = _paired_report()

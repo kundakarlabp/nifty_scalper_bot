@@ -10,6 +10,7 @@ or directional VOLATILE arms reuse the simulated strategy and broker path.
 run_runtime_session also admits an isolated trend-compression arm and checks
 captured portfolio preservation for paired TCB, directional VOLATILE and
 VWAP distance and local structural anchor research.
+An explicit TCB retest arm records its isolated policy in the result.
 Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path, reconcile the
@@ -515,6 +516,7 @@ def run_runtime_session(
     vwap_adaptive_continuation_distance: bool = False,
     vwap_local_anchor: bool = False,
     trend_compression: bool = False,
+    trend_compression_retest: bool = False,
     preserve_captured_portfolio: bool = False,
     ofi_recovery: bool = False,
     ofi_holdoff_policy: str | None = None,
@@ -525,6 +527,8 @@ def run_runtime_session(
     """Run one captured session in a dedicated process with no external sockets."""
     if os.getenv("REPLAY_ISOLATED_PROCESS") != "true":
         raise ValueError("replay_requires_isolated_process")
+    if trend_compression_retest and not trend_compression:
+        raise ValueError("replay_tcb_retest_requires_tcb")
     if not math.isfinite(slippage_bps) or not 0 <= slippage_bps <= 100:
         raise ValueError("replay_slippage_invalid")
     if regime_profile not in {"baseline", "structural_v2", "captured"}:
@@ -718,6 +722,9 @@ def run_runtime_session(
         "REGIME_CONTEXT_ONLY_LIVE": "false",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
         "ENABLE_TREND_COMPRESSION_REPLAY": "true" if trend_compression else "false",
+        "ENABLE_TREND_COMPRESSION_RETEST_REPLAY": (
+            "true" if trend_compression and trend_compression_retest else "false"
+        ),
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",
         "VWAP_DIRECTIONAL_VOLATILE_REPLAY": (
             "true" if vwap_directional_volatile else "false"
@@ -1201,6 +1208,7 @@ def run_runtime_session(
                 "strategy_mode_profile": profile,
                 "range_vwap_research_enabled": range_vwap,
                 "trend_compression_replay": trend_compression,
+                "trend_compression_retest_replay": trend_compression_retest,
                 "captured_portfolio_preserved": expected_roles is not None,
                 "ofi_recovery_replay": ofi_recovery,
                 "ofi_holdoff_policy": ofi_holdoff_policy,

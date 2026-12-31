@@ -18,6 +18,7 @@ from nifty_scalper_bot.strategies.elite_strategies.config_models import (
 from nifty_scalper_bot.strategies.elite_strategies.trend_compression_breakout import (
     TrendCompressionBreakoutStrategy,
     compression_breakout,
+    compression_retest,
 )
 
 
@@ -161,3 +162,105 @@ class _History:
     def get_history(self, symbol, count=None, *, field="close"):
         assert field == "bars"
         return self.rows[-count:]
+
+
+def _retest_rows(side):
+    rows = _rows("CE")
+    anchor = rows[-1]["timestamp"] + timedelta(minutes=1)
+    rows.append(
+        dict(
+            timestamp=anchor,
+            open=116.2,
+            high=117.5,
+            low=115.8,
+            close=117.3,
+            volume=120,
+            is_complete=True,
+            is_provisional=False,
+        )
+    )
+    if side == "PE":
+        for row in rows:
+            row["open"], row["close"], row["low"], row["high"] = (
+                250 - row["open"],
+                250 - row["close"],
+                250 - row["high"],
+                250 - row["low"],
+            )
+    return rows
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_compression_retest_requires_distinct_causal_hold_and_rebreak(side):
+    rows = _retest_rows(side)
+    cfg = TrendCompressionBreakoutStrategyConfig()
+    evidence = compression_retest(rows, side, cfg)
+    assert evidence is not None
+    assert evidence["breakout_timestamp"] == rows[-2]["timestamp"]
+    assert evidence["retest_trigger"] == (
+        rows[-1]["high"] if side == "CE" else rows[-1]["low"]
+    )
+    assert compression_retest(rows[:-1], side, cfg) is None
+    broken = [dict(row) for row in rows]
+    if side == "CE":
+        broken[-1]["low"] = 113.0
+    else:
+        broken[-1]["high"] = 137.0
+    assert compression_retest(broken, side, cfg) is None
+    broken = [dict(row) for row in rows]
+    broken[-1]["timestamp"] += timedelta(minutes=1)
+    assert compression_retest(broken, side, cfg) is None
+
+
+def test_compression_retest_is_isolated_and_requires_executable_rebreak(monkeypatch):
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "BROKER_SIMULATION": "true",
+        "ENABLE_TREND_COMPRESSION_REPLAY": "true",
+        "ENABLE_TREND_COMPRESSION_RETEST_REPLAY": "true",
+        **dict.fromkeys(
+            (
+                "ALLOW_REAL_BROKER",
+                "ALLOW_NETWORK",
+                "ENABLE_LIVE",
+                "ENABLE_LIVE_TRADING",
+                "ORDERS__ENABLE_LIVE",
+                "PAPER__ENABLED",
+                "PAPER_MODE",
+                "SHADOW_MODE",
+            ),
+            "false",
+        ),
+    }.items():
+        monkeypatch.setenv(key, value)
+    rows = _retest_rows("CE")
+    anchor = rows[-1]["timestamp"]
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    ctx = dict(
+        futures_symbol="NFO:NIFTY26DECFUT",
+        regime="TREND",
+        underlying_direction_bias="CE",
+        direction_resolution_reason="spot_futures_agree",
+        direction_transition=False,
+        context_fresh=True,
+        bid=99.9,
+        ask=100.0,
+        atr=4.0,
+        depth_available=True,
+        futures_ltp=117.6,
+        tradable_quote=True,
+        latest_bar_ts=anchor.timestamp(),
+        decision_at=(anchor + timedelta(minutes=1, seconds=2)).timestamp(),
+    )
+    symbol = "NFO:NIFTY26DEC25000CE"
+    signal = strategy.generate_signal(symbol, ctx, 100.0)
+    assert signal is not None
+    assert signal.metadata["setup_type"] == "underlying_trend_compression_retest"
+    assert (
+        strategy.generate_signal(symbol, {**ctx, "futures_ltp": 117.4}, 100.0) is None
+    )
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    assert strategy.generate_signal(symbol, ctx, 100.0) is None
