@@ -417,3 +417,33 @@ def test_isolated_retest_matches_live_context_only_decision(side, monkeypatch):
         )
         is None
     )
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_retest_failure_reports_first_predicate_without_changing_decision(side):
+    rows = _retest_rows(side)
+    cfg = TrendCompressionBreakoutStrategyConfig()
+    failure = {"predicate": "old"}
+    assert compression_retest(rows, side, cfg, failure=failure) is not None
+    assert failure == {}
+
+    broken = [dict(row) for row in rows]
+    if side == "CE":
+        broken[-1]["low"] = 113.0
+    else:
+        broken[-1]["high"] = 137.0
+    assert compression_retest(broken, side, cfg) is None
+    assert compression_retest(broken, side, cfg, failure=failure) is None
+    assert failure["predicate"] == "retest_wick_distance"
+    assert failure["observed"] > failure["limit"]
+
+    broken = [dict(row) for row in rows]
+    broken[-2]["volume"] = 1
+    assert compression_retest(broken, side, cfg, failure=failure) is None
+    assert failure["predicate"] == "breakout_volume_ratio"
+    assert failure["observed"] < failure["limit"]
+
+    broken = [dict(row) for row in rows]
+    broken[-1]["timestamp"] += timedelta(minutes=1)
+    assert compression_retest(broken, side, cfg, failure=failure) is None
+    assert failure["predicate"] == "retest_not_adjacent"

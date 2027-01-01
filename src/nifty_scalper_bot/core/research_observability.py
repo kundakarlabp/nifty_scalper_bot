@@ -1,6 +1,6 @@
 """Bounded, read-only evidence for selected CE/PE parity and strategy no-votes.
 
-Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, and ORB
+Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, ORB and TCB
 decision-time scalar evidence, the exact bounded direction arbitration pair
 and its producer-owned reason codes, signed local RANGE-breakout direction/book
 observations without permission to enter,
@@ -38,7 +38,9 @@ from nifty_scalper_bot.utils.logging import get_logger
 from nifty_scalper_bot.utils.symbols import normalize_symbol
 
 LOGGER = get_logger(__name__)
-REJECTION_STRATEGIES = frozenset({"SMC", "VWAPPro", "RangeVWAPReclaim", "ORBPro"})
+REJECTION_STRATEGIES = frozenset(
+    {"SMC", "VWAPPro", "RangeVWAPReclaim", "ORBPro", "TrendCompressionBreakout"}
+)
 # Frozen same-decision scalar context, never full books or credentials.
 _REJECTION_CONTEXT_KEYS = (
     "ltp",
@@ -1504,6 +1506,14 @@ def record_strategy_rejection_sample(
     proof = _project_regime_proof(indicators.get("regime_research_proof"))
     if proof:
         record["regime_research_proof"] = proof
+    if strategy == "TrendCompressionBreakout":
+        failure = indicators.get("_tcb_structure_failure")
+        if isinstance(failure, Mapping) and isinstance(failure.get("predicate"), str):
+            record["tcb_structure_failure"] = {
+                "predicate": failure["predicate"][:100],
+                "observed": _research_scalar(failure.get("observed")),
+                "limit": _research_scalar(failure.get("limit")),
+            }
     stage_results = indicators.get("_research_stage_results")
     if isinstance(stage_results, Mapping):
         record["stages"] = {
