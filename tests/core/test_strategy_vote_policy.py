@@ -725,11 +725,19 @@ def test_context_only_dispatch_keeps_strategy_enablement_and_requires_attestatio
     for name in ("VWAPPro", "SMC", "ORBPro", "RangeVWAPReclaim"):
         for regime in ("TREND", "RANGE", "UNKNOWN", "LOW_ACTIVITY"):
             assert strategy_regime_eligible(name, regime, context=context)
-    assert not strategy_regime_eligible(
+    assert strategy_regime_eligible(
         "TrendCompressionBreakout", "UNKNOWN", context=context
+    )
+    assert not strategy_regime_eligible(
+        "TrendCompressionBreakout",
+        "UNKNOWN",
+        context={**context, "regime_gate_allowed": False},
     )
     assert not strategy_regime_eligible(
         "SMC", "UNKNOWN", context={**context, "regime_gate_allowed": False}
     )
     monkeypatch.setenv("REGIME_CONTEXT_ONLY_LIVE", "false")
     assert not strategy_regime_eligible("SMC", "UNKNOWN", context=context)
+    assert not strategy_regime_eligible(
+        "TrendCompressionBreakout", "UNKNOWN", context=context
+    )
