@@ -1678,3 +1678,95 @@ def test_orb_expiry_on_inside_bar_does_not_lock_fresh_breakout(
         assert strategy.last_no_vote_reason == (
             "orb_breakout_expired" if skip_inside else "orb_event_inactive"
         )
+
+
+def test_orb_contract_geometry_failure_allows_one_alternative_same_bar_retry(
+    monkeypatch,
+) -> None:
+    """One contract's invalid premium geometry must not block a valid sibling strike."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    rotated_ce = CE[:-7] + "24100CE"
+    third_ce = CE[:-7] + "24150CE"
+
+    # Overflowing finite quote fails only the contract-local premium geometry check.
+    assert strategy.generate_signal(CE, indicators, 1.79e308) is None
+    assert strategy.last_no_vote_reason == "orb_invalid_premium_stop_geometry"
+
+    # Re-evaluating the failed contract stays blocked on the same bar.
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+
+    # A healthy sibling strike can still evaluate the valid underlying breakout once.
+    sibling = strategy.generate_signal(rotated_ce, indicators, 50.0)
+    assert sibling is not None
+    assert sibling.symbol == rotated_ce
+    assert sibling.metadata["entry_branch"] == "momentum"
+
+    # No second contract may emit from the same breakout bar after sibling succeeds.
+    assert strategy.generate_signal(third_ce, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+
+
+def test_orb_retest_contract_geometry_failure_allows_one_alternative_retest_retry(
+    monkeypatch,
+) -> None:
+    """A contract-local geometry failure on retest keeps the retest for a sibling."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=1_600.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    rows.append(
+        _bar(
+            16,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    retest_indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    rotated_ce = CE[:-7] + "24100CE"
+    third_ce = CE[:-7] + "24150CE"
+
+    assert strategy.generate_signal(CE, retest_indicators, 1.79e308) is None
+    assert strategy.last_no_vote_reason == "orb_invalid_premium_stop_geometry"
+
+    sibling = strategy.generate_signal(rotated_ce, retest_indicators, 50.0)
+    assert sibling is not None
+    assert sibling.symbol == rotated_ce
+    assert sibling.metadata["entry_branch"] == "retest"
+
+    assert strategy.generate_signal(third_ce, retest_indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"

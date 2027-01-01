@@ -447,3 +447,95 @@ def test_retest_failure_reports_first_predicate_without_changing_decision(side):
     broken[-1]["timestamp"] += timedelta(minutes=1)
     assert compression_retest(broken, side, cfg, failure=failure) is None
     assert failure["predicate"] == "retest_not_adjacent"
+
+
+def test_live_tcb_dedupes_identical_bars_and_fetches_headroom_for_max_window(
+    monkeypatch,
+) -> None:
+    """Max n=6 retest must survive duplicate completed bars and a forming tail."""
+    _live_environment(monkeypatch)
+    n = 6
+    start = datetime(2026, 12, 3, 4, 0, tzinfo=timezone.utc)
+    rows = []
+    # 15 prior + 6 compression + 1 breakout + 1 retest = 23 completed bars.
+    for i in range(15 + n + 2):
+        close = 100 + i if i < 15 else 114
+        high, low = close + 2, close - 2
+        opening, volume = close - 1, 100
+        if i == 15 + n:  # breakout bar
+            opening, close, low, high, volume = 115, 118, 115, 118, 150
+        elif i == 15 + n + 1:  # retest bar
+            opening, close, low, high, volume = 116.2, 117.3, 115.8, 117.5, 120
+        rows.append(
+            dict(
+                timestamp=start + timedelta(minutes=i),
+                open=opening,
+                close=close,
+                high=high,
+                low=low,
+                volume=volume,
+                is_complete=True,
+                is_provisional=False,
+            )
+        )
+    anchor = rows[-1]["timestamp"]
+    # Add two duplicate completed bars (with differing metadata only) + 1 forming tail.
+    dup_a = {**rows[-3], "source": "backfill"}
+    dup_b = {**rows[-1], "source": "ws"}
+    forming = {
+        **rows[-1],
+        "timestamp": anchor + timedelta(minutes=1),
+        "is_complete": False,
+        "is_provisional": True,
+    }
+    history_rows = [*rows[:-3], rows[-3], dup_a, rows[-2], rows[-1], dup_b, forming]
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(compression_bars=n),
+        _History(history_rows),
+    )
+    symbol, context = _live_context(rows, "CE")
+
+    signal = strategy.generate_signal(symbol, context, 100.0)
+    assert signal is not None
+    assert signal.metadata["setup_type"] == "underlying_trend_compression_retest"
+
+
+def test_live_tcb_fails_closed_on_conflicting_duplicate_completed_bar(
+    monkeypatch,
+) -> None:
+    """Conflicting OHLCV for the same finalized minute must fail closed."""
+    _live_environment(monkeypatch)
+    rows = _retest_rows("CE")
+    symbol, context = _live_context(rows, "CE")
+    conflict = {
+        **rows[-2],
+        "close": rows[-2]["close"] + 1.0,
+        "high": rows[-2]["high"] + 1.0,
+    }
+    history_rows = [*rows[:-2], rows[-2], conflict, rows[-1]]
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(history_rows)
+    )
+
+    assert strategy.generate_signal(symbol, context, 100.0) is None
+    assert strategy.last_no_vote_reason == "trend_compression_conflicting_bar"
+
+
+def test_live_tcb_remembers_earlier_accepted_setup_after_later_acceptance(
+    monkeypatch,
+) -> None:
+    """Accepting a newer setup must not erase memory of an earlier accepted setup."""
+    _live_environment(monkeypatch)
+    rows = _retest_rows("CE")
+    symbol, context = _live_context(rows, "CE")
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    signal = strategy.generate_signal(symbol, context, 100.0)
+    assert signal is not None
+    first_id = signal.metadata["setup_id"]
+    strategy.notify_entry_accepted("CE", setup_id=first_id)
+    strategy.notify_entry_accepted("CE", setup_id="tcb:NFO:NIFTY26DECFUT:CE:later")
+
+    assert strategy.generate_signal(symbol, context, 100.0) is None
+    assert strategy.last_no_vote_reason == "trend_compression_setup_consumed"

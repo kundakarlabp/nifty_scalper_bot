@@ -89,6 +89,8 @@ Runtime role:
   not the descriptive label.
 - Gap repair imports complete, valid observed cached bars only; never invents
   OHLCV fields. Canonical catch-up expands the bounded tail after interruptions.
+  Strategy-reported futures session gaps (and post-09:30 verified missing
+  opening-range minutes) also schedule throttled canonical recovery.
 - Completed observed underlying closes request the manager's coalesced refresh
   after successful indicator ingestion, independently of bracket statistics.
   Newly published confirmed or guarded early regime evidence permits one
@@ -7064,6 +7066,89 @@ class StrategyRunner:
             self._logger.debug("gap_history_refresh_failed for %s: %s", symbol, exc)
         finally:
             self._gap_repair_inflight.discard(symbol)
+
+    def _maybe_schedule_futures_session_gap_recovery(
+        self,
+        decision: Any,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Schedule canonical futures gap recovery when strategy no-votes report a gap."""
+        futures_symbol = normalize_symbol(
+            str(getattr(self, "_active_futures_symbol", "") or "")
+        )
+        if not futures_symbol or decision is None:
+            return False
+        counts = getattr(decision, "no_vote_reason_counts", None) or {}
+        strat_reasons = getattr(decision, "strategy_reasons", None) or {}
+        reasons = {
+            str(r) for r, c in counts.items() if c
+        } | {str(r) for r in strat_reasons.values() if r}
+        gap_reasons = {
+            "orb_post_range_data_gap",
+            "futures_history_gap",
+            "session_open_anchor_missing",
+        }
+        has_gap = bool(reasons & gap_reasons)
+        if not has_gap and "underlying_orb_not_ready" in reasons:
+            engine = getattr(self, "_indicator_engine", None)
+            getter = getattr(engine, "get_history", None)
+            if callable(getter):
+                try:
+                    raw_bars = getter(futures_symbol, count=400, field="bars") or ()
+                except TypeError:
+                    raw_bars = getter(futures_symbol) or ()
+                except Exception:  # noqa: BLE001 - diagnostic gap check
+                    raw_bars = ()
+                ist = ZoneInfo("Asia/Kolkata")
+                stamps: list[datetime] = []
+                for row in raw_bars:
+                    if not isinstance(row, Mapping) or row.get("is_complete") is False:
+                        continue
+                    ts = row.get("timestamp")
+                    if isinstance(ts, datetime) and ts.tzinfo is not None:
+                        stamps.append(ts.astimezone(timezone.utc).replace(microsecond=0))
+                if stamps:
+                    latest_utc = max(stamps)
+                    latest_ist = latest_utc.astimezone(ist)
+                    session_open_ist = latest_ist.replace(
+                        hour=9, minute=15, second=0, microsecond=0
+                    )
+                    if latest_ist >= session_open_ist + timedelta(minutes=15):
+                        session_open_utc = session_open_ist.astimezone(timezone.utc)
+                        present = {s for s in stamps if session_open_utc <= s <= latest_utc}
+                        expected_minutes = int(
+                            (latest_utc - session_open_utc).total_seconds() // 60
+                        )
+                        if any(
+                            session_open_utc + timedelta(minutes=m) not in present
+                            for m in range(expected_minutes + 1)
+                        ):
+                            has_gap = True
+        if not has_gap:
+            return False
+        current_now = time.monotonic() if now is None else float(now)
+        throttle_map = getattr(self, "_futures_gap_recovery_requested_at", None)
+        if not isinstance(throttle_map, dict):
+            throttle_map = {}
+            self._futures_gap_recovery_requested_at = throttle_map
+        last_requested = throttle_map.get(futures_symbol)
+        if last_requested is not None and current_now - float(last_requested) < 60.0:
+            return False
+        required = int(self._required_bars_for_symbol(futures_symbol))
+        scheduled = bool(
+            self._schedule_runtime_history_ensure(
+                futures_symbol,
+                role="futures_context",
+                phase="recovery",
+                reason="recovery_gap_fill",
+                required_bars=required,
+                target_bars=max(required, 375),
+            )
+        )
+        if scheduled:
+            throttle_map[futures_symbol] = current_now
+        return scheduled
 
     def _emit_composite_reports(self) -> None:
         """Emit periodic system/strategy aggregate logs. Args: none; Returns: none; Raises: none."""
@@ -17626,6 +17711,9 @@ class StrategyRunner:
                                     reversal_probe_enabled,
                                     interval_sec=30.0,
                                     level=logging.INFO,
+                                )
+                                self._maybe_schedule_futures_session_gap_recovery(
+                                    decision
                                 )
                         # Count successful StrategyManager calls separately from
                         # entry-worker completions (which can return at a pre-gate).

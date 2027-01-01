@@ -718,7 +718,6 @@ def test_smc_source_closes_lifecycle_at_expiry_invalidation_pops() -> None:
     for reason, stage in (
         ("smc_sweep_expired", "SetupStage.EXPIRED"),
         ("smc_confirmed_vote_expired", "SetupStage.EXPIRED"),
-        ("smc_pre_entry_premium_invalidated", "SetupStage.INVALIDATED"),
         ("smc_sweep_invalidated", "SetupStage.INVALIDATED"),
         ("smc_direction_conflict", "SetupStage.INVALIDATED"),
     ):
@@ -727,6 +726,14 @@ def test_smc_source_closes_lifecycle_at_expiry_invalidation_pops() -> None:
         assert "self._events.pop(event_key, None)" in window
         assert "_terminalize_setup(" in window
         assert stage in window
+    # Contract-local premium breach closes that contract's lifecycle without
+    # deleting the shared underlying sweep for healthy sibling strikes.
+    prem_idx = source.rindex('self._no_vote("smc_pre_entry_premium_invalidated")')
+    prem_window = source[max(0, prem_idx - 520) : prem_idx]
+    assert "self._events.pop(event_key, None)" not in prem_window
+    assert "invalidated_symbols.add(symbol)" in prem_window
+    assert "_terminalize_setup(" in prem_window
+    assert "SetupStage.INVALIDATED" in prem_window
 
 
 @pytest.mark.parametrize("distance", [0, 0.0, "0", None])

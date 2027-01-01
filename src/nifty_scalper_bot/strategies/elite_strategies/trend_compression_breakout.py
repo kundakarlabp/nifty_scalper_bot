@@ -7,6 +7,9 @@ LIVE uses the common execution mode and requires the distinct completed
 retest, fresh rebreak and ordinary executable quote checks. The isolated
 retest replay uses the same decision policy. Both retain breakout identity.
 Safety: No broker access, second classifier, subscriptions or exit owner.
+Deduplicate completed bars by timestamp (failing closed on conflicting OHLCV),
+fetch bounded headroom above the active window, and retain bounded accepted
+setup IDs while OrderManager remains the durable restart-safe dedup owner.
 Record bounded predicate failures for rejection diagnostics only.
 The hypothesis and initial parameters are unvalidated.
 """
@@ -14,6 +17,7 @@ The hypothesis and initial parameters are unvalidated.
 from __future__ import annotations
 
 import math
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Any, Mapping
@@ -251,6 +255,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         super().__init__(config=config, indicator_engine=indicator_engine)
         self._cfg = config
         self._last_accepted_setup: dict[str, str] = {}
+        self._accepted_setup_ids: deque[str] = deque(maxlen=64)
         self.last_tcb_structure_failure: dict[str, Any] = {}
 
     def get_required_indicators(self) -> list[str]:
@@ -270,6 +275,8 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         """Consume an accepted underlying setup across selected option strikes."""
         if setup_id:
             self._last_accepted_setup[side] = setup_id
+            if setup_id not in self._accepted_setup_ids:
+                self._accepted_setup_ids.append(setup_id)
 
     def _evaluate_signal(
         self,
@@ -359,8 +366,16 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         # One bounded history snapshot; no broker/history requests or full-session scan.
         from nifty_scalper_bot.data.normalizers import normalize_history_row
 
-        rows: list[dict[str, Any]] = []
-        history = self._indicator_engine.get_history(future, count=24, field="bars")
+        # LIVE always requires a separate completed hold and fresh rebreak.
+        retest_only = retest_policy
+        required_bars = 16 + n + int(retest_only)
+        # Bounded headroom absorbs a forming tail or retransmitted duplicates
+        # without truncating a valid contiguous window.
+        fetch_count = required_bars + 8
+        distinct_by_ts: dict[datetime, dict[str, Any]] = {}
+        history = self._indicator_engine.get_history(
+            future, count=fetch_count, field="bars"
+        )
         for raw in history or ():
             if not isinstance(raw, Mapping) or raw.get("is_complete") is not True:
                 continue
@@ -378,13 +393,31 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
             ):
                 continue
             row["timestamp"] = stamp
-            rows.append(row)
-        rows.sort(key=lambda row: row["timestamp"])
+            existing = distinct_by_ts.get(stamp)
+            if existing is not None:
+                ohlcv = (
+                    row["open"],
+                    row["high"],
+                    row["low"],
+                    row["close"],
+                    row["volume"],
+                )
+                prev_ohlcv = (
+                    existing["open"],
+                    existing["high"],
+                    existing["low"],
+                    existing["close"],
+                    existing["volume"],
+                )
+                if ohlcv != prev_ohlcv:
+                    self._no_vote("trend_compression_conflicting_bar")
+                    return None
+                continue
+            distinct_by_ts[stamp] = row
+        rows = [distinct_by_ts[ts] for ts in sorted(distinct_by_ts)]
         if not rows or rows[-1]["timestamp"] != anchor:
             return None
-        # LIVE always requires a separate completed hold and fresh rebreak.
-        retest_only = retest_policy
-        rows = rows[-(16 + n + int(retest_only)) :]
+        rows = rows[-required_bars:]
         first = rows[0]["timestamp"].astimezone(_IST)
         if first.hour * 60 + first.minute < 9 * 60 + 15:
             return None
@@ -422,7 +455,10 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
             breakout_timestamp if isinstance(breakout_timestamp, datetime) else anchor
         )
         setup_id = f"tcb:{future}:{side}:{setup_anchor.isoformat()}"
-        if self._last_accepted_setup.get(side) == setup_id:
+        if (
+            self._last_accepted_setup.get(side) == setup_id
+            or setup_id in self._accepted_setup_ids
+        ):
             self._no_vote("trend_compression_setup_consumed")
             return None
 
