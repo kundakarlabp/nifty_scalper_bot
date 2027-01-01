@@ -714,19 +714,43 @@ def test_internal_futures_gap_forces_recovery_and_restores_orb(monkeypatch) -> N
     assert orb.generate_signal(ce, indicators, 50.0) is None
     assert orb.last_no_vote_reason == "orb_post_range_data_gap"
 
-    # Mirror app.py ensure_symbol_runtime_history force logic -> fills internal gap.
+    # Execute the actual async app coordinator with an in-memory history provider.
+    import asyncio
+
+    from nifty_scalper_bot.core import app
+
     force_flags: list[bool] = []
 
-    def _schedule(_sym, *, role, phase, reason, required_bars, target_bars):
-        force = phase == "recovery" and reason in {"history_stale", "recovery_gap_fill"}
+    async def ensure_history(_sym, **kwargs):
+        force = kwargs["force"]
         force_flags.append(force)
-        if not force and len(cache) >= required_bars:
-            return True
-        existing = {b["timestamp"]: b for b in cache}
-        for bar in full_bars:
-            existing.setdefault(bar["timestamp"], bar)
-        cache[:] = [existing[t] for t in sorted(existing)]
-        return True
+        if force:
+            existing = {b["timestamp"]: b for b in cache}
+            for bar in full_bars:
+                existing.setdefault(bar["timestamp"], bar)
+            cache[:] = [existing[t] for t in sorted(existing)]
+        return SimpleNamespace(failure_reason=None)
+
+    mdm = SimpleNamespace(
+        ensure_history=ensure_history,
+        get_ohlc_bars=lambda _sym: cache,
+        history_capacity_for=lambda *_a: 1000,
+    )
+    sync = SimpleNamespace(
+        sync_history_from_mdm=lambda *_a, **_k: SimpleNamespace(
+            runner_bars=len(cache),
+            indicator_bars=len(cache),
+            success=True,
+            failure_reason=None,
+        )
+    )
+    ctx = SimpleNamespace(market_data_manager=mdm, strategy_runner=sync)
+
+    def _schedule(sym, **kwargs):
+        result = asyncio.run(
+            app._ensure_symbol_runtime_history_canonical(ctx, sym, **kwargs)
+        )
+        return result.minimum_ready
 
     runner = StrategyRunner.__new__(StrategyRunner)
     runner._active_futures_symbol = future
