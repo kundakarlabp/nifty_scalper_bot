@@ -8,6 +8,7 @@ StrategyManager and the live-safety guard independently own final admission.
 Live sweep age includes elapsed decision time even without a quote timestamp.
 A trend sweep needs distinct volume, timed structure, or retest/reclaim proof;
 price displacement alone is not sufficient.
+Recovered sweeps enter the same lifecycle as newly observed sweeps.
 Expiry and invalidation close the shared SETUP_LIFECYCLE record immediately so
 a later basket rotation cannot relabel a dead setup as contract-rotated.
 A completed post-sweep close through the extreme invalidates the setup even
@@ -734,6 +735,31 @@ class SMCStrategy(EliteStrategy):
     def _setup_id(underlying_symbol: str, side: str, sweep_ts: datetime) -> str:
         return f"smcv2:{underlying_symbol}:{side}:{sweep_ts.isoformat()}"
 
+    def _record_sweep_start(
+        self,
+        event_key: tuple[str, str],
+        sweep_ts: datetime,
+        symbol: str,
+        *,
+        recovered: bool,
+    ) -> None:
+        """Record one shared sweep before any contract confirmation."""
+        underlying_symbol, side = event_key
+        setup_id = self._setup_id(underlying_symbol, side, sweep_ts)
+        reason = "smc_recovered_sweep" if recovered else "underlying_liquidity_sweep"
+        for stage, detail in (
+            (SetupStage.ARMED, reason),
+            (SetupStage.CONFIRMING, "smc_awaiting_confirmation"),
+        ):
+            transition_setup(
+                stage,
+                strategy="SMC",
+                setup_id=setup_id,
+                symbol=symbol,
+                side=side,
+                reason=detail,
+            )
+
     def _terminalize_setup(
         self,
         event_key: tuple[str, str],
@@ -1055,6 +1081,9 @@ class SMCStrategy(EliteStrategy):
                             event = None
                     if event is not None:
                         self._events[event_key] = event
+                        self._record_sweep_start(
+                            event_key, event["sweep_ts"], symbol, recovered=True
+                        )
                 else:
                     current_sweep_diagnostics = self._sweep_diagnostics(snapshot)
             if event is not None:
@@ -1251,6 +1280,9 @@ class SMCStrategy(EliteStrategy):
                         reason="smc_direction_conflict",
                     )
                     self._events.pop(event_key, None)
+                    # Recovery excludes the current bar, so a sibling could
+                    # otherwise resurrect this invalidated sweep on the same bar.
+                    self._last_emitted_bar[event_key] = current_ts
                     self._no_vote("smc_direction_conflict")
                     return None
 
@@ -1681,22 +1713,8 @@ class SMCStrategy(EliteStrategy):
                 desired,
             )
             event = self._events[event_key]
-            setup_id = self._setup_id(underlying_symbol, side, event["sweep_ts"])
-            transition_setup(
-                SetupStage.ARMED,
-                strategy="SMC",
-                setup_id=setup_id,
-                symbol=symbol,
-                side=side,
-                reason="underlying_liquidity_sweep",
-            )
-            transition_setup(
-                SetupStage.CONFIRMING,
-                strategy="SMC",
-                setup_id=setup_id,
-                symbol=symbol,
-                side=side,
-                reason="smc_awaiting_confirmation",
+            self._record_sweep_start(
+                event_key, event["sweep_ts"], symbol, recovered=False
             )
             self._no_vote("smc_awaiting_confirmation")
             LOGGER.info(

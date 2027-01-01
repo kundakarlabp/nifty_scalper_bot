@@ -5,6 +5,7 @@
 
 Responsibilities: Calculate premium and underlying evidence, scope VWAP thesis
 to the originating option contract, and report effective context gate settings.
+Continuation rejection evidence includes the first failed test and decision book.
 In isolated guarded replay a completed hold may defer body-size proof to
 the mandatory prior VWAP retest and executable rebreak.
 One normalized regime and executable quote serve all continuation checks.
@@ -1736,14 +1737,22 @@ class VWAPProStrategy(EliteStrategy):
                         elif fraction_extension_candidate:
                             self._no_vote("vwap_fraction_extension_quote_unconfirmed")
                             return None
-                    price_structure = (
-                        current_ts.date() == anchor_ts.date()
-                        and contiguous and valid_prior
-                        and current_vol > 0
-                        and close > prior_high
-                        and close_location >= 0.70
-                        and distance_atr <= continuation_distance_limit
-                    )
+                    structure_failure = None
+                    if current_ts.date() != anchor_ts.date():
+                        structure_failure = "session_mismatch"
+                    elif not contiguous:
+                        structure_failure = "bar_gap"
+                    elif not valid_prior:
+                        structure_failure = "invalid_prior"
+                    elif not current_vol > 0:
+                        structure_failure = "untraded_bar"
+                    elif not close > prior_high:
+                        structure_failure = "prior_high_not_broken"
+                    elif not close_location >= 0.70:
+                        structure_failure = "weak_close"
+                    elif not distance_atr <= continuation_distance_limit:
+                        structure_failure = "distance_atr"
+                    price_structure = structure_failure is None
                     breakout_volume = (
                         completed_breakout_volume
                         if completed_option_rvol is not None
@@ -1975,6 +1984,10 @@ class VWAPProStrategy(EliteStrategy):
                     else:
                         # Explain an evaluated broad quality veto with causal
                         # completed-bar inputs; never create another proof gate.
+                        first_failure = structure_failure or (
+                            "volume" if not breakout_volume else
+                            "thesis_age" if not fresh_breakout else "confirmation"
+                        )
                         log_throttled(
                             LOGGER,
                             f"vwap_continuation_proof_rejected:{symbol_scope}",
@@ -1983,7 +1996,7 @@ class VWAPProStrategy(EliteStrategy):
                             "close_location=%.4f distance_atr=%.3f allowed_atr=%.3f "
                             "completed_option_rvol=%s original_thesis_age_s=%.1f "
                             "price_structure=%s breakout_structure=%s fresh_breakout=%s "
-                            "retest=%s strong_momentum=%s",
+                            "retest=%s strong_momentum=%s first_failure=%s bid=%s ask=%s",
                             symbol_scope,
                             current_ts.isoformat(),
                             prior_ts.isoformat(),
@@ -2001,10 +2014,16 @@ class VWAPProStrategy(EliteStrategy):
                             fresh_breakout,
                             retest,
                             strong_momentum,
+                            first_failure,
+                            bid,
+                            ask,
                             interval_sec=60.0,
                             extra={
                                 "event": "VWAP_CONTINUATION_PROOF_REJECTED",
                                 "symbol": symbol_scope,
+                                "first_failure": first_failure,
+                                "bid": bid,
+                                "ask": ask,
                                 "price_structure": price_structure,
                                 "breakout_structure": breakout_structure,
                                 "fresh_breakout": fresh_breakout,
@@ -2062,6 +2081,17 @@ class VWAPProStrategy(EliteStrategy):
                          or (continuation_proof in {"retest_rebreak", "momentum_breakout"}
                              and verified_continuation_ask == ask))
                 ):
+                    log_throttled(
+                        LOGGER,
+                        f"vwap_native_price:{symbol_scope}",
+                        "VWAP_NATIVE_PRICE_REJECTED symbol=%s setup=%s bid=%s ask=%s "
+                        "floor=%s high=%s quote_valid=%s neutral_slope=%s proof=%s",
+                        symbol_scope, setup_type, bid, ask, context_price_floor,
+                        context_signal_high, rebreak_quote_valid,
+                        live_neutral_slope_candidate, continuation_proof,
+                        interval_sec=15.0,
+                        extra={"event": "VWAP_NATIVE_PRICE_REJECTED", "symbol": symbol_scope},
+                    )
                     self._no_vote("vwap_context_native_executable_price_unconfirmed")
                     return None
                 if setup_type != "vwap_continuation" and (
