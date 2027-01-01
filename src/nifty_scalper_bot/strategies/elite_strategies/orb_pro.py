@@ -12,6 +12,9 @@ Responsibilities:
   structural/retest thresholds remain separately configured and binding.
 - Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
   retest candle without reviving permanently invalid breakouts.
+- Preserve a valid underlying breakout for same-bar retries across previously
+  untried sibling contracts when an earlier option fails only contract-local
+  premium geometry, until one contract emits or a terminal failure occurs.
 
 Boundaries: No spot-volume proxy, option-led direction, or future-candle access.
 Safety: Missing data fail closed; immutable breakout failures remain terminal.
@@ -143,6 +146,14 @@ class ORBProStrategy(EliteStrategy):
             stage = SetupStage.CONTRACT_REJECTED
             reason = reason or "orb_signal_build_rejected"
         event["status"] = stage.value
+        if (
+            reason == "orb_invalid_premium_stop_geometry"
+            and "contract_retry_bar_ts" in event
+        ):
+            # Only this strike failed. The shared setup can still be accepted.
+            return
+        event.pop("contract_retry_bar_ts", None)
+        event.pop("contract_retry_branch", None)
         transition_setup(
             stage,
             strategy="ORBPro",
@@ -843,6 +854,30 @@ class ORBProStrategy(EliteStrategy):
         if snapshot is None:
             self._no_vote("underlying_orb_not_ready")
             return None
+        key = (str(snapshot["session_date"]), str(snapshot["symbol"]), side)
+        current_ts = snapshot["current_ts"]
+        pending = self._events.get(key)
+        if (
+            pending is not None
+            and pending.get("status") == "CONTRACT_REJECTED"
+            and "contract_retry_bar_ts" in pending
+            and current_ts > pending["contract_retry_bar_ts"]
+        ):
+            # No sibling succeeded before the retry bar closed. Attribute the
+            # rejection to a failed strike, never to the next bar's candidate.
+            pending.pop("contract_retry_bar_ts")
+            pending.pop("contract_retry_branch", None)
+            transition_setup(
+                SetupStage.CONTRACT_REJECTED,
+                strategy="ORBPro",
+                setup_id=(
+                    f"orbv2:{key[0]}:{key[1]}:{side}:"
+                    f"{pending['breakout_timestamp'].isoformat()}"
+                ),
+                symbol=min(pending["contract_rejected_symbols"]),
+                side=side,
+                reason="orb_invalid_premium_stop_geometry",
+            )
         if float(snapshot["minutes_after_range"]) > max(
             1.0, _env_float("ORB_MAX_ENTRY_MINUTES_AFTER_RANGE", 120.0)
         ):
@@ -867,16 +902,28 @@ class ORBProStrategy(EliteStrategy):
             self._no_vote("orb_post_range_data_gap")
             return None
 
-        key = (str(snapshot["session_date"]), str(snapshot["symbol"]), side)
-        current_ts = snapshot["current_ts"]
         last_bar = self._last_bar_by_key.get(key)
+        contract_retry_branch: str | None = None
         if last_bar is not None and current_ts <= last_bar:
-            self._no_vote(
-                "orb_bar_already_evaluated"
-                if current_ts == last_bar
-                else "orb_bar_out_of_order"
+            retry_event = self._events.get(key)
+            retry_branch = (
+                retry_event.get("contract_retry_branch")
+                if isinstance(retry_event, dict)
+                and current_ts == last_bar
+                and retry_event.get("status") == "CONTRACT_REJECTED"
+                and retry_event.get("contract_retry_bar_ts") == current_ts
+                and symbol not in retry_event.get("contract_rejected_symbols", ())
+                else None
             )
-            return None
+            if retry_branch in {"momentum", "retest"}:
+                contract_retry_branch = str(retry_branch)
+            else:
+                self._no_vote(
+                    "orb_bar_already_evaluated"
+                    if current_ts == last_bar
+                    else "orb_bar_out_of_order"
+                )
+                return None
         existing_event = self._events.get(key)
         if (
             existing_event is not None
@@ -922,6 +969,48 @@ class ORBProStrategy(EliteStrategy):
         current_close = float(current_bar["close"])
 
         event = self._events.get(key)
+        if contract_retry_branch is not None and event is not None:
+            setup_id = (
+                f"orbv2:{snapshot['session_date']}:{snapshot['symbol']}:{side}:"
+                f"{event['breakout_timestamp'].isoformat()}"
+            )
+            retry_signal = self._build_signal(
+                symbol=symbol,
+                side=side,
+                current_price=current_price,
+                indicators=indicators,
+                snapshot=snapshot,
+                event=event,
+                branch=contract_retry_branch,
+                retest_timestamp=(
+                    current_ts if contract_retry_branch == "retest" else None
+                ),
+                strict_retest_wick=strict_retest_wick,
+            )
+            if retry_signal is None:
+                if self._recoverable_structural_context_gap():
+                    # Keep the same-bar retry until slope alignment returns.
+                    self._no_vote("orb_futures_vwap_slope_not_aligned")
+                    return None
+                if (
+                    getattr(self, "last_no_vote_reason", None)
+                    == "orb_invalid_premium_stop_geometry"
+                ):
+                    event.setdefault("contract_rejected_symbols", set()).add(symbol)
+                    return None
+                event.pop("contract_retry_bar_ts", None)
+                event.pop("contract_retry_branch", None)
+                self._reject_unemitted_signal(
+                    event,
+                    setup_id=setup_id,
+                    symbol=symbol,
+                    side=side,
+                )
+                return None
+            event.pop("contract_retry_bar_ts", None)
+            event.pop("contract_retry_branch", None)
+            event["status"] = "AWAITING_RETEST"
+            return retry_signal
         if event is not None and event.get("status") in {
             "EMITTED",
             "INVALIDATED",
@@ -929,6 +1018,8 @@ class ORBProStrategy(EliteStrategy):
             "CONTRACT_REJECTED",
             "CONTEXT_VETOED",
         }:
+            event.pop("contract_retry_bar_ts", None)
+            event.pop("contract_retry_branch", None)
             # A completed return inside the opening range releases this
             # terminal event even if option evaluation skipped that bar.
             # Start after the prior evaluation and original breakout; never
@@ -1145,6 +1236,13 @@ class ORBProStrategy(EliteStrategy):
                             self._last_bar_by_key[key] = last_bar
                         self._no_vote("orb_futures_vwap_slope_not_aligned")
                         return None
+                    if (
+                        getattr(self, "last_no_vote_reason", None)
+                        == "orb_invalid_premium_stop_geometry"
+                    ):
+                        event.setdefault("contract_rejected_symbols", set()).add(symbol)
+                        event["contract_retry_bar_ts"] = current_ts
+                        event["contract_retry_branch"] = "momentum"
                     self._reject_unemitted_signal(
                         event,
                         setup_id=setup_id,
@@ -1213,6 +1311,13 @@ class ORBProStrategy(EliteStrategy):
                     self._last_bar_by_key[key] = last_bar
                 self._no_vote("orb_futures_vwap_slope_not_aligned")
                 return None
+            if (
+                getattr(self, "last_no_vote_reason", None)
+                == "orb_invalid_premium_stop_geometry"
+            ):
+                event.setdefault("contract_rejected_symbols", set()).add(symbol)
+                event["contract_retry_bar_ts"] = current_ts
+                event["contract_retry_branch"] = "retest"
             self._reject_unemitted_signal(
                 event,
                 setup_id=setup_id,

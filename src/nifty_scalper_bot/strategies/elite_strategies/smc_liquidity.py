@@ -11,7 +11,9 @@ price displacement alone is not sufficient.
 Expiry and invalidation close the shared SETUP_LIFECYCLE record immediately so
 a later basket rotation cannot relabel a dead setup as contract-rotated.
 A completed post-sweep close through the extreme invalidates the setup even
-when candidate evaluation skipped that candle.
+when candidate evaluation skipped that candle. Pre-entry premium invalidation
+retires only the breaching option contract while preserving the shared
+underlying sweep (with its original age and invalidation) for sibling strikes.
 
 Attested context-only evaluation requires independent sweep corroboration.
 """
@@ -1132,6 +1134,10 @@ class SMCStrategy(EliteStrategy):
                 # A sweep can be evaluated on multiple eligible CE/PE
                 # contracts. Preserve each contract's original premium risk
                 # anchor; another contract must never rebase it.
+                invalidated_symbols = event.setdefault("invalidated_symbols", set())
+                if is_live and symbol in invalidated_symbols:
+                    self._no_vote("smc_pre_entry_premium_invalidated")
+                    return None
                 premiums = event.get("first_vote_premiums_by_symbol")
                 first_vote = None
                 if isinstance(premiums, dict):
@@ -1139,15 +1145,26 @@ class SMCStrategy(EliteStrategy):
                 if is_live and first_vote is not None:
                     first_premium, first_risk = first_vote
                     if first_risk > 0 and current_price <= first_premium - first_risk:
-                        self._terminalize_setup(
-                            event_key,
-                            event,
-                            symbol=symbol,
-                            stage=SetupStage.INVALIDATED,
-                            reason="smc_pre_entry_premium_invalidated",
+                        # Record a contract rejection without creating a second
+                        # structural lifecycle identity for the same sweep.
+                        shared_id = self._setup_id(
+                            underlying_symbol,
+                            event["side"],
+                            event["sweep_ts"],
                         )
-                        self._events.pop(event_key, None)
-                        self._last_emitted_bar[event_key] = current_ts
+                        LOGGER.info(
+                            "SMC_CONTRACT_INVALIDATED setup_id=%s symbol=%s reason=%s",
+                            shared_id,
+                            symbol,
+                            "smc_pre_entry_premium_invalidated",
+                            extra={
+                                "event": "SMC_CONTRACT_INVALIDATED",
+                                "setup_id": shared_id,
+                                "symbol": symbol,
+                                "reason": "smc_pre_entry_premium_invalidated",
+                            },
+                        )
+                        invalidated_symbols.add(symbol)
                         self._no_vote("smc_pre_entry_premium_invalidated")
                         return None
 

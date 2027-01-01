@@ -427,3 +427,380 @@ def test_retired_option_gap_does_not_rehydrate_after_committed_rotation() -> Non
 
         assert runner._repair_candle_gap(symbol, previous, incoming) == []
         assert bool(calls) is expected
+
+
+def test_futures_session_gap_no_vote_schedules_throttled_canonical_recovery() -> None:
+    """Gap no-votes must trigger canonical futures recovery without hammering REST."""
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._futures_gap_recovery_requested_at = {}
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    runner._schedule_runtime_history_ensure = lambda *a, **k: (
+        calls.append((a, k)) or True
+    )
+    decision = SimpleNamespace(
+        no_vote_reason_counts={"orb_post_range_data_gap": 1},
+        strategy_reasons={"ORBPro": "orb_post_range_data_gap"},
+    )
+
+    assert runner._maybe_schedule_futures_session_gap_recovery(decision, now=100.0)
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == ("NFO:NIFTY26DECFUT",)
+    assert kwargs["role"] == "futures_context"
+    assert kwargs["phase"] == "recovery"
+    assert kwargs["reason"] == "recovery_gap_fill"
+    assert kwargs["required_bars"] == 40
+    assert kwargs["target_bars"] >= 375
+
+    # Throttled within 60s window.
+    assert not runner._maybe_schedule_futures_session_gap_recovery(decision, now=120.0)
+    assert len(calls) == 1
+
+    # Retries after cooldown elapses.
+    assert runner._maybe_schedule_futures_session_gap_recovery(decision, now=161.0)
+    assert len(calls) == 2
+
+
+def test_non_gap_no_vote_does_not_schedule_futures_gap_recovery() -> None:
+    """Unrelated strategy no-votes must never trigger historical recovery calls."""
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._futures_gap_recovery_requested_at = {}
+    calls: list[object] = []
+    runner._schedule_runtime_history_ensure = (
+        lambda *a, **k: calls.append((a, k)) or True
+    )
+    decision = SimpleNamespace(
+        no_vote_reason_counts={"no_fresh_underlying_breakout": 1},
+        strategy_reasons={"ORBPro": "no_fresh_underlying_breakout"},
+    )
+
+    assert not runner._maybe_schedule_futures_session_gap_recovery(decision, now=100.0)
+    assert calls == []
+
+
+def test_orb_not_ready_with_verified_opening_range_gap_schedules_recovery() -> None:
+    """After 09:30 IST, a missing opening-range bar triggers canonical recovery."""
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    session_open = datetime(2026, 12, 3, 9, 15, tzinfo=ist).astimezone(timezone.utc)
+    # Missing 09:20 IST inside the opening range, with 09:35 IST bar present.
+    bars = [
+        {"timestamp": session_open + timedelta(minutes=m), "is_complete": True}
+        for m in range(21)
+        if m != 5
+    ]
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._futures_gap_recovery_requested_at = {}
+    runner._indicator_engine = SimpleNamespace(
+        get_history=lambda _sym, count=None, field="close": bars
+    )
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    runner._schedule_runtime_history_ensure = lambda *a, **k: (
+        calls.append((a, k)) or True
+    )
+    decision = SimpleNamespace(
+        no_vote_reason_counts={"underlying_orb_not_ready": 1},
+        strategy_reasons={"ORBPro": "underlying_orb_not_ready"},
+    )
+
+    assert runner._maybe_schedule_futures_session_gap_recovery(
+        decision,
+        now=200.0,
+        now_dt=datetime(2026, 12, 3, 9, 36, tzinfo=ist),
+    )
+    assert len(calls) == 1
+    assert calls[0][1]["reason"] == "recovery_gap_fill"
+
+
+def test_orb_not_ready_ignores_stale_previous_session_bars() -> None:
+    """Previous-session bars with a gap must not trigger today's recovery."""
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    yesterday_open = datetime(2026, 12, 2, 9, 15, tzinfo=ist).astimezone(timezone.utc)
+    bars = [
+        {"timestamp": yesterday_open + timedelta(minutes=m), "is_complete": True}
+        for m in range(21)
+        if m != 5
+    ]
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._futures_gap_recovery_requested_at = {}
+    runner._indicator_engine = SimpleNamespace(
+        get_history=lambda _sym, count=None, field="close": bars
+    )
+    calls: list[object] = []
+    runner._schedule_runtime_history_ensure = lambda *a, **k: (
+        calls.append((a, k)) or True
+    )
+    decision = SimpleNamespace(
+        no_vote_reason_counts={"underlying_orb_not_ready": 1},
+        strategy_reasons={"ORBPro": "underlying_orb_not_ready"},
+    )
+    assert not runner._maybe_schedule_futures_session_gap_recovery(
+        decision,
+        now=200.0,
+        now_dt=datetime(2026, 12, 3, 9, 40, tzinfo=ist),
+    )
+    assert calls == []
+
+
+def test_futures_gap_recovery_throttles_before_scan_and_on_failed_schedule() -> None:
+    """Throttle must run before scanning history and apply even if scheduling fails."""
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._futures_gap_recovery_requested_at = {}
+    scan_calls = 0
+
+    def _get_history(_sym, count=None, field="close"):
+        nonlocal scan_calls
+        scan_calls += 1
+        return []
+
+    runner._indicator_engine = SimpleNamespace(get_history=_get_history)
+    schedule_calls = 0
+
+    def _schedule_fail(*_a, **_k):
+        nonlocal schedule_calls
+        schedule_calls += 1
+        return False
+
+    runner._schedule_runtime_history_ensure = _schedule_fail
+    gap_decision = SimpleNamespace(
+        no_vote_reason_counts={"orb_post_range_data_gap": 1},
+        strategy_reasons={"ORBPro": "orb_post_range_data_gap"},
+    )
+    assert not runner._maybe_schedule_futures_session_gap_recovery(
+        gap_decision, now=100.0
+    )
+    assert schedule_calls == 1
+
+    # Second call within 60s returns early before scanning history or re-scheduling.
+    orb_decision = SimpleNamespace(
+        no_vote_reason_counts={"underlying_orb_not_ready": 1},
+        strategy_reasons={"ORBPro": "underlying_orb_not_ready"},
+    )
+    assert not runner._maybe_schedule_futures_session_gap_recovery(
+        orb_decision, now=120.0
+    )
+    assert scan_calls == 0
+    assert schedule_calls == 1
+
+
+def test_pending_gap_reasons_survive_winning_strategy_signal() -> None:
+    """R7: Another strategy emitting a signal must not suppress ORB gap recovery."""
+    import threading
+
+    from nifty_scalper_bot.core.strategy_manager import StrategyManager
+
+    sm = StrategyManager.__new__(StrategyManager)
+    sm._signal_observability_lock = threading.RLock()
+    sm._strategy_no_vote_counts_window = {}
+    sm._strategy_no_vote_counts_total = {}
+    sm._record_strategy_no_vote_observability(
+        "ORBPro",
+        "orb_post_range_data_gap",
+        indicators={"active_futures_symbol": "NFO:NIFTY26DECFUT"},
+    )
+
+    drained = sm.pop_pending_futures_gap_reasons()
+    assert drained == frozenset({("NFO:NIFTY26DECFUT", "orb_post_range_data_gap")})
+    assert sm.pop_pending_futures_gap_reasons() == frozenset()
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._futures_gap_recovery_requested_at = {}
+    calls: list[dict[str, object]] = []
+    runner._schedule_runtime_history_ensure = lambda *_a, **k: calls.append(k) or True
+    assert runner._maybe_schedule_futures_session_gap_recovery(
+        extra_reasons=(reason for _, reason in drained), now=100.0
+    )
+    assert len(calls) == 1
+    assert calls[0]["reason"] == "recovery_gap_fill"
+
+
+def test_internal_futures_gap_forces_recovery_and_restores_orb(monkeypatch) -> None:
+    """R5: Count-sufficient gapped futures history repairs via force=True for ORB."""
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from nifty_scalper_bot.strategies.elite_strategies.config_models import (
+        ORBProStrategyConfig,
+    )
+    from nifty_scalper_bot.strategies.elite_strategies.orb_pro import ORBProStrategy
+
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    ist = ZoneInfo("Asia/Kolkata")
+    session_open = datetime(2026, 9, 1, 9, 15, tzinfo=ist).astimezone(timezone.utc)
+    future = "NFO:NIFTY26SEPFUT"
+    ce = "NFO:NIFTY26SEP24050CE"
+
+    def _mk(minute: int, o: float, h: float, lo: float, c: float, v: float = 1000.0):
+        return {
+            "timestamp": session_open + timedelta(minutes=minute),
+            "open": o,
+            "high": h,
+            "low": lo,
+            "close": c,
+            "volume": v,
+            "is_complete": True,
+            "is_provisional": False,
+        }
+
+    # Build 50 completed minutes (> required_bars=40) with one breakout on bar 49.
+    full_bars = [
+        _mk(
+            m,
+            24000.0,
+            24020.0 if m == 8 else 24012.0,
+            23980.0 if m == 4 else 23992.0,
+            24000.0,
+        )
+        for m in range(49)
+    ]
+    full_bars.append(_mk(49, 24008.0, 24034.0, 24006.0, 24030.0, v=3000.0))
+    # Remove minute 32 internally (49 bars left > required_bars=40).
+    gapped_bars = [b for b in full_bars if b["timestamp"] != full_bars[32]["timestamp"]]
+    assert len(gapped_bars) > 40
+
+    cache = list(gapped_bars)
+
+    class _Engine:
+        def get_history(self, _sym, count=None, *, field="close"):
+            rows = cache[-count:] if count else cache
+            return rows if field == "bars" else [r["close"] for r in rows]
+
+    orb = ORBProStrategy(ORBProStrategyConfig(orb_minutes=15), _Engine())
+    indicators = {
+        "history_count": 100,
+        "open": 48.0,
+        "high": 52.0,
+        "low": 47.0,
+        "close": 51.0,
+        "atr": 4.0,
+        "volume": 2000.0,
+        "avg_volume": 1000.0,
+        "underlying_direction_bias": "CE",
+        "direction_bias": "CE",
+        "regime": "TREND_UP",
+        "spread_pct": 0.3,
+        "quote_depth_valid": True,
+        "tradable_quote": True,
+        "stale_data_used": False,
+        "futures_symbol": future,
+        "spot_symbol": "NSE:NIFTY",
+        "futures_vwap_slope": 1.0,
+        "latest_bar_ts": full_bars[-1]["timestamp"].timestamp(),
+    }
+    assert orb.generate_signal(ce, indicators, 50.0) is None
+    assert orb.last_no_vote_reason == "orb_post_range_data_gap"
+
+    # Execute the actual async app coordinator with an in-memory history provider.
+    import asyncio
+
+    from nifty_scalper_bot.core import app
+
+    force_flags: list[bool] = []
+
+    async def ensure_history(_sym, **kwargs):
+        force = kwargs["force"]
+        force_flags.append(force)
+        if force:
+            existing = {b["timestamp"]: b for b in cache}
+            for bar in full_bars:
+                existing.setdefault(bar["timestamp"], bar)
+            cache[:] = [existing[t] for t in sorted(existing)]
+        return SimpleNamespace(failure_reason=None)
+
+    mdm = SimpleNamespace(
+        ensure_history=ensure_history,
+        get_ohlc_bars=lambda _sym: cache,
+        history_capacity_for=lambda *_a: 1000,
+    )
+    sync = SimpleNamespace(
+        sync_history_from_mdm=lambda *_a, **_k: SimpleNamespace(
+            runner_bars=len(cache),
+            indicator_bars=len(cache),
+            success=True,
+            failure_reason=None,
+        )
+    )
+    ctx = SimpleNamespace(market_data_manager=mdm, strategy_runner=sync)
+
+    def _schedule(sym, **kwargs):
+        result = asyncio.run(
+            app._ensure_symbol_runtime_history_canonical(ctx, sym, **kwargs)
+        )
+        return result.minimum_ready
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = future
+    runner._required_bars_for_symbol = lambda _s: 40
+    runner._futures_gap_recovery_requested_at = {}
+    runner._schedule_runtime_history_ensure = _schedule
+    decision = SimpleNamespace(
+        no_vote_reason_counts={orb.last_no_vote_reason: 1},
+        strategy_reasons={"ORBPro": orb.last_no_vote_reason},
+    )
+
+    assert runner._maybe_schedule_futures_session_gap_recovery(decision, now=500.0)
+    assert force_flags == [True]
+    assert len(cache) == 50
+
+    recovered = orb.generate_signal(ce, indicators, 50.0)
+    assert recovered is not None
+    assert recovered.metadata["entry_branch"] == "momentum"
+
+
+def test_negative_gap_scan_throttled_without_blocking_confirmed_gap() -> None:
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    scans = []
+    runner._indicator_engine = SimpleNamespace(
+        get_history=lambda *_a, **_k: scans.append(True) or []
+    )
+    runner._schedule_runtime_history_ensure = lambda *_a, **_k: True
+    for now in (100.0, 101.0):
+        assert not runner._maybe_schedule_futures_session_gap_recovery(
+            extra_reasons={"underlying_orb_not_ready"}, now=now
+        )
+    assert len(scans) == 1
+    assert runner._maybe_schedule_futures_session_gap_recovery(
+        extra_reasons={"orb_post_range_data_gap"}, now=102.0
+    )
+
+
+def test_gap_scheduler_exception_is_nonfatal() -> None:
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+
+    def fail(*_a, **_k):
+        raise RuntimeError("recovery unavailable")
+
+    runner._schedule_runtime_history_ensure = fail
+    assert not runner._maybe_schedule_futures_session_gap_recovery(
+        extra_reasons={"orb_post_range_data_gap"}, now=100.0
+    )

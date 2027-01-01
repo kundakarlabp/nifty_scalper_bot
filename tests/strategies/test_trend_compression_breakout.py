@@ -447,3 +447,203 @@ def test_retest_failure_reports_first_predicate_without_changing_decision(side):
     broken[-1]["timestamp"] += timedelta(minutes=1)
     assert compression_retest(broken, side, cfg, failure=failure) is None
     assert failure["predicate"] == "retest_not_adjacent"
+
+
+def test_live_tcb_dedupes_identical_bars_and_fetches_headroom_for_max_window(
+    monkeypatch,
+) -> None:
+    """Max n=6 retest must survive duplicate completed bars and a forming tail."""
+    _live_environment(monkeypatch)
+    n = 6
+    start = datetime(2026, 12, 3, 4, 0, tzinfo=timezone.utc)
+    rows = []
+    # 15 prior + 6 compression + 1 breakout + 1 retest = 23 completed bars.
+    for i in range(15 + n + 2):
+        close = 100 + i if i < 15 else 114
+        high, low = close + 2, close - 2
+        opening, volume = close - 1, 100
+        if i == 15 + n:  # breakout bar
+            opening, close, low, high, volume = 115, 118, 115, 118, 150
+        elif i == 15 + n + 1:  # retest bar
+            opening, close, low, high, volume = 116.2, 117.3, 115.8, 117.5, 120
+        rows.append(
+            dict(
+                timestamp=start + timedelta(minutes=i),
+                open=opening,
+                close=close,
+                high=high,
+                low=low,
+                volume=volume,
+                is_complete=True,
+                is_provisional=False,
+            )
+        )
+    anchor = rows[-1]["timestamp"]
+    # Add two duplicate completed bars (with differing metadata only) + 1 forming tail.
+    dup_a = {**rows[-3], "source": "backfill"}
+    dup_b = {**rows[-1], "source": "ws"}
+    forming = {
+        **rows[-1],
+        "timestamp": anchor + timedelta(minutes=1),
+        "is_complete": False,
+        "is_provisional": True,
+    }
+    history_rows = [*rows[:-3], rows[-3], dup_a, rows[-2], rows[-1], dup_b, forming]
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(compression_bars=n),
+        _History(history_rows),
+    )
+    symbol, context = _live_context(rows, "CE")
+
+    signal = strategy.generate_signal(symbol, context, 100.0)
+    assert signal is not None
+    assert signal.metadata["setup_type"] == "underlying_trend_compression_retest"
+
+
+def test_live_tcb_fails_closed_on_conflicting_duplicate_completed_bar(
+    monkeypatch,
+) -> None:
+    """Conflicting OHLCV for the same finalized minute must fail closed."""
+    _live_environment(monkeypatch)
+    rows = _retest_rows("CE")
+    symbol, context = _live_context(rows, "CE")
+    conflict = {
+        **rows[-2],
+        "close": rows[-2]["close"] + 1.0,
+        "high": rows[-2]["high"] + 1.0,
+    }
+    history_rows = [*rows[:-2], rows[-2], conflict, rows[-1]]
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(history_rows)
+    )
+
+    assert strategy.generate_signal(symbol, context, 100.0) is None
+    assert strategy.last_no_vote_reason == "trend_compression_conflicting_bar"
+
+
+def test_live_tcb_remembers_earlier_accepted_setup_after_later_acceptance(
+    monkeypatch,
+) -> None:
+    """Accepting a newer setup must not erase memory of an earlier accepted setup."""
+    _live_environment(monkeypatch)
+    rows = _retest_rows("CE")
+    symbol, context = _live_context(rows, "CE")
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    signal = strategy.generate_signal(symbol, context, 100.0)
+    assert signal is not None
+    first_id = signal.metadata["setup_id"]
+    strategy.notify_entry_accepted("CE", setup_id=first_id)
+    strategy.notify_entry_accepted("CE", setup_id="tcb:NFO:NIFTY26DECFUT:CE:later")
+
+    assert strategy.generate_signal(symbol, context, 100.0) is None
+    assert strategy.last_no_vote_reason == "trend_compression_setup_consumed"
+
+
+def test_live_tcb_allows_out_of_window_conflict_and_blocks_in_window_conflict(
+    monkeypatch,
+) -> None:
+    """Conflicts outside the causal decision window must not veto an intact setup."""
+    _live_environment(monkeypatch)
+    n = 6
+    start = datetime(2026, 12, 3, 4, 0, tzinfo=timezone.utc)
+    # Build 26 completed bars (3 extra older bars before the 23-bar decision window).
+    extra = 3
+    total = 15 + n + 2 + extra
+    rows = []
+    for i in range(total):
+        j = i - extra
+        close = 100 + max(0, j) if j < 15 else 114
+        high, low = close + 2, close - 2
+        opening, volume = close - 1, 100
+        if j == 15 + n:
+            opening, close, low, high, volume = 115, 118, 115, 118, 150
+        elif j == 15 + n + 1:
+            opening, close, low, high, volume = 116.2, 117.3, 115.8, 117.5, 120
+        rows.append(
+            dict(
+                timestamp=start + timedelta(minutes=i),
+                open=opening,
+                close=close,
+                high=high,
+                low=low,
+                volume=volume,
+                is_complete=True,
+                is_provisional=False,
+            )
+        )
+    # Conflict on bar 0 (strictly outside the 23-bar causal window).
+    old_conflict = {
+        **rows[0],
+        "close": rows[0]["close"] + 1.0,
+        "high": rows[0]["high"] + 1.0,
+    }
+    history_rows = [rows[0], old_conflict, *rows[1:]]
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(compression_bars=n),
+        _History(history_rows),
+    )
+    symbol, context = _live_context(rows, "CE")
+    assert strategy.generate_signal(symbol, context, 100.0) is not None
+
+    # Conflict inside the 23-bar window must still fail closed.
+    in_window_conflict = {
+        **rows[-2],
+        "close": rows[-2]["close"] + 1.0,
+        "high": rows[-2]["high"] + 1.0,
+    }
+    bad_rows = [*rows[:-2], rows[-2], in_window_conflict, rows[-1]]
+    bad_strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(compression_bars=n),
+        _History(bad_rows),
+    )
+    assert bad_strategy.generate_signal(symbol, context, 100.0) is None
+    assert bad_strategy.last_no_vote_reason == "trend_compression_conflicting_bar"
+
+
+def test_live_tcb_durable_dedup_blocks_sibling_strike_after_restart(
+    monkeypatch, tmp_path
+) -> None:
+    """OrderManager's persisted signal_id ledger blocks TCB siblings post-restart."""
+    import json
+    import logging
+    import threading
+    from collections import deque
+
+    from nifty_scalper_bot.execution.order_manager_core import OrderManager
+
+    _live_environment(monkeypatch)
+    rows = _retest_rows("CE")
+    strike_a, context = _live_context(rows, "CE")
+    strike_b = "NFO:NIFTY26DEC25050CE"
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    sig_a = strategy.generate_signal(strike_a, context, 100.0)
+    sig_b = strategy.generate_signal(strike_b, context, 80.0)
+    assert sig_a is not None and sig_b is not None
+    assert sig_a.metadata["setup_id"] == sig_b.metadata["setup_id"]
+    assert sig_a.deterministic_id == sig_b.deterministic_id
+
+    ledger = tmp_path / "positions.json"
+    ledger.write_text(json.dumps({"positions": []}), encoding="utf-8")
+
+    def _stub_om() -> OrderManager:
+        om = OrderManager.__new__(OrderManager)
+        om._lock = threading.RLock()
+        om._signal_history = deque(maxlen=500)
+        om._seen_signal_ids = set()
+        om._pending_signal_ids = {}
+        om._logger = logging.getLogger("test_tcb_durable_dedup")
+        om._consumed_signal_state_path = lambda: ledger
+        om._trading_date_key = lambda: "2026-12-03"
+        return om
+
+    before_restart = _stub_om()
+    before_restart._remember_signal(sig_a.deterministic_id)
+
+    after_restart = _stub_om()
+    after_restart._restore_consumed_signal_ids()
+    assert after_restart._is_duplicate_signal(sig_a.deterministic_id)
+    assert after_restart._is_duplicate_signal(sig_b.deterministic_id)

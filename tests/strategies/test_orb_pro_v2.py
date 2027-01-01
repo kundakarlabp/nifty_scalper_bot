@@ -1304,9 +1304,12 @@ def test_orb_momentum_rejection_uses_owning_stage(
         )
         is None
     )
-    assert observed[-1] == (expected_stage, expected_reason)
+    if expected_stage == "CONTRACT_REJECTED":
+        assert observed[-1] == ("CONFIRMING", "orb_momentum_confirmation")
+    else:
+        assert observed[-1] == (expected_stage, expected_reason)
     assert strategy._events[("2026-09-01", FUTURE, "CE")]["status"] == expected_stage
-    # Rejection remains terminal until price re-enters the opening range.
+    # The next completed bar closes any unused sibling retry.
     rows.append(_bar(16, open_=24_030.0, high=24_034.0, low=24_025.0, close=24_031.0))
     assert (
         strategy.generate_signal(
@@ -1315,6 +1318,7 @@ def test_orb_momentum_rejection_uses_owning_stage(
         is None
     )
     assert strategy.last_no_vote_reason == "orb_event_inactive"
+    assert observed[-1] == (expected_stage, expected_reason)
 
 
 def test_orb_immutable_breakout_volume_failure_remains_terminal(
@@ -1678,3 +1682,264 @@ def test_orb_expiry_on_inside_bar_does_not_lock_fresh_breakout(
         assert strategy.last_no_vote_reason == (
             "orb_breakout_expired" if skip_inside else "orb_event_inactive"
         )
+
+
+def test_orb_contract_geometry_failure_allows_one_alternative_same_bar_retry(
+    monkeypatch,
+) -> None:
+    """One contract's invalid premium geometry must not block a valid sibling strike."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    rotated_ce = CE[:-7] + "24100CE"
+    third_ce = CE[:-7] + "24150CE"
+
+    # Overflowing finite quote fails only the contract-local premium geometry check.
+    assert strategy.generate_signal(CE, indicators, 1.79e308) is None
+    assert strategy.last_no_vote_reason == "orb_invalid_premium_stop_geometry"
+
+    # Re-evaluating the failed contract stays blocked on the same bar.
+    assert strategy.generate_signal(CE, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+
+    # A healthy sibling strike can still evaluate the valid underlying breakout once.
+    sibling = strategy.generate_signal(rotated_ce, indicators, 50.0)
+    assert sibling is not None
+    assert sibling.symbol == rotated_ce
+    assert sibling.metadata["entry_branch"] == "momentum"
+
+    # No second contract may emit from the same breakout bar after sibling succeeds.
+    assert strategy.generate_signal(third_ce, indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+
+
+def test_orb_retest_contract_geometry_failure_allows_one_alternative_retest_retry(
+    monkeypatch,
+) -> None:
+    """A contract-local geometry failure on retest keeps the retest for a sibling."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_MOMENTUM_BRANCH_ENABLED", "false")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_014.0,
+            high=24_034.0,
+            low=24_012.0,
+            close=24_030.0,
+            volume=1_600.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    assert (
+        strategy.generate_signal(
+            CE, _base_indicators("CE", rows[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    rows.append(
+        _bar(
+            16,
+            open_=24_024.0,
+            high=24_026.0,
+            low=24_019.0,
+            close=24_021.0,
+            volume=400.0,
+        )
+    )
+    retest_indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    rotated_ce = CE[:-7] + "24100CE"
+    third_ce = CE[:-7] + "24150CE"
+
+    assert strategy.generate_signal(CE, retest_indicators, 1.79e308) is None
+    assert strategy.last_no_vote_reason == "orb_invalid_premium_stop_geometry"
+
+    conflict = {**retest_indicators, "futures_vwap_slope": -1.0}
+    assert strategy.generate_signal(rotated_ce, conflict, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_futures_vwap_slope_not_aligned"
+
+    sibling = strategy.generate_signal(rotated_ce, retest_indicators, 50.0)
+    assert sibling is not None
+    assert sibling.symbol == rotated_ce
+    assert sibling.metadata["entry_branch"] == "retest"
+
+    assert strategy.generate_signal(third_ce, retest_indicators, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+
+
+def test_orb_realistic_atm_rejection_selects_affordable_sibling_once(
+    monkeypatch,
+) -> None:
+    """Realistic ATM wide-spread rejection selects one healthy sibling strike."""
+    import nifty_scalper_bot.strategies.trade_selector as selector_module
+    from nifty_scalper_bot.strategies.trade_selector import TradeCandidateSelector
+
+    monkeypatch.setattr(selector_module, "expiry_theta_block", lambda: (False, "ok"))
+    monkeypatch.setattr(selector_module, "midday_pause_block", lambda: (False, "ok"))
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    monkeypatch.setenv("NIFTY_LOT_SIZE", "65")
+
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    strategy = _strategy({FUTURE: rows})
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    atm_ce = "NFO:NIFTY26SEP24000CE"
+    sibling_ce = "NFO:NIFTY26SEP24100CE"
+
+    # Realistic ATM option premium passes ORBPro and emits the shared setup_id.
+    orb_signal = strategy.generate_signal(atm_ce, indicators, 120.0)
+    assert orb_signal is not None
+    assert orb_signal.stop_loss is not None
+    assert orb_signal.stop_loss < 120.0 < orb_signal.take_profit
+
+    # Downstream selector rejects ATM on wide spread and selects the tight sibling.
+    selector = TradeCandidateSelector(
+        min_option_premium=40.0,
+        max_option_premium=650.0,
+        max_tick_age_s=2.5,
+        max_option_spread_pct=1.0,
+        require_real_ticks_last_60s=2,
+    )
+    ranked = selector.select_ranked_candidates(
+        direction_bias="CE",
+        atm_strike=24000,
+        snapshots=[
+            {
+                "symbol": atm_ce,
+                "side": "CE",
+                "strike": 24000,
+                "bid": 117.0,
+                "ask": 120.0,  # >2.5% spread: rejected
+                "ltp": 118.5,
+                "tick_age_ms": 100.0,
+                "real_ticks_last_60s": 5,
+                "atr_option": 4.0,
+            },
+            {
+                "symbol": sibling_ce,
+                "side": "CE",
+                "strike": 24100,
+                "bid": 64.9,
+                "ask": 65.0,  # ~0.15% spread: eligible
+                "ltp": 64.95,
+                "tick_age_ms": 100.0,
+                "real_ticks_last_60s": 5,
+                "atr_option": 3.0,
+            },
+        ],
+        gross_rr=1.8,
+    )
+    assert [c.symbol for c in ranked] == [sibling_ce]
+    # Underlying breakout remains locked against duplicate same-bar ORB emissions.
+    assert strategy.generate_signal(sibling_ce, indicators, 65.0) is None
+    assert strategy.last_no_vote_reason == "orb_bar_already_evaluated"
+    strategy.notify_entry_accepted("CE", setup_id=orb_signal.metadata["setup_id"])
+    assert strategy._events[("2026-09-01", FUTURE, "CE")]["status"] == "EMITTED"
+
+
+def test_orb_retry_lifecycle_parity_and_shared_failure_clearing(
+    monkeypatch,
+) -> None:
+    """Retry matches normal lifecycle status and clears metadata on terminal failure."""
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    monkeypatch.setenv("ORB_BALANCED_RANGE_MAX_ATR", "2.0")
+    rows = _opening_rows()
+    rows.append(
+        _bar(
+            15,
+            open_=24_008.0,
+            high=24_034.0,
+            low=24_006.0,
+            close=24_030.0,
+            volume=3_000.0,
+        )
+    )
+    key = ("2026-09-01", FUTURE, "CE")
+    indicators = _base_indicators("CE", rows[-1]["timestamp"])
+    sibling_ce = CE[:-7] + "24100CE"
+    third_ce = CE[:-7] + "24150CE"
+
+    from nifty_scalper_bot.strategies import setup_lifecycle
+
+    registry = setup_lifecycle.SetupLifecycleRegistry()
+    monkeypatch.setattr(setup_lifecycle, "SETUP_LIFECYCLE", registry)
+    # Case 1: temporary stale context preserves retry; sibling success matches normal.
+    strat = _strategy({FUTURE: rows})
+    assert strat.generate_signal(CE, indicators, 1.79e308) is None
+    stale = {**indicators, "context_fresh": False}
+    assert strat.generate_signal(sibling_ce, stale, 50.0) is None
+    assert strat.last_no_vote_reason == "underlying_context_stale"
+    assert strat._events[key].get("contract_retry_bar_ts") == rows[-1]["timestamp"]
+    # Second untried contract also failing geometry stays tracked (per-symbol).
+    assert strat.generate_signal(sibling_ce, indicators, 1.79e308) is None
+    emitted = strat.generate_signal(third_ce, indicators, 50.0)
+    assert emitted is not None
+    assert strat._events[key]["status"] == "AWAITING_RETEST"
+    assert "contract_retry_bar_ts" not in strat._events[key]
+    strat.notify_entry_accepted("CE", setup_id=emitted.metadata["setup_id"])
+    assert strat._events[key]["status"] == "EMITTED"
+    accepted = registry.transition(
+        setup_lifecycle.SetupStage.BROKER_ACCEPTED,
+        strategy="ORBPro",
+        setup_id=emitted.metadata["setup_id"],
+        symbol=third_ce,
+        side="CE",
+    )
+    assert accepted is not None and accepted.stage == "BROKER_ACCEPTED"
+    assert accepted.symbol == third_ce
+    # Subsequent bar outside range sees the exact same terminal status as normal emit.
+    rows_next = [
+        *rows,
+        _bar(16, open_=24030, high=24035, low=24025, close=24032, volume=1000),
+    ]
+    strat._indicator_engine.rows_by_symbol[FUTURE] = rows_next
+    assert (
+        strat.generate_signal(
+            third_ce, _base_indicators("CE", rows_next[-1]["timestamp"]), 50.0
+        )
+        is None
+    )
+    assert strat.last_no_vote_reason == "orb_event_already_emitted"
+
+    # A slope conflict alone must neither emit nor consume this sibling.
+    retry = _strategy({FUTURE: rows})
+    assert retry.generate_signal(CE, indicators, 1.79e308) is None
+    opposing_slope = {**indicators, "futures_vwap_slope": -1.0}
+    assert retry.generate_signal(sibling_ce, opposing_slope, 50.0) is None
+    assert retry.last_no_vote_reason == "orb_futures_vwap_slope_not_aligned"
+    assert retry._events[key]["contract_retry_bar_ts"] == rows[-1]["timestamp"]
+    assert retry.generate_signal(sibling_ce, indicators, 50.0) is not None
+    assert retry.generate_signal(third_ce, indicators, 50.0) is None
+
+    # Failed breakout volume is terminal even with a simultaneous slope gap.
+    strat2 = _strategy({FUTURE: rows})
+    assert strat2.generate_signal(CE, indicators, 1.79e308) is None
+    strat2._events[key]["volume_ratio"] = 0.1
+    assert strat2.generate_signal(sibling_ce, opposing_slope, 50.0) is None
+    assert strat2.last_no_vote_reason == "orb_structural_contract_not_passed"
+    assert "contract_retry_bar_ts" not in strat2._events[key]
+    assert "contract_retry_branch" not in strat2._events[key]
+    assert strat2._events[key]["status"] == "INVALIDATED"

@@ -32,6 +32,8 @@ Runtime role:
   Supply SMC with the live decision time before it emits a trigger vote.
 Preserve per-strategy rejection evidence through the combiner and sample
   pre-invocation regime/direction denials through the same bounded no-vote path.
+- pop_pending_futures_gap_reasons drains coalesced strategy gap observations
+  for runner-owned history recovery, including when another strategy emits.
 - get_regime_hard_block_count exposes the existing cumulative option-evaluation
   safety vetoes for accurate, read-only runner interval summaries.
 - can_evaluate_verified_reversal exposes an opt-in evaluation-only capability;
@@ -1539,6 +1541,19 @@ class StrategyManager(_BaseStrategyManager):
             bucket[reason_key] = bucket.get(reason_key, 0) + 1
             total_bucket = self._strategy_no_vote_counts_total.setdefault(key, {})
             total_bucket[reason_key] = total_bucket.get(reason_key, 0) + 1
+            if reason_key in {
+                "orb_post_range_data_gap",
+                "futures_history_gap",
+                "session_open_anchor_missing",
+                "underlying_orb_not_ready",
+            }:
+                pending = getattr(self, "_pending_futures_gap_reasons", None)
+                if not isinstance(pending, set):
+                    pending = set()
+                    self._pending_futures_gap_reasons = pending
+                future = str((indicators or {}).get("active_futures_symbol") or "")
+                if future:
+                    pending.add((future, reason_key))
         if symbol is not None and indicators is not None:
             try:
                 record_strategy_rejection_sample(
@@ -1547,6 +1562,16 @@ class StrategyManager(_BaseStrategyManager):
                 )
             except Exception:  # noqa: BLE001
                 pass  # Research recording is never an entry gate.
+
+    def pop_pending_futures_gap_reasons(self) -> frozenset[tuple[str, str]]:
+        """Drain contract-scoped futures-gap no-votes even when another strategy emitted."""
+        with self._signal_observability_lock:
+            pending = getattr(self, "_pending_futures_gap_reasons", None)
+            if not isinstance(pending, set) or not pending:
+                return frozenset()
+            drained = frozenset(pending)
+            pending.clear()
+            return drained
 
     def get_signal_observability_snapshot(
         self, *, reset_window: bool = False
