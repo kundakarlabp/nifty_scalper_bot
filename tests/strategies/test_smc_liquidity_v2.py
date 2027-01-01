@@ -1534,12 +1534,12 @@ def test_live_smc_contract_invalidation_keeps_shared_lifecycle_open(
     assert original is not None
     shared_setup_id = original.metadata["setup_id"]
     shared_key = registry.key("SMC", shared_setup_id, "PE")
-    contract_key = registry.key("SMC", f"{shared_setup_id}:{PE}", "PE")
+    tracked_before = registry.snapshot()["tracked_count"]
 
-    # Breach on PE writes a terminal contract-scoped record only.
+    # Breach on PE must not create a second structural setup.
     assert strategy.generate_signal(PE, context, 131.55) is None
     assert strategy.last_no_vote_reason == "smc_pre_entry_premium_invalidated"
-    assert registry._records[contract_key].stage == SetupStage.INVALIDATED.value
+    assert registry.snapshot()["tracked_count"] == tracked_before
     assert registry._records[shared_key].stage != SetupStage.INVALIDATED.value
 
     # Healthy sibling retains identical setup identity and can advance shared lifecycle.
