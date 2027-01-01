@@ -1591,7 +1591,9 @@ def test_recovered_sweep_has_one_shared_lifecycle(monkeypatch):
 
 
 @pytest.mark.parametrize("age, recovered", [(300.0, True), (300.1, False)])
-def test_live_history_respects_decision_clock_before_arming(monkeypatch, age, recovered):
+def test_live_history_respects_decision_clock_before_arming(
+    monkeypatch, age, recovered
+):
     from nifty_scalper_bot.strategies import setup_lifecycle as sl
 
     registry = sl.SetupLifecycleRegistry()

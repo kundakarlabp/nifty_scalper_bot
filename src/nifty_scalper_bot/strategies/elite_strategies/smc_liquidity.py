@@ -1681,7 +1681,10 @@ class SMCStrategy(EliteStrategy):
                     metadata=metadata,
                 )
 
-            if is_live and observed_epoch - current_ts.timestamp() > max_age_minutes * 60:
+            if (
+                is_live
+                and observed_epoch - current_ts.timestamp() > max_age_minutes * 60
+            ):
                 self._no_vote("smc_stale_sweep_bar")
                 return None
             if current_sweep_diagnostics is None:
