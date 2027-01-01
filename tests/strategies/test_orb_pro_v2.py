@@ -1304,9 +1304,12 @@ def test_orb_momentum_rejection_uses_owning_stage(
         )
         is None
     )
-    assert observed[-1] == (expected_stage, expected_reason)
+    if expected_stage == "CONTRACT_REJECTED":
+        assert observed[-1] == ("CONFIRMING", "orb_momentum_confirmation")
+    else:
+        assert observed[-1] == (expected_stage, expected_reason)
     assert strategy._events[("2026-09-01", FUTURE, "CE")]["status"] == expected_stage
-    # Rejection remains terminal until price re-enters the opening range.
+    # The next completed bar closes any unused sibling retry.
     rows.append(_bar(16, open_=24_030.0, high=24_034.0, low=24_025.0, close=24_031.0))
     assert (
         strategy.generate_signal(
@@ -1315,6 +1318,7 @@ def test_orb_momentum_rejection_uses_owning_stage(
         is None
     )
     assert strategy.last_no_vote_reason == "orb_event_inactive"
+    assert observed[-1] == (expected_stage, expected_reason)
 
 
 def test_orb_immutable_breakout_volume_failure_remains_terminal(
@@ -1878,6 +1882,10 @@ def test_orb_retry_lifecycle_parity_and_shared_failure_clearing(
     sibling_ce = CE[:-7] + "24100CE"
     third_ce = CE[:-7] + "24150CE"
 
+    from nifty_scalper_bot.strategies import setup_lifecycle
+
+    registry = setup_lifecycle.SetupLifecycleRegistry()
+    monkeypatch.setattr(setup_lifecycle, "SETUP_LIFECYCLE", registry)
     # Case 1: temporary stale context preserves retry; sibling success matches normal.
     strat = _strategy({FUTURE: rows})
     assert strat.generate_signal(CE, indicators, 1.79e308) is None
@@ -1893,6 +1901,15 @@ def test_orb_retry_lifecycle_parity_and_shared_failure_clearing(
     assert "contract_retry_bar_ts" not in strat._events[key]
     strat.notify_entry_accepted("CE", setup_id=emitted.metadata["setup_id"])
     assert strat._events[key]["status"] == "EMITTED"
+    accepted = registry.transition(
+        setup_lifecycle.SetupStage.BROKER_ACCEPTED,
+        strategy="ORBPro",
+        setup_id=emitted.metadata["setup_id"],
+        symbol=third_ce,
+        side="CE",
+    )
+    assert accepted is not None and accepted.stage == "BROKER_ACCEPTED"
+    assert accepted.symbol == third_ce
     # Subsequent bar outside range sees the exact same terminal status as normal emit.
     rows_next = [
         *rows,

@@ -145,13 +145,15 @@ class ORBProStrategy(EliteStrategy):
         else:
             stage = SetupStage.CONTRACT_REJECTED
             reason = reason or "orb_signal_build_rejected"
-        if (
-            stage != SetupStage.CONTRACT_REJECTED
-            or reason != "orb_invalid_premium_stop_geometry"
-        ):
-            event.pop("contract_retry_bar_ts", None)
-            event.pop("contract_retry_branch", None)
         event["status"] = stage.value
+        if (
+            reason == "orb_invalid_premium_stop_geometry"
+            and "contract_retry_bar_ts" in event
+        ):
+            # Only this strike failed. The shared setup can still be accepted.
+            return
+        event.pop("contract_retry_bar_ts", None)
+        event.pop("contract_retry_branch", None)
         transition_setup(
             stage,
             strategy="ORBPro",
@@ -852,6 +854,30 @@ class ORBProStrategy(EliteStrategy):
         if snapshot is None:
             self._no_vote("underlying_orb_not_ready")
             return None
+        key = (str(snapshot["session_date"]), str(snapshot["symbol"]), side)
+        current_ts = snapshot["current_ts"]
+        pending = self._events.get(key)
+        if (
+            pending is not None
+            and pending.get("status") == "CONTRACT_REJECTED"
+            and "contract_retry_bar_ts" in pending
+            and current_ts > pending["contract_retry_bar_ts"]
+        ):
+            # No sibling succeeded before the retry bar closed. Attribute the
+            # rejection to a failed strike, never to the next bar's candidate.
+            pending.pop("contract_retry_bar_ts")
+            pending.pop("contract_retry_branch", None)
+            transition_setup(
+                SetupStage.CONTRACT_REJECTED,
+                strategy="ORBPro",
+                setup_id=(
+                    f"orbv2:{key[0]}:{key[1]}:{side}:"
+                    f"{pending['breakout_timestamp'].isoformat()}"
+                ),
+                symbol=min(pending["contract_rejected_symbols"]),
+                side=side,
+                reason="orb_invalid_premium_stop_geometry",
+            )
         if float(snapshot["minutes_after_range"]) > max(
             1.0, _env_float("ORB_MAX_ENTRY_MINUTES_AFTER_RANGE", 120.0)
         ):
@@ -876,8 +902,6 @@ class ORBProStrategy(EliteStrategy):
             self._no_vote("orb_post_range_data_gap")
             return None
 
-        key = (str(snapshot["session_date"]), str(snapshot["symbol"]), side)
-        current_ts = snapshot["current_ts"]
         last_bar = self._last_bar_by_key.get(key)
         contract_retry_branch: str | None = None
         if last_bar is not None and current_ts <= last_bar:
