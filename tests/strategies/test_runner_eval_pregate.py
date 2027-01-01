@@ -563,3 +563,66 @@ def test_selected_option_retries_on_guarded_pending_raw_trend_before_confirmatio
     assert not runner._direction_context_retry_due(OPTION)[
         "direction_context_retry_due"
     ]
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ("fresh", True),
+        ("stale", False),
+        ("no_depth", False),
+        ("crossed", False),
+        ("old_decision", False),
+        ("flow", False),
+        ("not_selected", False),
+        ("operator_interval", False),
+        ("ltp_only", False),
+    ],
+)
+def test_selected_book_retry(monkeypatch, change, expected):
+    runner = _runner()
+    manager = DirectionAwareStrategyManager()
+    runner._strategy_manager = manager
+    clock = [100.0]
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner.time.monotonic", lambda: clock[0]
+    )
+    monkeypatch.setattr(
+        "nifty_scalper_bot.strategies.runner.time.time", lambda: clock[0] + 900
+    )
+    monkeypatch.setenv("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", "true")
+    monkeypatch.setenv(
+        "RUNNER_EVAL_MIN_INTERVAL_MS", "4000" if change == "operator_interval" else "0"
+    )
+    runner._mark_symbol_eval_allowed(OPTION, bar_key="bar")
+    manager.decision = SimpleNamespace(
+        symbol=OPTION,
+        category="strategy_no_trigger",
+        blocked_at="strategy_structural_contract",
+        trigger_vote_count=1 if change == "flow" else 0,
+        created_ts=999.0 if change == "old_decision" else 1000.1,
+        strategy_reasons={
+            "VWAPPro": "vwap_context_native_executable_price_unconfirmed"
+        },
+    )
+    if change == "not_selected":
+        runner._active_selected_ce = None
+    book = {
+        "bid": 102.65,
+        "ask": 102.60 if change == "crossed" else 102.70,
+        "tradable_quote": True,
+        "source_timestamp_valid": True,
+        "depth_available": change != "no_depth",
+        "last_tick_ts_ms": 999000 if change == "stale" else 1003000,
+    }
+    runner._last_tick[OPTION] = book
+    tick = {"ltp": 102.65} if change == "ltp_only" else book
+    clock[0] = 102.9
+    assert runner._should_skip_symbol_eval(OPTION, tick, bar_key="bar")[0]
+    clock[0] = 103.1
+    skip, _, details = runner._should_skip_symbol_eval(OPTION, tick, bar_key="bar")
+    assert (not skip) is expected
+    assert ("vwap_price_retry" in details) is expected
+    if not skip:
+        runner._mark_symbol_eval_allowed(OPTION, bar_key="bar")
+        assert runner._should_skip_symbol_eval(OPTION, tick, bar_key="bar")[0]

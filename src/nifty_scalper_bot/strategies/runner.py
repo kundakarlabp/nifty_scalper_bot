@@ -7,6 +7,7 @@ Runtime role:
 - add_symbol returns false on denied admission without activating symbol state.
 - Receives DataHub or market-data callbacks and evaluates the active basket
   using cached bars, live quotes, readiness, regime, and quality gates.
+  A fresh selected book may advance a full VWAP recheck after a price-only hold.
   Preserves explicit non-tradability and authoritative depth evidence in
   the strategy snapshot; a valid-looking BBO cannot override a negative verdict.
 - Profiles slow tick stages without moving position protection off the ordered
@@ -12721,6 +12722,54 @@ class StrategyRunner:
                 continue
         return None
 
+    def _vwap_price_retry_reason(self, symbol: str) -> str | None:
+        """Schedule a full re-evaluation only on a newer, tradable selected book."""
+        if symbol not in (
+            getattr(self, "_active_selected_ce", None),
+            getattr(self, "_active_selected_pe", None),
+        ) or not _env_bool("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", True):
+            return None
+        getter = getattr(getattr(self, "_strategy_manager", None), "get_last_no_signal_decision", None)
+        if not callable(getter):
+            return None
+        decision = getter(symbol)
+        if (
+            getattr(decision, "symbol", None) != symbol
+            or getattr(decision, "category", None) != "strategy_no_trigger"
+            or getattr(decision, "trigger_vote_count", None) != 0
+            or getattr(decision, "blocked_at", None) not in {
+                "strategy_structural_contract", "generate_signal_no_signals"
+            }
+        ):
+            return None
+        reason = (getattr(decision, "strategy_reasons", None) or {}).get("VWAPPro")
+        if reason not in {
+            "vwap_trend_rebreak_bid_lost",
+            "vwap_trend_rebreak_ask_outside_band",
+            "vwap_context_native_executable_price_unconfirmed",
+            "vwap_context_native_ask_outside_band",
+        }:
+            return None
+        last = getattr(self, "_last_strategy_eval_wall_ts_by_symbol", {}).get(symbol)
+        created = getattr(decision, "created_ts", None)
+        if not last or not created or not 0 < last <= created:
+            return None
+        book = self._get_cached_quote_for_live_entry(symbol)
+        stamp = book.get("last_tick_ts_ms") or book.get("timestamp_ms")
+        now = time.time()
+        if (
+            not isinstance(stamp, (int, float))
+            or not created < stamp / 1000 <= now
+            or now - stamp / 1000 > 2.0
+            or book.get("tradable_quote") is not True
+            or book.get("source_timestamp_valid") is not True
+            or book.get("depth_available") is not True
+            or book.get("quote_depth_valid") is False
+        ):
+            return None
+        bid, ask, _, _ = _resolve_quote_bid_ask_spread(book)
+        return reason if bid and ask and 0 < bid < ask else None
+
     def _should_skip_symbol_eval(
         self,
         symbol: str,
@@ -12773,9 +12822,19 @@ class StrategyRunner:
             and elapsed < interval
             and not direction_retry["direction_context_retry_due"]
         ):
-            details["pregate_reason"] = "same_bar_periodic_eval_throttled"
-            self._bump_cpu_metric("skipped_by_eval_throttle")
-            return True, "same_bar_periodic_eval_throttled", details
+            retry = None
+            if (
+                elapsed >= max(3.0, env_min_ms / 1000.0)
+                and current_bar_key is not None
+                and details["data_phase"] == "LIVE"
+                and tick and self._tick_has_quote_update(tick)
+            ):
+                retry = self._vwap_price_retry_reason(symbol_norm)
+            if not retry:
+                details["pregate_reason"] = "same_bar_periodic_eval_throttled"
+                self._bump_cpu_metric("skipped_by_eval_throttle")
+                return True, "same_bar_periodic_eval_throttled", details
+            details["vwap_price_retry"] = retry
         if (
             last_bar_key == current_bar_key
             and last_eval_at > 0
@@ -12815,6 +12874,11 @@ class StrategyRunner:
             details["pregate_reason"] = "eval_capped_far_strike"
             self._bump_cpu_metric("skipped_by_option_cap")
             return True, "eval_capped_far_strike", details
+        if details.get("vwap_price_retry"):
+            self._logger.info(
+                "VWAP_PRICE_REEVALUATION symbol=%s previous_reason=%s elapsed_s=%.3f quote_version=%s",
+                symbol_norm, details["vwap_price_retry"], elapsed, details["quote_update_version"],
+            )
         self._bump_cpu_metric("evaluated_symbols")
         return False, "ok", details
 

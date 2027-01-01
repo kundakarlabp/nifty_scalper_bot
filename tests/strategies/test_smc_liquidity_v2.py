@@ -1588,3 +1588,25 @@ def test_recovered_sweep_has_one_shared_lifecycle(monkeypatch):
     assert record["setup_id"] == strategy._setup_id(FUTURES, "CE", sweep["timestamp"])
     assert record["stage"] == "CONFIRMING"
     assert record["transitions"] == 2
+
+
+@pytest.mark.parametrize("age, recovered", [(300.0, True), (300.1, False)])
+def test_live_history_respects_decision_clock_before_arming(monkeypatch, age, recovered):
+    from nifty_scalper_bot.strategies import setup_lifecycle as sl
+
+    registry = sl.SetupLifecycleRegistry()
+    monkeypatch.setattr(sl, "SETUP_LIFECYCLE", registry)
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("SMC_CONFIRMATION_MAX_MINUTES", "10")
+    rows = _base_rows()
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2400)
+    rows.append(sweep)
+    rows.append(_bar(31, open_=23984, high=23990, low=23982, close=23986, volume=2100))
+    strategy = _strategy(rows)
+    ctx = _indicators(
+        latest_bar_ts=rows[-1]["timestamp"],
+        smc_evaluation_epoch=sweep["timestamp"].timestamp() + age,
+    )
+    assert strategy.generate_signal(CE, ctx, 102.0) is None
+    assert ((FUTURES, "CE") in strategy._events) is recovered
+    assert registry.snapshot()["tracked_count"] == int(recovered)
