@@ -171,7 +171,7 @@ class ExecutionPolicy:
         base = self.max_spread_pct
         upper = symbol.upper()
         is_option = upper.endswith("CE") or upper.endswith("PE")
-        if not is_option:
+        if not is_option or base is None:
             return base
         try:
             atm_limit = parse_float_env(os.getenv("OPTION_EXEC_MAX_SPREAD_ATM_PCT"), 0.03)
@@ -188,7 +188,7 @@ class ExecutionPolicy:
         if emergency_exit:
             return float(hard_cap)
         # Tier settings must never widen a tighter entry limit.
-        base = min(0.0075, base if base is not None else 0.0075)
+        base = min(0.0075, base)
         reference = float(last_price or mid or 0.0)
         if reference > 0 and reference <= low_premium_cutoff:
             return min(base, low_premium_limit, hard_cap)
