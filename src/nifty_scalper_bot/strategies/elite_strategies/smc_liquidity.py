@@ -1145,21 +1145,24 @@ class SMCStrategy(EliteStrategy):
                 if is_live and first_vote is not None:
                     first_premium, first_risk = first_vote
                     if first_risk > 0 and current_price <= first_premium - first_risk:
-                        # Scope the terminal observability record to this option
-                        # contract so sibling strikes keep the shared lifecycle open.
+                        # Record a contract rejection without creating a second
+                        # structural lifecycle identity for the same sweep.
                         shared_id = self._setup_id(
                             underlying_symbol,
                             event["side"],
                             event["sweep_ts"],
                         )
-                        contract_setup_id = f"{shared_id}:{symbol}"
-                        transition_setup(
-                            SetupStage.INVALIDATED,
-                            strategy="SMC",
-                            setup_id=contract_setup_id,
-                            symbol=symbol,
-                            side=str(event["side"]),
-                            reason="smc_pre_entry_premium_invalidated",
+                        LOGGER.info(
+                            "SMC_CONTRACT_INVALIDATED setup_id=%s symbol=%s reason=%s",
+                            shared_id,
+                            symbol,
+                            "smc_pre_entry_premium_invalidated",
+                            extra={
+                                "event": "SMC_CONTRACT_INVALIDATED",
+                                "setup_id": shared_id,
+                                "symbol": symbol,
+                                "reason": "smc_pre_entry_premium_invalidated",
+                            },
                         )
                         invalidated_symbols.add(symbol)
                         self._no_vote("smc_pre_entry_premium_invalidated")
