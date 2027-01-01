@@ -41,7 +41,9 @@ def test_build_plan_rejects_wide_spread() -> None:
         policy.build_plan("TEST", "SELL")
 
 
-def test_option_tier_cannot_widen_entry_or_apply_entry_cap_to_emergency_exit(monkeypatch) -> None:
+def test_option_tier_cannot_widen_entry_or_apply_entry_cap_to_emergency_exit(
+    monkeypatch,
+) -> None:
     monkeypatch.setenv("OPTION_EXEC_MAX_SPREAD_ATM_PCT", "0.03")
     monkeypatch.setenv("OPTION_EXEC_MAX_SPREAD_LOW_PREMIUM_PCT", "0.06")
     monkeypatch.setenv("OPTION_EXEC_MAX_SPREAD_HARD_CAP_PCT", "0.10")
@@ -73,7 +75,9 @@ def test_execution_policy_keeps_strict_index_spread(monkeypatch) -> None:
         policy.build_plan("NSE:NIFTY", "BUY")
 
 
-@pytest.mark.parametrize("points, expected", [("30", 0.0075), ("0.4", 0.004), ("0", 0.0075)])
+@pytest.mark.parametrize(
+    "points, expected", [("30", 0.0075), ("0.4", 0.004), ("0", 0.0075)]
+)
 def test_manager_normalizes_spread_once(monkeypatch, points, expected):
     import logging
     from types import SimpleNamespace

@@ -104,12 +104,16 @@ class ExecutionPolicy:
         last_price = _first_float(quote, "ltp", "last_price", "close") or 0.0
 
         option = normalized.upper().endswith(("CE", "PE"))
-        if option and not emergency_exit and (
-            bid is None
-            or ask is None
-            or not math.isfinite(bid)
-            or not math.isfinite(ask)
-            or not 0 < bid < ask
+        if (
+            option
+            and not emergency_exit
+            and (
+                bid is None
+                or ask is None
+                or not math.isfinite(bid)
+                or not math.isfinite(ask)
+                or not 0 < bid < ask
+            )
         ):
             raise OrderPlacementError("Invalid option entry bid/ask")
 
@@ -157,7 +161,12 @@ class ExecutionPolicy:
         )
 
     def _effective_max_spread_pct(
-        self, symbol: str, last_price: float, mid: float, *, emergency_exit: bool = False
+        self,
+        symbol: str,
+        last_price: float,
+        mid: float,
+        *,
+        emergency_exit: bool = False,
     ) -> float | None:
         base = self.max_spread_pct
         upper = symbol.upper()
