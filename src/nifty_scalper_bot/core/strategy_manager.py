@@ -1551,7 +1551,9 @@ class StrategyManager(_BaseStrategyManager):
                 if not isinstance(pending, set):
                     pending = set()
                     self._pending_futures_gap_reasons = pending
-                pending.add(reason_key)
+                future = str((indicators or {}).get("active_futures_symbol") or "")
+                if future:
+                    pending.add((future, reason_key))
         if symbol is not None and indicators is not None:
             try:
                 record_strategy_rejection_sample(
@@ -1561,8 +1563,8 @@ class StrategyManager(_BaseStrategyManager):
             except Exception:  # noqa: BLE001
                 pass  # Research recording is never an entry gate.
 
-    def pop_pending_futures_gap_reasons(self) -> frozenset[str]:
-        """Drain futures-gap no-votes observed even when another strategy emitted."""
+    def pop_pending_futures_gap_reasons(self) -> frozenset[tuple[str, str]]:
+        """Drain contract-scoped futures-gap no-votes even when another strategy emitted."""
         with self._signal_observability_lock:
             pending = getattr(self, "_pending_futures_gap_reasons", None)
             if not isinstance(pending, set) or not pending:
