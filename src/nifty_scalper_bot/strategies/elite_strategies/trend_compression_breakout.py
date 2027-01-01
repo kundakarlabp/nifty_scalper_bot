@@ -7,7 +7,8 @@ LIVE uses the common execution mode and requires the distinct completed
 retest, fresh rebreak and ordinary executable quote checks. The isolated
 retest replay uses the same decision policy. Both retain breakout identity.
 Safety: No broker access, second classifier, subscriptions or exit owner.
-Deduplicate completed bars by timestamp (failing closed on conflicting OHLCV),
+Deduplicate completed bars by timestamp (failing closed on conflicting OHLCV
+within the active causal decision window and logging out-of-window conflicts),
 fetch bounded headroom above the active window, and retain bounded accepted
 setup IDs while OrderManager remains the durable restart-safe dedup owner.
 Record bounded predicate failures for rejection diagnostics only.
@@ -45,7 +46,9 @@ from nifty_scalper_bot.strategies.elite_strategies.orb_pro import (
     _coerce_datetime,
     _safe_float,
 )
+from nifty_scalper_bot.utils.logging import get_logger, log_throttled
 
+LOGGER = get_logger(__name__)
 _IST = ZoneInfo("Asia/Kolkata")
 
 
@@ -373,6 +376,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         # without truncating a valid contiguous window.
         fetch_count = required_bars + 8
         distinct_by_ts: dict[datetime, dict[str, Any]] = {}
+        conflicting_ts: set[datetime] = set()
         history = self._indicator_engine.get_history(
             future, count=fetch_count, field="bars"
         )
@@ -410,14 +414,28 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
                     existing["volume"],
                 )
                 if ohlcv != prev_ohlcv:
-                    self._no_vote("trend_compression_conflicting_bar")
-                    return None
+                    conflicting_ts.add(stamp)
                 continue
             distinct_by_ts[stamp] = row
-        rows = [distinct_by_ts[ts] for ts in sorted(distinct_by_ts)]
-        if not rows or rows[-1]["timestamp"] != anchor:
+        ordered_ts = sorted(distinct_by_ts)
+        if not ordered_ts or ordered_ts[-1] != anchor:
             return None
-        rows = rows[-required_bars:]
+        window_ts = ordered_ts[-required_bars:]
+        window_conflicts = conflicting_ts.intersection(window_ts)
+        if window_conflicts:
+            self._no_vote("trend_compression_conflicting_bar")
+            return None
+        out_of_window_conflicts = conflicting_ts.difference(window_ts)
+        if out_of_window_conflicts:
+            log_throttled(
+                LOGGER,
+                f"tcb_out_of_window_bar_conflict:{future}",
+                "TCB_OUT_OF_WINDOW_BAR_CONFLICT symbol=%s count=%s",
+                future,
+                len(out_of_window_conflicts),
+                interval_sec=60.0,
+            )
+        rows = [distinct_by_ts[ts] for ts in window_ts]
         first = rows[0]["timestamp"].astimezone(_IST)
         if first.hour * 60 + first.minute < 9 * 60 + 15:
             return None

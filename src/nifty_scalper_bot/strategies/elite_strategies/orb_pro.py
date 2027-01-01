@@ -12,8 +12,9 @@ Responsibilities:
   structural/retest thresholds remain separately configured and binding.
 - Re-evaluate a dynamic futures-VWAP slope conflict on the same completed
   retest candle without reviving permanently invalid breakouts.
-- Preserve a valid underlying breakout for one same-bar sibling-contract retry
-  when an earlier option fails only contract-local premium geometry.
+- Preserve a valid underlying breakout for same-bar retries across previously
+  untried sibling contracts when an earlier option fails only contract-local
+  premium geometry, until one contract emits or a terminal failure occurs.
 
 Boundaries: No spot-volume proxy, option-led direction, or future-candle access.
 Safety: Missing data fail closed; immutable breakout failures remain terminal.
@@ -144,6 +145,12 @@ class ORBProStrategy(EliteStrategy):
         else:
             stage = SetupStage.CONTRACT_REJECTED
             reason = reason or "orb_signal_build_rejected"
+        if (
+            stage != SetupStage.CONTRACT_REJECTED
+            or reason != "orb_invalid_premium_stop_geometry"
+        ):
+            event.pop("contract_retry_bar_ts", None)
+            event.pop("contract_retry_branch", None)
         event["status"] = stage.value
         transition_setup(
             stage,
@@ -983,6 +990,8 @@ class ORBProStrategy(EliteStrategy):
             "CONTRACT_REJECTED",
             "CONTEXT_VETOED",
         }:
+            event.pop("contract_retry_bar_ts", None)
+            event.pop("contract_retry_branch", None)
             # A completed return inside the opening range releases this
             # terminal event even if option evaluation skipped that bar.
             # Start after the prior evaluation and original breakout; never

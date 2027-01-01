@@ -1501,3 +1501,66 @@ def test_live_smc_unseen_sibling_can_evaluate_after_first_option_invalidates(
     assert sibling is not None
     assert sibling.metadata["setup_id"] == original.metadata["setup_id"]
     assert sibling.metadata["sweep_timestamp"] == original.metadata["sweep_timestamp"]
+
+
+def test_live_smc_contract_invalidation_keeps_shared_lifecycle_open(
+    monkeypatch,
+) -> None:
+    """Breached PE must not poison the shared SETUP_LIFECYCLE record for siblings."""
+    from nifty_scalper_bot.strategies import setup_lifecycle as sl_mod
+    from nifty_scalper_bot.strategies.setup_lifecycle import (
+        SetupLifecycleRegistry,
+        SetupStage,
+        transition_setup,
+    )
+
+    registry = SetupLifecycleRegistry()
+    monkeypatch.setattr(sl_mod, "SETUP_LIFECYCLE", registry)
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    rows = _base_rows()
+    rows.append(_bar(30, open_=24012, high=24027, low=24009, close=24017, volume=2400))
+    strategy = _strategy(rows)
+    assert (
+        strategy.generate_signal(
+            PE, _indicators("PE", latest_bar_ts=rows[-1]["timestamp"]), 138.60
+        )
+        is None
+    )
+    rows.append(_bar(31, open_=24017, high=24019, low=23999, close=24001, volume=2200))
+    context = _indicators("PE", latest_bar_ts=rows[-1]["timestamp"])
+    rotated_pe = "NFO:NIFTY2690324050PE"
+
+    original = strategy.generate_signal(PE, context, 138.60)
+    assert original is not None
+    shared_setup_id = original.metadata["setup_id"]
+    shared_key = registry.key("SMC", shared_setup_id, "PE")
+    contract_key = registry.key("SMC", f"{shared_setup_id}:{PE}", "PE")
+
+    # Breach on PE writes a terminal contract-scoped record only.
+    assert strategy.generate_signal(PE, context, 131.55) is None
+    assert strategy.last_no_vote_reason == "smc_pre_entry_premium_invalidated"
+    assert registry._records[contract_key].stage == SetupStage.INVALIDATED.value
+    assert registry._records[shared_key].stage != SetupStage.INVALIDATED.value
+
+    # Healthy sibling retains identical setup identity and can advance shared lifecycle.
+    sibling = strategy.generate_signal(rotated_pe, context, 145.00)
+    assert sibling is not None
+    assert sibling.metadata["setup_id"] == shared_setup_id
+    assert sibling.deterministic_id == original.deterministic_id
+    transition_setup(
+        SetupStage.BROKER_ACCEPTED,
+        strategy="SMC",
+        setup_id=shared_setup_id,
+        symbol=rotated_pe,
+        side="PE",
+        reason="accepted",
+    )
+    assert registry._records[shared_key].stage == SetupStage.BROKER_ACCEPTED.value
+
+    # Original sweep age still governs expiry even after rotating strikes.
+    expired_ctx = _indicators(
+        "PE", latest_bar_ts=rows[-1]["timestamp"] + timedelta(minutes=6)
+    )
+    rows.append(_bar(37, open_=24001, high=24005, low=23998, close=24000, volume=1000))
+    assert strategy.generate_signal(rotated_pe, expired_ctx, 145.00) is None
+    assert strategy.last_no_vote_reason == "smc_sweep_expired"

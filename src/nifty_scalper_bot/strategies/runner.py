@@ -7069,26 +7069,51 @@ class StrategyRunner:
 
     def _maybe_schedule_futures_session_gap_recovery(
         self,
-        decision: Any,
+        decision: Any = None,
         *,
+        extra_reasons: Iterable[str] | None = None,
         now: float | None = None,
+        now_dt: datetime | None = None,
     ) -> bool:
         """Schedule canonical futures gap recovery when strategy no-votes report a gap."""
         futures_symbol = normalize_symbol(
             str(getattr(self, "_active_futures_symbol", "") or "")
         )
-        if not futures_symbol or decision is None:
+        if not futures_symbol:
             return False
-        counts = getattr(decision, "no_vote_reason_counts", None) or {}
-        strat_reasons = getattr(decision, "strategy_reasons", None) or {}
-        reasons = {
-            str(r) for r, c in counts.items() if c
-        } | {str(r) for r in strat_reasons.values() if r}
+        counts = (
+            getattr(decision, "no_vote_reason_counts", None) or {}
+            if decision is not None
+            else {}
+        )
+        strat_reasons = (
+            getattr(decision, "strategy_reasons", None) or {}
+            if decision is not None
+            else {}
+        )
+        reasons = {str(r) for r, c in counts.items() if c} | {
+            str(r) for r in strat_reasons.values() if r
+        }
+        if extra_reasons:
+            reasons.update(str(r) for r in extra_reasons if r)
+        if not reasons:
+            return False
         gap_reasons = {
             "orb_post_range_data_gap",
             "futures_history_gap",
             "session_open_anchor_missing",
         }
+        if not (reasons & gap_reasons) and "underlying_orb_not_ready" not in reasons:
+            return False
+        # Check throttle before any history scan so hot-path ticks stay O(1).
+        current_now = time.monotonic() if now is None else float(now)
+        throttle_map = getattr(self, "_futures_gap_recovery_requested_at", None)
+        if not isinstance(throttle_map, dict):
+            throttle_map = {}
+            self._futures_gap_recovery_requested_at = throttle_map
+        last_requested = throttle_map.get(futures_symbol)
+        if last_requested is not None and current_now - float(last_requested) < 60.0:
+            return False
         has_gap = bool(reasons & gap_reasons)
         if not has_gap and "underlying_orb_not_ready" in reasons:
             engine = getattr(self, "_indicator_engine", None)
@@ -7098,9 +7123,23 @@ class StrategyRunner:
                     raw_bars = getter(futures_symbol, count=400, field="bars") or ()
                 except TypeError:
                     raw_bars = getter(futures_symbol) or ()
-                except Exception:  # noqa: BLE001 - diagnostic gap check
+                except (ValueError, KeyError, AttributeError) as exc:
+                    log_throttled(
+                        getattr(self, "_logger", logging.getLogger(__name__)),
+                        f"futures_gap_check_failed:{futures_symbol}",
+                        "FUTURES_GAP_CHECK_FAILED symbol=%s error=%s",
+                        futures_symbol,
+                        exc,
+                        interval_sec=60.0,
+                        level=logging.DEBUG,
+                    )
                     raw_bars = ()
                 ist = ZoneInfo("Asia/Kolkata")
+                reference_ist = (
+                    now_dt.astimezone(ist)
+                    if now_dt is not None and now_dt.tzinfo is not None
+                    else datetime.now(ist)
+                )
                 stamps: list[datetime] = []
                 for row in raw_bars:
                     if not isinstance(row, Mapping) or row.get("is_complete") is False:
@@ -7111,12 +7150,19 @@ class StrategyRunner:
                 if stamps:
                     latest_utc = max(stamps)
                     latest_ist = latest_utc.astimezone(ist)
-                    session_open_ist = latest_ist.replace(
+                    session_open_ist = reference_ist.replace(
                         hour=9, minute=15, second=0, microsecond=0
                     )
-                    if latest_ist >= session_open_ist + timedelta(minutes=15):
+                    # Ignore stale previous-session bars instead of confusing them
+                    # with today's opening range.
+                    if (
+                        latest_ist.date() == reference_ist.date()
+                        and latest_ist >= session_open_ist + timedelta(minutes=15)
+                    ):
                         session_open_utc = session_open_ist.astimezone(timezone.utc)
-                        present = {s for s in stamps if session_open_utc <= s <= latest_utc}
+                        present = {
+                            s for s in stamps if session_open_utc <= s <= latest_utc
+                        }
                         expected_minutes = int(
                             (latest_utc - session_open_utc).total_seconds() // 60
                         )
@@ -7127,16 +7173,10 @@ class StrategyRunner:
                             has_gap = True
         if not has_gap:
             return False
-        current_now = time.monotonic() if now is None else float(now)
-        throttle_map = getattr(self, "_futures_gap_recovery_requested_at", None)
-        if not isinstance(throttle_map, dict):
-            throttle_map = {}
-            self._futures_gap_recovery_requested_at = throttle_map
-        last_requested = throttle_map.get(futures_symbol)
-        if last_requested is not None and current_now - float(last_requested) < 60.0:
-            return False
+        # Record cooldown even if scheduling fails so errors cannot storm REST.
+        throttle_map[futures_symbol] = current_now
         required = int(self._required_bars_for_symbol(futures_symbol))
-        scheduled = bool(
+        return bool(
             self._schedule_runtime_history_ensure(
                 futures_symbol,
                 role="futures_context",
@@ -7146,9 +7186,6 @@ class StrategyRunner:
                 target_bars=max(required, 375),
             )
         )
-        if scheduled:
-            throttle_map[futures_symbol] = current_now
-        return scheduled
 
     def _emit_composite_reports(self) -> None:
         """Emit periodic system/strategy aggregate logs. Args: none; Returns: none; Raises: none."""
@@ -17620,6 +17657,17 @@ class StrategyRunner:
                             price,
                             trace_id=trace_id,
                         )
+                        pop_gap_reasons = getattr(
+                            self._strategy_manager,
+                            "pop_pending_futures_gap_reasons",
+                            None,
+                        )
+                        if callable(pop_gap_reasons):
+                            pending_gap_reasons = pop_gap_reasons()
+                            if pending_gap_reasons:
+                                self._maybe_schedule_futures_session_gap_recovery(
+                                    extra_reasons=pending_gap_reasons
+                                )
                         if (
                             signal is not None
                             and route == EntryEvaluationRoute.OPTION_CANDIDATE
@@ -17712,9 +17760,16 @@ class StrategyRunner:
                                     interval_sec=30.0,
                                     level=logging.INFO,
                                 )
-                                self._maybe_schedule_futures_session_gap_recovery(
-                                    decision
-                                )
+                                if not callable(
+                                    getattr(
+                                        self._strategy_manager,
+                                        "pop_pending_futures_gap_reasons",
+                                        None,
+                                    )
+                                ):
+                                    self._maybe_schedule_futures_session_gap_recovery(
+                                        decision
+                                    )
                         # Count successful StrategyManager calls separately from
                         # entry-worker completions (which can return at a pre-gate).
                         if (

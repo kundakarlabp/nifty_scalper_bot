@@ -726,13 +726,14 @@ def test_smc_source_closes_lifecycle_at_expiry_invalidation_pops() -> None:
         assert "self._events.pop(event_key, None)" in window
         assert "_terminalize_setup(" in window
         assert stage in window
-    # Contract-local premium breach closes that contract's lifecycle without
-    # deleting the shared underlying sweep for healthy sibling strikes.
+    # Contract-local premium breach closes a contract-scoped lifecycle record
+    # without deleting the shared underlying sweep or poisoning its lifecycle.
     prem_idx = source.rindex('self._no_vote("smc_pre_entry_premium_invalidated")')
-    prem_window = source[max(0, prem_idx - 520) : prem_idx]
+    prem_window = source[max(0, prem_idx - 720) : prem_idx]
     assert "self._events.pop(event_key, None)" not in prem_window
     assert "invalidated_symbols.add(symbol)" in prem_window
-    assert "_terminalize_setup(" in prem_window
+    assert "transition_setup(" in prem_window
+    assert "contract_setup_id" in prem_window
     assert "SetupStage.INVALIDATED" in prem_window
 
 

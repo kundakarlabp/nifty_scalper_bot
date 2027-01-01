@@ -1145,11 +1145,20 @@ class SMCStrategy(EliteStrategy):
                 if is_live and first_vote is not None:
                     first_premium, first_risk = first_vote
                     if first_risk > 0 and current_price <= first_premium - first_risk:
-                        self._terminalize_setup(
-                            event_key,
-                            event,
+                        # Scope the terminal observability record to this option
+                        # contract so sibling strikes keep the shared lifecycle open.
+                        shared_id = self._setup_id(
+                            underlying_symbol,
+                            event["side"],
+                            event["sweep_ts"],
+                        )
+                        contract_setup_id = f"{shared_id}:{symbol}"
+                        transition_setup(
+                            SetupStage.INVALIDATED,
+                            strategy="SMC",
+                            setup_id=contract_setup_id,
                             symbol=symbol,
-                            stage=SetupStage.INVALIDATED,
+                            side=str(event["side"]),
                             reason="smc_pre_entry_premium_invalidated",
                         )
                         invalidated_symbols.add(symbol)
