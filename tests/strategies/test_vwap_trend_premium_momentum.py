@@ -1104,6 +1104,8 @@ def test_strict_continuation_rejects_no_breakout(monkeypatch):
     assert diagnostic["breakout_structure"] is False
     assert diagnostic["fresh_breakout"] is False
     assert "close=" in message and "prior_high=" in message
+    assert diagnostic["first_failure"] == "prior_high_not_broken"
+    assert "bid=" in message and "ask=" in message
 
 
 def test_strict_continuation_rejects_range_regime(monkeypatch):

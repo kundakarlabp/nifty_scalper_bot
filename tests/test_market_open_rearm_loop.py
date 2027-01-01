@@ -198,3 +198,28 @@ async def test_rearm_loop_state_updates(monkeypatch: pytest.MonkeyPatch) -> None
     assert ctx.live_orders_armed is False
     assert ctx.trading_ready is False
     assert ctx.readiness_mode == 'DATA_WARMUP'
+
+
+@pytest.mark.asyncio
+async def test_preopen_rechecks_funds_without_arming(monkeypatch):
+    sleeps = []
+    refreshes = []
+
+    async def pause(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise asyncio.CancelledError
+
+    async def refresh(ctx):
+        refreshes.append(ctx)
+
+    monkeypatch.setattr(app.asyncio, "sleep", pause)
+    monkeypatch.setattr(app, "get_market_state", lambda: app.MarketState.PREOPEN)
+    monkeypatch.setattr(app, "_refresh_broker_funds_for_rearm", refresh)
+    ctx = SimpleNamespace(settings=SimpleNamespace(execution_mode="LIVE"))
+    with pytest.raises(asyncio.CancelledError):
+        await app._live_readiness_rearm_loop(ctx)
+    assert sleeps == [30.0, 30.0]
+    assert refreshes == [ctx]
+    assert not ctx.live_orders_armed
+    assert not ctx.trading_ready

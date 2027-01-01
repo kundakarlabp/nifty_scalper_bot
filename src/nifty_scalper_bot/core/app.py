@@ -6,6 +6,7 @@ Runtime role:
 - Owns the startup sequence: broker auth, instrument load, subsystem bring-up,
   the data-hydration/readiness pipeline, and the live-arming gate.
   Preserves typed authentication failure before resolving LIVE capital.
+  Preopen recovery verifies funds only and cannot authorize entries.
 - Owns and stops periodic readiness and broker reconciliation tasks before
   tearing down the runner and market data; off-market reconciliation sleep
   is capped at the next NSE opening boundary.
@@ -5809,15 +5810,13 @@ def initialize_components(settings: Settings | None = None) -> BotContext:
         available_balance = broker_client.get_available_balance(segment=margin_segment)
     except BrokerAuthenticationError as exc:
         LOGGER.error(
-            "BROKER_AUTH_INVALID_AT_STARTUP reason_code=%s reason=%s",
+            "BROKER_AUTH_INVALID_AT_STARTUP reason_code=%s "
+            "action=verify_zerodha_session_in_admin",
             _startup_auth_reason_code(str(exc)),
-            str(exc),
             extra={
                 "event": "BROKER_AUTH_INVALID_AT_STARTUP",
                 "segment": margin_segment,
-                "error": str(exc),
             },
-            exc_info=exc,
         )
         startup_broker_auth_error = str(exc)
         startup_balance_error = str(exc)
@@ -9313,9 +9312,14 @@ async def _live_readiness_rearm_loop(ctx: BotContext) -> None:
             if configured_mode != "LIVE":
                 continue
             try:
-                market_open_now = get_market_state() == MarketState.OPEN
+                market_state = get_market_state()
             except Exception:
-                market_open_now = False
+                market_state = MarketState.CLOSED
+            if market_state == MarketState.PREOPEN:
+                # Never arm or rotate credentials during the preopen session.
+                await _refresh_broker_funds_for_rearm(ctx)
+                continue
+            market_open_now = market_state == MarketState.OPEN
             if market_open_now:
                 LOGGER.debug("LIVE_READINESS_REARM_CHECK")
             if not market_open_now:
@@ -9327,6 +9331,9 @@ async def _live_readiness_rearm_loop(ctx: BotContext) -> None:
                         os.getenv("POST_MARKET_REARM_INTERVAL_SECONDS"), 300.0
                     ),
                 )
+                now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+                until_open = (_next_nse_open_after(now_ist) - now_ist).total_seconds()
+                post_close = min(post_close, max(interval_seconds, until_open))
                 if not rearm_sleep_logged:
                     rearm_sleep_logged = True
                     LOGGER.info(

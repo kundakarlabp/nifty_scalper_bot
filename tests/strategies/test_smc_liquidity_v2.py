@@ -1356,6 +1356,9 @@ def test_live_smc_rotation_keeps_opposing_context_veto(monkeypatch) -> None:
     )
     assert strategy.generate_signal(rotated, opposite, 138.60) is None
     assert strategy.last_no_vote_reason == "smc_direction_conflict"
+    fresh = _indicators(latest_bar_ts=confirm["timestamp"])
+    assert strategy.generate_signal(CE, fresh, 138.60) is None
+    assert (FUTURES, "CE") not in strategy._events
 
 
 def test_live_smc_rotated_option_cannot_rescue_invalidated_sweep(monkeypatch) -> None:
@@ -1564,3 +1567,24 @@ def test_live_smc_contract_invalidation_keeps_shared_lifecycle_open(
     rows.append(_bar(37, open_=24001, high=24005, low=23998, close=24000, volume=1000))
     assert strategy.generate_signal(rotated_pe, expired_ctx, 145.00) is None
     assert strategy.last_no_vote_reason == "smc_sweep_expired"
+
+
+def test_recovered_sweep_has_one_shared_lifecycle(monkeypatch):
+    from nifty_scalper_bot.strategies import setup_lifecycle as sl
+
+    registry = sl.SetupLifecycleRegistry()
+    monkeypatch.setattr(sl, "SETUP_LIFECYCLE", registry)
+    monkeypatch.setenv("EXECUTION_MODE", "SHADOW")
+    rows = _base_rows()
+    sweep = _bar(30, open_=23988, high=23991, low=23974, close=23984, volume=2400)
+    rows.append(sweep)
+    rows.append(_bar(31, open_=23984, high=23990, low=23982, close=23986, volume=2100))
+    strategy = _strategy(rows)
+    ctx = _indicators(latest_bar_ts=rows[-1]["timestamp"])
+    for _ in range(2):
+        assert strategy.generate_signal(CE, ctx, 102.0) is None
+    assert strategy._events[(FUTURES, "CE")]["recovered_from_history"]
+    (record,) = registry.snapshot()["active"]
+    assert record["setup_id"] == strategy._setup_id(FUTURES, "CE", sweep["timestamp"])
+    assert record["stage"] == "CONFIRMING"
+    assert record["transitions"] == 2
