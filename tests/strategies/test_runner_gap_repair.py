@@ -614,10 +614,14 @@ def test_pending_gap_reasons_survive_winning_strategy_signal() -> None:
     sm._signal_observability_lock = threading.RLock()
     sm._strategy_no_vote_counts_window = {}
     sm._strategy_no_vote_counts_total = {}
-    sm._record_strategy_no_vote_observability("ORBPro", "orb_post_range_data_gap")
+    sm._record_strategy_no_vote_observability(
+        "ORBPro",
+        "orb_post_range_data_gap",
+        indicators={"active_futures_symbol": "NFO:NIFTY26DECFUT"},
+    )
 
     drained = sm.pop_pending_futures_gap_reasons()
-    assert drained == frozenset({"orb_post_range_data_gap"})
+    assert drained == frozenset({("NFO:NIFTY26DECFUT", "orb_post_range_data_gap")})
     assert sm.pop_pending_futures_gap_reasons() == frozenset()
 
     runner = StrategyRunner.__new__(StrategyRunner)
@@ -627,7 +631,7 @@ def test_pending_gap_reasons_survive_winning_strategy_signal() -> None:
     calls: list[dict[str, object]] = []
     runner._schedule_runtime_history_ensure = lambda *_a, **k: calls.append(k) or True
     assert runner._maybe_schedule_futures_session_gap_recovery(
-        extra_reasons=drained, now=100.0
+        extra_reasons=(reason for _, reason in drained), now=100.0
     )
     assert len(calls) == 1
     assert calls[0]["reason"] == "recovery_gap_fill"
@@ -741,3 +745,38 @@ def test_internal_futures_gap_forces_recovery_and_restores_orb(monkeypatch) -> N
     recovered = orb.generate_signal(ce, indicators, 50.0)
     assert recovered is not None
     assert recovered.metadata["entry_branch"] == "momentum"
+
+
+def test_negative_gap_scan_throttled_without_blocking_confirmed_gap() -> None:
+    from types import SimpleNamespace
+
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+    scans = []
+    runner._indicator_engine = SimpleNamespace(
+        get_history=lambda *_a, **_k: scans.append(True) or []
+    )
+    runner._schedule_runtime_history_ensure = lambda *_a, **_k: True
+    for now in (100.0, 101.0):
+        assert not runner._maybe_schedule_futures_session_gap_recovery(
+            extra_reasons={"underlying_orb_not_ready"}, now=now
+        )
+    assert len(scans) == 1
+    assert runner._maybe_schedule_futures_session_gap_recovery(
+        extra_reasons={"orb_post_range_data_gap"}, now=102.0
+    )
+
+
+def test_gap_scheduler_exception_is_nonfatal() -> None:
+    runner = StrategyRunner.__new__(StrategyRunner)
+    runner._active_futures_symbol = "NFO:NIFTY26DECFUT"
+    runner._required_bars_for_symbol = lambda _s: 40
+
+    def fail(*_a, **_k):
+        raise RuntimeError("recovery unavailable")
+
+    runner._schedule_runtime_history_ensure = fail
+    assert not runner._maybe_schedule_futures_session_gap_recovery(
+        extra_reasons={"orb_post_range_data_gap"}, now=100.0
+    )
