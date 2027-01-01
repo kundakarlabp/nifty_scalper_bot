@@ -964,6 +964,10 @@ class ORBProStrategy(EliteStrategy):
                 strict_retest_wick=strict_retest_wick,
             )
             if retry_signal is None:
+                if self._recoverable_structural_context_gap():
+                    # Keep the same-bar retry until slope alignment returns.
+                    self._no_vote("orb_futures_vwap_slope_not_aligned")
+                    return None
                 if (
                     getattr(self, "last_no_vote_reason", None)
                     == "orb_invalid_premium_stop_geometry"

@@ -1763,6 +1763,10 @@ def test_orb_retest_contract_geometry_failure_allows_one_alternative_retest_retr
     assert strategy.generate_signal(CE, retest_indicators, 1.79e308) is None
     assert strategy.last_no_vote_reason == "orb_invalid_premium_stop_geometry"
 
+    conflict = {**retest_indicators, "futures_vwap_slope": -1.0}
+    assert strategy.generate_signal(rotated_ce, conflict, 50.0) is None
+    assert strategy.last_no_vote_reason == "orb_futures_vwap_slope_not_aligned"
+
     sibling = strategy.generate_signal(rotated_ce, retest_indicators, 50.0)
     assert sibling is not None
     assert sibling.symbol == rotated_ce
@@ -1903,10 +1907,20 @@ def test_orb_retry_lifecycle_parity_and_shared_failure_clearing(
     )
     assert strat.last_no_vote_reason == "orb_event_already_emitted"
 
-    # Case 2: terminal structural rejection clears retry metadata immediately.
+    # A slope conflict alone must neither emit nor consume this sibling.
+    retry = _strategy({FUTURE: rows})
+    assert retry.generate_signal(CE, indicators, 1.79e308) is None
+    opposing_slope = {**indicators, "futures_vwap_slope": -1.0}
+    assert retry.generate_signal(sibling_ce, opposing_slope, 50.0) is None
+    assert retry.last_no_vote_reason == "orb_futures_vwap_slope_not_aligned"
+    assert retry._events[key]["contract_retry_bar_ts"] == rows[-1]["timestamp"]
+    assert retry.generate_signal(sibling_ce, indicators, 50.0) is not None
+    assert retry.generate_signal(third_ce, indicators, 50.0) is None
+
+    # Failed breakout volume is terminal even with a simultaneous slope gap.
     strat2 = _strategy({FUTURE: rows})
     assert strat2.generate_signal(CE, indicators, 1.79e308) is None
-    opposing_slope = {**indicators, "futures_vwap_slope": -1.0}
+    strat2._events[key]["volume_ratio"] = 0.1
     assert strat2.generate_signal(sibling_ce, opposing_slope, 50.0) is None
     assert strat2.last_no_vote_reason == "orb_structural_contract_not_passed"
     assert "contract_retry_bar_ts" not in strat2._events[key]
