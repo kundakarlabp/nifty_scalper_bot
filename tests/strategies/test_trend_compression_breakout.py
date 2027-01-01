@@ -67,6 +67,8 @@ def test_only_isolated_replay_loads(monkeypatch):
     monkeypatch.setenv("STRATEGY_MODE", "directional_scalp")
     monkeypatch.setenv("ENABLE_TREND_COMPRESSION_REPLAY", "true")
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setenv("ENABLE_LIVE", "false")
+    monkeypatch.setenv("ENABLE_LIVE_TRADING", "false")
     assert not trend_compression_replay_enabled()
     assert not strategy_regime_eligible("TrendCompressionBreakout", "TREND")
     assert "TrendCompressionBreakout" not in {
@@ -241,7 +243,9 @@ def test_compression_retest_is_isolated_and_requires_executable_rebreak(monkeypa
     )
     ctx = dict(
         futures_symbol="NFO:NIFTY26DECFUT",
+        active_futures_symbol="NFO:NIFTY26DECFUT",
         regime="TREND",
+        regime_gate_allowed=True,
         underlying_direction_bias="CE",
         direction_resolution_reason="spot_futures_agree",
         direction_transition=False,
@@ -264,3 +268,152 @@ def test_compression_retest_is_isolated_and_requires_executable_rebreak(monkeypa
     )
     monkeypatch.setenv("EXECUTION_MODE", "LIVE")
     assert strategy.generate_signal(symbol, ctx, 100.0) is None
+
+
+def _live_environment(monkeypatch):
+    for key, value in {
+        "EXECUTION_MODE": "LIVE",
+        "ENABLE_LIVE": "true",
+        "ENABLE_LIVE_TRADING": "false",
+        "ALLOW_REAL_BROKER": "true",
+        "REPLAY_ISOLATED_PROCESS": "false",
+        "BROKER_SIMULATION": "false",
+        "PAPER__ENABLED": "false",
+        "PAPER_MODE": "false",
+        "SHADOW_MODE": "false",
+        "STRATEGY_MODE": "directional_scalp",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+
+def _live_context(rows, side):
+    anchor = rows[-1]["timestamp"]
+    at = anchor + timedelta(minutes=1, seconds=2)
+    symbol = f"NFO:NIFTY26DEC25000{side}"
+    future = "NFO:NIFTY26DECFUT"
+    price = rows[-1]["high"] + 0.1 if side == "CE" else rows[-1]["low"] - 0.1
+    context = {
+        "active_futures_symbol": future,
+        "futures_ltp": price,
+        "futures_context": {"symbol": future, "ltp": price},
+        "regime": "RANGE",
+        "regime_gate_allowed": True,
+        "regime_context_only": True,
+        "underlying_direction_bias": side,
+        "direction_resolution_reason": "spot_futures_agree",
+        "direction_transition": False,
+        "context_fresh": True,
+        "context_age_seconds": 0.2,
+        "stale_data_used": False,
+        "atr": 4.0,
+        "latest_bar_ts": anchor.timestamp(),
+        "decision_at": at.isoformat(),
+        "bid": 99.9,
+        "ask": 100.0,
+        "depth_available": True,
+        "tradable_quote": True,
+    }
+    return symbol, context
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_live_tcb_uses_common_live_mode_and_native_retest(side, monkeypatch):
+    _live_environment(monkeypatch)
+    rows = _retest_rows(side)
+    symbol, context = _live_context(rows, side)
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    assert "TrendCompressionBreakout" in {
+        s.name
+        for s in build_elite_strategies(EliteStrategiesSettings(), _History(rows))
+    }
+    assert strategy_regime_eligible(
+        "TrendCompressionBreakout", "RANGE", symbol=symbol, context=context
+    )
+    signal = strategy.generate_signal(symbol, context, 100.0)
+    assert signal is not None
+    assert signal.metadata["setup_type"] == "underlying_trend_compression_retest"
+    assert signal.stop_loss < signal.metadata["price"] < signal.take_profit
+    strategy.notify_entry_accepted(side, setup_id=signal.metadata["setup_id"])
+    assert strategy.generate_signal(symbol, context, 100.0) is None
+
+
+def test_live_tcb_rejects_unverified_inputs_and_other_modes(monkeypatch):
+    _live_environment(monkeypatch)
+    rows = _retest_rows("CE")
+    symbol, context = _live_context(rows, "CE")
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    for changes in (
+        {"regime_gate_allowed": False},
+        {"context_fresh": False},
+        {"direction_transition": True},
+        {"direction_resolution_reason": "conflict"},
+        {"underlying_direction_bias": "PE"},
+        {"stale_data_used": True},
+        {"depth_available": False},
+        {"tradable_quote": False},
+        {"bid": 100.0, "ask": 99.9},
+        {"ask": float("nan")},
+        {"futures_ltp": 117.4},
+    ):
+        assert strategy.generate_signal(symbol, {**context, **changes}, 100.0) is None
+    for key, value in (
+        ("ENABLE_LIVE", "false"),
+        ("EXECUTION_MODE", "SHADOW"),
+        ("BROKER_SIMULATION", "true"),
+        ("REPLAY_ISOLATED_PROCESS", "true"),
+        ("PAPER_MODE", "true"),
+    ):
+        with monkeypatch.context() as m:
+            m.setenv(key, value)
+            assert strategy.generate_signal(symbol, context, 100.0) is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_isolated_retest_matches_live_context_only_decision(side, monkeypatch):
+    _live_environment(monkeypatch)
+    rows = _retest_rows(side)
+    symbol, context = _live_context(rows, side)
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    live_signal = strategy.generate_signal(symbol, context, 100.0)
+    assert live_signal is not None
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "BROKER_SIMULATION": "true",
+        "ENABLE_TREND_COMPRESSION_REPLAY": "true",
+        "ENABLE_TREND_COMPRESSION_RETEST_REPLAY": "true",
+        "REGIME_CONTEXT_ONLY_REPLAY": "true",
+        **dict.fromkeys(
+            (
+                "ALLOW_REAL_BROKER",
+                "ALLOW_NETWORK",
+                "ENABLE_LIVE",
+                "ENABLE_LIVE_TRADING",
+                "ORDERS__ENABLE_LIVE",
+                "PAPER__ENABLED",
+                "PAPER_MODE",
+                "SHADOW_MODE",
+            ),
+            "false",
+        ),
+    }.items():
+        monkeypatch.setenv(key, value)
+    assert strategy_regime_eligible(
+        "TrendCompressionBreakout", "RANGE", context=context
+    )
+    replay_signal = strategy.generate_signal(symbol, context, 100.0)
+    assert replay_signal is not None
+    assert replay_signal.metadata["setup_id"] == live_signal.metadata["setup_id"]
+    assert replay_signal.metadata["setup_type"] == live_signal.metadata["setup_type"]
+    assert (
+        strategy.generate_signal(
+            symbol, {**context, "regime_gate_allowed": False}, 100.0
+        )
+        is None
+    )

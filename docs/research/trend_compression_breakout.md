@@ -1,9 +1,16 @@
 # Trend compression breakout — isolated replay hypothesis
 
-Research candidate only. The strategy is absent from live, paper and normal
-shadow modes; the explicit ENABLE_TREND_COMPRESSION_REPLAY=true flag is effective
-only in the existing broker-isolated runtime replay. Existing strategy
-configuration, risk, order and exit policies are unchanged.
+The elite TCB strategy participates in the ordinary LIVE directional-scalp
+route under the existing global live-mode configuration. There is no TCB-specific
+live switch. LIVE always uses the completed compression, breakout, retest and
+fresh rebreak sequence below. Existing strategy selection, confirmation,
+execution, risk and protective-stop owners remain authoritative.
+
+The explicit ENABLE_TREND_COMPRESSION_REPLAY=true flag remains restricted to
+the broker-isolated runtime replay. Paper and ordinary shadow modes do not
+inherit LIVE authorization. The thresholds are uncalibrated starting values,
+not demonstrated profitable settings. No deployment or runtime activation is
+implied by this code change.
 
 ## Prespecified initial hypothesis
 
@@ -71,7 +78,8 @@ existing owners. These are engineering corrections, not calibrated alpha.
 
 ## Selective compression retest (isolated comparison)
 
-The optional `--trend-compression-retest` arm first requires the same
+LIVE requires the retest sequence. The optional `--trend-compression-retest`
+replay arm first requires the same
 completed compression and breakout as the original TCB hypothesis. The next
 completed futures minute must hold the frozen boundary within 0.15 ATR and
 close in the breakout direction. A fresh futures quote must then break the
@@ -89,8 +97,10 @@ REPLAY_ISOLATED_PROCESS=true python scripts/run_runtime_replay.py \
 ```
 
 The worker enforces a broker-free environment and requires recorded quote
-fidelity. The original TCB and current portfolio are unchanged unless this
-research option is explicitly selected. The 0.15 ATR tolerance is an
+fidelity. When a LIVE capture already contains TCB, its retest policy is
+restored in the baseline without a research flag; comparing TCB against
+itself is rejected. Otherwise the research option adds the candidate.
+The 0.15 ATR tolerance is an
 uncalibrated research prior. Assess distinct additional setups, overlap,
 actual bid/ask and lot feasibility, fees, latency, drawdown and chronological
 holdout before any live promotion. A modeled comparison is not a broker fill.

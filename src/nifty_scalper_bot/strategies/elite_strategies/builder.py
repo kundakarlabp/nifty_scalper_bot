@@ -4,7 +4,7 @@ Responsibilities: Bind enabled configurations to authoritative trigger/context
 roles and opt-in research extensions without proliferating parallel builders.
 Report effective guarded regime routes in the production strategy profile.
 Safety: RangeVWAPReclaim triggers only in the LIVE pilot or isolated replay.
-TrendCompressionBreakout loads only in explicitly enabled broker-free replay.
+TrendCompressionBreakout uses the common LIVE mode or isolated-replay opt-in.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     range_vwap_entry_enabled,
     range_vwap_local_trend_enabled,
     strategy_regime_eligible,
+    trend_compression_live_enabled,
     trend_compression_replay_enabled,
 )
 from nifty_scalper_bot.strategies.elite_strategies.base_elite import EliteStrategy
@@ -81,7 +82,7 @@ STRATEGY_CATALOG: dict[str, tuple[str, Type[EliteStrategy], str]] = {
     "trend_compression_breakout": (
         "trend_compression_breakout",
         TrendCompressionBreakoutStrategy,
-        "Trend Compression Breakout Research",
+        "Trend Compression Breakout",
     ),
 }
 
@@ -180,7 +181,7 @@ def _strategy_runtime_role(
         return (
             "trigger"
             if strategy_mode == "directional_scalp"
-            and trend_compression_replay_enabled()
+            and (trend_compression_live_enabled() or trend_compression_replay_enabled())
             else None
         )
     if field_name == "oi_max_pain" and not _env_true("ENABLE_OI_CONTEXT_PROVIDER"):

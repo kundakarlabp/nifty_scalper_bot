@@ -1627,3 +1627,29 @@ def test_local_anchor_comparison_requires_isolation_and_vwap_evaluations():
     assert result["state"] == "MODELED_PAIRED_COMPARISON"
     assert result["net_delta"] == 60
     assert result["promotion_eligible"] is False
+
+
+def test_captured_live_tcb_replays_as_retest_without_a_new_research_arm():
+    from nifty_scalper_bot.backtesting.runtime_research import (
+        _captured_strategy_roles,
+        _captured_tcb_live_retest,
+    )
+
+    profile = {
+        "execution_mode": "LIVE",
+        "strategies": {
+            "active": ["VWAPPro", "TrendCompressionBreakout"],
+            "trigger_capable": ["VWAPPro", "TrendCompressionBreakout"],
+            "context_only": [],
+        },
+    }
+    roles = _captured_strategy_roles(profile)
+    assert _captured_tcb_live_retest(profile, roles, research_enabled=False)
+    with pytest.raises(ValueError, match="replay_captured_tcb_already_enabled"):
+        _captured_tcb_live_retest(profile, roles, research_enabled=True)
+    with pytest.raises(ValueError, match="replay_captured_tcb_policy_unverified"):
+        _captured_tcb_live_retest(
+            {**profile, "execution_mode": "SHADOW"}, roles, research_enabled=False
+        )
+    roles = {"active": ["VWAPPro"], "trigger_capable": ["VWAPPro"], "context_only": []}
+    assert not _captured_tcb_live_retest(profile, roles, research_enabled=False)

@@ -14,7 +14,9 @@ Quiet-range structure has a separate captured rollback policy.
 The owner-authorized LIVE pilot is limited to guarded VWAP retests and
 has an explicit rollback.
 Both routes require manager approval, stable regime and fresh spot/futures agreement.
-Trend compression is a TREND-only, isolated broker-free replay trigger.
+Trend compression is a LIVE retest trigger under the common execution mode
+and an explicitly isolated replay trigger. LIVE context-only routing still
+requires the independent safety gate.
 Reliable session-bias versus EMA-structure disagreement may be evaluated only
 as an isolated replay research candidate; LIVE stays fail-closed by default.
 The futures-led regime policy has a live rollback and isolated replay parity.
@@ -246,6 +248,25 @@ def trend_compression_replay_enabled() -> bool:
     )
 
 
+def trend_compression_retest_replay_enabled() -> bool:
+    """Replay the live retest policy only inside the broker-free worker."""
+    return (
+        trend_compression_replay_enabled()
+        and os.getenv("ENABLE_TREND_COMPRESSION_RETEST_REPLAY") == "true"
+    )
+
+
+def trend_compression_live_enabled() -> bool:
+    """Use the common real-broker LIVE mode, not a strategy-specific switch."""
+    return (
+        _live_strategy_mode()
+        and not _enabled("REPLAY_ISOLATED_PROCESS")
+        and not _enabled("BROKER_SIMULATION")
+        and os.getenv("ALLOW_REAL_BROKER", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+
 def range_vwap_entry_enabled() -> bool:
     """Keep real-broker authorization separate from an explicit replay trial."""
     return range_vwap_live_enabled() or (
@@ -294,6 +315,20 @@ def strategy_regime_eligible(
     key = normalize_strategy_name(name)
     state = normalize_regime(regime)
     if key == "trend_compression_breakout":
+        if (
+            trend_compression_live_enabled()
+            or trend_compression_retest_replay_enabled()
+        ):
+            if context is not None and context.get("regime_gate_allowed") is not True:
+                return False
+            if (
+                context is not None
+                and context.get("regime_context_only") is True
+                and context.get("regime_gate_allowed") is True
+                and regime_context_only_live_enabled()
+            ):
+                return True
+            return state is MarketRegime.TREND
         return trend_compression_replay_enabled() and state is MarketRegime.TREND
     # The manager's freshly assessed market-safety decision authorizes
     # native evaluation, not a strategy vote or order. Keep research-only
@@ -394,5 +429,7 @@ __all__ = [
     "horizon_disagreement_research_enabled",
     "strategy_taxon",
     "trend_compression_replay_enabled",
+    "trend_compression_retest_replay_enabled",
+    "trend_compression_live_enabled",
     "strategy_regime_eligible",
 ]

@@ -4,7 +4,7 @@ Responsibilities: Maintain inherited dataclass configs and the aggregate
 EliteStrategiesSettings registry. RangeVWAPReclaimStrategyConfig carries
 prespecified, unvalidated research thresholds; they do not authorize trades.
 Its optional fixed cash ceiling defaults to absent; LIVE uses the risk owner.
-TrendCompressionBreakoutStrategyConfig defines one isolated replay hypothesis.
+TrendCompressionBreakoutStrategyConfig defines the opt-in live/replay retest.
 Safety: Existing SMC, VWAPPro, ORB and broker-risk configurations are unchanged.
 """
 
@@ -170,7 +170,7 @@ class ORBProStrategyConfig(EliteStrategyConfig):
 
 @dataclass(slots=True)
 class TrendCompressionBreakoutStrategyConfig(EliteStrategyConfig):
-    """Prespecified, uncalibrated continuation research parameters."""
+    """Bounded continuation parameters; not a claim of calibrated profitability."""
 
     compression_bars: int = 4
     max_width_atr: float = 1.5

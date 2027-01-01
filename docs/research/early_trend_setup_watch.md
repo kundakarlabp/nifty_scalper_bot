@@ -94,5 +94,6 @@ order-producing strategy on the basis of these examples or generic literature.
 - SMC owns the sweep and displacement. The manager owns independent
   confirmation; option-only structure is not a second independent vote.
   Genuine opposing flow and broker, quote and risk protections still bind.
-- The optional TCB retest comparison is documented in
-  [trend compression](trend_compression_breakout.md). It remains research-only.
+- The TCB retest is an elite LIVE trigger under the common live-mode
+  configuration. Its separate [replay comparison](trend_compression_breakout.md)
+  remains broker-isolated; live profitability is unproven.
