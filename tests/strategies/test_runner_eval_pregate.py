@@ -576,6 +576,10 @@ def test_selected_option_retries_on_guarded_pending_raw_trend_before_confirmatio
         ("flow", False),
         ("not_selected", False),
         ("operator_interval", False),
+        ("fallback", True),
+        ("flow_wait", False),
+        ("flow_due", True),
+        ("flow_nan", False),
         ("ltp_only", False),
     ],
 )
@@ -605,8 +609,20 @@ def test_selected_book_retry(monkeypatch, change, expected):
             "VWAPPro": "vwap_context_native_executable_price_unconfirmed"
         },
     )
-    if change == "not_selected":
+    if change in {"not_selected", "fallback"}:
         runner._active_selected_ce = None
+        runner._independent_premium_fallback_eligible = lambda s: (
+            s == OPTION and change == "fallback"
+        )
+    if change.startswith("flow_"):
+        manager.decision.category = "strategy_confirmation_missing"
+        manager.decision.trigger_vote_count = 1
+        manager.decision.blocked_at = "context_contract"
+        manager.decision.flow_recheck_at = {
+            "flow_wait": 104.0,
+            "flow_due": 103.0,
+            "flow_nan": float("nan"),
+        }[change]
     book = {
         "bid": 102.65,
         "ask": 102.60 if change == "crossed" else 102.70,
@@ -622,7 +638,8 @@ def test_selected_book_retry(monkeypatch, change, expected):
     clock[0] = 103.1
     skip, _, details = runner._should_skip_symbol_eval(OPTION, tick, bar_key="bar")
     assert (not skip) is expected
-    assert ("vwap_price_retry" in details) is expected
+    key = "flow_retry" if change.startswith("flow_") else "vwap_price_retry"
+    assert (key in details) is expected
     if not skip:
         runner._mark_symbol_eval_allowed(OPTION, bar_key="bar")
         assert runner._should_skip_symbol_eval(OPTION, tick, bar_key="bar")[0]

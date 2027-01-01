@@ -1,7 +1,8 @@
 """Sequential independent book evidence for a structurally valid SMC setup.
 
 Responsibility: preserve the first qualified observation across successive
-fresh supportive quote versions.
+fresh supportive quote versions. Expose the earliest second observation
+time to the runner without granting or consuming confirmation.
 Safety: OrderFlow remains context-only, never an entry trigger.
 """
 
@@ -16,6 +17,15 @@ from typing import Any
 
 class SustainedSMCFlow:
     """Require two distinct fresh, non-adverse temporal OFI observations."""
+
+    _MIN_INTERVAL = 4.0
+
+    def pending_deadline(
+        self, *, setup_id: str, symbol: str, side: str
+    ) -> float | None:
+        """Return the earliest possible follow-up time for unconsumed evidence."""
+        prior = self._prior.get(f"{side}:{symbol}:{setup_id}")
+        return prior[0] + self._MIN_INTERVAL if prior and not prior[2] else None
 
     def __init__(self) -> None:
         # Tuple: first observation time, latest quote version, consumed proof.
@@ -94,7 +104,7 @@ class SustainedSMCFlow:
             elapsed = monotonic_now - prior[0]
             if 0.0 <= elapsed <= 12.0:
                 first_at = prior[0]
-                confirmed = elapsed >= 4.0
+                confirmed = elapsed >= self._MIN_INTERVAL
         self._prior[key] = (first_at, version, confirmed)
         self._prior.move_to_end(key)
         while len(self._prior) > 512:

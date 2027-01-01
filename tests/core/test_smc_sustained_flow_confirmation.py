@@ -156,3 +156,15 @@ def test_proved_setup_stays_consumed_after_invalid_book_identity() -> None:
     assert not observe(tracker, -1, mono=111.0)
     assert not observe(tracker, 30, mono=116.0)
     assert not observe(tracker, 40, mono=122.0)
+
+
+def test_pending_deadline_is_setup_bound_and_never_consumes_proof():
+    tracker = SustainedSMCFlow()
+    key = dict(setup_id="sweep-A", symbol="NFO:NIFTY26OCT22650CE", side="CE")
+    assert tracker.pending_deadline(**key) is None
+    assert not observe(tracker, 1)
+    assert tracker.pending_deadline(**key) == 104.0
+    assert not observe(tracker, 2, mono=103.9)
+    assert tracker.pending_deadline(**key) == 104.0
+    assert observe(tracker, 3, mono=104.0)
+    assert tracker.pending_deadline(**key) is None
