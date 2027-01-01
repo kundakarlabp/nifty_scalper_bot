@@ -17686,7 +17686,14 @@ class StrategyRunner:
                             pending_gap_reasons = pop_gap_reasons()
                             if pending_gap_reasons:
                                 self._maybe_schedule_futures_session_gap_recovery(
-                                    extra_reasons=pending_gap_reasons
+                                    extra_reasons=(
+                                        reason
+                                        for future, reason in pending_gap_reasons
+                                        if normalize_symbol(future)
+                                        == normalize_symbol(
+                                            str(self._active_futures_symbol or "")
+                                        )
+                                    )
                                 )
                         if (
                             signal is not None
