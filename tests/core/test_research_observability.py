@@ -1354,11 +1354,14 @@ def test_tcb_rejection_preserves_only_bounded_structure_evidence() -> None:
         "limit": 2.0,
     }
     assert "private_payload" not in str(record)
-    assert record_strategy_rejection_sample(
-        owner,
-        strategy="TrendCompressionBreakout",
-        symbol=CE,
-        reason="trend_compression_structure_not_confirmed",
-        indicators={},
-        at=STAMP,
-    ) is None
+    assert (
+        record_strategy_rejection_sample(
+            owner,
+            strategy="TrendCompressionBreakout",
+            symbol=CE,
+            reason="trend_compression_structure_not_confirmed",
+            indicators={},
+            at=STAMP,
+        )
+        is None
+    )

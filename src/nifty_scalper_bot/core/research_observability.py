@@ -1,7 +1,7 @@
 """Bounded, read-only evidence for selected CE/PE parity and strategy no-votes.
 
-Responsibilities: Preserve once-per-minute rejected SMC, Trend and Range VWAP, ORB and TCB
-decision-time scalar evidence, the exact bounded direction arbitration pair
+Responsibilities: Preserve once-per-minute SMC, Trend/Range VWAP, ORB and TCB
+rejections, their decision-time scalar evidence, the exact direction arbitration pair
 and its producer-owned reason codes, signed local RANGE-breakout direction/book
 observations without permission to enter,
 and selected-option volume parity in journald. Preserve atomic gate denials
