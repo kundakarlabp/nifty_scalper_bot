@@ -4713,7 +4713,14 @@ class StrategyManager(_BaseStrategyManager):
                 reason = str(getattr(strategy, "last_no_vote_reason", "none") or "none")
                 self._record_strategy_no_vote_observability(
                     strategy_name, reason, symbol=symbol if symbol_is_option else None,
-                    indicators={**indicators, "_research_stage_results": {
+                    indicators={**indicators,
+                        "_tcb_structure_failure": (
+                            getattr(strategy, "last_tcb_structure_failure", None)
+                            if strategy_name == "TrendCompressionBreakout"
+                            and reason == "trend_compression_structure_not_confirmed"
+                            else None
+                        ),
+                        "_research_stage_results": {
                         "regime_route": "passed" if eligibility_regimes or guarded_vwap else "not_evaluated",
                         "direction_route": "passed" if strategy_name in {"SMC", "VWAPPro", "ORBPro", "TrendCompressionBreakout"} and symbol_is_option else "not_applicable",
                         "native_strategy_vote": "no_vote",

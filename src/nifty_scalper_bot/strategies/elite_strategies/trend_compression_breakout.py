@@ -7,6 +7,7 @@ LIVE uses the common execution mode and requires the distinct completed
 retest, fresh rebreak and ordinary executable quote checks. The isolated
 retest replay uses the same decision policy. Both retain breakout identity.
 Safety: No broker access, second classifier, subscriptions or exit owner.
+Record bounded predicate failures for rejection diagnostics only.
 The hypothesis and initial parameters are unvalidated.
 """
 
@@ -44,24 +45,42 @@ from nifty_scalper_bot.strategies.elite_strategies.orb_pro import (
 _IST = ZoneInfo("Asia/Kolkata")
 
 
+def _note_structure_failure(
+    failure: dict[str, Any] | None,
+    predicate: str,
+    observed: float | None = None,
+    limit: float | None = None,
+) -> None:
+    """Record a diagnostic without changing the structural decision."""
+    if failure is not None:
+        failure.update(predicate=predicate, observed=observed, limit=limit)
+
+
 def compression_breakout(
     rows: list[dict[str, Any]],
     side: str,
     config: TrendCompressionBreakoutStrategyConfig,
+    *,
+    failure: dict[str, Any] | None = None,
 ) -> dict[str, float] | None:
-    """Evaluate a fixed prior window and a distinct completed breakout bar."""
+    """Evaluate completed bars; optionally record the first failed predicate."""
+    if failure is not None:
+        failure.clear()
     n = config.compression_bars
     if not 3 <= n <= 6 or len(rows) != 16 + n or side not in {"CE", "PE"}:
+        _note_structure_failure(failure, "invalid_window_or_side")
         return None
     if any(
         right["timestamp"] - left["timestamp"] != timedelta(minutes=1)
         for left, right in zip(rows, rows[1:])
     ):
+        _note_structure_failure(failure, "noncontiguous_bars")
         return None
     if (
         rows[0]["timestamp"].astimezone(_IST).date()
         != rows[-1]["timestamp"].astimezone(_IST).date()
     ):
+        _note_structure_failure(failure, "cross_session_window")
         return None
     prior, compression, breakout = rows[:15], rows[15:-1], rows[-1]
     atr = mean(
@@ -73,6 +92,10 @@ def compression_breakout(
         for previous, row in zip(prior, prior[1:])
     )
     if atr <= 0 or any(row["volume"] <= 0 for row in rows):
+        if atr <= 0:
+            _note_structure_failure(failure, "underlying_atr_not_positive", atr, 0.0)
+        else:
+            _note_structure_failure(failure, "nonpositive_bar_volume")
         return None
     high = max(row["high"] for row in compression)
     low = min(row["low"] for row in compression)
@@ -95,6 +118,37 @@ def compression_breakout(
         and body / span >= config.min_body_fraction
         and volume_ratio >= config.min_volume_ratio
     ):
+        if not 0 < width <= config.max_width_atr:
+            _note_structure_failure(
+                failure, "compression_width_atr", width, config.max_width_atr
+            )
+        elif not impulse >= config.min_impulse_atr:
+            _note_structure_failure(
+                failure, "prior_impulse_atr", impulse, config.min_impulse_atr
+            )
+        elif not retained >= 0.5 * impulse:
+            _note_structure_failure(
+                failure, "retained_impulse_atr", retained, 0.5 * impulse
+            )
+        elif not config.min_breakout_atr <= penetration <= config.max_breakout_atr:
+            limit = (
+                config.min_breakout_atr
+                if penetration < config.min_breakout_atr
+                else config.max_breakout_atr
+            )
+            _note_structure_failure(
+                failure, "breakout_penetration_atr", penetration, limit
+            )
+        elif not span > 0:
+            _note_structure_failure(failure, "breakout_span", span, 0.0)
+        elif not body / span >= config.min_body_fraction:
+            _note_structure_failure(
+                failure, "breakout_body_fraction", body / span, config.min_body_fraction
+            )
+        else:
+            _note_structure_failure(
+                failure, "breakout_volume_ratio", volume_ratio, config.min_volume_ratio
+            )
         return None
     return {
         "underlying_atr": atr,
@@ -112,6 +166,8 @@ def compression_retest(
     rows: list[dict[str, Any]],
     side: str,
     config: TrendCompressionBreakoutStrategyConfig,
+    *,
+    failure: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Require a distinct completed retest immediately after a valid breakout.
 
@@ -119,13 +175,17 @@ def compression_retest(
     through the level beyond that tolerance invalidates the setup even if the
     close recovers. The subsequent executable quote must rebreak the retest.
     """
+    if failure is not None:
+        failure.clear()
     if not rows:
+        _note_structure_failure(failure, "empty_retest_window")
         return None
-    evidence = compression_breakout(rows[:-1], side, config)
+    evidence = compression_breakout(rows[:-1], side, config, failure=failure)
     if evidence is None:
         return None
     breakout, retest = rows[-2:]
     if retest["timestamp"] - breakout["timestamp"] != timedelta(minutes=1):
+        _note_structure_failure(failure, "retest_not_adjacent")
         return None
     values = [retest.get(key) for key in ("open", "high", "low", "close", "volume")]
     if not all(
@@ -135,11 +195,13 @@ def compression_retest(
         and value > 0
         for value in values
     ):
+        _note_structure_failure(failure, "invalid_retest_ohlcv")
         return None
     if not (
         retest["low"] <= retest["open"] <= retest["high"]
         and retest["low"] <= retest["close"] <= retest["high"]
     ):
+        _note_structure_failure(failure, "invalid_retest_geometry")
         return None
     atr = evidence["underlying_atr"]
     boundary = evidence["compression_high" if side == "CE" else "compression_low"]
@@ -150,6 +212,24 @@ def compression_retest(
         and sign * (retest["close"] - boundary) > 0
         and sign * (retest["close"] - retest["open"]) > 0
     ):
+        if not abs(wick - boundary) <= 0.15 * atr:
+            _note_structure_failure(
+                failure, "retest_wick_distance", abs(wick - boundary), 0.15 * atr
+            )
+        elif not sign * (retest["close"] - boundary) > 0:
+            _note_structure_failure(
+                failure,
+                "retest_close_not_beyond_boundary",
+                sign * (retest["close"] - boundary),
+                0.0,
+            )
+        else:
+            _note_structure_failure(
+                failure,
+                "retest_body_not_directional",
+                sign * (retest["close"] - retest["open"]),
+                0.0,
+            )
         return None
     return {
         **evidence,
@@ -171,6 +251,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         super().__init__(config=config, indicator_engine=indicator_engine)
         self._cfg = config
         self._last_accepted_setup: dict[str, str] = {}
+        self.last_tcb_structure_failure: dict[str, Any] = {}
 
     def get_required_indicators(self) -> list[str]:
         """Request existing strategy context, not a second data pipeline."""
@@ -198,6 +279,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         position: Any | None = None,
     ) -> EliteSignal | None:
         del position
+        self.last_tcb_structure_failure = {}
         live = trend_compression_live_enabled()
         retest_policy = live or trend_compression_retest_replay_enabled()
         self._no_vote("trend_compression_mode_not_enabled")
@@ -308,9 +390,13 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
             return None
         self._no_vote("trend_compression_structure_not_confirmed")
         evidence = (
-            compression_retest(rows, side, self._cfg)
+            compression_retest(
+                rows, side, self._cfg, failure=self.last_tcb_structure_failure
+            )
             if retest_only
-            else compression_breakout(rows, side, self._cfg)
+            else compression_breakout(
+                rows, side, self._cfg, failure=self.last_tcb_structure_failure
+            )
         )
         if evidence is None:
             return None

@@ -1328,3 +1328,40 @@ def test_valid_structural_ambiguity_can_qualify_independent_watch(monkeypatch):
     )
     context["regime_research_proof"].pop("futures_range_failures")
     assert not research.structural_ambiguity_watch_eligible(context, reasons)
+
+
+def test_tcb_rejection_preserves_only_bounded_structure_evidence() -> None:
+    owner = _owner({}, {})
+    record = record_strategy_rejection_sample(
+        owner,
+        strategy="TrendCompressionBreakout",
+        symbol=CE,
+        reason="trend_compression_structure_not_confirmed",
+        indicators={
+            "_tcb_structure_failure": {
+                "predicate": "retest_wick_distance",
+                "observed": 4.0,
+                "limit": 2.0,
+                "private_payload": "must not be recorded",
+            }
+        },
+        at=STAMP,
+    )
+    assert record is not None
+    assert record["tcb_structure_failure"] == {
+        "predicate": "retest_wick_distance",
+        "observed": 4.0,
+        "limit": 2.0,
+    }
+    assert "private_payload" not in str(record)
+    assert (
+        record_strategy_rejection_sample(
+            owner,
+            strategy="TrendCompressionBreakout",
+            symbol=CE,
+            reason="trend_compression_structure_not_confirmed",
+            indicators={},
+            at=STAMP,
+        )
+        is None
+    )
