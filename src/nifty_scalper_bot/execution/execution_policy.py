@@ -2,8 +2,8 @@
 
 The policy converts MARKET intents into pegged LIMIT orders to achieve
 predictable execution while respecting liquidity guardrails.
-Option entries use fractional midpoint limits. Failed-bracket exits retain
-an independent option hard ceiling.  Quotes are
+Safety: Option entries use fractional midpoint limits. Failed-bracket exits
+retain an independent option hard ceiling. Quotes are
 retrieved from :class:`~nifty_scalper_bot.data.data_hub.DataHub`; when the
 current spread breaches the configured maximum the order is rejected early
 instead of attempting a low-probability fill.

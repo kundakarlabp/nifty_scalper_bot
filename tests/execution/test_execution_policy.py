@@ -107,3 +107,13 @@ def test_option_midpoint_boundary_and_invalid_book():
         hub.quote = quote
         with pytest.raises(OrderPlacementError):
             policy.build_plan(symbol, "BUY")
+
+
+def test_order_diagnostics_use_midpoint_at_spread_boundary():
+    from nifty_scalper_bot.execution.order_manager_core import OrderManager
+
+    manager = object.__new__(OrderManager)
+    quote = {"bid": 99.625, "ask": 100.376}
+    diagnostics = manager._extract_quote_diagnostics(quote)
+    assert diagnostics["spread_pct"] > 0.75
+    assert (quote["ask"] - quote["bid"]) / quote["ask"] * 100 < 0.75
