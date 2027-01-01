@@ -1049,3 +1049,32 @@ def test_shadow_model_exception_does_not_block_live_trigger(monkeypatch) -> None
     )
     assert approved is not None
     assert approved.metadata["shadow_economic_comparison"] == []
+
+
+@pytest.mark.parametrize("elapsed", [4.55, 12.0, -1.0, float("nan"), None])
+def test_orderflow_hold_schedules_only_remaining_time(monkeypatch, elapsed):
+    monkeypatch.setenv("EXECUTION_MODE", "LIVE")
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    manager = _manager()
+    context = _signal_evidence("OrderFlow", role="context", aligned_context=False)
+    context[1].metadata.update(
+        effective_context_conflict=False,
+        context_alignment_block_reason="ofi_reversal_holdoff",
+        ofi_reversal_holdoff_active=True,
+        ofi_sustained_confirmation=True,
+        ofi_reversal_holdoff_seconds=15.0,
+        ofi_reversal_holdoff_elapsed_seconds=elapsed,
+    )
+    assert (
+        manager._combine_strategy_votes(
+            symbol=_CE,
+            signals=[_signal_evidence("VWAPPro"), context],
+            indicators=_live_indicators("CE"),
+        )
+        is None
+    )
+    decision = manager.get_last_no_signal_decision(_CE)
+    if elapsed is not None and 0 <= elapsed < 15:
+        assert decision.flow_recheck_at == pytest.approx(115.0 - elapsed)
+    else:
+        assert decision.flow_recheck_at is None

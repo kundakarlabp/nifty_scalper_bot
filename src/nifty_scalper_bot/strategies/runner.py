@@ -7,7 +7,8 @@ Runtime role:
 - add_symbol returns false on denied admission without activating symbol state.
 - Receives DataHub or market-data callbacks and evaluates the active basket
   using cached bars, live quotes, readiness, regime, and quality gates.
-  A fresh selected book may advance a full VWAP recheck after a price-only hold.
+  Recheck price holds and elapsed flow waits on a new selected or independently
+  eligible book. Scheduling never transfers a signal or replaces execution checks.
   Preserves explicit non-tradability and authoritative depth evidence in
   the strategy snapshot; a valid-looking BBO cannot override a negative verdict.
 - Profiles slow tick stages without moving position protection off the ordered
@@ -12722,33 +12723,41 @@ class StrategyRunner:
                 continue
         return None
 
-    def _vwap_price_retry_reason(self, symbol: str) -> str | None:
-        """Schedule a full re-evaluation only on a newer, tradable selected book."""
-        if symbol not in (
-            getattr(self, "_active_selected_ce", None),
-            getattr(self, "_active_selected_pe", None),
-        ) or not _env_bool("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", True):
+    def _book_retry_reason(self, symbol: str) -> str | None:
+        """Schedule full evaluation only on a newer tradable book after a recoverable hold."""
+        if not _env_bool("RUNNER_ENABLE_INTRABAR_STRATEGY_EVAL", True):
             return None
         getter = getattr(getattr(self, "_strategy_manager", None), "get_last_no_signal_decision", None)
         if not callable(getter):
             return None
         decision = getter(symbol)
+        if getattr(decision, "symbol", None) != symbol:
+            return None
+        category = getattr(decision, "category", None)
+        deadline = getattr(decision, "flow_recheck_at", None)
         if (
-            getattr(decision, "symbol", None) != symbol
-            or getattr(decision, "category", None) != "strategy_no_trigger"
-            or getattr(decision, "trigger_vote_count", None) != 0
-            or getattr(decision, "blocked_at", None) not in {
+            category == "strategy_confirmation_missing"
+            and getattr(decision, "blocked_at", None) == "context_contract"
+            and getattr(decision, "trigger_vote_count", None) == 1
+            and isinstance(deadline, float) and 0 < deadline <= time.monotonic()
+        ):
+            reason = "flow_recheck_due"
+        elif (
+            category == "strategy_no_trigger"
+            and getattr(decision, "trigger_vote_count", None) == 0
+            and getattr(decision, "blocked_at", None) in {
                 "strategy_structural_contract", "generate_signal_no_signals"
             }
         ):
-            return None
-        reason = (getattr(decision, "strategy_reasons", None) or {}).get("VWAPPro")
-        if reason not in {
-            "vwap_trend_rebreak_bid_lost",
-            "vwap_trend_rebreak_ask_outside_band",
-            "vwap_context_native_executable_price_unconfirmed",
-            "vwap_context_native_ask_outside_band",
-        }:
+            reason = (getattr(decision, "strategy_reasons", None) or {}).get("VWAPPro")
+            if reason not in {
+                "vwap_trend_rebreak_bid_lost",
+                "vwap_trend_rebreak_ask_outside_band",
+                "vwap_context_native_executable_price_unconfirmed",
+                "vwap_context_native_ask_outside_band",
+            }:
+                return None
+        else:
             return None
         last = getattr(self, "_last_strategy_eval_wall_ts_by_symbol", {}).get(symbol)
         created = getattr(decision, "created_ts", None)
@@ -12768,7 +12777,17 @@ class StrategyRunner:
         ):
             return None
         bid, ask, _, _ = _resolve_quote_bid_ask_spread(book)
-        return reason if bid and ask and 0 < bid < ask else None
+        if not (bid and ask and 0 < bid < ask):
+            return None
+        if symbol not in (
+            getattr(self, "_active_selected_ce", None),
+            getattr(self, "_active_selected_pe", None),
+        ) and not (
+            symbol in (getattr(self, "_active_option_symbols", None) or ())
+            and self._independent_premium_fallback_eligible(symbol)
+        ):
+            return None
+        return reason
 
     def _should_skip_symbol_eval(
         self,
@@ -12829,12 +12848,12 @@ class StrategyRunner:
                 and details["data_phase"] == "LIVE"
                 and tick and self._tick_has_quote_update(tick)
             ):
-                retry = self._vwap_price_retry_reason(symbol_norm)
+                retry = self._book_retry_reason(symbol_norm)
             if not retry:
                 details["pregate_reason"] = "same_bar_periodic_eval_throttled"
                 self._bump_cpu_metric("skipped_by_eval_throttle")
                 return True, "same_bar_periodic_eval_throttled", details
-            details["vwap_price_retry"] = retry
+            details["flow_retry" if retry == "flow_recheck_due" else "vwap_price_retry"] = retry
         if (
             last_bar_key == current_bar_key
             and last_eval_at > 0
@@ -12874,6 +12893,11 @@ class StrategyRunner:
             details["pregate_reason"] = "eval_capped_far_strike"
             self._bump_cpu_metric("skipped_by_option_cap")
             return True, "eval_capped_far_strike", details
+        if details.get("flow_retry"):
+            self._logger.info(
+                "FLOW_CONFIRMATION_REEVALUATION symbol=%s elapsed_s=%.3f quote_version=%s",
+                symbol_norm, elapsed, details["quote_update_version"],
+            )
         if details.get("vwap_price_retry"):
             self._logger.info(
                 "VWAP_PRICE_REEVALUATION symbol=%s previous_reason=%s elapsed_s=%.3f quote_version=%s",

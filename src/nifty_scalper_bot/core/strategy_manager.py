@@ -4,6 +4,8 @@
 """Strategy arbitration and performance telemetry manager.
 
 Runtime role:
+- Publish recheck deadlines for temporary OrderFlow holds and pending SMC proof.
+  A deadline conveys no approval. Every evaluation must earn fresh confirmation.
 - Evaluates strategies using prepared DataHub/ActiveContractBasket context.
 - Propagates selected option/futures context to strategy code.
 - Must not select contracts or call broker instruments.
@@ -537,6 +539,7 @@ class StrategyNoSignalDecision:
     selected_pe: str | None
     trace_id: str | None = None
     created_ts: float = field(default_factory=time.time)
+    flow_recheck_at: float | None = None
 
 
 class StrategyInterface(ABC):
@@ -5390,6 +5393,7 @@ class StrategyManager(_BaseStrategyManager):
             *,
             trigger_vote_count: int = 0,
             context_vote_count: int = 0,
+            flow_recheck_at: float | None = None,
         ) -> None:
             self._last_no_signal_decision_by_symbol[symbol_norm] = StrategyNoSignalDecision(
                 symbol=symbol_norm,
@@ -5419,6 +5423,7 @@ class StrategyManager(_BaseStrategyManager):
                 selected_ce=str(indicator_map.get("selected_ce") or "") or None,
                 selected_pe=str(indicator_map.get("selected_pe") or "") or None,
                 trace_id=str(indicator_map.get("trace_id") or "") or None,
+                flow_recheck_at=flow_recheck_at,
             )
 
         if not signals:
@@ -5686,6 +5691,7 @@ class StrategyManager(_BaseStrategyManager):
         # can corroborate a fully qualified underlying SMC structural trigger.
         # OrderFlow remains context-only. Broker/risk gates remain mandatory.
         smc_sustained_flow_confirmed = False
+        smc_recheck_at = None
         smc_flow_enabled = (
             str(os.getenv("SMC_SUSTAINED_FLOW_CONFIRMATION_ENABLED", "false"))
             .strip()
@@ -5712,6 +5718,10 @@ class StrategyManager(_BaseStrategyManager):
                     votes=context_votes,
                     monotonic_now=time.monotonic(),
                 )
+                if smc_flow_enabled and not smc_sustained_flow_observed and len(trigger_votes) == 1:
+                    smc_recheck_at = tracker.pending_deadline(
+                        setup_id=next(iter(smc_setup_ids)), symbol=symbol_norm, side=side
+                    )
                 if smc_sustained_flow_observed:
                     log.info(
                         "SMC_SUSTAINED_FLOW_PROOF symbol=%s setup_id=%s admission_enabled=%s",
@@ -5763,6 +5773,7 @@ class StrategyManager(_BaseStrategyManager):
                     "context_contract",
                     trigger_vote_count=len(trigger_votes),
                     context_vote_count=len(context_votes),
+                    flow_recheck_at=smc_recheck_at,
                 )
                 _observe_smc_confirmation_wait(smc_confirmation_block_reason)
                 return None
@@ -5863,12 +5874,32 @@ class StrategyManager(_BaseStrategyManager):
                     "context_diagnostics": context_diagnostics,
                 },
             )
+            flow_recheck_at = None
+            if (
+                len(trigger_votes) == len(context_diagnostics) == 1
+                and not capacity_retry_requires_consensus
+                and (trigger_votes[0][1].strategy == "VWAPPro"
+                     or (smc_trigger_present and smc_flow_enabled))
+            ):
+                item = context_diagnostics[0]
+                duration = item["ofi_reversal_holdoff_seconds"]
+                elapsed = item["ofi_reversal_holdoff_elapsed_seconds"]
+                if (
+                    item["strategy"] == "OrderFlow" and item["side"] == side
+                    and item["fresh_vote"] and item["eligible"] and not item["conflict"]
+                    and item["alignment_block_reason"] == "ofi_reversal_holdoff"
+                    and item["ofi_reversal_holdoff_active"] and item["ofi_sustained_confirmation"]
+                    and type(duration) in (float, int) and type(elapsed) in (float, int)
+                    and isfinite(duration) and 0 <= elapsed < duration
+                ):
+                    flow_recheck_at = time.monotonic() + (duration - elapsed)
             _record_no_signal(
                 "strategy_confirmation_missing",
                 "independent_confirmation_missing",
                 "context_contract",
                 trigger_vote_count=len(trigger_votes),
                 context_vote_count=len(context_votes),
+                flow_recheck_at=flow_recheck_at,
             )
             _observe_smc_confirmation_wait("independent_confirmation_missing")
             return None
