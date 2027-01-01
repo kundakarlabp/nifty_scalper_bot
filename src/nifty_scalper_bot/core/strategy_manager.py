@@ -32,6 +32,8 @@ Runtime role:
   Supply SMC with the live decision time before it emits a trigger vote.
 Preserve per-strategy rejection evidence through the combiner and sample
   pre-invocation regime/direction denials through the same bounded no-vote path.
+- pop_pending_futures_gap_reasons drains coalesced strategy gap observations
+  for runner-owned history recovery, including when another strategy emits.
 - get_regime_hard_block_count exposes the existing cumulative option-evaluation
   safety vetoes for accurate, read-only runner interval summaries.
 - can_evaluate_verified_reversal exposes an opt-in evaluation-only capability;
