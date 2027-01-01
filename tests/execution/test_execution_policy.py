@@ -41,14 +41,16 @@ def test_build_plan_rejects_wide_spread() -> None:
         policy.build_plan("TEST", "SELL")
 
 
-def test_execution_policy_allows_configured_option_spread(monkeypatch) -> None:
+def test_option_tier_cannot_widen_entry_or_apply_entry_cap_to_emergency_exit(monkeypatch) -> None:
     monkeypatch.setenv("OPTION_EXEC_MAX_SPREAD_ATM_PCT", "0.03")
     monkeypatch.setenv("OPTION_EXEC_MAX_SPREAD_LOW_PREMIUM_PCT", "0.06")
     monkeypatch.setenv("OPTION_EXEC_MAX_SPREAD_HARD_CAP_PCT", "0.10")
     monkeypatch.setenv("OPTION_LOW_PREMIUM_CUTOFF", "50")
     hub = DummyHub({"best_bid": 9.0, "best_ask": 9.5, "ltp": 10.0})
     policy = ExecutionPolicy(hub, max_spread_pct=0.015)
-    plan = policy.build_plan("NFO:NIFTY26MAY23750CE", "BUY")
+    with pytest.raises(OrderPlacementError, match="Spread too wide"):
+        policy.build_plan("NFO:NIFTY26MAY23750CE", "BUY")
+    plan = policy.build_plan("NFO:NIFTY26MAY23750CE", "SELL", emergency_exit=True)
     assert plan.spread_pct > 0
 
 
@@ -69,3 +71,39 @@ def test_execution_policy_keeps_strict_index_spread(monkeypatch) -> None:
     policy = ExecutionPolicy(hub, max_spread_pct=0.015)
     with pytest.raises(OrderPlacementError):
         policy.build_plan("NSE:NIFTY", "BUY")
+
+
+@pytest.mark.parametrize("points, expected", [("30", 0.0075), ("0.4", 0.004), ("0", 0.0075)])
+def test_manager_normalizes_spread_once(monkeypatch, points, expected):
+    import logging
+    from types import SimpleNamespace
+
+    from nifty_scalper_bot.execution.order_manager_core import OrderManager
+
+    monkeypatch.setenv("LIQ__MAX_SPREAD_PCT", points)
+    monkeypatch.setenv("EXECUTION_MAX_OPTION_SPREAD_PCT", "0.75")
+    manager = SimpleNamespace(
+        _margin_factor=1.1,
+        _margin_buffer=0.9,
+        _execution_policy=None,
+        _data_hub=DummyHub({"bid": 99.625, "ask": 100.375}),
+        _logger=logging.getLogger(__name__),
+    )
+    OrderManager._maybe_init_execution_policy(manager)  # type: ignore[arg-type]
+    assert manager._execution_policy.max_spread_pct == pytest.approx(expected)
+
+
+def test_option_midpoint_boundary_and_invalid_book():
+    symbol = "NFO:NIFTY26MAY23750PE"
+    hub = DummyHub({"bid": 99.625, "ask": 100.375})
+    policy = ExecutionPolicy(hub, max_spread_pct=0.0075)
+    assert policy.build_plan(symbol, "BUY").spread_pct == pytest.approx(0.0075)
+    for quote in (
+        {"bid": 99.625, "ask": 100.376},
+        {"bid": 101.0, "ask": 100.0},
+        {"ltp": 100.0},
+        {"ask": 100.0, "ltp": 100.0},
+    ):
+        hub.quote = quote
+        with pytest.raises(OrderPlacementError):
+            policy.build_plan(symbol, "BUY")

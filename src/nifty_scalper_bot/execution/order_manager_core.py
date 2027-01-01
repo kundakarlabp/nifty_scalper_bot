@@ -3,6 +3,7 @@
 Runtime role:
 - THE production order path. Places, modifies, and tracks orders against the
   broker (Kite), handling retries, idempotency, and lifecycle transitions.
+- Normalizes entry spread points to fractions only for pegged execution.
 - Restores persisted order protection, identity and original entry geometry.
 - Coordinates with the bracket manager (SL/TP), position manager, and risk
   guardrails around each order.
@@ -112,6 +113,7 @@ from typing import (
 from zoneinfo import ZoneInfo
 
 import nifty_scalper_bot.config.settings as app_settings
+from nifty_scalper_bot.config.entry_policy import resolve_entry_policy
 from nifty_scalper_bot.config.paths import get_data_dir
 from nifty_scalper_bot.config.strategy_taxonomy import (
     guarded_vwap_pilot_policy_enabled,
@@ -1925,9 +1927,6 @@ class OrderManager:
         peg_k = _env_float(("EXEC__PEG_K", "EXEC_PEG_K"), 0.25)
         retry_steps = _env_int(("EXEC__RETRY_STEPS", "EXEC_RETRY_STEPS"), 3)
         timeout_sec = _env_float(("EXEC__TIMEOUT_SEC", "EXEC_TIMEOUT_SEC"), 4.0)
-        max_spread_pct = _env_float(
-            ("LIQ__MAX_SPREAD_PCT", "ORDER_MAX_SPREAD_PCT"), 0.015
-        )
         margin_factor = _env_float(("EXEC__MARGIN_FACTOR", "EXEC_MARGIN_FACTOR"), 1.1)
         margin_buffer = _env_float(("EXEC__MARGIN_BUFFER", "EXEC_MARGIN_BUFFER"), 0.9)
         self._margin_factor = (
@@ -1939,12 +1938,25 @@ class OrderManager:
 
         if self._execution_policy is None:
             try:
+                entry_pct = resolve_entry_policy().execution_max_spread_pct
+                liquidity_pct = _env_float(("LIQ__MAX_SPREAD_PCT",), 30.0)
+                # Zero disables only the optional liquidity filter.
+                limit_pct = min(entry_pct, 0.75)
+                if math.isfinite(liquidity_pct) and liquidity_pct > 0:
+                    limit_pct = min(limit_pct, liquidity_pct)
                 self._execution_policy = ExecutionPolicy(
                     data_hub=self._data_hub,
                     peg_k=peg_k,
                     retry_steps=retry_steps,
                     timeout_sec=timeout_sec,
-                    max_spread_pct=max_spread_pct,
+                    max_spread_pct=limit_pct / 100.0,
+                )
+                self._logger.info(
+                    "EXECUTION_SPREAD_POLICY entry_pct=%s liquidity_pct=%s "
+                    "pegged_entry_fraction=%s basis=mid emergency=option_hard_cap",
+                    entry_pct,
+                    liquidity_pct,
+                    self._execution_policy.max_spread_pct,
                 )
             except Exception as exc:  # pragma: no cover - defensive
                 self._logger.warning(
@@ -4963,7 +4975,7 @@ class OrderManager:
             quote.get("ask_quantity") or quote.get("ask_qty") or quote.get("sell_qty")
         )
         spread = max(0.0, ask - bid) if bid > 0 and ask > 0 else 0.0
-        ref = ask if ask > 0 else ltp if ltp > 0 else 1.0
+        ref = (ask + bid) / 2.0 if bid > 0 and ask > 0 else 0.0
         spread_pct = (spread / ref) * 100.0 if ref > 0 else 999.0
         age_ms = None
         ts_key = None
@@ -7295,6 +7307,7 @@ class OrderManager:
 
         try:
             exit_details = self._execute_market_order(
+                emergency_exit=True,
                 symbol=symbol,
                 side=exit_side,
                 quantity=filled_qty,
@@ -12116,6 +12129,7 @@ class OrderManager:
         quantity: int,
         product: str | None,
         tag: str | None,
+        emergency_exit: bool = False,
     ) -> OrderDetails:
         """Submit a market-style order after margin planning safeguards.
 
@@ -12125,6 +12139,7 @@ class OrderManager:
             quantity: Requested quantity before margin adjustments.
             product: Requested product type.
             tag: Optional broker tag for traceability.
+            emergency_exit: Flatten a confirmed fill after bracket failure.
 
         Returns:
             Broker-reported :class:`OrderDetails` for the routed order.
@@ -12334,7 +12349,7 @@ class OrderManager:
                 tag=tag,
             )
         try:
-            plan = policy.build_plan(symbol, side)
+            plan = policy.build_plan(symbol, side, emergency_exit=emergency_exit)
         except OrderPlacementError:
             raise
         except Exception as exc:  # pragma: no cover - defensive

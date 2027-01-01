@@ -5,7 +5,7 @@ Key responsibilities:
     - Apply unresolved-exit entry blocking before broker submission.
     - Run bounded entry recovery and finalize partial-entry reconciliation.
     - Reject costly VWAP continuation retries against durable first-attempt prices.
-    - Revalidate original entry limits and executable spread costs before
+    - Revalidate original entry limits and midpoint spread costs before
       repricing an unfilled broker order.
     - Finalize automatic TP1 only after protected entry price and sizing are final.
     - Preserve the original cumulative target-cost repair allowance.
@@ -483,7 +483,7 @@ def _maybe_reprice_open_entry(
         or age < 0.0
         or age > max_age_ms
         or ask <= current_price
-        or (ask - bid) / ask * 100.0 > max_spread_pct
+        or (ask - bid) / ((ask + bid) / 2.0) * 100.0 > max_spread_pct
         or _positive_int(quote.get("ask_qty")) < required_qty
         or _positive_int(quote.get("bid_qty")) <= 0
         or _positive_int(quote.get("depth_qty")) < min_depth_qty
