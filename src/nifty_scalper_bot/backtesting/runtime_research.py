@@ -10,7 +10,8 @@ or directional VOLATILE arms reuse the simulated strategy and broker path.
 run_runtime_session also admits an isolated trend-compression arm and checks
 captured portfolio preservation for paired TCB, directional VOLATILE and
 VWAP distance and local structural anchor research.
-An explicit TCB retest arm records its isolated policy in the result.
+An explicit TCB retest arm records its isolated policy in the result; captured
+LIVE TCB is restored as a retest baseline rather than added as an ablation.
 Drive regime
 refresh from recorded time and authoritative underlying candle completions.
 Register captured contracts through the canonical delivery path, reconcile the
@@ -480,6 +481,24 @@ def _captured_strategy_roles(profile: Any) -> dict[str, list[str]]:
     return roles
 
 
+def _captured_tcb_live_retest(
+    profile: Any, roles: dict[str, list[str]], *, research_enabled: bool
+) -> bool:
+    """Restore the recorded LIVE retest, never add it as a second research arm."""
+    name = "TrendCompressionBreakout"
+    if name not in roles["active"]:
+        return False
+    if (
+        not isinstance(profile, dict)
+        or str(profile.get("execution_mode", "")).upper() != "LIVE"
+        or name not in roles["trigger_capable"]
+    ):
+        raise ValueError("replay_captured_tcb_policy_unverified")
+    if research_enabled:
+        raise ValueError("replay_captured_tcb_already_enabled")
+    return True
+
+
 async def _drain_evaluations(runner: Any) -> None:
     """Finish scheduled evaluations before advancing the recorded clock."""
     # Yield once to queued callbacks, but do not impose a
@@ -546,6 +565,7 @@ def run_runtime_session(
     broker = ArchivedBroker(snapshot)
     configuration = snapshot.get("configuration", {})
     expected_roles: dict[str, list[str]] | None = None
+    captured_tcb = False
     if vwap_local_anchor and (
         not preserve_captured_portfolio
         or regime_profile != "captured"
@@ -586,6 +606,9 @@ def run_runtime_session(
         if not isinstance(captured_profile, dict):
             raise ValueError("replay_captured_strategy_profile_missing")
         expected_roles = _captured_strategy_roles(captured_profile)
+        captured_tcb = _captured_tcb_live_retest(
+            captured_profile, expected_roles, research_enabled=trend_compression
+        )
         if (
             vwap_directional_volatile or vwap_local_anchor
         ) and "VWAPPro" not in expected_roles["trigger_capable"]:
@@ -712,7 +735,7 @@ def run_runtime_session(
         "ENABLE_GUARDED_VWAP_LIVE": "false",
         "REGIME_CONTEXT_ONLY_REPLAY": (
             "true"
-            if captured_futures
+            if (captured_futures or captured_tcb)
             and str(configuration.get("REGIME_CONTEXT_ONLY_LIVE", "false"))
             .strip()
             .lower()
@@ -721,9 +744,13 @@ def run_runtime_session(
         ),
         "REGIME_CONTEXT_ONLY_LIVE": "false",
         "ENABLE_RANGE_VWAP_REPLAY": "true" if range_vwap else "false",
-        "ENABLE_TREND_COMPRESSION_REPLAY": "true" if trend_compression else "false",
+        "ENABLE_TREND_COMPRESSION_REPLAY": (
+            "true" if trend_compression or captured_tcb else "false"
+        ),
         "ENABLE_TREND_COMPRESSION_RETEST_REPLAY": (
-            "true" if trend_compression and trend_compression_retest else "false"
+            "true"
+            if captured_tcb or (trend_compression and trend_compression_retest)
+            else "false"
         ),
         "RANGE_VWAP_LOCAL_REPLAY": "true" if range_vwap_local else "false",
         "VWAP_DIRECTIONAL_VOLATILE_REPLAY": (
@@ -1209,6 +1236,7 @@ def run_runtime_session(
                 "range_vwap_research_enabled": range_vwap,
                 "trend_compression_replay": trend_compression,
                 "trend_compression_retest_replay": trend_compression_retest,
+                "captured_tcb_live_retest": captured_tcb,
                 "captured_portfolio_preserved": expected_roles is not None,
                 "ofi_recovery_replay": ofi_recovery,
                 "ofi_holdoff_policy": ofi_holdoff_policy,

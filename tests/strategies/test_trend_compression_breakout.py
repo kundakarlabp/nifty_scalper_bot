@@ -243,7 +243,9 @@ def test_compression_retest_is_isolated_and_requires_executable_rebreak(monkeypa
     )
     ctx = dict(
         futures_symbol="NFO:NIFTY26DECFUT",
+        active_futures_symbol="NFO:NIFTY26DECFUT",
         regime="TREND",
+        regime_gate_allowed=True,
         underlying_direction_bias="CE",
         direction_resolution_reason="spot_futures_agree",
         direction_transition=False,
@@ -368,3 +370,50 @@ def test_live_tcb_rejects_unverified_inputs_and_other_modes(monkeypatch):
         with monkeypatch.context() as m:
             m.setenv(key, value)
             assert strategy.generate_signal(symbol, context, 100.0) is None
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_isolated_retest_matches_live_context_only_decision(side, monkeypatch):
+    _live_environment(monkeypatch)
+    rows = _retest_rows(side)
+    symbol, context = _live_context(rows, side)
+    strategy = TrendCompressionBreakoutStrategy(
+        TrendCompressionBreakoutStrategyConfig(), _History(rows)
+    )
+    live_signal = strategy.generate_signal(symbol, context, 100.0)
+    assert live_signal is not None
+    for key, value in {
+        "EXECUTION_MODE": "LIVE_SIMULATION",
+        "REPLAY_ISOLATED_PROCESS": "true",
+        "BROKER_SIMULATION": "true",
+        "ENABLE_TREND_COMPRESSION_REPLAY": "true",
+        "ENABLE_TREND_COMPRESSION_RETEST_REPLAY": "true",
+        "REGIME_CONTEXT_ONLY_REPLAY": "true",
+        **dict.fromkeys(
+            (
+                "ALLOW_REAL_BROKER",
+                "ALLOW_NETWORK",
+                "ENABLE_LIVE",
+                "ENABLE_LIVE_TRADING",
+                "ORDERS__ENABLE_LIVE",
+                "PAPER__ENABLED",
+                "PAPER_MODE",
+                "SHADOW_MODE",
+            ),
+            "false",
+        ),
+    }.items():
+        monkeypatch.setenv(key, value)
+    assert strategy_regime_eligible(
+        "TrendCompressionBreakout", "RANGE", context=context
+    )
+    replay_signal = strategy.generate_signal(symbol, context, 100.0)
+    assert replay_signal is not None
+    assert replay_signal.metadata["setup_id"] == live_signal.metadata["setup_id"]
+    assert replay_signal.metadata["setup_type"] == live_signal.metadata["setup_type"]
+    assert (
+        strategy.generate_signal(
+            symbol, {**context, "regime_gate_allowed": False}, 100.0
+        )
+        is None
+    )

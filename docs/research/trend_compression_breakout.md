@@ -97,8 +97,10 @@ REPLAY_ISOLATED_PROCESS=true python scripts/run_runtime_replay.py \
 ```
 
 The worker enforces a broker-free environment and requires recorded quote
-fidelity. The replay baseline and captured portfolio are unchanged unless this
-research option is explicitly selected. The 0.15 ATR tolerance is an
+fidelity. When a LIVE capture already contains TCB, its retest policy is
+restored in the baseline without a research flag; comparing TCB against
+itself is rejected. Otherwise the research option adds the candidate.
+The 0.15 ATR tolerance is an
 uncalibrated research prior. Assess distinct additional setups, overlap,
 actual bid/ask and lot feasibility, fees, latency, drawdown and chronological
 holdout before any live promotion. A modeled comparison is not a broker fill.

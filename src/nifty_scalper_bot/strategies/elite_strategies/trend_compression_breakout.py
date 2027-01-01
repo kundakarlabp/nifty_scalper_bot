@@ -4,8 +4,8 @@ Responsibilities: Use bounded indicator history, canonical direction and regime,
 and existing EliteSignal/manager/runner risk and execution contracts.
 Require current completed futures evidence and the prepared option depth field.
 LIVE uses the common execution mode and requires the distinct completed
-retest, fresh rebreak and ordinary executable quote checks. Replay remains
-broker-isolated. Both retain the original breakout identity.
+retest, fresh rebreak and ordinary executable quote checks. The isolated
+retest replay uses the same decision policy. Both retain breakout identity.
 Safety: No broker access, second classifier, subscriptions or exit owner.
 The hypothesis and initial parameters are unvalidated.
 """
@@ -13,7 +13,6 @@ The hypothesis and initial parameters are unvalidated.
 from __future__ import annotations
 
 import math
-import os
 from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Any, Mapping
@@ -24,6 +23,7 @@ from nifty_scalper_bot.config.strategy_taxonomy import (
     regime_context_only_live_enabled,
     trend_compression_live_enabled,
     trend_compression_replay_enabled,
+    trend_compression_retest_replay_enabled,
 )
 from nifty_scalper_bot.instruments.active_contracts import (
     canonical_nifty_future_symbol,
@@ -199,6 +199,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
     ) -> EliteSignal | None:
         del position
         live = trend_compression_live_enabled()
+        retest_policy = live or trend_compression_retest_replay_enabled()
         self._no_vote("trend_compression_mode_not_enabled")
         if not (live or trend_compression_replay_enabled()) or indicators is None:
             return None
@@ -206,7 +207,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         contract = canonical_nifty_option_symbol(symbol)
         future = canonical_nifty_future_symbol(
             indicators.get("active_futures_symbol")
-            if live
+            if retest_policy
             else indicators.get("futures_symbol")
         )
         if not contract or not future:
@@ -215,13 +216,13 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         if (
             (
                 not (
-                    live
+                    retest_policy
                     and indicators.get("regime_context_only") is True
                     and regime_context_only_live_enabled()
                 )
                 and normalize_regime(indicators.get("regime")) is not MarketRegime.TREND
             )
-            or (live and indicators.get("regime_gate_allowed") is not True)
+            or (retest_policy and indicators.get("regime_gate_allowed") is not True)
             or indicators.get("underlying_direction_bias") != side
             or indicators.get("direction_resolution_reason") != "spot_futures_agree"
             or indicators.get("context_fresh") is not True
@@ -300,9 +301,7 @@ class TrendCompressionBreakoutStrategy(EliteStrategy):
         if not rows or rows[-1]["timestamp"] != anchor:
             return None
         # LIVE always requires a separate completed hold and fresh rebreak.
-        retest_only = (
-            live or os.getenv("ENABLE_TREND_COMPRESSION_RETEST_REPLAY") == "true"
-        )
+        retest_only = retest_policy
         rows = rows[-(16 + n + int(retest_only)) :]
         first = rows[0]["timestamp"].astimezone(_IST)
         if first.hour * 60 + first.minute < 9 * 60 + 15:

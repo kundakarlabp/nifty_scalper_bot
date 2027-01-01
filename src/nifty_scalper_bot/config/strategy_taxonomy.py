@@ -248,6 +248,14 @@ def trend_compression_replay_enabled() -> bool:
     )
 
 
+def trend_compression_retest_replay_enabled() -> bool:
+    """Replay the live retest policy only inside the broker-free worker."""
+    return (
+        trend_compression_replay_enabled()
+        and os.getenv("ENABLE_TREND_COMPRESSION_RETEST_REPLAY") == "true"
+    )
+
+
 def trend_compression_live_enabled() -> bool:
     """Use the common real-broker LIVE mode, not a strategy-specific switch."""
     return (
@@ -307,7 +315,10 @@ def strategy_regime_eligible(
     key = normalize_strategy_name(name)
     state = normalize_regime(regime)
     if key == "trend_compression_breakout":
-        if trend_compression_live_enabled():
+        if (
+            trend_compression_live_enabled()
+            or trend_compression_retest_replay_enabled()
+        ):
             if context is not None and context.get("regime_gate_allowed") is not True:
                 return False
             if (
@@ -418,6 +429,7 @@ __all__ = [
     "horizon_disagreement_research_enabled",
     "strategy_taxon",
     "trend_compression_replay_enabled",
+    "trend_compression_retest_replay_enabled",
     "trend_compression_live_enabled",
     "strategy_regime_eligible",
 ]
