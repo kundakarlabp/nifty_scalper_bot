@@ -6,6 +6,7 @@ confirmation conditions hold. Safety boundary: manager enrichment must
 timestamp every live local indicator used to corroborate the sweep;
 StrategyManager and the live-safety guard independently own final admission.
 Live sweep age includes elapsed decision time even without a quote timestamp.
+Live history recovery excludes expired sweeps before assigning the current bar.
 A trend sweep needs distinct volume, timed structure, or retest/reclaim proof;
 price displacement alone is not sufficient.
 Recovered sweeps enter the same lifecycle as newly observed sweeps.
@@ -867,6 +868,9 @@ class SMCStrategy(EliteStrategy):
         self,
         snapshot: Mapping[str, Any],
         contract_side: str,
+        *,
+        max_age_minutes: float,
+        observed_epoch: float,
     ) -> dict[str, Any] | None:
         """Replay the bounded completed-bar SMC lifecycle after state loss.
 
@@ -881,7 +885,6 @@ class SMCStrategy(EliteStrategy):
             return None
 
         current_ts = snapshot["current_ts"]
-        max_age_minutes = max(1.0, safe_float_env("SMC_CONFIRMATION_MAX_MINUTES", 5.0))
         recovery_bars = min(_env_int("SMC_RECOVERY_LOOKBACK_BARS", 5), 20)
         strength = _env_int("SMC_PIVOT_STRENGTH", 2)
         lookback = _env_int(
@@ -939,8 +942,8 @@ class SMCStrategy(EliteStrategy):
 
         if active_event is None:
             return None
-        age_minutes = (current_ts - active_event["sweep_ts"]).total_seconds() / 60.0
-        if age_minutes <= 0 or age_minutes > max_age_minutes:
+        age_minutes = (observed_epoch - active_event["sweep_ts"].timestamp()) / 60.0
+        if current_ts <= active_event["sweep_ts"] or age_minutes > max_age_minutes:
             return None
 
         LOGGER.info(
@@ -1055,12 +1058,37 @@ class SMCStrategy(EliteStrategy):
                 )
                 return None
 
+            max_age_minutes = max(
+                1.0, safe_float_env("SMC_CONFIRMATION_MAX_MINUTES", 5.0)
+            )
+            if is_live:
+                max_age_minutes = min(5.0, max_age_minutes)
+            quote_ts = _coerce_datetime(
+                indicators.get("last_tick_ts_ms")
+                or indicators.get("timestamp_ms")
+                or indicators.get("last_tick_timestamp")
+            )
+            observed_epoch = current_ts.timestamp()
+            if quote_ts is not None:
+                observed_epoch = max(observed_epoch, quote_ts.timestamp())
+            if is_live and "smc_evaluation_epoch" in indicators:
+                epoch = _safe_float(indicators["smc_evaluation_epoch"])
+                if epoch is None or epoch <= 0:
+                    self._no_vote("live_smc_clock_unavailable")
+                    return None
+                observed_epoch = max(observed_epoch, epoch)
+
             event = self._events.get(event_key)
             current_sweep_diagnostics: tuple[dict[str, Any], dict[str, Any]] | None = (
                 None
             )
             if event is None:
-                event = self._recover_recent_sweep_event(snapshot, contract_side)
+                event = self._recover_recent_sweep_event(
+                    snapshot,
+                    contract_side,
+                    max_age_minutes=max_age_minutes,
+                    observed_epoch=observed_epoch,
+                )
                 if event is not None:
                     recovered_side = str(event["side"])
                     recovered_invalidated = (
@@ -1087,33 +1115,7 @@ class SMCStrategy(EliteStrategy):
                 else:
                     current_sweep_diagnostics = self._sweep_diagnostics(snapshot)
             if event is not None:
-                max_age_minutes = max(
-                    1.0,
-                    safe_float_env("SMC_CONFIRMATION_MAX_MINUTES", 5.0),
-                )
-                # A completed candle can lag a live option quote by minutes.
-                # Use the canonical quote timestamp if present; never let an
-                # older quote make a sweep appear younger than its latest bar.
-                quote_ts = _coerce_datetime(
-                    indicators.get("last_tick_ts_ms")
-                    or indicators.get("timestamp_ms")
-                    or indicators.get("last_tick_timestamp")
-                )
-                observation_ts = max(current_ts, quote_ts) if quote_ts else current_ts
-                age_minutes = max(
-                    0.0,
-                    (observation_ts - event["sweep_ts"]).total_seconds() / 60.0,
-                )
-
-                if is_live and "smc_evaluation_epoch" in indicators:
-                    # Never let a missing tick or a lagging bar revive an old sweep.
-                    epoch = _safe_float(indicators["smc_evaluation_epoch"])
-                    if epoch is None or epoch <= 0:
-                        self._no_vote("live_smc_clock_unavailable")
-                        return None
-                    age_minutes = max(
-                        age_minutes, (epoch - event["sweep_ts"].timestamp()) / 60.0
-                    )
+                age_minutes = (observed_epoch - event["sweep_ts"].timestamp()) / 60.0
                 if age_minutes > max_age_minutes:
                     self._terminalize_setup(
                         event_key,
@@ -1679,6 +1681,12 @@ class SMCStrategy(EliteStrategy):
                     metadata=metadata,
                 )
 
+            if (
+                is_live
+                and observed_epoch - current_ts.timestamp() > max_age_minutes * 60
+            ):
+                self._no_vote("smc_stale_sweep_bar")
+                return None
             if current_sweep_diagnostics is None:
                 bullish, bearish = self._sweep_diagnostics(snapshot)
             else:
