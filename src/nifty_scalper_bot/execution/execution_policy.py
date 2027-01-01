@@ -186,7 +186,7 @@ class ExecutionPolicy:
         if not math.isfinite(hard_cap):
             hard_cap = 0.0
         if emergency_exit:
-            return hard_cap
+            return float(hard_cap)
         # Tier settings must never widen a tighter entry limit.
         base = min(0.0075, base if base is not None else 0.0075)
         reference = float(last_price or mid or 0.0)
