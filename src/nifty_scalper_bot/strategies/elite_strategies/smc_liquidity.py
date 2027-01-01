@@ -1272,6 +1272,8 @@ class SMCStrategy(EliteStrategy):
                     effective_direction in {"CE", "PE"}
                     and effective_direction != contract_side
                 ):
+                    # Recovery excludes the current bar, so a sibling could
+                    # otherwise resurrect this invalidated sweep on the same bar.
                     self._terminalize_setup(
                         event_key,
                         event,
@@ -1280,8 +1282,6 @@ class SMCStrategy(EliteStrategy):
                         reason="smc_direction_conflict",
                     )
                     self._events.pop(event_key, None)
-                    # Recovery excludes the current bar, so a sibling could
-                    # otherwise resurrect this invalidated sweep on the same bar.
                     self._last_emitted_bar[event_key] = current_ts
                     self._no_vote("smc_direction_conflict")
                     return None
